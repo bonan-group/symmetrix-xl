@@ -674,6 +674,9 @@ Kokkos::View<int*> single_layer_workspace_first_neigh;
 Kokkos::View<int*> single_layer_workspace_neigh_types;
 Kokkos::View<double*> single_layer_workspace_virial;
 bool single_layer_tiled_outputs_ready = false;
+// Latch the virial request per evaluation so skipped results cannot be read.
+bool tiled_virial_requested = true;
+bool tiled_virial_accumulated = true;
 void prepare_single_layer_tiled_workspace(int num_receivers);
 void bind_single_layer_tiled_workspace_batch(int active_receivers);
 void prepare_single_layer_tiled_geometry(
@@ -1568,6 +1571,8 @@ std::size_t estimate_geometry_bytes_per_edge(
 std::vector<int> execution_schedule_num_neigh_host;
 std::vector<int> execution_schedule_neigh_indices_host;
 std::vector<int> execution_prepared_receiver_feature_indices_host;
+// Identity receiver mapping permits direct graph-row bindings.
+bool execution_receiver_feature_rows_identity = true;
 std::vector<int> execution_prepared_node_types_host;
 std::vector<int> execution_prepared_feature_types_host;
 std::vector<int> execution_prepared_num_neigh_host;

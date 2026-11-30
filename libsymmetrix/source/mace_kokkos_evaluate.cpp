@@ -215,7 +215,7 @@ void MACEKokkos<Precision>::reduce_prepared_stress(
         throw std::invalid_argument(
             "Stress reduction requires the current completed Execution R1 graph.");
     if (single_layer_tiled_plan_active || dual_layer_tiled_plan_active) {
-        if (!single_layer_tiled_outputs_ready
+        if (!single_layer_tiled_outputs_ready || !tiled_virial_accumulated
             || (dual_layer_tiled_plan_active
                 ? dual_layer_workspace_virial.extent(0)
                 : single_layer_workspace_virial.extent(0)) != 9)
@@ -539,6 +539,7 @@ void MACEKokkos<Precision>::compute_node_energies_forces(
     prepare_mh0_state_policy_views();
     begin_factorized_production_evaluation();
     single_layer_tiled_outputs_ready = false;
+    tiled_virial_accumulated = tiled_virial_requested;
     const std::size_t directed_force_extent = 3*r.extent(0);
     if (execution_graph_generation != 0
         && uses_prepared_execution(streamed_edges)) {
@@ -1008,6 +1009,8 @@ void MACEKokkos<Precision>::compute_dual_layer_tiled_phase(
             std::size_t(0), static_cast<std::size_t>(num_receivers)));
     const auto receiver_features = execution_prepared_receiver_feature_indices;
     const bool identity_receiver_features = receiver_features.extent(0) == 0;
+    // Identity-mapped receivers can use their graph H1 rows directly.
+    const bool graph_rows = execution_receiver_feature_rows_identity;
     const int capacity = dual_layer_workspace_active_capacity;
     const int num_tiles = num_receivers == 0 ? 0
         : num_receivers/capacity+(num_receivers%capacity != 0);
@@ -1092,11 +1095,23 @@ void MACEKokkos<Precision>::compute_dual_layer_tiled_phase(
             bind_dual_layer_phase2_workspace(receiver_begin, receiver_count);
         else
             bind_dual_layer_phase3_workspace(receiver_begin, receiver_count);
+        if (graph_rows) {
+            const auto rows = Kokkos::make_pair(
+                static_cast<std::size_t>(receiver_begin),
+                static_cast<std::size_t>(receiver_end));
+            const auto adjoint_rows = Kokkos::subview(
+                dual_layer_graph_h1_adjoint, rows, Kokkos::ALL, Kokkos::ALL);
+            // Phase 3 binds H1 and its adjoint to one slot, as its workspace bind does.
+            H1 = phase == 3 ? adjoint_rows : Kokkos::subview(
+                dual_layer_graph_h1, rows, Kokkos::ALL, Kokkos::ALL);
+            H1_adj = adjoint_rows;
+        }
         auto [batch_node_types, batch_num_neigh, batch_neigh_indices,
               batch_neigh_types, batch_r] = prepare_tile(
                   receiver_begin, receiver_end, edge_begin, edge_end);
         const auto batch_xyz = single_layer_workspace_xyz;
-        Kokkos::deep_copy(factorized_execution_space, node_forces, 0.0);
+        if (phase != 1 || has_zbl)
+            Kokkos::deep_copy(factorized_execution_space, node_forces, 0.0);
         if (phase == 1) {
             if (has_zbl) {
                 if (use_compact_edge_geometry())
@@ -1131,20 +1146,22 @@ void MACEKokkos<Precision>::compute_dual_layer_tiled_phase(
             const auto tile_h1_adjoint = H1_adj;
             const auto graph_h1 = dual_layer_graph_h1;
             const auto graph_h1_adjoint = dual_layer_graph_h1_adjoint;
-            Kokkos::parallel_for(
-                "MACEKokkos::scatter_dual_layer_phase1_state",
-                Kokkos::MDRangePolicy<decltype(factorized_execution_space),
-                    Kokkos::Rank<3>>(
-                    factorized_execution_space, {0,0,0},
-                    {receiver_count,num_LM,num_channels}),
-                KOKKOS_LAMBDA (const int receiver, const int LM, const int k) {
-                    const int global_receiver = receiver_begin+receiver;
-                    const int feature = identity_receiver_features
-                        ? global_receiver : receiver_features(global_receiver);
-                    graph_h1(feature,LM,k) = tile_h1(receiver,LM,k);
-                    graph_h1_adjoint(feature,LM,k) =
-                        tile_h1_adjoint(receiver,LM,k);
-                });
+            if (!graph_rows) {
+                Kokkos::parallel_for(
+                    "MACEKokkos::scatter_dual_layer_phase1_state",
+                    Kokkos::MDRangePolicy<decltype(factorized_execution_space),
+                        Kokkos::Rank<3>>(
+                        factorized_execution_space, {0,0,0},
+                        {receiver_count,num_LM,num_channels}),
+                    KOKKOS_LAMBDA (const int receiver, const int LM, const int k) {
+                        const int global_receiver = receiver_begin+receiver;
+                        const int feature = identity_receiver_features
+                            ? global_receiver : receiver_features(global_receiver);
+                        graph_h1(feature,LM,k) = tile_h1(receiver,LM,k);
+                        graph_h1_adjoint(feature,LM,k) =
+                            tile_h1_adjoint(receiver,LM,k);
+                    });
+            }
             if (h1_affine_v4()) {
                 const auto tile_m0 = h1_affine_M0_scalar;
                 const auto graph_m0 = h1_affine_graph_M0_scalar;
@@ -1168,20 +1185,22 @@ void MACEKokkos<Precision>::compute_dual_layer_tiled_phase(
             const auto tile_h1_adjoint = H1_adj;
             const auto graph_h1 = dual_layer_graph_h1;
             const auto graph_h1_adjoint = dual_layer_graph_h1_adjoint;
-            Kokkos::parallel_for(
-                "MACEKokkos::gather_dual_layer_phase2_state",
-                Kokkos::MDRangePolicy<decltype(factorized_execution_space),
-                    Kokkos::Rank<3>>(
-                    factorized_execution_space, {0,0,0},
-                    {receiver_count,num_LM,num_channels}),
-                KOKKOS_LAMBDA (const int receiver, const int LM, const int k) {
-                    const int global_receiver = receiver_begin+receiver;
-                    const int feature = identity_receiver_features
-                        ? global_receiver : receiver_features(global_receiver);
-                    tile_h1(receiver,LM,k) = graph_h1(feature,LM,k);
-                    tile_h1_adjoint(receiver,LM,k) =
-                        graph_h1_adjoint(feature,LM,k);
-                });
+            if (!graph_rows) {
+                Kokkos::parallel_for(
+                    "MACEKokkos::gather_dual_layer_phase2_state",
+                    Kokkos::MDRangePolicy<decltype(factorized_execution_space),
+                        Kokkos::Rank<3>>(
+                        factorized_execution_space, {0,0,0},
+                        {receiver_count,num_LM,num_channels}),
+                    KOKKOS_LAMBDA (const int receiver, const int LM, const int k) {
+                        const int global_receiver = receiver_begin+receiver;
+                        const int feature = identity_receiver_features
+                            ? global_receiver : receiver_features(global_receiver);
+                        tile_h1(receiver,LM,k) = graph_h1(feature,LM,k);
+                        tile_h1_adjoint(receiver,LM,k) =
+                            graph_h1_adjoint(feature,LM,k);
+                    });
+            }
             compute_Y(batch_xyz, batch_r, true, 0, edge_count);
             H1 = dual_layer_graph_h1;
             H1_adj = dual_layer_graph_h1_adjoint;
@@ -1241,19 +1260,21 @@ void MACEKokkos<Precision>::compute_dual_layer_tiled_phase(
             reverse_A1_scaled(
                 receiver_count, batch_node_types, batch_num_neigh,
                 batch_neigh_types, batch_xyz, batch_r);
-            Kokkos::parallel_for(
-                "MACEKokkos::scatter_dual_layer_phase2_receiver_adjoint",
-                Kokkos::MDRangePolicy<decltype(factorized_execution_space),
-                    Kokkos::Rank<3>>(
-                    factorized_execution_space, {0,0,0},
-                    {receiver_count,num_LM,num_channels}),
-                KOKKOS_LAMBDA (const int receiver, const int LM, const int k) {
-                    const int global_receiver = receiver_begin+receiver;
-                    const int feature = identity_receiver_features
-                        ? global_receiver : receiver_features(global_receiver);
-                    graph_h1_adjoint(feature,LM,k) =
-                        tile_h1_adjoint(receiver,LM,k);
-                });
+            if (!graph_rows) {
+                Kokkos::parallel_for(
+                    "MACEKokkos::scatter_dual_layer_phase2_receiver_adjoint",
+                    Kokkos::MDRangePolicy<decltype(factorized_execution_space),
+                        Kokkos::Rank<3>>(
+                        factorized_execution_space, {0,0,0},
+                        {receiver_count,num_LM,num_channels}),
+                    KOKKOS_LAMBDA (const int receiver, const int LM, const int k) {
+                        const int global_receiver = receiver_begin+receiver;
+                        const int feature = identity_receiver_features
+                            ? global_receiver : receiver_features(global_receiver);
+                        graph_h1_adjoint(feature,LM,k) =
+                            tile_h1_adjoint(receiver,LM,k);
+                    });
+            }
             H1 = dual_layer_graph_h1;
             H1_adj = dual_layer_graph_h1_adjoint;
             dual_layer_active_tile = tile;
@@ -1270,19 +1291,21 @@ void MACEKokkos<Precision>::compute_dual_layer_tiled_phase(
         } else {
             const auto tile_h1_adjoint = H1_adj;
             const auto graph_h1_adjoint = dual_layer_graph_h1_adjoint;
-            Kokkos::parallel_for(
-                "MACEKokkos::gather_dual_layer_phase3_adjoint",
-                Kokkos::MDRangePolicy<decltype(factorized_execution_space),
-                    Kokkos::Rank<3>>(
-                    factorized_execution_space, {0,0,0},
-                    {receiver_count,num_LM,num_channels}),
-                KOKKOS_LAMBDA (const int receiver, const int LM, const int k) {
-                    const int global_receiver = receiver_begin+receiver;
-                    const int feature = identity_receiver_features
-                        ? global_receiver : receiver_features(global_receiver);
-                    tile_h1_adjoint(receiver,LM,k) =
-                        graph_h1_adjoint(feature,LM,k);
-                });
+            if (!graph_rows) {
+                Kokkos::parallel_for(
+                    "MACEKokkos::gather_dual_layer_phase3_adjoint",
+                    Kokkos::MDRangePolicy<decltype(factorized_execution_space),
+                        Kokkos::Rank<3>>(
+                        factorized_execution_space, {0,0,0},
+                        {receiver_count,num_LM,num_channels}),
+                    KOKKOS_LAMBDA (const int receiver, const int LM, const int k) {
+                        const int global_receiver = receiver_begin+receiver;
+                        const int feature = identity_receiver_features
+                            ? global_receiver : receiver_features(global_receiver);
+                        tile_h1_adjoint(receiver,LM,k) =
+                            graph_h1_adjoint(feature,LM,k);
+                    });
+            }
             compute_Y(batch_xyz, batch_r, true, 0, edge_count);
             compute_A0_streamed(
                 receiver_count, batch_node_types, batch_num_neigh,
@@ -1322,8 +1345,10 @@ void MACEKokkos<Precision>::compute_dual_layer_tiled_phase(
                 batch_neigh_types, batch_xyz, batch_r,
                 receiver_begin, 0, edge_count);
         }
-        accumulate_single_layer_tiled_outputs(
-            receiver_begin, receiver_count, edge_begin, edge_count);
+        // Phase 1 writes edge forces through ZBL only.
+        if (phase != 1 || has_zbl)
+            accumulate_single_layer_tiled_outputs(
+                receiver_begin, receiver_count, edge_begin, edge_count);
         evaluation_batches += 1;
     }
 
@@ -1392,6 +1417,8 @@ void MACEKokkos<Precision>::accumulate_single_layer_tiled_outputs(
                 });
         });
 
+    if (!tiled_virial_accumulated)
+        return;
     if (stress_tensor.extent(0) != 9)
         Kokkos::realloc(stress_tensor, 9);
     const auto batch_virial = stress_tensor;
@@ -1908,6 +1935,7 @@ void MACEKokkos<Precision>::begin_factorized_distributed_evaluation(
                 factorized_execution_space,
                 dual_layer_graph_h1_adjoint, Precision(0));
             single_layer_tiled_outputs_ready = false;
+            tiled_virial_accumulated = tiled_virial_requested;
             begin_execution_parameter_gradients();
             begin_factorized_observation(num_receivers, execution_active_edges);
             compute_dual_layer_tiled_phase1(num_receivers);

@@ -81,6 +81,8 @@ All notable changes to Symmetrix-XL are documented in this file.
 
 ### Execution and JIT
 
+- Reuse tile-scale storage and identity-mapped H1 rows, and skip unused
+  force clearing and virial work in tiled plans.
 - Use built-in R0 reverse preparation and report `r0_implementation` as
   `builtin` for tiled execution. Use edge-owned R0 coordinate reverse on
   every dual-layer tile when the executor is selected automatically.

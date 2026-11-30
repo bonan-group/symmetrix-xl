@@ -1422,6 +1422,7 @@ def test_direct_dual_layer_fixed_workspace_mpi_matches_retained_after_migration(
         precision="float32",
         triclinic=triclinic,
         profile="capacity",
+        migrated_run_commands="thermo 2\nrun 4",
         jit_device_artifact=device_artifact,
     )
     fixed_workspace = _run_lammps_case(
@@ -1433,7 +1434,7 @@ def test_direct_dual_layer_fixed_workspace_mpi_matches_retained_after_migration(
         triclinic=triclinic,
         profile="capacity",
         allow_fixed_workspace=True,
-        migrated_run_commands="run 1 post no\nrun 1",
+        migrated_run_commands="thermo 2\nrun 4",
         debug_execution_plan="mh0-dual-layer-tiled-v1",
         debug_dual_layer_workspace_receivers=4,
         jit_device_artifact=device_artifact,
@@ -1449,6 +1450,7 @@ def test_direct_dual_layer_fixed_workspace_mpi_matches_retained_after_migration(
         ranks=1,
         domain_mode="no_domain_decomposition",
         profile="capacity",
+        migrated_run_commands="thermo 2\nrun 4",
         jit_device_artifact=device_artifact,
     )
 

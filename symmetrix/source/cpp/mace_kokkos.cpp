@@ -1815,6 +1815,33 @@ void bind_mace_kokkos(py::module_ &m, const char* class_name)
             py::arg("num_nodes"), py::arg("node_types"),
             py::arg("num_neigh"), py::arg("neigh_indices"),
             py::arg("neigh_types"))
+        .def("_prepare_factorized_graph",
+            [] (MACEKokkos<Precision>& self,
+                    const int num_receivers, const int num_features,
+                    ContiguousIntArray receiver_features,
+                    ContiguousIntArray node_types, ContiguousIntArray feature_types,
+                    ContiguousIntArray num_neigh, ContiguousIntArray neigh_indices,
+                    ContiguousIntArray neigh_types) {
+                prepare_active_types(self, feature_types, neigh_types);
+                const auto span = [] (const ContiguousIntArray& values) {
+                    return std::span<const int>(values.data(), values.size());
+                };
+                const auto generation = self.prepare_factorized_graph(
+                    num_receivers, num_features,
+                    span(receiver_features), span(node_types), span(feature_types),
+                    span(num_neigh), span(neigh_indices), span(neigh_types));
+                if (!self.execution_receiver_feature_rows_identity
+                    && !self.single_layer_tiled_plan_active
+                    && !self.dual_layer_tiled_plan_active) {
+                    self.invalidate_factorized_prepared_graph();
+                    throw std::invalid_argument(
+                        "Non-identity receiver feature indices require a tiled plan.");
+                }
+                return generation;
+            },
+            py::arg("num_receivers"), py::arg("num_features"),
+            py::arg("receiver_features"), py::arg("node_types"), py::arg("feature_types"),
+            py::arg("num_neigh"), py::arg("neigh_indices"), py::arg("neigh_types"))
         .def("_prepare_periodic_factorized_graph",
             [] (MACEKokkos<Precision>& self,
                     ContiguousIntArray node_types,

@@ -1199,6 +1199,12 @@ std::uint64_t MACEKokkos<Precision>::prepare_factorized_graph(
 
     execution_prepared_receiver_feature_indices_host =
         prepared_receiver_feature_indices;
+    execution_receiver_feature_rows_identity = true;
+    for (std::size_t node=0; node<prepared_receiver_feature_indices.size(); ++node)
+        if (prepared_receiver_feature_indices[node] != static_cast<int>(node)) {
+            execution_receiver_feature_rows_identity = false;
+            break;
+        }
     execution_prepared_node_types_host = prepared_node_types;
     execution_prepared_feature_types_host = prepared_feature_types;
     execution_prepared_num_neigh_host = prepared_num_neigh;
@@ -1600,6 +1606,11 @@ void MACEKokkos<Precision>::prepare_dual_layer_tiled_workspace(
                 "Dual-layer graph H1 adjoint", Kokkos::WithoutInitializing),
             num_feature_nodes, num_LM, num_channels);
     }
+    if (A1_inverse_scale.extent(0) > static_cast<std::size_t>(capacity)) {
+        factorized_execution_space.fence("Release oversized A1 scale workspace");
+        A1_inverse_scale = {};
+        a1_scale_factors_ready = false;
+    }
     // Format-4 affine state covers the feature graph even on ghost-only ranks.
     ensure_h1_affine_capacity(capacity, num_feature_nodes);
     if (num_receivers == 0) {
@@ -1869,7 +1880,7 @@ void MACEKokkos<Precision>::bind_dual_layer_phase2_workspace(
     M0 = {};
     streamed_first_neigh = Kokkos::subview(
         dual_layer_workspace_first_neigh, local_rows);
-    A1_inverse_scale = {};
+    // A1_inverse_scale keeps its tile-capacity storage: the next tile refills it.
     a1_scale_factors_ready = false;
     dPhi1 = {};
     M1_adj = {};

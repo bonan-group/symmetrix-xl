@@ -226,6 +226,96 @@ def test_dual_layer_matches_y_only_at_tile_boundaries(
         assert evaluator.harmonic_gradient_bytes == 0
 
 
+def test_retained_plan_rejects_permuted_feature_rows(dual_layer_model):
+    atoms = _atoms(4)
+    calculator = Symmetrix(
+        dual_layer_model,
+        dtype="float64",
+        streamed_edges="direct",
+        execution_profile="speed",
+    )
+    calculator.calculate(atoms, properties=["energy", "forces"])
+    count, types, degrees, sources, neigh_types, xyz, distance, _ = (
+        calculator._mace_inputs(atoms)
+    )
+    runtime = calculator.evaluator
+    types = np.asarray(types, dtype=np.int32)
+    identity = np.arange(count, dtype=np.int32)
+    permutation = np.roll(identity, 1)
+    feature_of_atom = np.argsort(permutation).astype(np.int32)
+
+    xyz = np.asarray(xyz).ravel()
+    empty = np.empty(0, dtype=np.int32)
+    baseline = runtime._prepare_factorized_graph(
+        count, types, degrees, sources, neigh_types
+    )
+    runtime._compute_prepared_factorized(baseline, xyz, distance)
+    expected = np.array(
+        runtime._reduce_atom_forces(count, empty, empty, baseline), copy=True
+    )
+
+    with pytest.raises(ValueError, match="Non-identity receiver feature indices"):
+        runtime._prepare_factorized_graph(
+            count,
+            count,
+            feature_of_atom,
+            types,
+            types[permutation],
+            degrees,
+            feature_of_atom[sources],
+            neigh_types,
+        )
+
+    with pytest.raises(ValueError, match="graph token is stale"):
+        runtime._compute_prepared_factorized(baseline, xyz, distance)
+
+    generation = runtime._prepare_factorized_graph(
+        count, count, identity, types, types, degrees, sources, neigh_types
+    )
+    runtime._compute_prepared_factorized(generation, xyz, distance)
+    # The retained force scatter can sum contributions in a different order.
+    np.testing.assert_allclose(
+        runtime._reduce_atom_forces(count, empty, empty, generation),
+        expected,
+        rtol=1.0e-10,
+        atol=1e-11,
+    )
+
+
+def test_tiled_permuted_feature_rows_match_identity(dual_layer_model):
+    _require_device_backend()
+    atoms = _atoms(5)
+    reference = _calculator(dual_layer_model, PLAN, capacity=2)
+    expected, _ = _evaluate(reference, atoms)
+    tiled = _calculator(dual_layer_model, PLAN, capacity=2)
+    count, types, degrees, sources, neigh_types, xyz, distance, _ = tiled._mace_inputs(
+        atoms
+    )
+    types = np.asarray(types, dtype=np.int32)
+    permutation = np.roll(np.arange(count, dtype=np.int32), 1)
+    feature_of_atom = np.argsort(permutation).astype(np.int32)
+    runtime = tiled.evaluator
+    generation = runtime._prepare_factorized_graph(
+        count,
+        count,
+        feature_of_atom,
+        types,
+        types[permutation],
+        degrees,
+        feature_of_atom[sources],
+        neigh_types,
+    )
+    runtime._compute_prepared_factorized(generation, np.asarray(xyz).ravel(), distance)
+    empty = np.empty(0, dtype=np.int32)
+    forces = runtime._reduce_atom_forces(count, empty, empty, generation)
+    np.testing.assert_allclose(
+        forces[feature_of_atom], expected["forces"], rtol=2e-4, atol=2e-5
+    )
+    np.testing.assert_allclose(
+        runtime.node_energies[:count], expected["energies"], rtol=2e-4, atol=2e-5
+    )
+
+
 def _assert_schedule(schedule, capacity):
     tile_offsets = schedule["tile_segment_offsets"]
     segment_sources = schedule["segment_source_ids"]
