@@ -78,6 +78,8 @@ All notable changes to Symmetrix-XL are documented in this file.
   atom energies); `np.sum` and the calculator's FP64 energy sum are unchanged.
   On a 135,000-atom frame the result marshalling of a call (reductions
   excluded) falls from 3.7 ms to 0.3 ms (one CPU thread).
+- Pack and unpack LAMMPS H1 messages with channel-fast 32-bit indexing and
+  remove atomics from reverse unpack.
 
 ## 0.2.0 - 2026-11-17
 
