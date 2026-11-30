@@ -1403,9 +1403,9 @@ def test_direct_dual_layer_fixed_workspace_mpi_matches_retained_after_migration(
     tmp_path, triclinic
 ):
     if not os.environ.get("SYMMETRIX_LAMMPS_KOKKOS_GPUS"):
-        pytest.skip("Set SYMMETRIX_LAMMPS_KOKKOS_GPUS for CUDA MPI qualification.")
+        pytest.skip("Set SYMMETRIX_LAMMPS_KOKKOS_GPUS for GPU MPI qualification.")
     executable = _required_path(
-        "SYMMETRIX_LAMMPS_EXECUTABLE", "a CUDA and MPI-enabled LAMMPS executable"
+        "SYMMETRIX_LAMMPS_EXECUTABLE", "a GPU and MPI-enabled LAMMPS executable"
     )
     model = _required_path(
         "SYMMETRIX_LAMMPS_COMPACT_MODEL", "a compact standard-MACE model"

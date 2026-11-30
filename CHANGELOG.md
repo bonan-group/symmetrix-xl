@@ -81,6 +81,7 @@ All notable changes to Symmetrix-XL are documented in this file.
 
 ### Execution and JIT
 
+- Enable the existing single- and dual-layer fixed-workspace plans on HIP.
 - Allow fixed-workspace ranks with no owned receivers to participate in
   H1 exchange, including format-4 ranks with ghost features.
 

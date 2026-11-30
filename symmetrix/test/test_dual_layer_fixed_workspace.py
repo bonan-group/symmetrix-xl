@@ -21,13 +21,13 @@ REFERENCE_PLAN = "mh0-direct-capacity-y-only"
 PROPERTIES = ("energy", "energies", "forces", "stress")
 
 
-def _require_cuda_backend():
+def _require_device_backend():
     import symmetrix as native
 
     if not native._kokkos_is_initialized():
         native._init_kokkos()
-    if native._kokkos_default_execution_space() != "Cuda":
-        pytest.skip("dual-layer fixed-workspace qualification requires CUDA")
+    if native._kokkos_default_execution_space() not in ("Cuda", "HIP"):
+        pytest.skip("dual-layer fixed-workspace qualification requires CUDA or HIP")
 
 
 @pytest.fixture(scope="module")
@@ -166,7 +166,7 @@ def _assert_results(actual, expected):
 def test_tiled_plan_reports_generic_r0_with_loaded_backend_artifact(
     dual_layer_model,
 ):
-    _require_cuda_backend()
+    _require_device_backend()
     calculator = _calculator(dual_layer_model, PLAN, capacity=2, dtype="float64")
     evaluator = calculator.evaluator
 
@@ -186,7 +186,7 @@ def test_tiled_plan_reports_generic_r0_with_loaded_backend_artifact(
 def test_dual_layer_matches_y_only_at_tile_boundaries(
     dual_layer_model, monkeypatch, neighbor_backend
 ):
-    _require_cuda_backend()
+    _require_device_backend()
     monkeypatch.setenv("SYMMETRIX_NEIGHBOR_BACKEND", neighbor_backend)
     capacity = 4
     for atom_count in (3, 4, 5, 8, 9):
@@ -252,7 +252,7 @@ def _assert_schedule(schedule, capacity):
 
 
 def test_dual_layer_host_schedule_has_exact_coverage(dual_layer_model, monkeypatch):
-    _require_cuda_backend()
+    _require_device_backend()
     monkeypatch.setenv("SYMMETRIX_NEIGHBOR_BACKEND", "host")
     calculator = _calculator(dual_layer_model, PLAN, capacity=2)
     evaluator = calculator.evaluator
@@ -280,7 +280,7 @@ def test_dual_layer_host_schedule_has_exact_coverage(dual_layer_model, monkeypat
 
 
 def test_dual_layer_reuses_topology_and_grows_workspace(dual_layer_model, monkeypatch):
-    _require_cuda_backend()
+    _require_device_backend()
     monkeypatch.setenv("SYMMETRIX_NEIGHBOR_BACKEND", "kokkos")
     calculator = _calculator(dual_layer_model, PLAN, capacity=4)
     first = _atoms(5)
@@ -330,7 +330,7 @@ def test_dual_layer_reuses_topology_and_grows_workspace(dual_layer_model, monkey
 
 
 def test_dual_layer_float64_matches_y_only(dual_layer_model):
-    _require_cuda_backend()
+    _require_device_backend()
     atoms = _atoms(5)
     reference = _calculator(dual_layer_model, REFERENCE_PLAN, dtype="float64")
     tiled = _calculator(dual_layer_model, PLAN, capacity=4, dtype="float64")
@@ -359,7 +359,7 @@ def test_dual_layer_float64_matches_y_only(dual_layer_model):
 def test_format4_dual_layer_tiles_match_one_tile(format4_dual_layer_model, dtype):
     # Format 4 accumulates the direct M0 adjoint of the H1 readout and skip in
     # each tile's reverse_H2; a tile must not inherit the previous tile's rows.
-    _require_cuda_backend()
+    _require_device_backend()
     atoms = _atoms(9)
     reference = _calculator(format4_dual_layer_model, REFERENCE_PLAN, dtype=dtype)
     expected, _ = _evaluate(reference, atoms)
@@ -388,7 +388,7 @@ def test_format4_dual_layer_tiles_match_one_tile(format4_dual_layer_model, dtype
 def test_dual_layer_tail_batches_reuse_disjoint_generated_adjoints(
     generated_dual_layer_model, dtype, schedule, monkeypatch
 ):
-    _require_cuda_backend()
+    _require_device_backend()
     monkeypatch.setenv("SYMMETRIX_M0_RTC_SCHEDULE", schedule)
     monkeypatch.setenv("SYMMETRIX_M1_RTC_SCHEDULE", schedule)
     capacity = 4
@@ -465,7 +465,7 @@ def test_dual_layer_tail_batches_reuse_disjoint_generated_adjoints(
 def test_dual_layer_reports_active_node_energies_after_shrinking(
     dual_layer_model, dtype, rtol, atol
 ):
-    _require_cuda_backend()
+    _require_device_backend()
     calculator = _calculator(dual_layer_model, PLAN, capacity=4, dtype=dtype)
     _evaluate(calculator, _atoms(9))
     atoms = _atoms(5)
@@ -490,15 +490,15 @@ def test_dual_layer_rejects_host_backend(dual_layer_model):
 
     if not native._kokkos_is_initialized():
         native._init_kokkos()
-    if native._kokkos_default_execution_space() == "Cuda":
+    if native._kokkos_default_execution_space() in ("Cuda", "HIP"):
         pytest.skip("host-backend rejection requires a CPU build")
     calculator = _calculator(dual_layer_model, PLAN, capacity=4)
-    with pytest.raises(ValueError, match="currently requires CUDA"):
+    with pytest.raises(ValueError, match="currently requires a CUDA or HIP device"):
         calculator.calculate(_atoms(3), properties=["energy"])
 
 
 def test_dual_layer_rejects_edge_vector_entry(dual_layer_model):
-    _require_cuda_backend()
+    _require_device_backend()
     calculator = _calculator(dual_layer_model, PLAN, capacity=4)
     evaluator = calculator.evaluator
     inputs = calculator._mace_inputs(_atoms(5))
@@ -520,7 +520,7 @@ def test_dual_layer_rejects_edge_vector_entry(dual_layer_model):
 
 @pytest.mark.parametrize("skin", (0.0, 0.5))
 def test_normal_two_layer_execution_does_not_select_dual_plan(dual_layer_model, skin):
-    _require_cuda_backend()
+    _require_device_backend()
     atoms = _atoms(5)
     expected, expected_h1_adjoint = _evaluate(
         _calculator(dual_layer_model, REFERENCE_PLAN), atoms
@@ -551,7 +551,7 @@ def test_normal_two_layer_execution_does_not_select_dual_plan(dual_layer_model, 
 def test_dual_layer_fixed_workspace_is_selected_automatically_at_memory_boundary(
     dual_layer_model, dtype
 ):
-    _require_cuda_backend()
+    _require_device_backend()
     atoms = _atoms(9)
     capacity = 4
     device_bytes = 32 * 1024**3

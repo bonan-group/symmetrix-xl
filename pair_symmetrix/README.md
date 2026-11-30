@@ -232,16 +232,16 @@ Fixed-workspace plans run under `mpi_message_passing`;
 
 Single-layer direct MPI evaluates owned receivers and local-plus-ghost sources
 without communicating H1 or H1 adjoints. Retained single-layer plans are
-backend-independent; fixed-workspace single-layer plans currently require
-CUDA and support FP32 and FP64. Dual-layer fixed-workspace MPI is supported for
-ordinary two-layer standard MACE with CUDA FP32 or FP64, direct prepared
+backend-independent; fixed-workspace single-layer plans admit
+CUDA and HIP in FP32 and FP64. The dual-layer fixed-workspace planner admits
+ordinary two-layer standard MACE with CUDA or HIP FP32 or FP64, direct prepared
 execution, and a precision-matched generated device artifact with tiled R1
 support. It keeps the existing one-forward/one-reverse
 H1 communication protocol. Receiver- and edge-sized intermediates are bounded,
 while H1 and its adjoint necessarily retain local-plus-ghost feature storage.
-MACEField, HIP, parameter gradients, and execution observers are not
-admitted to this tiled MPI plan. Dual-layer retained and non-tiled capacity
-plans keep the same H1 packet ABI.
+MACEField, parameter gradients, and execution observers are excluded from
+this tiled MPI plan. Multi-rank HIP remains unqualified. Dual-layer
+retained and non-tiled capacity plans keep the same H1 packet ABI.
 
 Multi-rank direct execution with pre-generated Kokkos OpenMP host artifacts is
 qualified for FP32 and FP64 standard MACE and MACEField in two-rank periodic

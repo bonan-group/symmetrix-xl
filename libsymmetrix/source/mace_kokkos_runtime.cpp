@@ -3723,8 +3723,8 @@ std::size_t MACEKokkos<Precision>::estimate_single_layer_tiled_graph_bytes(
 template <typename Precision>
 std::string MACEKokkos<Precision>::single_layer_tiled_admission_reason() const
 {
-#ifndef KOKKOS_ENABLE_CUDA
-    return "mh0-single-layer-tiled-v1 currently requires CUDA";
+#if !defined(KOKKOS_ENABLE_CUDA) && !defined(KOKKOS_ENABLE_HIP)
+    return "mh0-single-layer-tiled-v1 currently requires a CUDA or HIP device";
 #else
     if (!single_layer_readout)
         return "mh0-single-layer-tiled-v1 requires single_layer_readout=true";
@@ -3751,8 +3751,8 @@ std::string MACEKokkos<Precision>::single_layer_tiled_admission_reason() const
 template <typename Precision>
 std::string MACEKokkos<Precision>::dual_layer_tiled_admission_reason() const
 {
-#ifndef KOKKOS_ENABLE_CUDA
-    return "mh0-dual-layer-tiled-v1 currently requires CUDA";
+#if !defined(KOKKOS_ENABLE_CUDA) && !defined(KOKKOS_ENABLE_HIP)
+    return "mh0-dual-layer-tiled-v1 currently requires a CUDA or HIP device";
 #else
     if (single_layer_readout || num_interactions != 2)
         return "mh0-dual-layer-tiled-v1 requires an ordinary two-layer MACE model";
