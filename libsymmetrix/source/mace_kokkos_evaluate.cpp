@@ -804,8 +804,8 @@ void MACEKokkos<Precision>::compute_single_layer_tiled(
     if (!single_layer_tiled_plan_active || !single_layer_readout)
         throw std::logic_error(
             "Single-layer tiled execution was entered without an active plan.");
-    if (single_layer_workspace_active_capacity <= 0
-        || single_layer_workspace_arena.data() == nullptr)
+    if (num_receivers > 0 && (single_layer_workspace_active_capacity <= 0
+        || single_layer_workspace_arena.data() == nullptr))
         throw std::logic_error(
             "Single-layer tiled workspace was not prepared with the graph.");
 
@@ -941,8 +941,8 @@ void MACEKokkos<Precision>::compute_dual_layer_tiled(
     if (!dual_layer_tiled_plan_active || single_layer_readout)
         throw std::logic_error(
             "Dual-layer tiled execution was entered without an active plan.");
-    if (dual_layer_workspace_active_capacity <= 0
-        || dual_layer_workspace_arena.data() == nullptr
+    if ((num_receivers > 0 && (dual_layer_workspace_active_capacity <= 0
+            || dual_layer_workspace_arena.data() == nullptr))
         || dual_layer_graph_h1.extent_int(0) < execution_prepared_num_feature_nodes
         || dual_layer_graph_h1_adjoint.extent_int(0)
             < execution_prepared_num_feature_nodes)
@@ -1009,8 +1009,8 @@ void MACEKokkos<Precision>::compute_dual_layer_tiled_phase(
     const auto receiver_features = execution_prepared_receiver_feature_indices;
     const bool identity_receiver_features = receiver_features.extent(0) == 0;
     const int capacity = dual_layer_workspace_active_capacity;
-    const int num_tiles = num_receivers/capacity
-        +(num_receivers%capacity != 0);
+    const int num_tiles = num_receivers == 0 ? 0
+        : num_receivers/capacity+(num_receivers%capacity != 0);
     std::size_t evaluation_batches = 0;
 
     const auto tile_bounds = [&] (const int tile) {

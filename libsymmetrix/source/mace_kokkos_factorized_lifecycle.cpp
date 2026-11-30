@@ -1332,9 +1332,11 @@ void MACEKokkos<Precision>::prepare_single_layer_tiled_workspace(
         return;
     const int capacity = std::min(
         num_receivers, single_layer_workspace_receiver_limit);
-    if (capacity <= 0)
-        throw std::invalid_argument(
-            "Single-layer tiled execution requires at least one receiver.");
+    if (num_receivers == 0) {
+        single_layer_workspace_active_capacity = 0;
+        single_layer_workspace_active_edge_capacity = 0;
+        return;
+    }
     int edge_capacity = 0;
     for (int receiver_begin=0; receiver_begin<num_receivers;) {
         const int receiver_end = receiver_begin
@@ -1575,9 +1577,36 @@ void MACEKokkos<Precision>::prepare_dual_layer_tiled_workspace(
         return;
     const int capacity = std::min(
         num_receivers, dual_layer_workspace_receiver_limit);
-    if (capacity <= 0)
-        throw std::invalid_argument(
-            "Dual-layer tiled execution requires at least one receiver.");
+    const auto channels = static_cast<std::size_t>(num_channels);
+    const std::size_t graph_elements = checked_workspace_product(
+        "dual-layer graph H1 state",
+        {static_cast<std::size_t>(num_feature_nodes),
+         static_cast<std::size_t>(num_LM), channels});
+    const auto graph_view_fits = [&] (const auto& view) {
+        return view.size() >= graph_elements
+            && view.extent_int(1) == num_LM
+            && view.extent_int(2) == num_channels;
+    };
+    const bool graph_state_fits = graph_view_fits(dual_layer_graph_h1)
+        && graph_view_fits(dual_layer_graph_h1_adjoint);
+    if (!graph_state_fits) {
+        factorized_execution_space.fence("Replace graph-sized tiled state");
+        dual_layer_graph_h1 = decltype(dual_layer_graph_h1)(
+            Kokkos::view_alloc(
+                "Dual-layer graph H1", Kokkos::WithoutInitializing),
+            num_feature_nodes, num_LM, num_channels);
+        dual_layer_graph_h1_adjoint = decltype(dual_layer_graph_h1_adjoint)(
+            Kokkos::view_alloc(
+                "Dual-layer graph H1 adjoint", Kokkos::WithoutInitializing),
+            num_feature_nodes, num_LM, num_channels);
+    }
+    // Format-4 affine state covers the feature graph even on ghost-only ranks.
+    ensure_h1_affine_capacity(capacity, num_feature_nodes);
+    if (num_receivers == 0) {
+        dual_layer_workspace_active_capacity = 0;
+        dual_layer_workspace_active_edge_capacity = 0;
+        return;
+    }
     int edge_capacity = 0;
     for (int receiver_begin=0; receiver_begin<num_receivers;) {
         const int receiver_end = receiver_begin
@@ -1595,11 +1624,7 @@ void MACEKokkos<Precision>::prepare_dual_layer_tiled_workspace(
     dual_layer_workspace_active_edge_capacity = edge_capacity;
     dual_layer_workspace_planned_edge_capacity = std::max(
         dual_layer_workspace_planned_edge_capacity, edge_capacity);
-    // Format-4 affine state lives outside the tiled arena and must cover both
-    // receiver tiles and the full feature graph between phases.
-    ensure_h1_affine_capacity(capacity, num_feature_nodes);
 
-    const std::size_t channels = static_cast<std::size_t>(num_channels);
     const std::size_t receivers = static_cast<std::size_t>(capacity);
     const std::size_t a_slot_elements = checked_workspace_product(
         "dual-layer A slot", {receivers, static_cast<std::size_t>(num_lm), channels});
@@ -1644,13 +1669,6 @@ void MACEKokkos<Precision>::prepare_dual_layer_tiled_workspace(
               std::size_t(3)*sizeof(double), geometry_bytes_per_edge,
               sizeof(double), std::size_t(2)*sizeof(int)})});
 
-    const std::size_t graph_elements = checked_workspace_product(
-        "dual-layer graph H1 state",
-        {static_cast<std::size_t>(num_feature_nodes),
-         static_cast<std::size_t>(num_LM), channels});
-    const bool graph_state_fits =
-        dual_layer_graph_h1.size() >= graph_elements
-        && dual_layer_graph_h1_adjoint.size() >= graph_elements;
     const bool arena_fits = dual_layer_workspace_arena.data() != nullptr
         && dual_layer_workspace_planned_capacity >= capacity;
     const bool edge_receiver_fits = dual_layer_edge_local_receivers.extent(0)
@@ -1780,16 +1798,6 @@ void MACEKokkos<Precision>::prepare_dual_layer_tiled_workspace(
                 "Dual-layer workspace slot accounting mismatch.");
         dual_layer_workspace_planned_capacity = capacity;
         dual_layer_workspace_payload_bytes = required_bytes;
-    }
-    if (!graph_state_fits) {
-        dual_layer_graph_h1 = decltype(dual_layer_graph_h1)(
-            Kokkos::view_alloc(
-                "Dual-layer graph H1", Kokkos::WithoutInitializing),
-            num_feature_nodes, num_LM, num_channels);
-        dual_layer_graph_h1_adjoint = decltype(dual_layer_graph_h1_adjoint)(
-            Kokkos::view_alloc(
-                "Dual-layer graph H1 adjoint", Kokkos::WithoutInitializing),
-            num_feature_nodes, num_LM, num_channels);
     }
     if (!edge_receiver_fits) {
         dual_layer_edge_local_receivers = Kokkos::View<int*>(
@@ -3789,17 +3797,17 @@ void MACEKokkos<Precision>::prepare_dual_layer_tile_source_schedule_host(
     if (!dual_layer_tiled_plan_active)
         return;
     dual_layer_source_schedule_preparation_explicit_scratch_bytes = 0;
-    if (num_receivers <= 0 || num_feature_nodes < num_receivers
+    if (num_receivers < 0 || num_feature_nodes < num_receivers
         || num_neigh.size() != static_cast<std::size_t>(num_receivers))
         throw std::invalid_argument(
             "Dual-layer tile-source schedule requires a valid distributed graph.");
     const int capacity = dual_layer_workspace_active_capacity;
-    if (capacity <= 0)
+    if (num_receivers > 0 && capacity <= 0)
         throw std::logic_error(
             "Dual-layer tile-source schedule has no receiver capacity.");
 
-    const int num_tiles = num_receivers/capacity
-        +(num_receivers%capacity != 0);
+    const int num_tiles = num_receivers == 0 ? 0
+        : num_receivers/capacity+(num_receivers%capacity != 0);
     std::vector<int> tile_segment_offsets;
     std::vector<int> segment_source_ids;
     std::vector<int> segment_edge_offsets;
@@ -3897,18 +3905,18 @@ void MACEKokkos<Precision>::prepare_dual_layer_tile_source_schedule_device(
 {
     if (!dual_layer_tiled_plan_active)
         return;
-    if (num_receivers <= 0 || num_feature_nodes < num_receivers
+    if (num_receivers < 0 || num_feature_nodes < num_receivers
         || num_edges < 0
         || execution_prepared_num_neigh.extent_int(0) != num_receivers
         || execution_prepared_neigh_indices.extent_int(0) != num_edges)
         throw std::invalid_argument(
             "Dual-layer device tile-source schedule requires a valid distributed graph.");
     const int capacity = dual_layer_workspace_active_capacity;
-    if (capacity <= 0)
+    if (num_receivers > 0 && capacity <= 0)
         throw std::logic_error(
             "Dual-layer device tile-source schedule has no receiver capacity.");
-    const int num_tiles = num_receivers/capacity
-        +(num_receivers%capacity != 0);
+    const int num_tiles = num_receivers == 0 ? 0
+        : num_receivers/capacity+(num_receivers%capacity != 0);
 
     if (execution_receiver_offsets_host.size()
             != static_cast<std::size_t>(num_receivers))
