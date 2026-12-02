@@ -163,7 +163,7 @@ def _assert_results(actual, expected):
         np.testing.assert_allclose(actual[name], expected[name], rtol=2.0e-4, atol=2e-5)
 
 
-def test_tiled_plan_reports_generic_r0_with_loaded_backend_artifact(
+def test_tiled_plan_reports_builtin_r0_with_loaded_backend_artifact(
     dual_layer_model,
 ):
     _require_device_backend()
@@ -171,14 +171,20 @@ def test_tiled_plan_reports_generic_r0_with_loaded_backend_artifact(
     evaluator = calculator.evaluator
 
     assert evaluator._r0_loader_implementation == "device_module"
+    module_launches = evaluator.r0_device_module_launch_count
+    r0_launches = evaluator.standard_r0_module_launch_count
     _evaluate(calculator, _atoms(3))
 
     assert calculator.execution_plan["selected_id"] == PLAN
+    # Every R0 stage of the tiles, the reverse prepare included, runs the
+    # built-in kernels although the device module is loaded.
+    assert evaluator.r0_device_module_launch_count == module_launches
+    assert evaluator.standard_r0_module_launch_count > r0_launches
     assert evaluator._r0_loader_implementation == "device_module"
-    assert evaluator.r0_implementation == "generic"
+    assert evaluator.r0_implementation == "builtin"
     assert evaluator.r0_artifact_origin is None
-    assert evaluator.r0_schedule == "generic"
-    assert evaluator.r0_profile == "generic"
+    assert evaluator.r0_schedule == "frozen"
+    assert evaluator.r0_profile == "fixed-weight-coordinate"
     assert evaluator.r0_module_id == ""
 
 

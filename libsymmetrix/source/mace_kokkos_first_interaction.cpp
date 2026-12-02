@@ -698,10 +698,12 @@ void MACEKokkos<Precision>::compute_A0_streamed(
                 r0_device_module->launch_r0_density_prepare(
                     args, stream, persistent_blocks);
                 standard_r0_module_launch_count += 1;
+                r0_device_module_launch_count += 1;
             }
             r0_device_module->launch_r0_forward(
                 args, stream, persistent_blocks);
             standard_r0_module_launch_count += 1;
+            r0_device_module_launch_count += 1;
             standard_r0_density_scale_fused = A0_scaled;
             return;
 #else
@@ -1128,6 +1130,7 @@ void MACEKokkos<Precision>::reverse_A0_streamed(
                     ExecutionDeviceBackend::native_stream(execution_space)),
                 persistent_blocks);
             standard_r0_module_launch_count += 1;
+            r0_device_module_launch_count += 1;
             return;
 #else
             throw std::runtime_error(
@@ -1172,7 +1175,8 @@ void MACEKokkos<Precision>::reverse_A0_streamed(
                 const auto& coordinates, const bool coordinates_are_unit) {
             auto resolved_executor = standard_r0_executor;
             if (resolved_executor == StandardR0Executor::automatic) {
-                if (dual_layer_tiled_plan_active && receiver_base == 0)
+                // Every dual-layer tile has its tile-local edge receivers.
+                if (dual_layer_tiled_plan_active)
                     resolved_executor = StandardR0Executor::v2_edge16;
                 else if (edge_count >= 0)
                     resolved_executor = StandardR0Executor::v2_receiver;
@@ -1482,7 +1486,11 @@ void MACEKokkos<Precision>::reverse_A0_scaled(
             .edge_weights = alchemical_edge_weights.extent(0) == 0
                 ? nullptr : alchemical_edge_weights.data(),
         };
-        if (selected_r0_implementation == R0Implementation::device_module) {
+        // Tiled plans run the built-in forward and coordinate reverse, so the
+        // density state comes from the built-in prepare: keep the same path.
+        if (selected_r0_implementation == R0Implementation::device_module
+            && !single_layer_tiled_plan_active
+            && !dual_layer_tiled_plan_active) {
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
             const auto environment = execution_device_execution_environment();
             const int persistent_blocks = std::max(
@@ -1499,6 +1507,7 @@ void MACEKokkos<Precision>::reverse_A0_scaled(
                     factorized_execution_space)),
                 persistent_blocks);
             standard_r0_module_launch_count += 1;
+            r0_device_module_launch_count += 1;
             return;
 #else
             throw std::runtime_error(
@@ -1507,7 +1516,9 @@ void MACEKokkos<Precision>::reverse_A0_scaled(
         }
         if constexpr (symmetrix::execution::host_execution_space<
                 Kokkos::DefaultExecutionSpace>)
-        if (selected_r0_implementation == R0Implementation::host_plugin) {
+        if (selected_r0_implementation == R0Implementation::host_plugin
+            && !single_layer_tiled_plan_active
+            && !dual_layer_tiled_plan_active) {
             if (!r0_host_plugin_ready())
                 throw std::runtime_error(
                     "Execution R0 host-plugin reverse prepare is unavailable.");

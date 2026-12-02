@@ -1380,6 +1380,10 @@ void bind_mace_kokkos(py::module_ &m, const char* class_name)
             [] (const MACEKokkos<Precision>& self) {
                 return self.standard_r0_module_launch_count;
             })
+        .def_property_readonly("r0_device_module_launch_count",
+            [] (const MACEKokkos<Precision>& self) {
+                return self.r0_device_module_launch_count;
+            })
         .def_property_readonly("standard_r0_density_scale_fused",
             [] (const MACEKokkos<Precision>& self) {
                 return self.standard_r0_density_scale_fused;

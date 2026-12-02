@@ -7,7 +7,7 @@ from typing import Any
 
 R0_REPORTING_SCHEMA = {
     "schema": "symmetrix.r0-reporting/1",
-    "implementation": ["generic", "generated"],
+    "implementation": ["generic", "builtin", "generated"],
     "backend": ["host", "cuda", "hip"],
     "artifact_origin": ["prebuilt", "cache", "runtime"],
     "nullable": ["artifact_origin", "artifact_id"],
@@ -28,7 +28,7 @@ def r0_diagnostics(evaluator) -> dict[str, Any]:
     """Normalize and validate an evaluator's public R0 selection report."""
 
     implementation = str(getattr(evaluator, "r0_implementation", ""))
-    if implementation not in {"generic", "generated"}:
+    if implementation not in {"generic", "builtin", "generated"}:
         raise RuntimeError(f"invalid public R0 implementation {implementation!r}")
     backend = str(getattr(evaluator, "r0_backend", ""))
     if backend not in {"host", "cuda", "hip"}:

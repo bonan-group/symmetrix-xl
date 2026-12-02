@@ -4999,6 +4999,8 @@ std::string MACEKokkos<Precision>::dispatched_implementation_id(
     // decides whether it serves this evaluation, and the generic Kokkos
     // implementation serves the node when it does not.
     if (capability_key == "r0") {
+        if (single_layer_tiled_plan_active || dual_layer_tiled_plan_active)
+            return "builtin_r0";
         if (!use_generated_r0_dispatch())
             return "generic_r0";
         if (selected_r0_implementation == R0Implementation::builtin)
@@ -6331,6 +6333,8 @@ bool MACEKokkos<Precision>::m0_supports_low_memory() const
 template <typename Precision>
 std::string MACEKokkos<Precision>::r0_implementation_name() const
 {
+    if (single_layer_tiled_plan_active || dual_layer_tiled_plan_active)
+        return "builtin";
     return use_generated_r0_dispatch() ? "generated" : "generic";
 }
 
@@ -6372,6 +6376,8 @@ std::string MACEKokkos<Precision>::r0_artifact_origin_name() const
 template <typename Precision>
 std::string MACEKokkos<Precision>::r0_schedule_name() const
 {
+    if (single_layer_tiled_plan_active || dual_layer_tiled_plan_active)
+        return "frozen";
     if (!use_generated_r0_dispatch())
         return "generic";
     switch (selected_r0_implementation) {
@@ -6390,6 +6396,8 @@ std::string MACEKokkos<Precision>::r0_schedule_name() const
 template <typename Precision>
 std::string MACEKokkos<Precision>::r0_profile_name() const
 {
+    if (single_layer_tiled_plan_active || dual_layer_tiled_plan_active)
+        return "fixed-weight-coordinate";
     if (!use_generated_r0_dispatch())
         return "generic";
     switch (selected_r0_implementation) {

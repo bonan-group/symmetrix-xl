@@ -917,6 +917,8 @@ std::string standard_r0_model_contract_fingerprint;
 std::string standard_r0_model_semantic_fingerprint;
 std::string standard_r0_model_structure_fingerprint;
 std::size_t standard_r0_module_launch_count = 0;
+// R0 launches through the loaded device module only (a subset of the above).
+std::size_t r0_device_module_launch_count = 0;
 bool standard_r0_density_scale_fused = false;
 void compute_R0(const int num_nodes,
                 Kokkos::View<const int*> node_types,

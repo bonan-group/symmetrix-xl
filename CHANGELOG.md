@@ -81,6 +81,9 @@ All notable changes to Symmetrix-XL are documented in this file.
 
 ### Execution and JIT
 
+- Use built-in R0 reverse preparation and report `r0_implementation` as
+  `builtin` for tiled execution. Use edge-owned R0 coordinate reverse on
+  every dual-layer tile when the executor is selected automatically.
 - Enable the existing single- and dual-layer fixed-workspace plans on HIP.
 - Allow fixed-workspace ranks with no owned receivers to participate in
   H1 exchange, including format-4 ranks with ghost features.
