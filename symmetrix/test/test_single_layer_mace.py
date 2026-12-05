@@ -204,7 +204,7 @@ print("SYMMETRIX_MACE_REFERENCE=" + json.dumps(result))
 def test_single_v2_native_periodic_graph_avoids_host_connectivity(
     single_v2_artifacts, monkeypatch, plan
 ):
-    _require_cuda_backend()
+    _require_device_backend()
     _, _, model_json = single_v2_artifacts
     atoms = _single_v2_test_atoms(5)
     _, expected = _single_v2_plan_results(model_json, atoms, plan, receiver_limit=4)
@@ -255,17 +255,17 @@ def test_single_v2_native_periodic_graph_avoids_host_connectivity(
     )
 
 
-def _require_cuda_backend():
+def _require_device_backend():
     import symmetrix as native_symmetrix
 
     try:
         if not native_symmetrix._kokkos_is_initialized():
             native_symmetrix._init_kokkos()
     except RuntimeError as error:
-        pytest.skip(f"CUDA runtime is unavailable: {error}")
+        pytest.skip(f"device runtime is unavailable: {error}")
     backend = native_symmetrix._kokkos_default_execution_space()
-    if backend != "Cuda":
-        pytest.skip("single-layer fixed-workspace qualification requires CUDA")
+    if backend not in ("Cuda", "HIP"):
+        pytest.skip("single-layer fixed-workspace qualification requires CUDA or HIP")
 
 
 def _single_v2_test_atoms(count):
@@ -307,7 +307,7 @@ def _single_v2_plan_results(
 def test_single_v2_fixed_workspace_matches_y_only_at_tile_boundaries(
     single_v2_artifacts, atom_count
 ):
-    _require_cuda_backend()
+    _require_device_backend()
     _, _, model_json = single_v2_artifacts
     receiver_limit = 4
     atoms = _single_v2_test_atoms(atom_count)
@@ -381,7 +381,7 @@ def test_single_v2_fixed_workspace_matches_y_only_at_tile_boundaries(
 def test_single_v2_fixed_workspace_reuses_and_grows_only_during_prepare(
     single_v2_artifacts,
 ):
-    _require_cuda_backend()
+    _require_device_backend()
     _, _, model_json = single_v2_artifacts
     receiver_limit = 8
     calculator = Symmetrix(
@@ -430,7 +430,7 @@ def test_single_v2_fixed_workspace_reuses_and_grows_only_during_prepare(
 def test_single_v2_capacity_fixed_workspace_requires_opt_in_at_memory_boundary(
     single_v2_artifacts, dtype, receiver_bytes, edge_bytes
 ):
-    _require_cuda_backend()
+    _require_device_backend()
     _, _, model_json = single_v2_artifacts
     atoms = _single_v2_test_atoms(9)
     device_bytes = 32 * 1024**3
@@ -557,7 +557,7 @@ def test_single_v2_capacity_fixed_workspace_requires_opt_in_at_memory_boundary(
 def test_single_v2_fixed_workspace_explicit_geometry_matches_positions(
     single_v2_artifacts,
 ):
-    _require_cuda_backend()
+    _require_device_backend()
     _, _, model_json = single_v2_artifacts
     atoms = _single_v2_test_atoms(5)
     native, expected = _single_v2_plan_results(
@@ -598,7 +598,7 @@ def test_single_v2_fixed_workspace_explicit_geometry_matches_positions(
 def test_single_v2_fixed_workspace_reuses_shift_geometry_after_cell_change(
     single_v2_artifacts,
 ):
-    _require_cuda_backend()
+    _require_device_backend()
     _, _, model_json = single_v2_artifacts
     atoms = _single_v2_test_atoms(5)
     calculator, _ = _single_v2_plan_results(
@@ -628,7 +628,7 @@ def test_single_v2_fixed_workspace_reuses_shift_geometry_after_cell_change(
 def test_single_v2_fixed_workspace_uses_compact_shifts_without_neighbor_skin(
     single_v2_artifacts,
 ):
-    _require_cuda_backend()
+    _require_device_backend()
     _, _, model_json = single_v2_artifacts
     atoms = _single_v2_test_atoms(5)
     _, expected = _single_v2_plan_results(
@@ -655,7 +655,7 @@ def test_single_v2_fixed_workspace_uses_compact_shifts_without_neighbor_skin(
 
 
 def test_single_v2_fixed_workspace_float64_matches_y_only(single_v2_artifacts):
-    _require_cuda_backend()
+    _require_device_backend()
     _, _, model_json = single_v2_artifacts
     atoms = _single_v2_test_atoms(5)
     _, expected = _single_v2_plan_results(

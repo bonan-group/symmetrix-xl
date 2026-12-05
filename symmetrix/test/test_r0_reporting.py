@@ -89,7 +89,7 @@ def test_calculator_exposes_normalized_r0_diagnostics():
 def test_r0_reporting_schema_names_orthogonal_public_fields():
     assert R0_REPORTING_SCHEMA == {
         "schema": "symmetrix.r0-reporting/1",
-        "implementation": ["generic", "generated"],
+        "implementation": ["generic", "builtin", "generated"],
         "backend": ["host", "cuda", "hip"],
         "artifact_origin": ["prebuilt", "cache", "runtime"],
         "nullable": ["artifact_origin", "artifact_id"],

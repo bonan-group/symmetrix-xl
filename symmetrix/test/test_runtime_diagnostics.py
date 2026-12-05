@@ -581,7 +581,11 @@ def test_doctor_json_exit_status(monkeypatch, capsys):
     assert cli.main(["doctor", "--json"]) == 1
     report = json.loads(capsys.readouterr().out)
     assert report["strict"] is True
-    assert report["r0_reporting"]["implementation"] == ["generic", "generated"]
+    assert report["r0_reporting"]["implementation"] == [
+        "generic",
+        "builtin",
+        "generated",
+    ]
 
 
 def test_doctor_rejects_tampered_installed_operator(monkeypatch, capsys, tmp_path):
@@ -708,7 +712,11 @@ def test_version_reports_installed_backend_provenance(monkeypatch, capsys):
 
     report = json.loads(capsys.readouterr().out)
     assert report["distribution_version"] == "0.1.1"
-    assert report["r0_reporting"]["implementation"] == ["generic", "generated"]
+    assert report["r0_reporting"]["implementation"] == [
+        "generic",
+        "builtin",
+        "generated",
+    ]
     assert report["r0_reporting"]["artifact_origin"] == [
         "prebuilt",
         "cache",

@@ -1403,9 +1403,9 @@ def test_direct_dual_layer_fixed_workspace_mpi_matches_retained_after_migration(
     tmp_path, triclinic
 ):
     if not os.environ.get("SYMMETRIX_LAMMPS_KOKKOS_GPUS"):
-        pytest.skip("Set SYMMETRIX_LAMMPS_KOKKOS_GPUS for CUDA MPI qualification.")
+        pytest.skip("Set SYMMETRIX_LAMMPS_KOKKOS_GPUS for GPU MPI qualification.")
     executable = _required_path(
-        "SYMMETRIX_LAMMPS_EXECUTABLE", "a CUDA and MPI-enabled LAMMPS executable"
+        "SYMMETRIX_LAMMPS_EXECUTABLE", "a GPU and MPI-enabled LAMMPS executable"
     )
     model = _required_path(
         "SYMMETRIX_LAMMPS_COMPACT_MODEL", "a compact standard-MACE model"
@@ -1422,6 +1422,7 @@ def test_direct_dual_layer_fixed_workspace_mpi_matches_retained_after_migration(
         precision="float32",
         triclinic=triclinic,
         profile="capacity",
+        migrated_run_commands="thermo 2\nrun 4",
         jit_device_artifact=device_artifact,
     )
     fixed_workspace = _run_lammps_case(
@@ -1433,7 +1434,7 @@ def test_direct_dual_layer_fixed_workspace_mpi_matches_retained_after_migration(
         triclinic=triclinic,
         profile="capacity",
         allow_fixed_workspace=True,
-        migrated_run_commands="run 1 post no\nrun 1",
+        migrated_run_commands="thermo 2\nrun 4",
         debug_execution_plan="mh0-dual-layer-tiled-v1",
         debug_dual_layer_workspace_receivers=4,
         jit_device_artifact=device_artifact,
@@ -1449,6 +1450,7 @@ def test_direct_dual_layer_fixed_workspace_mpi_matches_retained_after_migration(
         ranks=1,
         domain_mode="no_domain_decomposition",
         profile="capacity",
+        migrated_run_commands="thermo 2\nrun 4",
         jit_device_artifact=device_artifact,
     )
 
@@ -2171,18 +2173,33 @@ def test_manual_schedules_match_whole_model_for_residual_first_models(
         )
 
 
-def _run_empty_rank_case(tmp_path, executable, model, artifact_option, ranks):
-    # A small AlN cube in the middle of the lower half of a tall box: on two
-    # ranks the upper rank owns no atom and, with more than the cutoff plus the
-    # skin of vacuum to the cube, holds no ghost either. Its graph has no
-    # receivers on every step.
+def _run_empty_rank_case(
+    tmp_path,
+    executable,
+    model,
+    artifact_option,
+    ranks,
+    *,
+    profile="speed",
+    plan=None,
+    precision="float64",
+    z_origin=14.0,
+):
+    # The upper rank owns no atoms. Moving the cube toward the rank
+    # boundary gives that rank ghosts without giving it any receivers.
     label = f"empty-rank-{ranks}"
+    pair = (
+        "symmetrix/mace/float32/kk" if precision == "float32" else "symmetrix/mace/kk"
+    )
+    fixed_workspace = (
+        f"allow_fixed_workspace yes _debug_execution_plan {plan}" if plan else ""
+    )
     log_path = tmp_path / f"{label}.log"
     dump_path = tmp_path / f"{label}.dump"
     input_path = tmp_path / f"in.{label}"
     atoms = "\n".join(
         f"create_atoms {(i + j + k) % 2 + 1} single "
-        f"{11.0 + 2.0 * i} {11.0 + 2.0 * j} {14.0 + 2.0 * k} units box"
+        f"{11.0 + 2.0 * i} {11.0 + 2.0 * j} {z_origin + 2.0 * k} units box"
         for i, j, k in itertools.product(range(2), repeat=3)
     )
     input_path.write_text(
@@ -2199,7 +2216,7 @@ create_box      2 box
 {atoms}
 mass            1 26.9815385
 mass            2 14.0067
-pair_style      symmetrix/mace/kk mpi_message_passing streamed_edges direct profile speed {artifact_option}
+pair_style      {pair} mpi_message_passing streamed_edges direct profile {profile} {fixed_workspace} {artifact_option}
 pair_coeff      * * {model} Al N
 neighbor        1.0 bin
 neigh_modify    every 10 delay 0 check no
@@ -2207,12 +2224,13 @@ compute         atom_energy all pe/atom
 velocity        all create 300.0 4928459 loop geom
 fix             integrate all nve
 timestep        0.0005
-thermo          1
-thermo_style    custom step atoms pe pxx pyy pzz pxy pxz pyz
+compute         vir all pressure NULL virial
+thermo          2
+thermo_style    custom step atoms pe c_vir[1] c_vir[2] c_vir[3] c_vir[4] c_vir[5] c_vir[6]
 thermo_modify   format float %.16g
 run             5
 write_dump      all custom {dump_path} id type x y z fx fy fz c_atom_energy proc modify sort id format float %.16g
-print           "RESULT mode=direct pe=$(pe:%.16g) pxx=$(pxx:%.16g) pyy=$(pyy:%.16g) pzz=$(pzz:%.16g) pxy=$(pxy:%.16g) pxz=$(pxz:%.16g) pyz=$(pyz:%.16g)"
+print           "RESULT mode=direct pe=$(pe:%.16g) pxx=$(c_vir[1]:%.16g) pyy=$(c_vir[2]:%.16g) pzz=$(c_vir[3]:%.16g) pxy=$(c_vir[4]:%.16g) pxz=$(c_vir[5]:%.16g) pyz=$(c_vir[6]:%.16g)"
 """
     )
     mpiexec = os.environ.get("MPIEXEC_EXECUTABLE") or shutil.which("mpiexec")
@@ -2229,6 +2247,9 @@ print           "RESULT mode=direct pe=$(pe:%.16g) pxx=$(pxx:%.16g) pyy=$(pyy:%.
     )
     # A rank that keeps a different rebuild state than its peer waits in a
     # collective; the time-out turns that into a failure.
+    kokkos_arguments = ["-k", "on", "t", "1"]
+    if gpus := os.environ.get("SYMMETRIX_LAMMPS_KOKKOS_GPUS"):
+        kokkos_arguments.extend(("g", gpus))
     subprocess.run(
         [
             mpiexec,
@@ -2239,10 +2260,7 @@ print           "RESULT mode=direct pe=$(pe:%.16g) pxx=$(pxx:%.16g) pyy=$(pyy:%.
             "none",
             "-log",
             str(log_path),
-            "-k",
-            "on",
-            "t",
-            "1",
+            *kokkos_arguments,
             "-sf",
             "kk",
             "-in",
@@ -2278,3 +2296,40 @@ def test_direct_mpi_rank_without_atoms_matches_single_rank(
         distributed_atoms[:, :9], single_atoms[:, :9], rtol=1.0e-11, atol=1.0e-10
     )
     np.testing.assert_allclose(distributed, single, rtol=1.0e-11, atol=1.0e-9)
+
+
+@pytest.mark.parametrize("z_origin", [14.0, 26.0], ids=["empty", "ghosts"])
+def test_forced_dual_layer_tiles_with_a_rank_without_owners(tmp_path, z_origin):
+    if not os.environ.get("SYMMETRIX_LAMMPS_KOKKOS_GPUS"):
+        pytest.skip("set SYMMETRIX_LAMMPS_KOKKOS_GPUS for the two-rank tiled test")
+    executable = _required_path(
+        "SYMMETRIX_LAMMPS_EXECUTABLE", "a GPU and MPI-enabled LAMMPS executable"
+    )
+    model = _required_path("SYMMETRIX_LAMMPS_COMPACT_MODEL", "a tiled MACE model")
+    artifact = _required_path(
+        "SYMMETRIX_LAMMPS_JIT_ARTIFACT", "a float32 tiled R1 artifact"
+    )
+    options = dict(profile="capacity", precision="float32", z_origin=z_origin)
+    retained = tmp_path / "retained"
+    tiled = tmp_path / "tiled"
+    retained.mkdir()
+    tiled.mkdir()
+    artifact_option = f"jit_device_artifact {artifact}"
+    retained_atoms, retained_values = _run_empty_rank_case(
+        retained, executable, model, artifact_option, 2, **options
+    )
+    tiled_atoms, tiled_values = _run_empty_rank_case(
+        tiled,
+        executable,
+        model,
+        artifact_option,
+        2,
+        plan="mh0-dual-layer-tiled-v1",
+        **options,
+    )
+    assert np.all(retained_atoms[:, 9] == 0)
+    assert np.all(tiled_atoms[:, 9] == 0)
+    np.testing.assert_allclose(
+        tiled_atoms[:, :9], retained_atoms[:, :9], rtol=2e-4, atol=1e-4
+    )
+    np.testing.assert_allclose(tiled_values, retained_values, rtol=2e-4, atol=0.1)

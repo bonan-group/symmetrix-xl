@@ -983,9 +983,9 @@ class Symmetrix(Calculator):
     allow_fixed_workspace : bool, default=False
         Permit capacity planning to select bounded tiled workspace execution.
         This can increase the maximum graph size for qualified ordinary MH0
-        standard MACE models on CUDA, but must be enabled explicitly. MACEField
-        and MACE-MH-1 do not support fixed-workspace plans. The option does not
-        force a tiled plan.
+        standard MACE models on CUDA and HIP, but must be enabled explicitly.
+        MACEField and MACE-MH-1 do not support fixed-workspace plans.
+        The option does not force a tiled plan.
     corrections : sequence, optional
         Add native corrections such as :class:`symmetrix.D3Correction` through
         the loaded Kokkos backend.
