@@ -868,8 +868,6 @@ template<class DeviceType, typename Precision>
 int PairSymmetrixMACEKokkos<DeviceType, Precision>::pack_forward_comm(int n, int *list, double *buf, int /*pbc_flag*/, int * /*pbc*/)
 {
   const auto num_indices = static_cast<std::size_t>(n);
-  const auto num_LM = static_cast<std::size_t>(mace->num_LM);
-  const auto num_channels = static_cast<std::size_t>(mace->num_channels);
   const auto value_count = checked_comm_value_count(num_indices, "forward-pack");
   const auto num_values = static_cast<std::size_t>(value_count);
   ensure_legacy_comm_capacity(num_indices, num_values);
@@ -887,15 +885,15 @@ int PairSymmetrixMACEKokkos<DeviceType, Precision>::pack_forward_comm(int n, int
   Kokkos::deep_copy(device_indices, host_indices);
 
   const auto H1 = this->H1;
+  const int channels = mace->num_channels;
+  const int row = mace->num_LM*channels;
   Kokkos::parallel_for(
     "PairSymmetrixMACEKokkos::pack_forward_comm_host_staged",
-    Kokkos::MDRangePolicy<Kokkos::Rank<3>>(
-      {0,0,0}, {n,mace->num_LM,mace->num_channels}),
-    KOKKOS_LAMBDA (const int ii, const int LM, const int k) {
-      const auto offset =
-        (static_cast<std::size_t>(ii)*num_LM + static_cast<std::size_t>(LM))*num_channels
-        + static_cast<std::size_t>(k);
-      device_packet(offset) = H1(device_indices(ii),LM,k);
+    Kokkos::RangePolicy<Kokkos::IndexType<int>>(0, value_count),
+    KOKKOS_LAMBDA (const int offset) {
+      const int atom = offset/row;
+      const int feature = offset%row;
+      device_packet(offset) = H1(device_indices(atom), feature/channels, feature%channels);
     });
   Kokkos::deep_copy(host_packet, device_packet);
   execution_mpi_staged_index_h2d_bytes += num_indices * sizeof(int);
@@ -912,20 +910,18 @@ int PairSymmetrixMACEKokkos<DeviceType, Precision>::pack_forward_comm_kokkos(
   const auto d_sendlist = k_sendlist.view<DeviceType>();
   auto d_buf = buf.view<DeviceType>();
   const auto H1 = this->H1;
-  const auto num_channels = static_cast<std::size_t>(mace->num_channels);
-  const auto num_LM = static_cast<std::size_t>(mace->num_LM);
   const auto value_count = checked_comm_value_count(
     static_cast<std::size_t>(n), "forward-pack");
+  // The checked packet length permits 32-bit indices with channels fastest.
+  const int channels = mace->num_channels;
+  const int row = mace->num_LM*channels;
   Kokkos::parallel_for(
     "PairSymmetrixMACEKokkos::pack_forward_comm_kokkos",
-    Kokkos::MDRangePolicy<Kokkos::Rank<3>>(
-      {0,0,0}, {n,mace->num_LM,mace->num_channels}),
-    KOKKOS_LAMBDA (const int ii, const int LM, const int k) {
-      const int i = d_sendlist(ii);
-      const auto offset =
-        (static_cast<std::size_t>(ii)*num_LM + static_cast<std::size_t>(LM))*num_channels
-        + static_cast<std::size_t>(k);
-      d_buf(offset) = H1(i,LM,k);
+    Kokkos::RangePolicy<Kokkos::IndexType<int>>(0, value_count),
+    KOKKOS_LAMBDA (const int offset) {
+      const int atom = offset/row;
+      const int feature = offset%row;
+      d_buf(offset) = H1(d_sendlist(atom), feature/channels, feature%channels);
     });
   return value_count;
 }
@@ -938,8 +934,6 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::unpack_forward_comm(int n, 
   const auto value_count = checked_comm_value_count(
     static_cast<std::size_t>(n), "forward-unpack");
   const auto num_values = static_cast<std::size_t>(value_count);
-  const auto num_LM = static_cast<std::size_t>(mace->num_LM);
-  const auto num_channels = static_cast<std::size_t>(mace->num_channels);
   ensure_legacy_comm_capacity(0, num_values);
 
   using unmanaged_host_packet = Kokkos::View<
@@ -950,15 +944,15 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::unpack_forward_comm(int n, 
   Kokkos::deep_copy(device_packet, host_packet);
 
   auto H1 = this->H1;
+  const int channels = mace->num_channels;
+  const int row = mace->num_LM*channels;
   Kokkos::parallel_for(
     "PairSymmetrixMACEKokkos::unpack_forward_comm_host_staged",
-    Kokkos::MDRangePolicy<Kokkos::Rank<3>>(
-      {0,0,0}, {n,mace->num_LM,mace->num_channels}),
-    KOKKOS_LAMBDA (const int i, const int LM, const int k) {
-      const auto offset =
-        (static_cast<std::size_t>(i)*num_LM + static_cast<std::size_t>(LM))*num_channels
-        + static_cast<std::size_t>(k);
-      H1(first+i,LM,k) = device_packet(offset);
+    Kokkos::RangePolicy<Kokkos::IndexType<int>>(0, static_cast<int>(num_values)),
+    KOKKOS_LAMBDA (const int offset) {
+      const int atom = offset/row;
+      const int feature = offset%row;
+      H1(first+atom, feature/channels, feature%channels) = device_packet(offset);
     });
   execution_mpi_staged_packet_h2d_bytes += num_values * sizeof(double);
 }
@@ -991,8 +985,8 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::unpack_forward_comm_kokkos(
     const auto source = d_buf.data();
     Kokkos::parallel_for(
       "PairSymmetrixMACEKokkos::unpack_forward_comm_convert",
-      Kokkos::RangePolicy<Kokkos::IndexType<std::size_t>>(0, num_values),
-      KOKKOS_LAMBDA (const std::size_t index) {
+      Kokkos::RangePolicy<Kokkos::IndexType<int>>(0, static_cast<int>(num_values)),
+      KOKKOS_LAMBDA (const int index) {
         destination[index] = static_cast<Precision>(source[index]);
       });
   }
@@ -1006,8 +1000,6 @@ int PairSymmetrixMACEKokkos<DeviceType, Precision>::pack_reverse_comm(int n, int
   const auto value_count = checked_comm_value_count(
     static_cast<std::size_t>(n), "reverse-pack");
   const auto num_values = static_cast<std::size_t>(value_count);
-  const auto num_LM = static_cast<std::size_t>(mace->num_LM);
-  const auto num_channels = static_cast<std::size_t>(mace->num_channels);
   ensure_legacy_comm_capacity(0, num_values);
 
   using unmanaged_host_packet = Kokkos::View<
@@ -1016,15 +1008,15 @@ int PairSymmetrixMACEKokkos<DeviceType, Precision>::pack_reverse_comm(int n, int
   const auto device_packet = Kokkos::subview(
       legacy_comm_packet, std::pair<std::size_t,std::size_t>{0, num_values});
   const auto H1_adj = this->H1_adj;
+  const int channels = mace->num_channels;
+  const int row = mace->num_LM*channels;
   Kokkos::parallel_for(
     "PairSymmetrixMACEKokkos::pack_reverse_comm_host_staged",
-    Kokkos::MDRangePolicy<Kokkos::Rank<3>>(
-      {0,0,0}, {n,mace->num_LM,mace->num_channels}),
-    KOKKOS_LAMBDA (const int i, const int LM, const int k) {
-      const auto offset =
-        (static_cast<std::size_t>(i)*num_LM + static_cast<std::size_t>(LM))*num_channels
-        + static_cast<std::size_t>(k);
-      device_packet(offset) = H1_adj(first+i,LM,k);
+    Kokkos::RangePolicy<Kokkos::IndexType<int>>(0, static_cast<int>(num_values)),
+    KOKKOS_LAMBDA (const int offset) {
+      const int atom = offset/row;
+      const int feature = offset%row;
+      device_packet(offset) = H1_adj(first+atom, feature/channels, feature%channels);
     });
   Kokkos::deep_copy(host_packet, device_packet);
   execution_mpi_staged_packet_d2h_bytes += num_values * sizeof(double);
@@ -1060,8 +1052,8 @@ int PairSymmetrixMACEKokkos<DeviceType, Precision>::pack_reverse_comm_kokkos(
     auto destination = d_buf.data();
     Kokkos::parallel_for(
       "PairSymmetrixMACEKokkos::pack_reverse_comm_convert",
-      Kokkos::RangePolicy<Kokkos::IndexType<std::size_t>>(0, num_values),
-      KOKKOS_LAMBDA (const std::size_t index) {
+      Kokkos::RangePolicy<Kokkos::IndexType<int>>(0, static_cast<int>(num_values)),
+      KOKKOS_LAMBDA (const int index) {
         destination[index] = static_cast<double>(source[index]);
       });
   }
@@ -1074,8 +1066,6 @@ template<class DeviceType, typename Precision>
 void PairSymmetrixMACEKokkos<DeviceType, Precision>::unpack_reverse_comm(int n, int *list, double *buf)
 {
   const auto num_indices = static_cast<std::size_t>(n);
-  const auto num_LM = static_cast<std::size_t>(mace->num_LM);
-  const auto num_channels = static_cast<std::size_t>(mace->num_channels);
   const auto value_count = checked_comm_value_count(num_indices, "reverse-unpack");
   const auto num_values = static_cast<std::size_t>(value_count);
   ensure_legacy_comm_capacity(num_indices, num_values);
@@ -1094,15 +1084,17 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::unpack_reverse_comm(int n, 
   Kokkos::deep_copy(device_packet, host_packet);
 
   auto H1_adj = this->H1_adj;
+  const int channels = mace->num_channels;
+  const int row = mace->num_LM*channels;
+  // Each atom appears once in this swap, so each destination has one writer.
   Kokkos::parallel_for(
     "PairSymmetrixMACEKokkos::unpack_reverse_comm_host_staged",
-    Kokkos::MDRangePolicy<Kokkos::Rank<3>>(
-      {0,0,0}, {n,mace->num_LM,mace->num_channels}),
-    KOKKOS_LAMBDA (const int ii, const int LM, const int k) {
-      const auto offset =
-        (static_cast<std::size_t>(ii)*num_LM + static_cast<std::size_t>(LM))*num_channels
-        + static_cast<std::size_t>(k);
-      Kokkos::atomic_add(&H1_adj(device_indices(ii),LM,k), device_packet(offset));
+    Kokkos::RangePolicy<Kokkos::IndexType<int>>(0, static_cast<int>(num_values)),
+    KOKKOS_LAMBDA (const int offset) {
+      const int atom = offset/row;
+      const int feature = offset%row;
+      auto& value = H1_adj(device_indices(atom), feature/channels, feature%channels);
+      value = value + static_cast<Precision>(device_packet(offset));
     });
   execution_mpi_staged_index_h2d_bytes += num_indices * sizeof(int);
   execution_mpi_staged_packet_h2d_bytes += num_values * sizeof(double);
@@ -1117,20 +1109,19 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::unpack_reverse_comm_kokkos(
   const auto d_sendlist = k_sendlist.view<DeviceType>();
   const auto d_buf = buf.view<DeviceType>();
   auto H1_adj = this->H1_adj;
-  const auto num_LM = static_cast<std::size_t>(mace->num_LM);
-  const auto num_channels = static_cast<std::size_t>(mace->num_channels);
-  checked_comm_value_count(static_cast<std::size_t>(n), "reverse-unpack");
+  const auto num_values = static_cast<std::size_t>(
+    checked_comm_value_count(static_cast<std::size_t>(n), "reverse-unpack"));
+  const int channels = mace->num_channels;
+  const int row = mace->num_LM*channels;
+  // Each atom appears once in this swap, so each destination has one writer.
   Kokkos::parallel_for(
     "PairSymmetrixMACEKokkos::unpack_reverse_comm_kokkos",
-    Kokkos::MDRangePolicy<Kokkos::Rank<3>>(
-      {0,0,0}, {n,mace->num_LM,mace->num_channels}),
-    KOKKOS_LAMBDA (const int ii, const int LM, const int k) {
-      const int i = d_sendlist(ii);
-      Kokkos::atomic_add(
-        &H1_adj(i,LM,k),
-        d_buf(
-          (static_cast<std::size_t>(ii)*num_LM + static_cast<std::size_t>(LM))*num_channels
-          + static_cast<std::size_t>(k)));
+    Kokkos::RangePolicy<Kokkos::IndexType<int>>(0, static_cast<int>(num_values)),
+    KOKKOS_LAMBDA (const int offset) {
+      const int atom = offset/row;
+      const int feature = offset%row;
+      auto& value = H1_adj(d_sendlist(atom), feature/channels, feature%channels);
+      value = value + static_cast<Precision>(d_buf(offset));
     });
 }
 
