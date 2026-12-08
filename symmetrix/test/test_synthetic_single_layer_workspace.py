@@ -13,13 +13,13 @@ REFERENCE_PLAN = "mh0-direct-capacity-y-only"
 PROPERTIES = ("energy", "energies", "forces", "stress")
 
 
-def _require_cuda_backend():
+def _require_device_backend():
     import symmetrix as native
 
     if not native._kokkos_is_initialized():
         native._init_kokkos()
-    if native._kokkos_default_execution_space() != "Cuda":
-        pytest.skip("single-layer fixed workspace currently requires CUDA")
+    if native._kokkos_default_execution_space() not in ("Cuda", "HIP"):
+        pytest.skip("single-layer fixed workspace requires CUDA or HIP")
 
 
 def _atoms():
@@ -53,7 +53,7 @@ def _evaluate(calculator, atoms):
 @pytest.mark.parametrize("schedule", ("table", "chunk32", "tiled128x4-v1"))
 @pytest.mark.parametrize("dtype", ("float32", "float64"))
 def test_synthetic_generated_single_layer_tail_workspace(monkeypatch, schedule, dtype):
-    _require_cuda_backend()
+    _require_device_backend()
     monkeypatch.setenv("SYMMETRIX_M0_RTC_SCHEDULE", schedule)
     monkeypatch.setenv("SYMMETRIX_M1_RTC_SCHEDULE", schedule)
     atoms = _atoms()
@@ -111,7 +111,7 @@ def test_synthetic_generated_single_layer_tail_workspace(monkeypatch, schedule, 
 
 @pytest.mark.parametrize("dtype", ("float32", "float64"))
 def test_synthetic_single_layer_exact_memory_boundary(dtype):
-    _require_cuda_backend()
+    _require_device_backend()
     atoms = _atoms()
     device_bytes = 32 * 1024**3
     probe = _calculator(dtype, REFERENCE_PLAN)

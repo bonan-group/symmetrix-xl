@@ -21,13 +21,13 @@ REFERENCE_PLAN = "mh0-direct-capacity-y-only"
 PROPERTIES = ("energy", "energies", "forces", "stress")
 
 
-def _require_cuda_backend():
+def _require_device_backend():
     import symmetrix as native
 
     if not native._kokkos_is_initialized():
         native._init_kokkos()
-    if native._kokkos_default_execution_space() != "Cuda":
-        pytest.skip("dual-layer fixed-workspace qualification requires CUDA")
+    if native._kokkos_default_execution_space() not in ("Cuda", "HIP"):
+        pytest.skip("dual-layer fixed-workspace qualification requires CUDA or HIP")
 
 
 @pytest.fixture(scope="module")
@@ -163,22 +163,28 @@ def _assert_results(actual, expected):
         np.testing.assert_allclose(actual[name], expected[name], rtol=2.0e-4, atol=2e-5)
 
 
-def test_tiled_plan_reports_generic_r0_with_loaded_backend_artifact(
+def test_tiled_plan_reports_builtin_r0_with_loaded_backend_artifact(
     dual_layer_model,
 ):
-    _require_cuda_backend()
+    _require_device_backend()
     calculator = _calculator(dual_layer_model, PLAN, capacity=2, dtype="float64")
     evaluator = calculator.evaluator
 
     assert evaluator._r0_loader_implementation == "device_module"
+    module_launches = evaluator.r0_device_module_launch_count
+    r0_launches = evaluator.standard_r0_module_launch_count
     _evaluate(calculator, _atoms(3))
 
     assert calculator.execution_plan["selected_id"] == PLAN
+    # Every R0 stage of the tiles, the reverse prepare included, runs the
+    # built-in kernels although the device module is loaded.
+    assert evaluator.r0_device_module_launch_count == module_launches
+    assert evaluator.standard_r0_module_launch_count > r0_launches
     assert evaluator._r0_loader_implementation == "device_module"
-    assert evaluator.r0_implementation == "generic"
+    assert evaluator.r0_implementation == "builtin"
     assert evaluator.r0_artifact_origin is None
-    assert evaluator.r0_schedule == "generic"
-    assert evaluator.r0_profile == "generic"
+    assert evaluator.r0_schedule == "frozen"
+    assert evaluator.r0_profile == "fixed-weight-coordinate"
     assert evaluator.r0_module_id == ""
 
 
@@ -186,7 +192,7 @@ def test_tiled_plan_reports_generic_r0_with_loaded_backend_artifact(
 def test_dual_layer_matches_y_only_at_tile_boundaries(
     dual_layer_model, monkeypatch, neighbor_backend
 ):
-    _require_cuda_backend()
+    _require_device_backend()
     monkeypatch.setenv("SYMMETRIX_NEIGHBOR_BACKEND", neighbor_backend)
     capacity = 4
     for atom_count in (3, 4, 5, 8, 9):
@@ -218,6 +224,96 @@ def test_dual_layer_matches_y_only_at_tile_boundaries(
         assert evaluator.dual_layer_tiled_evaluation_count == 1
         assert evaluator.factorized_fallback_evaluation_count == 0
         assert evaluator.harmonic_gradient_bytes == 0
+
+
+def test_retained_plan_rejects_permuted_feature_rows(dual_layer_model):
+    atoms = _atoms(4)
+    calculator = Symmetrix(
+        dual_layer_model,
+        dtype="float64",
+        streamed_edges="direct",
+        execution_profile="speed",
+    )
+    calculator.calculate(atoms, properties=["energy", "forces"])
+    count, types, degrees, sources, neigh_types, xyz, distance, _ = (
+        calculator._mace_inputs(atoms)
+    )
+    runtime = calculator.evaluator
+    types = np.asarray(types, dtype=np.int32)
+    identity = np.arange(count, dtype=np.int32)
+    permutation = np.roll(identity, 1)
+    feature_of_atom = np.argsort(permutation).astype(np.int32)
+
+    xyz = np.asarray(xyz).ravel()
+    empty = np.empty(0, dtype=np.int32)
+    baseline = runtime._prepare_factorized_graph(
+        count, types, degrees, sources, neigh_types
+    )
+    runtime._compute_prepared_factorized(baseline, xyz, distance)
+    expected = np.array(
+        runtime._reduce_atom_forces(count, empty, empty, baseline), copy=True
+    )
+
+    with pytest.raises(ValueError, match="Non-identity receiver feature indices"):
+        runtime._prepare_factorized_graph(
+            count,
+            count,
+            feature_of_atom,
+            types,
+            types[permutation],
+            degrees,
+            feature_of_atom[sources],
+            neigh_types,
+        )
+
+    with pytest.raises(ValueError, match="graph token is stale"):
+        runtime._compute_prepared_factorized(baseline, xyz, distance)
+
+    generation = runtime._prepare_factorized_graph(
+        count, count, identity, types, types, degrees, sources, neigh_types
+    )
+    runtime._compute_prepared_factorized(generation, xyz, distance)
+    # The retained force scatter can sum contributions in a different order.
+    np.testing.assert_allclose(
+        runtime._reduce_atom_forces(count, empty, empty, generation),
+        expected,
+        rtol=1.0e-10,
+        atol=1e-11,
+    )
+
+
+def test_tiled_permuted_feature_rows_match_identity(dual_layer_model):
+    _require_device_backend()
+    atoms = _atoms(5)
+    reference = _calculator(dual_layer_model, PLAN, capacity=2)
+    expected, _ = _evaluate(reference, atoms)
+    tiled = _calculator(dual_layer_model, PLAN, capacity=2)
+    count, types, degrees, sources, neigh_types, xyz, distance, _ = tiled._mace_inputs(
+        atoms
+    )
+    types = np.asarray(types, dtype=np.int32)
+    permutation = np.roll(np.arange(count, dtype=np.int32), 1)
+    feature_of_atom = np.argsort(permutation).astype(np.int32)
+    runtime = tiled.evaluator
+    generation = runtime._prepare_factorized_graph(
+        count,
+        count,
+        feature_of_atom,
+        types,
+        types[permutation],
+        degrees,
+        feature_of_atom[sources],
+        neigh_types,
+    )
+    runtime._compute_prepared_factorized(generation, np.asarray(xyz).ravel(), distance)
+    empty = np.empty(0, dtype=np.int32)
+    forces = runtime._reduce_atom_forces(count, empty, empty, generation)
+    np.testing.assert_allclose(
+        forces[feature_of_atom], expected["forces"], rtol=2e-4, atol=2e-5
+    )
+    np.testing.assert_allclose(
+        runtime.node_energies[:count], expected["energies"], rtol=2e-4, atol=2e-5
+    )
 
 
 def _assert_schedule(schedule, capacity):
@@ -252,7 +348,7 @@ def _assert_schedule(schedule, capacity):
 
 
 def test_dual_layer_host_schedule_has_exact_coverage(dual_layer_model, monkeypatch):
-    _require_cuda_backend()
+    _require_device_backend()
     monkeypatch.setenv("SYMMETRIX_NEIGHBOR_BACKEND", "host")
     calculator = _calculator(dual_layer_model, PLAN, capacity=2)
     evaluator = calculator.evaluator
@@ -280,7 +376,7 @@ def test_dual_layer_host_schedule_has_exact_coverage(dual_layer_model, monkeypat
 
 
 def test_dual_layer_reuses_topology_and_grows_workspace(dual_layer_model, monkeypatch):
-    _require_cuda_backend()
+    _require_device_backend()
     monkeypatch.setenv("SYMMETRIX_NEIGHBOR_BACKEND", "kokkos")
     calculator = _calculator(dual_layer_model, PLAN, capacity=4)
     first = _atoms(5)
@@ -330,7 +426,7 @@ def test_dual_layer_reuses_topology_and_grows_workspace(dual_layer_model, monkey
 
 
 def test_dual_layer_float64_matches_y_only(dual_layer_model):
-    _require_cuda_backend()
+    _require_device_backend()
     atoms = _atoms(5)
     reference = _calculator(dual_layer_model, REFERENCE_PLAN, dtype="float64")
     tiled = _calculator(dual_layer_model, PLAN, capacity=4, dtype="float64")
@@ -359,7 +455,7 @@ def test_dual_layer_float64_matches_y_only(dual_layer_model):
 def test_format4_dual_layer_tiles_match_one_tile(format4_dual_layer_model, dtype):
     # Format 4 accumulates the direct M0 adjoint of the H1 readout and skip in
     # each tile's reverse_H2; a tile must not inherit the previous tile's rows.
-    _require_cuda_backend()
+    _require_device_backend()
     atoms = _atoms(9)
     reference = _calculator(format4_dual_layer_model, REFERENCE_PLAN, dtype=dtype)
     expected, _ = _evaluate(reference, atoms)
@@ -388,7 +484,7 @@ def test_format4_dual_layer_tiles_match_one_tile(format4_dual_layer_model, dtype
 def test_dual_layer_tail_batches_reuse_disjoint_generated_adjoints(
     generated_dual_layer_model, dtype, schedule, monkeypatch
 ):
-    _require_cuda_backend()
+    _require_device_backend()
     monkeypatch.setenv("SYMMETRIX_M0_RTC_SCHEDULE", schedule)
     monkeypatch.setenv("SYMMETRIX_M1_RTC_SCHEDULE", schedule)
     capacity = 4
@@ -465,7 +561,7 @@ def test_dual_layer_tail_batches_reuse_disjoint_generated_adjoints(
 def test_dual_layer_reports_active_node_energies_after_shrinking(
     dual_layer_model, dtype, rtol, atol
 ):
-    _require_cuda_backend()
+    _require_device_backend()
     calculator = _calculator(dual_layer_model, PLAN, capacity=4, dtype=dtype)
     _evaluate(calculator, _atoms(9))
     atoms = _atoms(5)
@@ -490,15 +586,15 @@ def test_dual_layer_rejects_host_backend(dual_layer_model):
 
     if not native._kokkos_is_initialized():
         native._init_kokkos()
-    if native._kokkos_default_execution_space() == "Cuda":
+    if native._kokkos_default_execution_space() in ("Cuda", "HIP"):
         pytest.skip("host-backend rejection requires a CPU build")
     calculator = _calculator(dual_layer_model, PLAN, capacity=4)
-    with pytest.raises(ValueError, match="currently requires CUDA"):
+    with pytest.raises(ValueError, match="currently requires a CUDA or HIP device"):
         calculator.calculate(_atoms(3), properties=["energy"])
 
 
 def test_dual_layer_rejects_edge_vector_entry(dual_layer_model):
-    _require_cuda_backend()
+    _require_device_backend()
     calculator = _calculator(dual_layer_model, PLAN, capacity=4)
     evaluator = calculator.evaluator
     inputs = calculator._mace_inputs(_atoms(5))
@@ -520,7 +616,7 @@ def test_dual_layer_rejects_edge_vector_entry(dual_layer_model):
 
 @pytest.mark.parametrize("skin", (0.0, 0.5))
 def test_normal_two_layer_execution_does_not_select_dual_plan(dual_layer_model, skin):
-    _require_cuda_backend()
+    _require_device_backend()
     atoms = _atoms(5)
     expected, expected_h1_adjoint = _evaluate(
         _calculator(dual_layer_model, REFERENCE_PLAN), atoms
@@ -551,7 +647,7 @@ def test_normal_two_layer_execution_does_not_select_dual_plan(dual_layer_model, 
 def test_dual_layer_fixed_workspace_is_selected_automatically_at_memory_boundary(
     dual_layer_model, dtype
 ):
-    _require_cuda_backend()
+    _require_device_backend()
     atoms = _atoms(9)
     capacity = 4
     device_bytes = 32 * 1024**3

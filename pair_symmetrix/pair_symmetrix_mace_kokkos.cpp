@@ -1427,6 +1427,8 @@ template<class DeviceType, typename Precision>
 void PairSymmetrixMACEKokkos<DeviceType, Precision>::compute_mpi_message_passing(int eflag, int vflag)
 {
   ev_init(eflag, vflag, 0);
+  // A tiled plan reduces its virial per tile; it is read only for a global virial.
+  mace->tiled_virial_requested = vflag_global != 0;
 
   if (eflag_atom && k_eatom.view<DeviceType>().extent(0)<maxeatom) {
      memoryKK->destroy_kokkos(k_eatom,eatom);
