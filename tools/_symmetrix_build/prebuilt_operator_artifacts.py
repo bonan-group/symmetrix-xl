@@ -51,8 +51,8 @@ def _canonical_host_target(target: str) -> str:
 def _canonical_cuda_target(target: str) -> str:
     # The CMake bake passes the nvcc spelling (``sm_120``) while release
     # tooling and wheel descriptors use the selector spelling (``sm120``);
-    # artifact identities must not depend on which spelling was used.
-    return re.sub(r"\Asm_(\d+)\Z", r"sm\1", target.strip().lower())
+    # renderers and runtime identities require the nvcc spelling.
+    return re.sub(r"\Asm_?(\d+)\Z", r"sm_\1", target.strip().lower())
 
 
 def effective_prebuilt_host_target(

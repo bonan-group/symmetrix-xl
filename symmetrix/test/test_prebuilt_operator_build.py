@@ -102,6 +102,24 @@ def test_normal_build_has_no_stage_prebuild_planner_or_catalog():
     assert "add_custom_target(symmetrix_stage_bundle" not in library
 
 
+def test_cuda_full_plan_matches_wheel_selector_and_runtime_target():
+    def plan(target):
+        return prebuilt.plan_foundation_operator_artifacts(
+            manifest_path=(
+                ROOT / "symmetrix/source/symmetrix/foundation_operator_manifest.json"
+            ),
+            mode="full",
+            backend="cuda",
+            target=target,
+            source_content_sha256="d" * 64,
+        )
+
+    runtime = plan("sm_120")
+    assert plan("sm120") == runtime
+    assert len(runtime["artifacts"]) == 32
+    assert {row["target"] for row in runtime["artifacts"]} == {"sm_120"}
+
+
 @pytest.mark.parametrize(
     ("backend", "target", "binary_format", "extension"),
     (
