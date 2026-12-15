@@ -332,3 +332,99 @@ def test_evaluate_batch_single_structure_refuses(request, family, pipeline, dtyp
 
     with pytest.raises(ValueError, match="at least two structures"):
         calculator.evaluate_batch([structures[0]], _PROPERTIES)
+
+
+def _tracked_crystal():
+    # Both images of the Al-N pair and periodic self images lie inside 4.5 Å.
+    atoms = Atoms(
+        "AlN",
+        positions=[[0.04, 1.0, 1.0], [1.9, 1.4, 1.2]],
+        cell=[[3.8, 0.2, 0], [0, 11, 0], [0, 0, 10]],
+        pbc=True,
+    )
+    atoms.info[SOURCE_KEY] = Source()
+    return atoms
+
+
+@pytest.mark.parametrize("pipeline", ["whole-module", "staged"])
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+def test_joined_periodic_images_match_fresh(staged_mace_model_path, pipeline, dtype):
+    def calculator():
+        return _make_calculator(staged_mace_model_path, pipeline, dtype)
+
+    first = _tracked_crystal()
+    second = first.copy()
+    assert first.info[SOURCE_KEY] is second.info[SOURCE_KEY]
+    calc = calculator()
+    batcher = JoinedBatchEvaluator(calc)
+    batcher.evaluate([first, second], _PROPERTIES)
+    builds = calc.neighbor_cache_build_count
+
+    # The two frames share a trajectory but occupy different periodic images.
+    first.positions[1] += 2 * first.cell[0] - first.cell[2]
+    second.positions[0, 0] -= 0.08
+    second.wrap()
+    for label in ("wrapped", "strained"):
+        if label == "strained":
+            first.set_cell(first.cell * 1.01, scale_atoms=True)
+        frames = [first, second]
+        results = batcher.evaluate(frames, _PROPERTIES)
+        assert calc.neighbor_cache_build_count == builds
+        for result, frame in zip(results, frames):
+            _assert_matches_reference([result], [frame], calculator(), dtype, label)
+
+
+@pytest.mark.parametrize("pipeline", ["whole-module", "staged"])
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+def test_joined_topology_change_matches_fresh(
+    staged_mace_model_path, pipeline, dtype, monkeypatch
+):
+    def calculator():
+        return _make_calculator(staged_mace_model_path, pipeline, dtype)
+
+    frames = [_tracked_crystal(), _tracked_crystal()]
+    calc = calculator()
+    batcher = JoinedBatchEvaluator(calc)
+    batcher.evaluate(frames, _PROPERTIES)
+    builds = calc.neighbor_cache_build_count
+    # Remove the first pair, shifting the second structure's edge offsets.
+    frames[0].positions[1, 1] += 5.0
+
+    def fail_after_topology(*args):
+        raise RuntimeError("interrupted batch")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(batcher, "_tune", fail_after_topology)
+        with pytest.raises(RuntimeError, match="interrupted batch"):
+            batcher.evaluate(frames, _PROPERTIES)
+    assert calc.neighbor_cache_build_count > builds
+    for label in ("retry", "restored", "open"):
+        if label == "restored":
+            frames[0].positions[1, 1] -= 5.0
+        elif label == "open":
+            frames[0].pbc[0] = False
+        results = batcher.evaluate(frames, _PROPERTIES)
+        for result, frame in zip(results, frames):
+            _assert_matches_reference([result], [frame], calculator(), dtype, label)
+
+
+@pytest.mark.parametrize("tracked", [False, True])
+def test_staged_rotated_open_slab_matches_fresh(staged_mace_model_path, tracked):
+    slab = Atoms(
+        "AlN",
+        positions=[[0.1, 1, 0.2], [0.3, 1.4, 5.2]],
+        cell=[[0, 0, 7], [0, 8, 0], [0, 0, 0]],
+        pbc=[True, True, False],
+    )
+    if tracked:
+        slab.info[SOURCE_KEY] = Source()
+    calc = _make_calculator(staged_mace_model_path, "staged", "float32")
+    result = calc.evaluate_batch([slab, _tracked_crystal()])[0]
+    # Vacuum along the open axis has no effect on energy or forces.
+    reference = slab.copy()
+    reference.cell[2] = [-12, 0, 0]
+    fresh = _make_calculator(staged_mace_model_path, "staged", "float32")
+    expected = _single_reference(fresh, reference, ("energy", "forces"))
+    for key in ("energy", "energies", "forces"):
+        np.testing.assert_allclose(result[key], expected[key], atol=1e-5, rtol=0)
+    np.testing.assert_array_equal(slab.cell[2], np.zeros(3))

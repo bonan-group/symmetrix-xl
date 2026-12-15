@@ -40,7 +40,7 @@ from .calculator import (
     _mace_stress_volume,
     _matscipy_neighbor_list,
 )
-from .neighbor_graph import neighbor_list, receiver_major_neighbor_arrays
+from .neighbor_graph import host_neighbor_list, receiver_major_neighbor_arrays
 
 __all__ = ["JoinedBatchEvaluator", "SOURCE_KEY", "Source", "evaluate_batch"]
 
@@ -242,8 +242,8 @@ def _staged_cell(atoms, index):
     """Return the 3x3 cell the joined segment geometry reads.
 
     The native segment geometry requires an invertible cell. A zero lattice
-    vector on a non-periodic axis carries no shift, so a unit vector there
-    streams the same edge geometry.
+    vector on a non-periodic axis carries no shift. Complete the missing
+    directions orthogonally so a rotated slab stays invertible.
     """
 
     cell = np.array(atoms.cell.array, dtype=np.float64).reshape(3, 3)
@@ -256,7 +256,7 @@ def _staged_cell(atoms, index):
             "cell, or evaluate it one at a time with calculate()."
         )
     if np.any(zero):
-        cell[zero] = np.eye(3)[zero]
+        cell = atoms.cell.complete().array
     return cell
 
 
@@ -300,16 +300,27 @@ def _admit_structures(calculator, arm, structures, stress_requested):
             )
 
 
+def _segment_positions(positions, cache):
+    """Express each atom in the image used by the cached edge shifts."""
+
+    if not cache.pbc.any() or np.array_equal(positions, cache.reference_positions):
+        return positions
+    # Reuse measures motion modulo the lattice. Apply the same image change
+    # per atom, never per edge: a pair may contribute several distinct images.
+    images = np.rint((positions - cache.reference_positions) @ cache.inverse_cell)
+    images[:, ~cache.pbc] = 0
+    return positions - images @ cache.cell
+
+
 @dataclass(frozen=True)
 class _Topology:
-    """One structure's receiver-major candidate edges and the cell they use."""
+    """One structure's receiver-major candidate edges and aligned positions."""
 
     receivers: np.ndarray
     sources: np.ndarray
     shifts: np.ndarray
-    cell: np.ndarray
-    # Changes whenever the candidate edges or the cell they are expressed
-    # from change; a joined graph is reused only while every identity holds.
+    positions: np.ndarray
+    # A joined graph is reused only while every candidate topology holds.
     identity: tuple[Any, ...]
 
 
@@ -406,7 +417,7 @@ class _JoinedBatch:
             receivers=np.asarray(cache.receivers, dtype=np.int32),
             sources=np.asarray(cache.sources, dtype=np.int32),
             shifts=np.asarray(cache.shifts, dtype=np.int32),
-            cell=np.array(cache.cell, dtype=np.float64),
+            positions=_segment_positions(atoms.positions, cache),
             identity=("cache", int(cache.generation)),
         )
 
@@ -424,7 +435,7 @@ class _JoinedBatch:
             # A non-periodic cell only bounds the neighbor search.
             atoms = atoms.copy()
             atoms.set_cell(np.ptp(atoms.positions, axis=0) + 2.0 * cutoff + 1.0)
-        receivers, sources, shifts = neighbor_list("ijS", atoms, cutoff)
+        receivers, sources, shifts = host_neighbor_list(atoms, cutoff)
         receivers, sources, shifts = receiver_major_neighbor_arrays(
             receivers, sources, shifts
         )
@@ -432,7 +443,7 @@ class _JoinedBatch:
             receivers=np.asarray(receivers, dtype=np.int32),
             sources=np.asarray(sources, dtype=np.int32),
             shifts=np.ascontiguousarray(shifts, dtype=np.int32),
-            cell=np.array(atoms.cell.array, dtype=np.float64),
+            positions=atoms.positions.copy(),
             identity=("digest", key),
         )
         if self.neighbor_cache_size > 0:
@@ -491,8 +502,9 @@ class _JoinedBatch:
         calculator = self.calculator
         evaluator = calculator.evaluator
         compute_stress = "stress" in properties
-        calculator._pending_explicit_segments = []
-        for atoms in structures:
+        segments = []
+        calculator._pending_explicit_segments = segments
+        for index, atoms in enumerate(structures):
             copy = atoms.copy()
             copy.info = dict(atoms.info)
             if copy.info.get(SOURCE_KEY) is None:
@@ -501,14 +513,16 @@ class _JoinedBatch:
             calculator._mace_inputs(
                 copy, native_geometry=True, allow_device_neighbor_graph=False
             )
-        segments = calculator._pending_explicit_segments
-        if len(segments) != len(structures):
-            # Admission already refused an ineligible cell, so a missing
-            # segment means the joined branch was not taken.
-            raise ValueError(
-                "evaluate_batch joined evaluation did not prepare a segment "
-                "group for every structure; the joined segment-group path was "
-                "not taken."
+            if len(segments) != index + 1:
+                raise ValueError(
+                    "evaluate_batch joined evaluation did not prepare a segment "
+                    "group for every structure; the joined segment-group path was "
+                    "not taken."
+                )
+            # Snapshot before the next frame can update the same source cache.
+            segment = segments[-1]
+            segment.positions = _segment_positions(
+                segment.positions, calculator._neighbor_cache
             )
         atom_counts = np.array(
             [len(segment.positions) for segment in segments], dtype=np.int64
@@ -543,6 +557,14 @@ class _JoinedBatch:
         distances = np.full(
             int(edge_offsets[-1]), float(calculator.cutoff), dtype=float
         )
+        # The calculator can retain a superset of previously prepared edges.
+        # These reductions use the current segment offsets, and a PBC change
+        # can make previously valid images illegal even inside the cutoff.
+        previous = calculator._explicit_segment_group_cache
+        if previous is not None and previous.segment_generations != [
+            segment.cache_generation for segment in segments
+        ]:
+            calculator._explicit_segment_group_cache = None
         generation = calculator._compute_mace(
             (
                 num_nodes,
@@ -609,7 +631,8 @@ class _JoinedBatch:
         edge_offsets = np.concatenate(([0], np.cumsum(edge_counts)))
         num_edges = int(edge_offsets[-1])
         positions = np.ascontiguousarray(
-            np.concatenate([atoms.positions for atoms in structures]), dtype=np.float64
+            np.concatenate([topology.positions for topology in topologies]),
+            dtype=np.float64,
         ).reshape(-1)
         cells = np.ascontiguousarray(
             np.concatenate(
@@ -805,7 +828,12 @@ class JoinedBatchEvaluator(_JoinedBatch):
         keys = ("energy", "free_energy", "energies", "forces") + (
             ("stress",) if "stress" in properties else ()
         )
-        return {key: np.array(calculator.results[key], copy=True) for key in keys}
+        return {
+            key: float(calculator.results[key])
+            if key in ("energy", "free_energy")
+            else np.array(calculator.results[key], copy=True)
+            for key in keys
+        }
 
 
 def evaluate_batch(calculator, structures, properties=("energy", "forces")):

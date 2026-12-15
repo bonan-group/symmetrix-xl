@@ -642,6 +642,9 @@ def test_joined_batch_native_atoms_routes_large_structures(
         str(foundation_model_path), dtype="float32", execution_pipeline=pipeline
     )
     for result, atoms in zip(results, structures):
+        assert isinstance(result["energy"], float)
+        assert isinstance(result["free_energy"], float)
+        assert result["free_energy"] == result["energy"]
         expected = _reference_results(reference_calc, atoms, properties)
         assert result["energy"] == pytest.approx(float(expected["energy"]), abs=1e-4)
         np.testing.assert_allclose(result["forces"], expected["forces"], atol=1e-4)
