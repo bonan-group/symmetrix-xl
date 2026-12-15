@@ -790,8 +790,6 @@ if(SYMMETRIX_KOKKOS)
         # renderers through jit_codegen_r1_kernels.hpp.
         source/jit_codegen_r1_device.cpp
         source/jit_codegen_r1_device_kernels.cpp
-        # State-free M0 operator generators (M4 Task 4).
-        source/jit_codegen_operator_m0.cpp
         # State-free R0 operator generators (M4 Task 5); the identity extents
         # are consumed from jit_r0_identity.hpp.
         source/jit_codegen_operator_r0.cpp
@@ -897,7 +895,6 @@ if(SYMMETRIX_KOKKOS)
         source/jit_codegen_r1_host.cpp
         source/jit_codegen_r1_device.cpp
         source/jit_codegen_r1_device_kernels.cpp
-        source/jit_codegen_operator_m0.cpp
         source/jit_codegen_operator_r0.cpp
         source/jit_stage_render_r0.cpp
         source/jit_stage_render_m.cpp
