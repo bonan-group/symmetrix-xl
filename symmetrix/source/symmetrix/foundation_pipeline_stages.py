@@ -200,7 +200,7 @@ def foundation_stage_abi_header(header: str, precision: str = "float32") -> str:
     return header.replace("void*", f"{spelling}*")
 
 
-STAGE_ABI = {"tag": _CANONICAL_ABI, "version": 7}
+STAGE_ABI = {"tag": _CANONICAL_ABI, "version": int(_CANONICAL_ABI.rsplit("/", 1)[1])}
 # Host-target artifacts export one uniform C entry instead of per-stage
 # device kernels; the native host loader resolves it by this name.
 HOST_STAGE_LAUNCH_ENTRY = "symmetrix_foundation_stage_launch_v1"

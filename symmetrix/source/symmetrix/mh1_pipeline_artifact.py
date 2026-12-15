@@ -33,7 +33,6 @@ from __future__ import annotations
 
 import hashlib
 from collections.abc import Mapping
-from dataclasses import replace
 from pathlib import Path
 
 from .foundation_pipeline_artifact import (
@@ -42,6 +41,7 @@ from .foundation_pipeline_artifact import (
     _model_file_sha256,
     _native_bridge_sha256,
     _stage_access_identity,
+    _stage_package_candidates,
 )
 from .mh1_pipeline_stages import (
     STAGE_ABI,
@@ -703,20 +703,7 @@ def resolve_mh1_stage_set_bundle(
         precision=precision,
     )
     resolution = native._resolve_mh1_stage_set(model_data, policy)
-    # The standalone --host-target portable producer records the requested
-    # tier as well as the selected tier. Only the native policy engine can
-    # admit automatic/portable (v3 CPU, no explicit target or flags). Retain
-    # its exact ISA and FP flags when probing the producer's distinct key.
-    probes = candidates
-    if (
-        target == "host"
-        and precision == "float32"
-        and package_roots
-        and candidates[-1].requested == "automatic"
-        and candidates[-1].selected == "portable"
-    ):
-        probes = (*candidates, replace(candidates[-1], requested="portable"))
-
+    probes = _stage_package_candidates(target, precision, package_roots, candidates)
     compile_allowed = compile_policy == "prepare-on-miss"
     resolutions = []
     for index, candidate in enumerate(probes):

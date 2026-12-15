@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from dataclasses import replace
 from pathlib import Path
 
 from .foundation_pipeline_contract import (
@@ -824,39 +825,36 @@ def resolve_foundation_stage_set(
         candidate=candidates[0],
     )
     resolution = native._resolve_mh0_stage_set(model_data, policy)
-    resolutions = [(policy, resolution)]
-    if target == "host":
-        for candidate in candidates[1:]:
-            candidate_policy = _foundation_stage_set_policy(
-                evaluator,
-                model_data,
-                variants=variants,
-                edge_tile=edge_tile,
-                registry=registry,
-                profile=profile,
-                target=target,
-                precision=precision,
-                candidate=candidate,
-            )
-            resolutions.append(
-                (
-                    candidate_policy,
-                    native._retarget_mh0_stage_set(resolution, candidate_policy),
-                )
-            )
-
+    probes = _stage_package_candidates(target, precision, package_roots, candidates)
     compile_allowed = compile_policy == "prepare-on-miss"
-    for candidate_policy, candidate_resolution in resolutions:
+    resolutions = []
+    misses = []
+    for index, candidate in enumerate(probes):
+        package_probe = index == len(candidates)
+        candidate_policy, candidate_resolution = policy, resolution
+        if index:
+            candidate_policy = {
+                **policy,
+                "host_policy": dict(candidate.identity),
+                "cxx_flags": [*candidate.flags, "-fopenmp"],
+            }
+            candidate_resolution = native._retarget_mh0_stage_set(
+                resolution, candidate_policy
+            )
+        if not package_probe:
+            resolutions.append((candidate_policy, candidate_resolution))
         options = _foundation_lookup_options(
             candidate_policy,
             cache_root=cache_root,
             compile_on_miss=False,
             stage_jobs=0,
             package_roots=package_roots,
-            requested_roots=requested_roots,
+            requested_roots=() if package_probe else requested_roots,
         )
         probe = native._resolve_stage_set(candidate_resolution, options)
-        if probe["status"] == "ready":
+        if probe["status"] == "ready" and (
+            not package_probe or _stage_set_source(probe) == "package"
+        ):
             return {
                 "status": "ready",
                 "source": _stage_set_source(probe),
@@ -864,6 +862,21 @@ def resolve_foundation_stage_set(
                 "resolution": candidate_resolution,
                 "lookup": probe,
             }
+
+        if not compile_allowed:
+            missing = [
+                row["stage"]
+                for row in probe.get("outcomes", ())
+                if row.get("status") == "pending"
+                or (package_probe and row.get("source") != "package")
+            ]
+            if missing:
+                tier = (
+                    candidate.requested + "/" + candidate.selected
+                    if candidate
+                    else target
+                )
+                misses.append(f"{tier} missing {', '.join(missing)}")
 
     if not compile_allowed:
         return {
@@ -875,7 +888,8 @@ def resolve_foundation_stage_set(
             "reason": (
                 "no source-keyed stage candidate matches and the compile "
                 f"policy is {compile_policy!r}"
-            ),
+            )
+            + ("; " + "; ".join(misses) if misses else ""),
         }
 
     last = None
@@ -910,6 +924,23 @@ def resolve_foundation_stage_set(
             else "stage compilation failed"
         ),
     }
+
+
+def _stage_package_candidates(target, precision, package_roots, candidates):
+    # The standalone --host-target portable producer records the requested
+    # tier as well as the selected tier. Only the native policy engine can
+    # admit automatic/portable (v3 CPU, no explicit target or flags). Retain
+    # its exact ISA and FP flags when probing the producer's distinct key.
+    if (
+        target == "host"
+        and precision == "float32"
+        and package_roots
+        and candidates[-1].requested == "automatic"
+        and candidates[-1].selected == "portable"
+    ):
+        return (*candidates, replace(candidates[-1], requested="portable"))
+
+    return candidates
 
 
 def _stage_set_source(result) -> str:
