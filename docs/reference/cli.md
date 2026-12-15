@@ -51,8 +51,45 @@ thread count, sampling protocol, and optional MACE-Torch correctness check.
 On Apple silicon, `--metal` runs the GPU stages on the Metal backend and
 reports the device and the stages it executes.
 
-Artifact preparation commands are exposed as `symmetrix_prepare_jit_host_artifact`
-and `symmetrix_prepare_jit_device_artifact`. The converter is
+## Prepare execution artifacts
+
+Use a compact JSON exported for the model you will run. For example, preview
+and prepare an FP32 host stage bundle:
+
+```bash
+symmetrix prepare model.json --stages --backend host --precision float32 --dry-run
+symmetrix prepare model.json --stages --backend host --precision float32
+```
+
+`--stages` selects the foundation bundle for supported `MACE` (MH0),
+`MACEField`, and `MACELES` models. It selects the MH1 stage set for
+`MACE_Nonlinear` and the backbone stage set for two-layer `MACE_Polar`.
+One-layer foundation bundles have five stages, two-layer foundation bundles
+have nine, and the MH1 backbone has seventeen prepared stages plus a native
+interlude. Without `--stages`, the command prepares the selected whole-module
+artifact for standard MACE or the MH1 host plugin. Families with retained
+routes outside those defaults report the route in the refusal.
+
+The CLI defaults to `host` and `float64`. Use `--precision float32` for
+single-layer MH0, MACEField, MACELES, and HIP staged setup. The two-layer
+standard MH0 bundle also supports FP64 on host and CUDA. With `--backend cuda`
+or `--backend hip`, load the corresponding installed backend in a fresh
+process. Implemented device routes derive `sm_<arch>` or `gfx<arch>` from the
+selected device. Admission and qualification depend on the model, precision,
+backend, and execution surface. See {doc}`execution_support_matrix`.
+
+Dry-run reports the planned route, artifact recipe, ordered stages, variants,
+and pending slots without writing artifacts or probing a compiler. It applies
+the same request-level admission as preparation. Actual preparation also
+checks the native model contract and the loaded backend, resolves the cache,
+and reports artifact paths. Set `SYMMETRIX_JIT_CACHE` to choose the private user
+cache. Set `SYMMETRIX_JIT_HOST_TARGET` consistently when preparing and consuming
+a specifically targeted host bundle. Use `symmetrix backend show --probe` or
+`symmetrix doctor --json` to inspect the selected backend. See {doc}`/user/execution` for cache and package lookup.
+
+The legacy whole-module artifact commands are
+`symmetrix_prepare_jit_host_artifact` and
+`symmetrix_prepare_jit_device_artifact`. The converter is
 `symmetrix_extract_mace --model MODEL [--output PATH]`; it accepts species,
 head, and device-artifact preparation options and
 requires the optional `symmetrix-xl[mace]` dependencies for native MACE files.

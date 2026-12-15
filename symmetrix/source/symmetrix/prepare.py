@@ -27,9 +27,8 @@ machinery for that pipeline:
 target routes, reported by name before any output, because none of them has a
 policy cell: only an explicit ``stages=True`` request selects a bundle, and it
 dispatches by that family's own pipeline entry. A staged ``MACEField`` request
-dispatches to ``mh0``, where the policy's explicit stage-recipe table declares
-no field recipe and refuses it by name; the field graph's own admission runs in
-the artifact gate. D3-configured stage requests are admitted with backbone-only
+dispatches to its FP32 foundation bundle on admitted backends; the field
+graph's own admission runs in the artifact gate. D3-configured stage requests are admitted with backbone-only
 stage identity; the correction remains external.
 
 Preparation itself is native: the renderers, the cache engine, compiler
@@ -76,9 +75,8 @@ HOST_TARGET_ENVIRONMENT_VARIABLE = "SYMMETRIX_JIT_HOST_TARGET"
 class PrepareReport:
     """Summary of one successful ``prepare_model`` run.
 
-    ``execution_path`` names what the prepared artifacts are for: ``staged``
-    (MH0 foundation bundle), ``bundle`` (the MH1 source-keyed stage set), or
-    ``whole-module`` (the MH1 whole-module host plugin, the M7-A default).
+    ``execution_path`` is ``bundle`` for the source-keyed stage set or
+    ``whole-module`` for the default R1 artifact or MH1 host plugin.
 
     ``execution_profile`` and ``artifact_recipe`` are the policy provenance of
     the run: the profile the resolution used (explicit, or the cell
@@ -407,14 +405,6 @@ def _prepare_foundation_pipeline(
     ``stage_variants`` is the explicit bundle recipe's complete concrete map,
     forwarded verbatim to the shared native request.
     """
-    from .pipeline_artifacts import _refuse_unserved_foundation_fp64
-
-    # The one admission rule the route validator also calls: refuse before
-    # any evaluator, compiler, or output (a HIP request must refuse before
-    # the backend's own target resolution).
-    _refuse_unserved_foundation_fp64(
-        str(model_data.get("model_type", "MACE")), backend, precision
-    )
     from .staged_bundle import load_foundation_stage_bundle
 
     evaluator = _foundation_evaluator(
@@ -492,6 +482,14 @@ def _declared_host_target(host_target: str | None):
             os.environ[HOST_TARGET_ENVIRONMENT_VARIABLE] = previous
 
 
+def _require_mh1_module_backend(backend: str) -> None:
+    if backend != "host":
+        raise ValueError(
+            "whole-module MH1 preparation supports the host backend only; "
+            "request --stages for device artifacts"
+        )
+
+
 def _prepare_mh1_module(
     model_path: Path,
     model_data: dict[str, Any],
@@ -511,11 +509,7 @@ def _prepare_mh1_module(
     the build can publish it beside the model's bundle manifest.
     """
 
-    if backend != "host":
-        raise ValueError(
-            "whole-module MH1 preparation supports the host backend only; "
-            "request the staged bundle (stages=True) for sm_120 artifacts"
-        )
+    _require_mh1_module_backend(backend)
     if precision not in ("float32", "float64"):
         raise ValueError("precision must be 'float32' or 'float64'")
 
@@ -642,43 +636,15 @@ def _prepare_mh1_stages(
     return stages, artifacts, variants, _mh1_pending_slots(set(stages))
 
 
-def prepare_model(
-    model_json: Path,
+def _plan_prepare(
+    model_data: dict[str, Any],
     *,
-    backend: str = "host",
-    precision: str | None = None,
-    stages: bool = False,
-    execution_profile: str | None = None,
-) -> PrepareReport:
-    """Validate a model JSON and prepare its pipeline artifacts by model type.
-
-    Dispatch follows the resolved policy pipeline. ``MACE`` host/CUDA cells
-    resolve the generated R1 route, so a default call prepares that R1
-    artifact. ``MACE_Nonlinear`` host resolves the whole-module plugin (the
-    M7-A default) and its CUDA cells resolve whole-module too. ``stages=True``
-    is an explicit stage request: it selects the policy's separately named
-    stage-bundle recipe (``mh0-foundation-bundle`` for MH0,
-    ``mh1-host-bundle`` for MH1) and forwards its complete concrete map; a
-    family/backend without an admitted bundle recipe is refused before any
-    evaluator, compiler, or output.
-
-    ``execution_profile`` selects the policy cell's named artifact recipe for
-    that profile (``capacity``/``speed``); omitted, the cell promotion's
-    profile applies. The report records both the profile and the recipe that
-    was actually prepared.
-
-    ``MACEField``, ``MACELES`` and ``MACE_Polar`` retain their non-staged
-    routes. A family with no policy cell (``MACELES``, ``MACE_Polar``) reports
-    no execution profile, and ``stages=True`` selects only its declared stage
-    bundle (``mh0-les-foundation-bundle`` for MACELES,
-    ``polar-mh1-backbone-bundle`` for MACE_Polar). An explicit stage request
-    for ``MACEField`` dispatches to the MH-0 foundation bundle (its only staged
-    route) and is answered by the policy's explicit stage-recipe table, with
-    the field graph's own admission in the artifact gate. Every refusal names
-    the retained route before any filesystem output.
-    """
-
-    model_path, model_data = _read_model_json(model_json)
+    backend: str,
+    precision: str | None,
+    stages: bool,
+    execution_profile: str | None,
+) -> tuple[str, PrepareReport]:
+    """Resolve request admission and artifact slots without preparing artifacts."""
     model_type = str(model_data.get("model_type", "MACE"))
     pipeline = _prepare_pipeline(model_type, stages=stages)
     if backend not in ("host", "cuda", "hip"):
@@ -719,71 +685,132 @@ def prepare_model(
     pending_slots: list[dict[str, Any]] = []
     artifact_recipe = resolution.artifact_recipe if resolution is not None else None
     if stages:
-        # An explicit stage request is never satisfied by the cell's runtime
-        # recipe: it selects the separately named bundle recipe.
         artifact_recipe, stage_variants = _stage_selection(
             model_type, backend, precision=resolved_precision
         )
         execution_path = "bundle"
         if pipeline == "mh0":
-            stages_prepared, artifacts = _prepare_foundation_pipeline(
-                model_path,
-                model_data,
-                backend=backend,
-                precision=resolved_precision,
-                stage_variants=stage_variants,
-            )
+            from .foundation_pipeline_stages import foundation_stage_order
+            from .pipeline_artifacts import _refuse_unserved_foundation_fp64
+
+            _refuse_unserved_foundation_fp64(model_type, backend, resolved_precision)
+            planned_stages = list(foundation_stage_order(model_data))
+            if (
+                model_data.get("num_interactions") == 1
+                and resolved_precision != "float32"
+            ):
+                raise ValueError(
+                    "Single-layer foundation pipeline requires float32 precision"
+                )
         else:
-            (
-                stages_prepared,
-                artifacts,
-                stage_variants,
-                pending_slots,
-            ) = _prepare_mh1_stages(
-                model_path,
-                model_data,
-                backend=backend,
-                precision=resolved_precision,
-                stage_variants=stage_variants,
-            )
-    elif pipeline == "mh0":
+            from .mh1_pipeline_stages import mh1_stage_order
+
+            planned_stages = list(mh1_stage_order(model_data))
+            pending_slots = _mh1_pending_slots(set(planned_stages))
+        stage_variants = {stage: stage_variants[stage] for stage in planned_stages}
+    else:
+        execution_path = "whole-module"
         if resolution.pipeline != "whole-module":
             raise ValueError(
                 f"selection policy cell {resolution.cell_id} resolves pipeline "
-                f"{resolution.pipeline!r}; this engine prepares the whole-module "
-                "R1 artifact for an MH0 default call (request --stages for a "
-                "stage bundle)"
+                f"{resolution.pipeline!r} ({resolution.compile_policy}); this engine "
+                "prepares compiled R1, whole-module, or explicit stage-bundle "
+                "artifacts only"
             )
-        execution_path = "whole-module"
-        stages_prepared, artifacts = _prepare_r1_artifact(
-            model_path, backend=backend, precision=resolved_precision
-        )
-    elif resolution.pipeline == "whole-module":
-        execution_path = "whole-module"
-        # The prepared artifact is the whole-module plugin; report the recipe
-        # that actually describes it.
-        artifact_recipe = _whole_module_artifact_recipe()
-        stages_prepared, artifacts = _prepare_mh1_module(
-            model_path, model_data, backend=backend, precision=resolved_precision
-        )
-    else:
-        raise ValueError(
-            f"selection policy cell {resolution.cell_id} resolves pipeline "
-            f"{resolution.pipeline!r} ({resolution.compile_policy}); this engine "
-            "prepares compiled R1, whole-module, or explicit stage-bundle "
-            "artifacts only"
-        )
-    return PrepareReport(
+        if pipeline == "mh0":
+            planned_stages = ["R1"]
+        else:
+            from .mace_nonlinear_execution_contract import MH1_CONTRACT_KEY
+
+            _require_mh1_module_backend(backend)
+            planned_stages = [MH1_CONTRACT_KEY]
+            artifact_recipe = _whole_module_artifact_recipe()
+    return resolved_precision, PrepareReport(
         model_type=model_type,
         pipeline=pipeline,
-        stages=stages_prepared,
-        artifacts=artifacts,
+        stages=planned_stages,
         execution_path=execution_path,
         stage_variants=stage_variants,
         pending_slots=pending_slots,
         execution_profile=profile,
         artifact_recipe=artifact_recipe,
     )
+
+
+def prepare_model(
+    model_json: Path,
+    *,
+    backend: str = "host",
+    precision: str | None = None,
+    stages: bool = False,
+    execution_profile: str | None = None,
+) -> PrepareReport:
+    """Validate a model JSON and prepare its pipeline artifacts by model type.
+
+    Dispatch follows the resolved policy pipeline. ``MACE`` host/CUDA cells
+    resolve the generated R1 route, so a default call prepares that R1
+    artifact. ``MACE_Nonlinear`` host resolves the whole-module plugin (the
+    M7-A default) and its CUDA cells resolve whole-module too. ``stages=True``
+    is an explicit stage request: it selects the policy's separately named
+    stage-bundle recipe (``mh0-foundation-bundle`` for MH0,
+    ``mh1-host-bundle`` for MH1) and forwards its complete concrete map; a
+    family/backend without an admitted bundle recipe is refused before any
+    evaluator, compiler, or output.
+
+    ``execution_profile`` selects the policy cell's named artifact recipe for
+    that profile (``capacity``/``speed``); omitted, the cell promotion's
+    profile applies. The report records both the profile and the recipe that
+    was actually prepared.
+
+    ``MACEField``, ``MACELES`` and ``MACE_Polar`` retain their non-staged
+    routes. A family with no policy cell (``MACELES``, ``MACE_Polar``) reports
+    no execution profile, and ``stages=True`` selects only its declared stage
+    bundle (``mh0-les-foundation-bundle`` for MACELES,
+    ``polar-mh1-backbone-bundle`` for MACE_Polar). An explicit stage request
+    for ``MACEField`` dispatches to the MH-0 foundation bundle (its only staged
+    route) and is answered by the policy's explicit stage-recipe table, with
+    the field graph's own admission in the artifact gate. Every refusal names
+    the retained route before any filesystem output.
+    """
+
+    model_path, model_data = _read_model_json(model_json)
+    resolved_precision, report = _plan_prepare(
+        model_data,
+        backend=backend,
+        precision=precision,
+        stages=stages,
+        execution_profile=execution_profile,
+    )
+    if stages and report.pipeline == "mh0":
+        report.stages, report.artifacts = _prepare_foundation_pipeline(
+            model_path,
+            model_data,
+            backend=backend,
+            precision=resolved_precision,
+            stage_variants=report.stage_variants,
+        )
+    elif stages:
+        (
+            report.stages,
+            report.artifacts,
+            report.stage_variants,
+            report.pending_slots,
+        ) = _prepare_mh1_stages(
+            model_path,
+            model_data,
+            backend=backend,
+            precision=resolved_precision,
+            stage_variants=report.stage_variants,
+        )
+    elif report.pipeline == "mh0":
+        report.stages, report.artifacts = _prepare_r1_artifact(
+            model_path, backend=backend, precision=resolved_precision
+        )
+    else:
+        report.stages, report.artifacts = _prepare_mh1_module(
+            model_path, model_data, backend=backend, precision=resolved_precision
+        )
+    return report
 
 
 # ---------------------------------------------------------------------------

@@ -710,21 +710,69 @@ def test_prepare_cli_dry_run_keeps_whole_module_mh1_default(tmp_path, capsys):
     assert report["pending_slots"] == []
 
 
-def test_prepare_cli_dry_run_reports_the_retained_route(tmp_path, capsys):
+@pytest.mark.parametrize(
+    ("model_data", "options", "message"),
+    [
+        ({"model_type": "MACEField"}, [], "generated R1 artifact"),
+        ({"model_type": "MACELES"}, [], "generated R1 artifact"),
+        ({"model_type": "MACE_Polar"}, [], "non-staged whole-model"),
+        ({"model_type": "MACEField"}, ["--stages"], "has no FP64 staged route"),
+        ({"model_type": "MACE", "num_interactions": 1}, ["--stages"], "float32"),
+        ({"model_type": "MACE"}, ["--stages", "--backend", "hip"], "float32"),
+        ({"model_type": "MACE_Nonlinear"}, ["--backend", "cuda"], "host backend only"),
+    ],
+)
+def test_prepare_cli_dry_run_matches_request_refusals(
+    tmp_path, capsys, monkeypatch, model_data, options, message
+):
     from symmetrix.cli import main as cli
 
     model = tmp_path / "model.json"
-    model.write_text(json.dumps({"model_type": "MACEField"}))
-    status = cli.main(["prepare", str(model), "--dry-run"])
-    captured = capsys.readouterr()
-    assert status == 0, captured.err
-    report = json.loads(captured.out)
-    assert report["execution_path"] == "retained"
-    assert report["model_type"] == "MACEField"
-    assert "generated R1 artifact" in report["retained_route"]
-    assert report["stages"] == []
-    assert report["stage_variants"] == {}
-    assert report["dry_run"] is True
+    model.write_text(json.dumps(model_data))
+    cache = tmp_path / "jit"
+    monkeypatch.setenv("SYMMETRIX_JIT_CACHE", str(cache))
+    args = ["prepare", str(model), *options]
+
+    assert cli.main([*args, "--dry-run"]) == 1
+    dry_run = capsys.readouterr()
+    assert message in dry_run.err
+    assert not dry_run.out
+    assert cli.main(args) == 1
+    assert capsys.readouterr() == dry_run
+    assert list(tmp_path.iterdir()) == [model]
+
+
+def test_prepare_cli_dry_run_matches_real_single_layer_bundle(
+    tmp_path, capsys, monkeypatch
+):
+    from symmetrix.cli import main as cli
+    from test_single_layer_foundation_pipeline import _executable_single_layer_model
+
+    model = tmp_path / "model.json"
+    model.write_text(json.dumps(_executable_single_layer_model()))
+    cache = tmp_path / "jit"
+    monkeypatch.setenv("SYMMETRIX_JIT_CACHE", str(cache))
+    monkeypatch.setenv("SYMMETRIX_JIT_HOST_TARGET", "portable")
+    args = ["prepare", str(model), "--stages", "--precision", "float32"]
+
+    planned = _dry_run(capsys, model, "--stages", "--precision", "float32")
+    assert list(tmp_path.iterdir()) == [model]
+    assert planned.pop("dry_run") is True
+    assert planned["stages"] == [
+        "r0_forward",
+        "m0_forward",
+        "readout",
+        "m0_reverse",
+        "r0_reverse",
+    ]
+    assert set(planned["stage_variants"]) == set(planned["stages"])
+
+    assert cli.main(args) == 0
+    actual = json.loads(capsys.readouterr().out)
+    artifacts = [Path(path) for path in actual.pop("artifacts")]
+    assert len(artifacts) == len(planned["stages"])
+    assert all(path.is_file() and cache in path.parents for path in artifacts)
+    assert actual == planned
 
 
 def test_prepare_cli_dry_run_accepts_hip_backend(tmp_path, capsys):
@@ -764,49 +812,17 @@ def test_stage_package_cli_accepts_gfx_target():
 def test_prepare_cli_dry_run_staged_field_reports_its_foundation_recipe(
     tmp_path, capsys
 ):
-    """A staged dry run promises exactly what the real prepare builds.
-
-    The non-staged request reports the retained route; the staged request has
-    its own route (the MH-0 foundation bundle) and its own field recipe.
-    """
-    from symmetrix.cli import main as cli
-
     model = tmp_path / "model.json"
     model.write_text(json.dumps({"model_type": "MACEField"}))
-    status = cli.main(["prepare", str(model), "--dry-run"])
-    captured = capsys.readouterr()
-    assert status == 0, captured.err
-    report = json.loads(captured.out)
-    assert report["execution_path"] == "retained"
-    assert "generated R1 artifact" in report["retained_route"]
-
-    status = cli.main(["prepare", str(model), "--dry-run", "--stages"])
-    captured = capsys.readouterr()
-    assert status == 0, captured.err
-    report = json.loads(captured.out)
+    report = _dry_run(capsys, model, "--stages", "--precision", "float32")
     assert report["execution_path"] == "bundle"
     assert report["artifact_recipe"] == "macefield-foundation-bundle"
     assert len(report["stages"]) == 9
 
 
-def test_prepare_cli_dry_run_distinguishes_polar_default_and_staged_routes(
-    tmp_path, capsys
-):
-    """MACE_Polar answers its default from the retained route and its explicit
-    stage request from the cell-less bundle rule, exactly like MACELES.
-
-    The family has no policy cell, so it reports no execution profile and no
-    runtime recipe; ``--stages`` selects its declared polar backbone bundle.
-    """
+def test_prepare_cli_dry_run_reports_polar_backbone_recipe(tmp_path, capsys):
     model = tmp_path / "model.json"
     model.write_text(json.dumps({"model_type": "MACE_Polar"}))
-
-    retained = _dry_run(capsys, model)
-    assert retained["execution_path"] == "retained"
-    assert retained["model_type"] == "MACE_Polar"
-    assert "MACE_Polar" in retained["retained_route"]
-    assert retained["stages"] == []
-
     staged = _dry_run(capsys, model, "--stages", "--precision", "float32")
     assert staged["model_type"] == "MACE_Polar"
     assert staged["pipeline"] == "polar"
@@ -815,15 +831,9 @@ def test_prepare_cli_dry_run_distinguishes_polar_default_and_staged_routes(
     assert "r0_forward" in staged["stage_variants"]
 
 
-def test_prepare_cli_dry_run_distinguishes_maceles_default_and_staged_routes(
-    tmp_path, capsys
-):
+def test_prepare_cli_dry_run_reports_maceles_foundation_recipe(tmp_path, capsys):
     model = tmp_path / "model.json"
     model.write_text(json.dumps({"model_type": "MACELES"}))
-
-    retained = _dry_run(capsys, model)
-    assert retained["execution_path"] == "retained"
-    assert "generated R1 artifact" in retained["retained_route"]
 
     staged = _dry_run(capsys, model, "--stages", "--precision", "float32")
     assert staged["model_type"] == "MACELES"
@@ -935,7 +945,9 @@ def test_prepare_cli_dry_run_admits_hip_stage_bundles(
 ):
     model = tmp_path / "model.json"
     model.write_text(json.dumps({"model_type": model_type}))
-    report = _dry_run(capsys, model, "--backend", "hip", "--stages")
+    report = _dry_run(
+        capsys, model, "--backend", "hip", "--stages", "--precision", "float32"
+    )
     assert report["execution_path"] == "bundle"
     assert report["artifact_recipe"] == recipe
 
@@ -948,7 +960,7 @@ def test_prepare_model_dispatches_hip_foundation_stages(tmp_path, monkeypatch):
     )
     model = tmp_path / "model.json"
     model.write_text(json.dumps({"model_type": "MACE"}))
-    report = prepare_model(model, backend="hip", stages=True)
+    report = prepare_model(model, backend="hip", stages=True, precision="float32")
     assert report.execution_path == "bundle"
     assert report.artifacts == [Path("/fake/r0.hsaco")]
 

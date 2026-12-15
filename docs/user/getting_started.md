@@ -72,8 +72,53 @@ They do not need an R1 artifact, although capacity planning may specialize
 their M0/R0 operators.
 Request `dtype="float64"` explicitly for high-precision evaluation and prepare
 the matching FP64 artifact when specialization is required. mace-torch is the
-reference implementation and comparison path; Symmetrix serves only the
-prepared direct route.
+reference implementation and comparison path.
 
 See {doc}`models` to create `srtio3-mace.json`, {doc}`execution` for direct plans
 and capacity, and {doc}`backends` for CUDA/HIP installation.
+
+
+## Opt in to staged execution in ASE
+
+Use an exported compact `srtio3-mace.json` that admits staged execution. To
+warm the host cache before running ASE, use:
+
+```bash
+export SYMMETRIX_BACKEND=cpu
+export SYMMETRIX_JIT_CACHE="$HOME/.cache/symmetrix/execution-jit"
+symmetrix prepare srtio3-mace.json --stages --backend host --precision float32
+```
+
+Then evaluate with ASE. This example uses a periodic one-cell SrTiO3 structure.
+
+```python
+from ase.spacegroup import crystal
+from symmetrix import Symmetrix
+
+atoms = crystal(
+    ["Sr", "Ti", "O"],
+    basis=[(0, 0, 0), (0.5, 0.5, 0.5), (0.5, 0.5, 0)],
+    spacegroup=221,
+    cellpar=[3.905, 3.905, 3.905, 90, 90, 90],
+)
+calc = Symmetrix(
+    "srtio3-mace.json", dtype="float32", execution_pipeline="staged"
+)
+atoms.calc = calc
+print(atoms.get_potential_energy(), atoms.get_forces())
+print(calc.execution_pipeline, calc.staged_mechanism, calc.staged_target)
+print(calc.staged_recipe, calc.staged_stage_variants)
+```
+
+The cache warm-up is optional when the selected policy permits compilation on
+a miss. Keep the model, precision, and target consistent between preparation
+and evaluation. For CUDA or HIP, select the installed backend before starting
+Python. The staged target follows the loaded device on implemented routes.
+See {doc}`/reference/cli` for precision and cache options, and
+{doc}`/reference/execution_support_matrix` for family and target qualification.
+
+For independent structures with a standard staged MH0 model, use
+`calc.evaluate_batch([atoms, atoms.copy()])`. For repeated trajectory batches,
+use `symmetrix.JoinedBatchEvaluator`. See
+{doc}`/reference/python_api` for admitted batch routes, properties, and
+per-trajectory source tokens. For the staged LAMMPS setup, see {doc}`lammps`.

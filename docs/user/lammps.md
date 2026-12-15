@@ -56,11 +56,26 @@ the frontend; select packages with `--lammps-package` instead of passing
 
 `pair_style symmetrix/mace/kk` evaluates MACE-MH-1 through the whole-module
 plugin by default and MACE through the native monolith direct route. Staged
-execution is an explicit opt-in for both families:
+execution is an explicit opt-in for both families. For a single-rank host
+smoke test, save the following as `in.staged` alongside an admitted two-layer
+compact model `model.json` and a periodic `system.data` with two atom types
+ordered H then O:
 
 ```text
-pair_style symmetrix/mace/kk no_domain_decomposition execution_stage_pipeline staged
+units metal
+atom_style atomic
+atom_modify map yes
+read_data system.data
+pair_style symmetrix/mace/float32/kk no_domain_decomposition execution_stage_pipeline staged
 pair_coeff * * model.json H O
+run 0
+```
+
+Run this with a host Kokkos LAMMPS build that includes the Symmetrix pair style:
+
+```bash
+export SYMMETRIX_JIT_CACHE="$HOME/.cache/symmetrix/execution-jit"
+lmp -k on t 2 -in in.staged
 ```
 
 The current keywords are `execution_stage_pipeline staged|whole-module`,
@@ -72,16 +87,18 @@ high-level policy only: `target`, `precision`, `profile`, `edge_tile`,
 `stage_jobs`, and `variants`. `stage_package_root` names source-free,
 hash-addressed stage entries; the user stage cache follows those roots, and
 compile-on-miss follows the cache. Compilation writes only to the user cache
-and never into a package root.
+and never into a package root. The rank-zero `Prepared staged ... set` log
+reports the resolved target, compile policy, and counts from compilation,
+user cache, package roots, and requested roots. The stage-package command
+below is an option for predeployment preparation.
 
-Staged execution is implemented for host CPU, CUDA, and HIP `gfx1151` builds:
-the MH0 CUDA stage target derives from the loaded device's compute capability
-(`sm_120` is the qualified reference; MH1 stays on `sm_120`). A HIP device
-other than gfx1151, or an MH1 request on a CUDA device other than SM120,
-refuses an explicit staged request by name; it does not
-fall back to host, whole-module, or another device. The staged qualification
-covers single-rank execution on every admitted backend and, on host CPU,
-multi-rank `mpi_message_passing`. On host CPU, a staged single-layer model is
+The staged pair style derives its target from the Kokkos build and loaded
+device: `host`, CUDA `sm_<arch>`, or HIP `gfx<arch>`. CUDA `sm_120` and
+HIP `gfx1151` are reference targets. Check the
+{doc}`/reference/execution_support_matrix` for qualified workloads and MPI
+modes. Use two-layer MH0 for device setup. Device preparation for R1-less
+single-layer MH0 in LAMMPS remains open.
+On host CPU, a staged single-layer model is
 served under `mpi_message_passing` on one rank and on two and four ranks --
 the `processors` grids 2x1x1, 1x2x1 and 2x2x1, over periodic orthogonal and
 triclinic cells: a rank evaluates its owned atoms as receivers with its local

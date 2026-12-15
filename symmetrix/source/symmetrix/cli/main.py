@@ -528,170 +528,39 @@ def _install_backend(request):
     return 0
 
 
-def _prepare_dry_run_report(args):
-    """Validate a model and report what prepare would build, writing nothing."""
-
-    from pathlib import Path as _Path
-
-    from ..policy import model_type_has_cells
-    from ..prepare import (
-        _execution_policy,
-        _mh1_pending_slots,
-        _prepare_pipeline,
-        _read_model_json,
-        _stage_selection,
-        _whole_module_artifact_recipe,
-    )
-
-    backend = args.backend or "host"
-    _, model_data = _read_model_json(_Path(args.model))
-    model_type = str(model_data.get("model_type", "MACE"))
-    pipeline = _prepare_pipeline(model_type, stages=args.stages)
-    # A family the policy describes has a runtime default to describe; a
-    # retained-route family has no cell, so only an explicit stage request can
-    # describe its bundle and it reports no execution profile. The retained
-    # refusal comes from the dispatch seam itself.
-    cell_admits = model_type_has_cells(model_type)
-    if not cell_admits and args.execution_profile is not None:
-        raise ValueError(
-            f"execution_profile {args.execution_profile!r} selects a policy "
-            f"cell's artifact recipe, and model_type {model_type!r} has no "
-            "policy cell; omit the profile to describe its explicit stage "
-            "bundle"
-        )
-    resolution, profile = (
-        _execution_policy(
-            model_type,
-            backend=backend,
-            precision=args.precision or "float64",
-            execution_profile=args.execution_profile,
-        )
-        if cell_admits
-        else (None, None)
-    )
-    stage_variants: dict[str, str] = {}
-    pending_slots: list[dict] = []
-    artifact_recipe = resolution.artifact_recipe if resolution is not None else None
-    if args.stages:
-        # An explicit stage request selects the separately named bundle recipe.
-        artifact_recipe, stage_variants = _stage_selection(
-            model_type, backend, precision=args.precision or "float64"
-        )
-        execution_path = "bundle"
-        if pipeline == "mh0":
-            from ..foundation_pipeline_source import load_foundation_stage_registry
-
-            stages = list(load_foundation_stage_registry().STAGE_ORDER)
-        else:
-            from ..mh1_pipeline_stages import stage_order
-
-            stages = list(stage_order())
-            pending_slots = _mh1_pending_slots(set(stage_variants))
-    elif pipeline == "mh0":
-        # The MH0 cells resolve the whole-module R1 artifact.
-        execution_path = "whole-module"
-        stages = ["R1"]
-    else:
-        from ..mace_nonlinear_execution_contract import MH1_CONTRACT_KEY
-
-        execution_path = "whole-module"
-        stages = [MH1_CONTRACT_KEY]
-        artifact_recipe = _whole_module_artifact_recipe()
-    return {
-        "model_type": model_type,
-        "pipeline": pipeline,
-        "execution_path": execution_path,
-        "stages": stages,
-        "stage_variants": stage_variants,
-        "pending_slots": pending_slots,
-        "execution_profile": profile,
-        "artifact_recipe": artifact_recipe,
-        "dry_run": True,
-    }
-
-
-def _prepare_retained_dry_run_report(args):
-    """Report a target-only family's retained route for a non-staged request.
-
-    A staged request for a retained family has a different route -- the
-    family's own bundle, or the MH-0 foundation bundle where it declares no
-    pipeline entry -- so it returns ``None`` and is reported, or refused by
-    name, through ``_prepare_dry_run_report``, exactly as ``prepare_model``
-    would answer it. The dispatch seam decides; this report never repeats its
-    rule as a family list.
-    """
-
-    from pathlib import Path as _Path
-
-    from ..prepare import _read_model_json, retained_route_for
-
-    _, model_data = _read_model_json(_Path(args.model))
-    model_type = str(model_data.get("model_type", "MACE"))
-    route = retained_route_for(model_type)
-    if route is None:
-        return None
-    if args.stages:
-        return None
-    return {
-        "model_type": model_type,
-        "pipeline": None,
-        "execution_path": "retained",
-        "retained_route": f"{model_type} retains its existing {route} route",
-        "stages": [],
-        "stage_variants": {},
-        "pending_slots": [],
-        "execution_profile": None,
-        "artifact_recipe": None,
-        "dry_run": True,
-    }
-
-
 def _prepare_command(args, parser):
-    from pathlib import Path as _Path
+    from dataclasses import asdict
+    from pathlib import Path
 
-    from ..prepare import prepare_model
+    from ..prepare import _plan_prepare, _read_model_json, prepare_model
 
     if args.model is None:
         parser.error("prepare requires a model JSON")
 
-    if args.dry_run:
-        try:
-            report = _prepare_retained_dry_run_report(args)
-            if report is None:
-                report = _prepare_dry_run_report(args)
-        except (OSError, ValueError, RuntimeError) as error:
-            print(f"symmetrix prepare: {error}", file=sys.stderr)
-            return 1
-        print(json.dumps(report, indent=2))
-        return 0
-
+    model_path = Path(args.model)
+    options = {
+        "backend": args.backend or "host",
+        "precision": args.precision,
+        "stages": args.stages,
+        "execution_profile": args.execution_profile,
+    }
     try:
-        report = prepare_model(
-            _Path(args.model),
-            backend=args.backend or "host",
-            precision=args.precision,
-            stages=args.stages,
-            execution_profile=args.execution_profile,
-        )
+        if args.dry_run:
+            _, model_data = _read_model_json(model_path)
+            _, report = _plan_prepare(model_data, **options)
+        else:
+            report = prepare_model(model_path, **options)
     except (OSError, ValueError, RuntimeError) as error:
         print(f"symmetrix prepare: {error}", file=sys.stderr)
         return 1
-    print(
-        json.dumps(
-            {
-                "model_type": report.model_type,
-                "pipeline": report.pipeline,
-                "execution_path": report.execution_path,
-                "stages": report.stages,
-                "stage_variants": report.stage_variants,
-                "pending_slots": report.pending_slots,
-                "artifacts": [str(path) for path in report.artifacts],
-                "execution_profile": report.execution_profile,
-                "artifact_recipe": report.artifact_recipe,
-            },
-            indent=2,
-        )
-    )
+
+    payload = asdict(report)
+    if args.dry_run:
+        del payload["artifacts"]
+        payload["dry_run"] = True
+    else:
+        payload["artifacts"] = [str(path) for path in report.artifacts]
+    print(json.dumps(payload, indent=2))
     return 0
 
 
@@ -1047,15 +916,16 @@ def main(argv=None):
         "--stages",
         action="store_true",
         help=(
-            "MH1 only: resolve and prepare the source-keyed per-stage set "
-            "(sequence v3, every artifact slot) instead of the whole-module "
-            "plugin. The whole-module plugin remains the M7-A default."
+            "Prepare the model's staged bundle. Foundation: MACE (MH0), "
+            "MACEField and MACELES. MH1 backbone: MACE_Nonlinear and "
+            "two-layer MACE_Polar. Check the family and backend precision "
+            "requirements; use --precision float32 for MACEField and MACELES."
         ),
     )
     prepare.add_argument(
         "--dry-run",
         action="store_true",
-        help="Validate model_type and report the stage list without preparing.",
+        help="Plan the recipe and model-specific stages without building or writing.",
     )
     selection_policy = commands.add_parser(
         "selection-policy",

@@ -268,9 +268,8 @@ Direct execution is the default for supported compact models. Two-interaction
 models compile or reuse a precision- and backend-specific artifact and fail
 clearly when it cannot be produced or loaded. Admitted single-layer models use
 built-in direct execution without an R1 artifact; capacity planning may still
-compile or load specialized M0/R0 operator modules. Symmetrix serves one
-execution route, prepared direct execution; use mace-torch when a reference
-implementation is needed.
+compile or load specialized M0/R0 operator modules. Use mace-torch when a
+reference implementation is needed.
 
 A cold CPU specialization requires a C++20 compiler at runtime. CUDA
 specialization uses NVRTC from the backend package's declared NVIDIA
@@ -293,6 +292,33 @@ tmpfs do). Some network filesystems, including parastor and Lustre deployments
 on older kernels, do not. Prefer node-local storage such as `/dev/shm`; when
 that is not available, `SYMMETRIX_JIT_PUBLISH=lock-fallback` opts into a weaker
 lock-file publication path with a small cross-process race window.
+
+## Staged execution
+
+Staged execution is an opt-in for supported compact models. For a host run
+with `srtio3-mace.json`, preview the bundle and optionally warm the cache:
+
+```bash
+symmetrix prepare srtio3-mace.json --stages --backend host --precision float32 --dry-run
+symmetrix prepare srtio3-mace.json --stages --backend host --precision float32
+```
+
+```python
+from symmetrix import Symmetrix
+
+calc = Symmetrix(
+    "srtio3-mace.json", dtype="float32", execution_pipeline="staged"
+)
+print(calc.staged_mechanism, calc.staged_recipe, calc.staged_target)
+```
+
+Attach `calc` to an ASE structure, or pass independent structures to
+`calc.evaluate_batch` on the standard staged MH0 route. For repeated
+trajectory batches, see `symmetrix.JoinedBatchEvaluator`. Staged device targets
+follow the loaded device on implemented routes. See the
+[staged ASE quickstart](https://github.com/bonan-group/symmetrix-xl/blob/main/docs/user/getting_started.md#opt-in-to-staged-execution-in-ase)
+and [CLI reference](https://github.com/bonan-group/symmetrix-xl/blob/main/docs/reference/cli.md#prepare-execution-artifacts)
+for family, precision, and cache options.
 
 ## MACEField
 
@@ -337,9 +363,9 @@ and execution mode.
 
 ## LAMMPS
 
-LAMMPS integration is provided by `pair_symmetrix`. It does not embed Python or
-compile model-specific code at runtime, so required host or device artifacts
-must be prepared before launch. See the
+LAMMPS integration is provided by `pair_symmetrix`. Whole-module recipes may
+require prebuilt host or device artifacts. The staged pair style can compile
+missing stages in the private user cache when its policy allows it. See the
 [LAMMPS guide](https://github.com/bonan-group/symmetrix-xl/blob/main/docs/user/lammps.md)
 for installation, artifact preparation, precision, and MPI requirements.
 
