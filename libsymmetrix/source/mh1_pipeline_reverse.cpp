@@ -1612,6 +1612,45 @@ void end_mh1_pipeline_reverse_directed_forces(
         Mh1PipelineReverseEndPart::directed_forces, report);
 }
 
+template <typename Scalar>
+std::vector<double> reduce_mh1_segmented_stress(
+    const Mh1PipelineWorkspaceT<Scalar>& workspace,
+    const std::vector<std::size_t>& atom_offsets,
+    const std::vector<double>& volumes)
+{
+    const auto& compact = workspace.compact;
+    if (!compact.ready || volumes.empty()
+        || atom_offsets.size() != volumes.size() + 1
+        || atom_offsets.front() != 0
+        || atom_offsets.back() != compact.evaluated_num_nodes
+        || !std::is_sorted(atom_offsets.begin(), atom_offsets.end()))
+        reject("segmented stress needs atom offsets spanning the compact graph");
+    for (const double volume : volumes)
+        if (!(volume > 0.0 && volume < 1.0e300))
+            reject("segmented stress needs positive finite volumes");
+
+    // Compact edge offsets remain absolute when slicing the receiver CSR.
+    // Reuse the single walk's product precision, accumulation and scaling.
+    Kokkos::View<double*> tensors("mh1 segmented stress", 9 * volumes.size());
+    for (std::size_t i = 0; i < volumes.size(); ++i)
+        reduce_compact_stress_impl<Scalar>(compact.directed_forces.data(),
+            compact.radius.data(), compact.unit_xyz.data(), nullptr,
+            compact.candidate_of_edge.data(),
+            compact.receiver_offsets.data() + atom_offsets[i],
+            atom_offsets[i + 1] - atom_offsets[i], volumes[i],
+            tensors.data() + 9 * i);
+    const auto host = Kokkos::create_mirror_view_and_copy(
+        Kokkos::HostSpace(), tensors);
+    return {host.data(), host.data() + host.extent(0)};
+}
+
+template std::vector<double> reduce_mh1_segmented_stress(
+    const Mh1PipelineWorkspaceT<float>&, const std::vector<std::size_t>&,
+    const std::vector<double>&);
+template std::vector<double> reduce_mh1_segmented_stress(
+    const Mh1PipelineWorkspaceT<double>&, const std::vector<std::size_t>&,
+    const std::vector<double>&);
+
 // Exactly two scalar widths exist (see mh1_pipeline_workspace.cpp): the FP32
 // route's float and the full-FP64 route's double.
 template Mh1PipelineReverseReport begin_mh1_pipeline_reverse<float>(

@@ -1382,11 +1382,7 @@ def prepare_graph(
         if host_neighbor_graph is None
         else host_neighbor_graph
     )
-    xyz = (
-        positions[neighbor_graph.sources]
-        - positions[neighbor_graph.receivers]
-        + neighbor_graph.shifts @ cell
-    )
+    xyz = neighbor_graph.edge_vectors(positions, cell)
     sources = np.asarray(neighbor_graph.sources, dtype=np.int32)
     radius = np.asarray(np.linalg.norm(xyz, axis=1), dtype=np.float64)
     active = radius < cutoff

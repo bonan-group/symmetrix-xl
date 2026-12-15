@@ -44,6 +44,8 @@ _ADMITTED_MATRIX = (
     ("MACE", "staged", "float64"),
     ("MACE_Nonlinear", "whole-module", "float32"),
     ("MACE_Nonlinear", "whole-module", "float64"),
+    ("MACE_Nonlinear", "staged", "float32"),
+    ("MACE_Nonlinear", "staged", "float64"),
 )
 
 _REPEAT_REDUCTION_TOL = 1e-12
@@ -177,7 +179,7 @@ def _assert_matches_reference(results, structures, calculator, dtype, label_pref
         reference = _single_reference(calculator, atoms, _PROPERTIES)
         label = f"{label_prefix} structure {index}"
         assert result["energy"] == pytest.approx(
-            float(reference["energy"]), abs=tolerances["energy"]
+            float(reference["energy"]), rel=0, abs=tolerances["energy"]
         )
         assert result["free_energy"] == result["energy"]
         np.testing.assert_allclose(
@@ -286,7 +288,7 @@ def test_evaluate_batch_sub_skin_displacement_matches_fresh(
 
     tolerances = _TOLERANCES[dtype]
     assert results[1]["energy"] == pytest.approx(
-        float(reference["energy"]), abs=tolerances["energy"]
+        float(reference["energy"]), rel=0, abs=tolerances["energy"]
     )
     np.testing.assert_allclose(
         results[1]["energies"],
@@ -428,3 +430,125 @@ def test_staged_rotated_open_slab_matches_fresh(staged_mace_model_path, tracked)
     for key in ("energy", "energies", "forces"):
         np.testing.assert_allclose(result[key], expected[key], atol=1e-5, rtol=0)
     np.testing.assert_array_equal(slab.cell[2], np.zeros(3))
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+def test_staged_mh1_one_joined_walk(mh1_model_path, dtype, monkeypatch):
+    from symmetrix import pipeline_artifacts
+
+    structures = _mh1_structures()
+    structures[0].cell[0, 1] = 0.35
+    calculator = _make_calculator(mh1_model_path, "staged", dtype)
+    cursors = []
+    make_cursor = pipeline_artifacts.make_mh1_cursor
+
+    def record_cursor(handle, model, graph, **kwargs):
+        assert graph.payload["nodes"] == sum(map(len, structures))
+        cursor, carrier = make_cursor(handle, model, graph, **kwargs)
+        cursors.append(cursor)
+        return cursor, carrier
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pipeline_artifacts, "make_mh1_cursor", record_cursor)
+        patch.setattr(calculator, "calculate", lambda *args: pytest.fail("single walk"))
+        results = calculator.evaluate_batch(structures, _PROPERTIES)
+
+    (cursor,) = cursors
+    assert cursor.position() == "finished"
+    assert cursor.precision == dtype
+    assert cursor.bundle_generation == calculator._mh1_pipeline_generation
+    for stage in ("r1_forward", "r1_reverse"):
+        assert cursor._launched_module_path(stage)
+    for result, atoms in zip(results, structures, strict=True):
+        _assert_matches_reference(
+            [result],
+            [atoms],
+            _make_calculator(mh1_model_path, "staged", dtype),
+            dtype,
+            "fresh MH1",
+        )
+    whole = _make_calculator(mh1_model_path, "whole-module", dtype)
+    reference = whole.evaluate_batch(structures, _PROPERTIES)
+    for actual, expected in zip(results, reference, strict=True):
+        for field, atol in _TOLERANCES[dtype].items():
+            np.testing.assert_allclose(
+                actual[field], expected[field], rtol=0, atol=atol, err_msg=field
+            )
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+def test_staged_mh1_retained_images_and_membership(mh1_model_path, dtype):
+    first = _tracked_crystal()
+    first.numbers[:] = [14, 1]
+    second = _mh1_structures()[1]
+    second.info[SOURCE_KEY] = Source()
+    isolated = Atoms("Si", cell=[12, 11, 10], pbc=False)
+    structures = [first, isolated, second]
+    calculator = _make_calculator(mh1_model_path, "staged", dtype)
+    batch = JoinedBatchEvaluator(calculator)
+
+    def check(count):
+        results = batch.evaluate(structures, _PROPERTIES)
+        assert batch.joined_graph_prepare_count == count
+        _assert_matches_reference(
+            results,
+            structures,
+            _make_calculator(mh1_model_path, "staged", dtype),
+            dtype,
+            "retained MH1",
+        )
+        return results
+
+    baseline = check(1)
+    np.testing.assert_array_equal(baseline[1]["stress"], 0)
+    cursor = batch._joined_graph.cursor
+    with pytest.raises((ValueError, RuntimeError), match="offsets"):
+        cursor.reduce_segmented_stress([0, 1], [1.0])
+    with pytest.raises((ValueError, RuntimeError), match="volume"):
+        cursor.reduce_segmented_stress([0, sum(map(len, structures))], [0.0])
+    first.positions[0] += first.cell[0] + [0.03, -0.02, 0.01]
+    second.positions[2, 0] += 0.05
+    check(1)
+    second.set_cell(second.cell * 1.001, scale_atoms=True)
+    check(1)
+    assert batch._joined_graph.cursor is cursor
+    first.numbers[0] = 1
+    check(2)
+    structures[:] = [second, first]
+    check(3)
+    first.pbc[0] = False
+    check(4)
+    repeated = check(4)
+    for result, previous in zip(batch.evaluate(structures), repeated, strict=True):
+        assert "stress" not in result
+        np.testing.assert_allclose(
+            result["forces"],
+            previous["forces"],
+            rtol=0,
+            atol=_TOLERANCES[dtype]["forces"],
+        )
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+def test_staged_mh1_recompacts_candidates(mh1_model_path, dtype):
+    calculator = _make_calculator(mh1_model_path, "staged", dtype)
+    pair = Atoms(
+        "SiH", positions=[[0, 0, 0], [calculator.cutoff + 0.06, 0, 0]], cell=[12] * 3
+    )
+    pair.info[SOURCE_KEY] = Source()
+    structures = [pair, _mh1_structures()[0]]
+    batch = JoinedBatchEvaluator(calculator)
+    batch.evaluate(structures, _PROPERTIES)
+    cursor = batch._joined_graph.cursor
+    before = cursor.active_edges()
+    pair.positions[1, 0] -= 0.13
+    moved = batch.evaluate(structures, _PROPERTIES)
+    assert batch._joined_graph.cursor is cursor
+    assert cursor.active_edges() == before + 2
+    _assert_matches_reference(
+        moved,
+        structures,
+        _make_calculator(mh1_model_path, "staged", dtype),
+        dtype,
+        "cutoff crossing",
+    )

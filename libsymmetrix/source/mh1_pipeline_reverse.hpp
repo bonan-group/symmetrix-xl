@@ -440,4 +440,10 @@ void end_mh1_pipeline_reverse_directed_forces(
     const Mh1PipelineReverseGraphT<Scalar>& graph,
     double volume, Mh1PipelineReverseReport& report);
 
+template <typename Scalar>
+std::vector<double> reduce_mh1_segmented_stress(
+    const Mh1PipelineWorkspaceT<Scalar>& workspace,
+    const std::vector<std::size_t>& atom_offsets,
+    const std::vector<double>& volumes);
+
 } // namespace symmetrix::mh1_pipeline

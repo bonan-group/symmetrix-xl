@@ -47,8 +47,8 @@ or `automatic` neighbor backend is inert for it, exactly as whole-module's
 `_alchemical_inputs` is. `joined_neighbor_skin` is admitted at any value at
 least `neighbor_skin`: multi-structure joined batches are served by
 `symmetrix/source/symmetrix/batch.py` (`Symmetrix.evaluate_batch` and
-`JoinedBatchEvaluator`) on both routes (`MACE` whole-module and staged;
-`MACE_Nonlinear` whole-module), and the `kokkos` neighbor backend is admitted
+`JoinedBatchEvaluator`) on both routes (`MACE` and `MACE_Nonlinear` whole-module
+and native staged), and the `kokkos` neighbor backend is admitted
 (the device neighbor graph) for single-structure evaluations.
 The execution observer is admitted on staged `MACE` and `MACEField` and
 published in `results["factorized_observer"]` as the fields the walk

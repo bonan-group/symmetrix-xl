@@ -1429,6 +1429,23 @@ void bind_pipeline_cursor(py::module_& m)
             return self.is_float64() ? self.cursor64->checkpoints()
                                      : self.cursor->checkpoints();
         }, "The 13 runnable checkpoint names, in execution order.")
+        .def("reduce_segmented_stress",
+            [](const Mh1PipelineCursorHandle& self,
+               const std::vector<std::size_t>& atom_offsets,
+               const std::vector<double>& volumes) {
+                self.require_current_generation();
+                const auto position = self.is_float64()
+                    ? self.cursor64->position() : self.cursor->position();
+                if (position != "finished")
+                    throw py::value_error(
+                        "segmented stress requires a finished MH1 walk");
+                py::gil_scoped_release release;
+                return self.workspace.visit_as<std::vector<double>>(
+                    [&](const auto& workspace, const auto&) {
+                        return symmetrix::mh1_pipeline::reduce_mh1_segmented_stress(
+                            workspace, atom_offsets, volumes);
+                    });
+            }, py::arg("atom_offsets"), py::arg("volumes"))
         .def("active_edges", [](const Mh1PipelineCursorHandle& self) {
             self.require_current_generation();
             return self.is_float64() ? self.cursor64->active_edges()

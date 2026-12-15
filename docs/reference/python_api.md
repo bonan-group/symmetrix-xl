@@ -119,7 +119,8 @@ two-layer `MACE` model with `alchemical=` runs on
 the staged route and publishes the whole-module keys (`energy`,
 `free_energy`, `energies`, `forces`, and `stress` when requested).
 `joined_neighbor_skin` is admitted at any value at least `neighbor_skin`, and
-the multi-structure batch surface below serves MH-0 `MACE` on the staged route.
+the multi-structure batch surface below serves staged MH-0 `MACE` and MH-1
+`MACE_Nonlinear`.
 On the foundation-cursor families (`MACE` and `MACEField`),
 `Symmetrix(model, execution_pipeline="staged", streamed_edges="direct",
 execution_profile="capacity", use_tiled_execution=True)` is the explicit
@@ -569,13 +570,19 @@ Admitted routes are:
   strain) on the selected execution space, runs one retained foundation cursor,
   and reduces per-structure forces and stress natively without downloading
   compact edge arrays.
+- Staged MH-1 (`execution_pipeline="staged"`, `staged_mechanism="mh1-bundle"`)
+  for `MACE_Nonlinear` in `float32` or `float64` where admitted. The native
+  walk uses one cursor over host-built candidate lists. Each segment supplies
+  its own periodic images and cell. In-skin motion reuses the cursor and a
+  cell change refreshes reference edge vectors. The native stress reduction
+  uses each structure's compact receiver rows and volume.
 
 `joined_neighbor_skin=None` uses at least 1 Angstrom of topology reserve for
 source-keyed trajectories while leaving ordinary single-structure calculations
 at `neighbor_skin`; an explicit value must be at least `neighbor_skin`.
 
-Every other route refuses by name with a `ValueError`: non-foundation staged
-routes (`MACE_Nonlinear` MH-1 staged, `MACELES` staged, `MACE_Polar` staged),
+Every other route refuses by name with a `ValueError`: the staged MH-1
+Python reference walk or an explicit Kokkos neighbor request on staged MH-1,
 non-direct execution modes, alchemical execution, `MACEField`, `MACE_Polar`,
 `MACELES`, dispersion corrections, fixed-workspace tiled plans
 (`use_tiled_execution=True`), missing evaluator batch surfaces, per-structure

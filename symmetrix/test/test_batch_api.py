@@ -6,10 +6,8 @@ Covers both public entry points in ``symmetrix.batch``:
 * ``JoinedBatchEvaluator`` (persistent per-trajectory amortization, optional
   ``native_atoms`` routing, and ``Source``/``SOURCE_KEY`` lifecycle)
 
-Both entry points share one strict admission: the whole-module direct route
-(``MACE`` and ``MACE_Nonlinear``) and the MH-0 staged foundation route
-(``execution_pipeline='staged'``, ``staged_mechanism='foundation-cursor'``) are
-served; every other configuration refuses by name with ``ValueError``.
+Both entry points serve whole-module direct and native staged execution
+for ``MACE`` and ``MACE_Nonlinear`` with the same admission checks.
 """
 
 from __future__ import annotations
@@ -254,7 +252,7 @@ def test_evaluate_batch_validates_properties_before_empty_sequence(batch_calcula
 @pytest.mark.parametrize(
     "mechanism", [None, "mh1-bundle", "foundation-in-evaluator", "polar-mh1-bundle"]
 )
-def test_evaluate_batch_refuses_non_foundation_staged_pipeline(mechanism):
+def test_evaluate_batch_refuses_unmatched_staged_mechanism(mechanism):
     calculator = _bare_calculator(
         _BatchEvaluator(),
         execution_pipeline="staged",
@@ -264,6 +262,44 @@ def test_evaluate_batch_refuses_non_foundation_staged_pipeline(mechanism):
         calculator.evaluate_batch(_two_cu_atoms(), ("energy",))
     with pytest.raises(ValueError, match="staged"):
         JoinedBatchEvaluator(calculator).evaluate(_two_cu_atoms(), ("energy",))
+
+
+@pytest.mark.parametrize(
+    "family,active,walk,match",
+    [
+        ("MACE_Polar", True, "native", "MACE_Polar"),
+        ("MACE_Nonlinear", False, "native", "admitted native"),
+        ("MACE_Nonlinear", True, "python", "native"),
+        ("MACE_Nonlinear", True, "native", "_mh1_pipeline_forward_cursor"),
+    ],
+)
+def test_staged_mh1_requires_native_bundle(family, active, walk, match):
+    calculator = _bare_calculator(
+        _BatchEvaluator(),
+        _native_model_type=family,
+        execution_pipeline="staged",
+        staged_mechanism="mh1-bundle",
+        _mh1_pipeline_active=active,
+        mh1_pipeline_walk=walk,
+    )
+    with pytest.raises(ValueError, match=match):
+        calculator.evaluate_batch(_two_cu_atoms())
+    with pytest.raises(ValueError, match=match):
+        JoinedBatchEvaluator(calculator).evaluate(_two_cu_atoms())
+
+
+def test_staged_mh1_refuses_forced_device_graph(monkeypatch):
+    monkeypatch.setenv("SYMMETRIX_NEIGHBOR_BACKEND", "kokkos")
+    calculator = _bare_calculator(
+        _BatchEvaluator(),
+        _native_model_type="MACE_Nonlinear",
+        execution_pipeline="staged",
+        staged_mechanism="mh1-bundle",
+        _mh1_pipeline_active=True,
+        mh1_pipeline_walk="native",
+    )
+    with pytest.raises(ValueError, match="host neighbor graph"):
+        calculator.evaluate_batch(_two_cu_atoms())
 
 
 def test_evaluate_batch_refuses_non_direct_execution_mode():

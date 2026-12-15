@@ -10,8 +10,8 @@ dictionary per input structure. Two entry points share one strict admission:
   neighbor lists and the joined schedule once per topology change.
 
 Both execution routes are served. The whole-module direct route drives the
-calculator's prepared segment group; the staged route (``MACE`` only) runs
-one retained foundation cursor over the joined graph. On both routes only
+calculator's prepared segment group. The staged route runs one retained
+foundation or MH1 cursor over the joined graph. On both routes only
 positions are streamed once the graph is prepared: edge geometry, cutoff
 classification, forces, and per-structure stress are computed on the
 selected native execution space.
@@ -39,8 +39,15 @@ from .calculator import (
     _PREPARED_EXECUTION_MODES,
     _mace_stress_volume,
     _matscipy_neighbor_list,
+    _neighbor_backend_request,
 )
-from .neighbor_graph import host_neighbor_list, receiver_major_neighbor_arrays
+from .neighbor_graph import (
+    HostNeighborGraph,
+    edge_vectors,
+    host_neighbor_list,
+    receiver_major_neighbor_arrays,
+    validate_graph_cardinality,
+)
 
 __all__ = ["JoinedBatchEvaluator", "SOURCE_KEY", "Source", "evaluate_batch"]
 
@@ -132,15 +139,28 @@ def _admit_route(calculator) -> str:
     family = getattr(calculator, "_native_model_type", "MACE")
     pipeline = getattr(calculator, "execution_pipeline", "whole-module")
     if pipeline == "staged":
-        if getattr(calculator, "staged_mechanism", None) != "foundation-cursor":
+        mechanism = getattr(calculator, "staged_mechanism", None)
+        if mechanism == "foundation-cursor":
+            arm = "staged"
+        elif mechanism == "mh1-bundle" and family == "MACE_Nonlinear":
+            if (
+                not getattr(calculator, "_mh1_pipeline_active", False)
+                or getattr(calculator, "mh1_pipeline_walk", None) != "native"
+            ):
+                raise ValueError(
+                    "evaluate_batch requires an admitted native staged MH1 walk"
+                )
+            if _neighbor_backend_request() == "kokkos":
+                raise ValueError(
+                    "evaluate_batch staged MH1 requires the host neighbor graph"
+                )
+            arm = "mh1"
+        else:
             raise ValueError(
                 "evaluate_batch does not serve execution_pipeline='staged' for "
-                f"the {family} family: only the MH-0 foundation cursor has a "
-                "joined staged batch. Select execution_pipeline='whole-module' "
-                "for evaluate_batch, or evaluate the structures one at a time "
-                "with calculate()."
+                f"the {family} family with mechanism {mechanism!r}. "
+                "Evaluate the structures one at a time with calculate()."
             )
-        arm = "staged"
     elif pipeline == "whole-module":
         arm = "whole-module"
     else:
@@ -155,7 +175,16 @@ def _admit_route(calculator) -> str:
             f"(streamed_edges='direct'); the evaluator reports {mode!r}. "
             "Select streamed_edges='direct' for evaluate_batch."
         )
-    surfaces = _STAGED_EVALUATOR_SURFACES if arm == "staged" else _WHOLE_MODULE_SURFACES
+    surfaces = {
+        "whole-module": _WHOLE_MODULE_SURFACES,
+        "staged": _STAGED_EVALUATOR_SURFACES,
+        "mh1": (
+            "_mh1_pipeline_forward_cursor",
+            "_mh1_pipeline_configure_reverse",
+            "_compute_mh1_pipeline_harmonics",
+            "_require_mh1_pipeline_table_generation",
+        ),
+    }[arm]
     if calculator.alchemical is not None:
         raise ValueError(
             "evaluate_batch does not support alchemical execution: the joined "
@@ -198,7 +227,13 @@ def _admit_route(calculator) -> str:
     missing = [
         name for name in surfaces if not callable(getattr(evaluator, name, None))
     ]
-    if not hasattr(evaluator, "node_energies"):
+    if arm == "mh1" and not callable(
+        getattr(
+            getattr(native, "_Mh1PipelineCursor", None), "reduce_segmented_stress", None
+        )
+    ):
+        missing.append("reduce_segmented_stress")
+    if arm != "mh1" and not hasattr(evaluator, "node_energies"):
         missing.append("node_energies")
     if arm == "whole-module" and not callable(
         getattr(evaluator, "_reduce_segmented_stress", None)
@@ -324,8 +359,28 @@ class _Topology:
     identity: tuple[Any, ...]
 
 
+def _joined_vectors(topologies, cells):
+    return np.concatenate(
+        [
+            edge_vectors(t.positions, cell, t.receivers, t.sources, t.shifts)
+            for t, cell in zip(topologies, cells.reshape(-1, 3, 3), strict=True)
+        ]
+    )
+
+
+@dataclass(frozen=True)
+class _JoinedHostGraph(HostNeighborGraph):
+    """A disconnected candidate graph with one lattice per segment."""
+
+    topologies: list[_Topology]
+    cells: np.ndarray
+
+    def edge_vectors(self, positions, cell):
+        return _joined_vectors(self.topologies, self.cells)
+
+
 class _JoinedGraph:
-    """One retained joined foundation graph and its cursor."""
+    """One retained joined graph and its cursor."""
 
     __slots__ = (
         "generation",
@@ -335,6 +390,7 @@ class _JoinedGraph:
         "atomic_numbers",
         "cells",
         "cursor",
+        "carrier",
     )
 
     def __init__(
@@ -347,6 +403,7 @@ class _JoinedGraph:
         atomic_numbers,
         cells,
         cursor,
+        carrier=None,
     ):
         self.generation = int(generation)
         self.identities = tuple(identities)
@@ -355,6 +412,7 @@ class _JoinedGraph:
         self.atomic_numbers = atomic_numbers
         self.cells = np.array(cells, dtype=np.float64, copy=True)
         self.cursor = cursor
+        self.carrier = carrier
 
 
 class _JoinedBatch:
@@ -455,8 +513,8 @@ class _JoinedBatch:
     # -- evaluation ------------------------------------------------------
 
     def evaluate_joined(self, structures, properties, arm):
-        if arm == "staged":
-            return self._evaluate_staged(structures, properties)
+        if arm in ("staged", "mh1"):
+            return self._evaluate_staged(structures, properties, mh1=arm == "mh1")
         return self._evaluate_whole_module(structures, properties)
 
     def _tune(self, num_nodes, num_edges, properties):
@@ -608,8 +666,40 @@ class _JoinedBatch:
             ).reshape(len(structures), 3, 3)
         return self._results(node_energies, forces.reshape(-1), atom_counts, stresses)
 
-    def _evaluate_staged(self, structures, properties):
-        """Join every structure into one staged foundation evaluation.
+    def _prepare_mh1(self, numbers, positions, graph):
+        from . import pipeline_artifacts as artifacts
+
+        calc = self.calculator
+        model = calc._mh1_pipeline_model_data
+        handle = artifacts.EvaluatorHandle(evaluator=calc.evaluator)
+        # Each segment already aligns positions to its cached images. The
+        # cursor must therefore use Cartesian deltas without a second wrap.
+        atoms = Atoms(numbers=numbers, positions=positions.reshape(-1, 3))
+        prepared = artifacts.prepare_graph(
+            handle,
+            model,
+            artifacts.resolve_route(model),
+            atoms,
+            host_neighbor_graph=graph,
+        )
+        cursor, carrier = artifacts.make_mh1_cursor(
+            handle,
+            model,
+            prepared,
+            precision=calc._kernel_launch_dtype,
+            packet_extents=calc._mh1_pipeline_packet_extents,
+            node_state_policy=calc.execution_mh1_node_state_policy,
+            tile_mode=calc.execution_mh1_tile_mode,
+            tile_rows=calc.execution_mh1_tile_rows,
+            l0_route=calc.execution_mh1_l0_route,
+            preparation=calc._mh1_pipeline_preparation,
+            l0_store=calc._mh1_l0_store,
+        )
+        calc._mh1_l0_store = carrier.l0_store
+        return cursor, carrier
+
+    def _evaluate_staged(self, structures, properties, *, mh1):
+        """Join every structure into one staged evaluation.
 
         The joined candidate topology is prepared once as a native segment
         graph. While every segment keeps its candidate topology, each later
@@ -630,6 +720,7 @@ class _JoinedBatch:
         )
         edge_offsets = np.concatenate(([0], np.cumsum(edge_counts)))
         num_edges = int(edge_offsets[-1])
+        validate_graph_cardinality(num_nodes, num_edges)
         positions = np.ascontiguousarray(
             np.concatenate([topology.positions for topology in topologies]),
             dtype=np.float64,
@@ -648,9 +739,14 @@ class _JoinedBatch:
         calculator._resolve_size_regime(num_nodes, num_edges)
         tuning_changed = self._tune(num_nodes, num_edges, properties)
         retained = self._joined_graph
-        # A launch-policy change or an evaluation that replaced the prepared
-        # graph (a single ``calculate`` on this calculator) invalidates the
-        # retained cursor.
+        if mh1:
+            calculator.neighbor_graph_backend = "host"
+            generation = calculator._mh1_pipeline_generation
+            evaluator._require_mh1_pipeline_table_generation(generation)
+        else:
+            generation = int(getattr(evaluator, "factorized_graph_generation", -1))
+        # Foundation graphs belong to the evaluator and can be replaced by
+        # calculate(). An MH1 cursor owns its graph and shares the bundle.
         reuse = (
             retained is not None
             and not tuning_changed
@@ -658,16 +754,28 @@ class _JoinedBatch:
             and retained.atom_counts == tuple(atom_counts)
             and retained.edge_count == num_edges
             and np.array_equal(retained.atomic_numbers, atomic_numbers)
-            and int(getattr(evaluator, "factorized_graph_generation", -1))
-            == retained.generation
+            and (retained.carrier is not None) == mh1
+            and generation == retained.generation
         )
-        cursor = None
+        carrier = None
         if retained is not None and reuse:
-            generation = retained.generation
-            if not np.array_equal(retained.cells, cells):
-                evaluator._update_factorized_segment_cells(generation, cells)
-                retained.cells = cells
-            cursor = retained.cursor
+            cursor, carrier = retained.cursor, retained.carrier
+            changed = not np.array_equal(retained.cells, cells)
+            if mh1:
+                cursor.reset()
+                cursor.update_geometry(
+                    positions,
+                    reference_positions=positions if changed else None,
+                    reference_xyz=_joined_vectors(topologies, cells).reshape(-1)
+                    if changed
+                    else None,
+                )
+            else:
+                if changed:
+                    evaluator._update_factorized_segment_cells(generation, cells)
+                evaluator._prepare_prepared_factorized_positions(positions)
+                cursor.reset()
+            retained.cells = cells
         else:
             # Drop the stale cursor before its graph is replaced.
             self._joined_graph = None
@@ -677,7 +785,6 @@ class _JoinedBatch:
                     for topology, offset in zip(topologies, atom_offsets[:-1])
                 ]
             ).astype(np.int32)
-            node_types = self._node_types(atomic_numbers).astype(np.int32)
             i_list = np.concatenate(
                 [
                     topology.receivers + offset
@@ -685,34 +792,41 @@ class _JoinedBatch:
                 ]
             ).astype(np.int32)
             num_neigh = np.bincount(i_list, minlength=num_nodes).astype(np.int32)
-            generation = int(
-                evaluator._prepare_factorized_graph(
-                    num_nodes,
-                    node_types,
-                    num_neigh,
-                    np.ascontiguousarray(sources, dtype=np.int32),
-                    np.ascontiguousarray(node_types[sources], dtype=np.int32),
-                )
+            shifts = np.ascontiguousarray(
+                np.concatenate([t.shifts for t in topologies]), dtype=np.int32
             )
-            evaluator._prepare_factorized_batch(
-                generation, np.ascontiguousarray(edge_offsets, dtype=np.int64)
-            )
-            evaluator._prepare_factorized_segment_geometry(
-                generation,
-                positions,
-                np.ascontiguousarray(
-                    np.concatenate(
-                        [topology.shifts.reshape(-1) for topology in topologies]
+            if mh1:
+                cursor, carrier = self._prepare_mh1(
+                    atomic_numbers,
+                    positions,
+                    _JoinedHostGraph(
+                        i_list, sources, shifts, num_neigh, topologies, cells
                     ),
-                    dtype=np.int32,
-                ),
-                cells,
-            )
-        evaluator._prepare_prepared_factorized_positions(positions)
-        if cursor is None:
-            cursor = native._make_foundation_pipeline_cursor(
-                evaluator, np.empty(0), np.empty(0), None
-            )
+                )
+            else:
+                node_types = self._node_types(atomic_numbers).astype(np.int32)
+                generation = int(
+                    evaluator._prepare_factorized_graph(
+                        num_nodes,
+                        node_types,
+                        num_neigh,
+                        np.ascontiguousarray(sources, dtype=np.int32),
+                        np.ascontiguousarray(node_types[sources], dtype=np.int32),
+                    )
+                )
+                evaluator._prepare_factorized_batch(
+                    generation, np.ascontiguousarray(edge_offsets, dtype=np.int64)
+                )
+                evaluator._prepare_factorized_segment_geometry(
+                    generation,
+                    positions,
+                    shifts.reshape(-1),
+                    cells,
+                )
+                evaluator._prepare_prepared_factorized_positions(positions)
+                cursor = native._make_foundation_pipeline_cursor(
+                    evaluator, np.empty(0), np.empty(0), None
+                )
             self._joined_graph = _JoinedGraph(
                 generation=generation,
                 identities=identities,
@@ -721,16 +835,33 @@ class _JoinedBatch:
                 atomic_numbers=atomic_numbers,
                 cells=cells,
                 cursor=cursor,
+                carrier=carrier,
             )
             self.joined_graph_prepare_count += 1
-        else:
-            cursor.reset()
-        cursor.run_all()
         volumes = None
         if compute_stress:
             volumes = np.array(
                 [_mace_stress_volume(atoms, calculator.cutoff) for atoms in structures]
             )
+        if mh1:
+            if carrier.workspace.tile_mode == "tiled":
+                carrier.workspace.begin_walk(num_nodes)
+            cursor.run_until("finished")
+            carrier.record_session_walk(
+                dict(cursor.report()), dict(cursor.reverse_report())
+            )
+            stresses = None
+            if compute_stress:
+                stresses = np.asarray(
+                    cursor.reduce_segmented_stress(atom_offsets, volumes)
+                ).reshape(-1, 3, 3)
+            return self._results(
+                np.asarray(cursor._state_field("node_energies"), dtype=np.float64),
+                cursor._state_field("node_forces"),
+                atom_counts,
+                stresses,
+            )
+        cursor.run_all()
         reduced = cursor.reduce_segmented_results(atom_offsets, volumes)
         return self._results(
             np.asarray(reduced["node_energies"], dtype=np.float64),
