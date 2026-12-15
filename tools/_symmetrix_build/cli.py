@@ -555,9 +555,9 @@ def _parser() -> argparse.ArgumentParser:
         "--host-target",
         help=(
             "Host JIT tier baked into every packaged stage key. The tier is "
-            "key-bearing: the consuming process must select the same tier "
-            "(SYMMETRIX_JIT_HOST_TARGET), and the default automatic tier is "
-            "recorded only when this flag is omitted."
+            "key-bearing. Python automatic MH1 float32 lookup also probes "
+            "complete portable packages on compatible x86-64-v3 hosts. "
+            "Otherwise select the same tier via SYMMETRIX_JIT_HOST_TARGET."
         ),
     )
     stage_package.add_argument("--host-flags")

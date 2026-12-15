@@ -295,3 +295,26 @@ def test_installed_layout_admits_nvrtc_executable_cubins(tmp_path):
     assert report["stages"][0]["stage_key"] == entry.name
     assert report["stages"][0]["target"] == "sm_120"
     assert report["stages"][0]["artifact_name"] == "stage.cubin"
+
+
+def test_required_stage_package_checks_presence_and_exact_bytes(
+    tmp_path, shared_object
+):
+    wheel = _base_wheel(tmp_path, shared_object)
+    root = tmp_path / "package"
+    entry = _entry(root, artifact=shared_object)
+    with pytest.raises(BuildError, match="required stage package"):
+        wheel_audit.audit_wheel(wheel, require_stage_package=root)
+
+    staged = tmp_path / "staged.whl"
+    stage_package.inject_stage_package(wheel, root, staged)
+    wheel_audit.audit_wheel(staged, require_stage_package=root)
+
+    # An internally valid package can still differ from the producer.
+    manifest = entry / "manifest.json"
+    manifest.write_text(manifest.read_text() + "\n")
+    with pytest.raises(BuildError, match="differs from producer"):
+        wheel_audit.audit_wheel(staged, require_stage_package=root)
+    _entry(root, artifact=shared_object, stage="readout")
+    with pytest.raises(BuildError, match="required stage package"):
+        wheel_audit.audit_wheel(staged, require_stage_package=root)

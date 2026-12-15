@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
 import struct
 import sys
@@ -804,3 +805,148 @@ def test_prepare_rejects_a_cache_root_inside_a_read_only_package(tmp_path):
     assert result["status"] == "failed"
     assert "package root" in result["reason"]
     assert not list(package.iterdir())
+
+
+@pytest.mark.parametrize(
+    "precision, target, source, expected",
+    [
+        ("float32", "automatic", "package", "package"),
+        ("float32", "automatic", "user-cache", "failed"),
+        ("float32", "native", "package", "failed"),
+        ("float32", "explicit-flags", "package", "failed"),
+        ("float32", "no-v3", "package", "failed"),
+        ("float64", "automatic", "package", "failed"),
+    ],
+)
+def test_mh1_explicit_portable_package_is_only_an_automatic_fp32_probe(
+    tmp_path, monkeypatch, precision, target, source, expected
+):
+    from symmetrix.mh1_pipeline_artifact import resolve_mh1_stage_set_bundle
+
+    native = _native()
+    requested = "native" if target == "native" else "automatic"
+    candidates = (
+        jit.HostJitPolicy(requested, "native", "native", ("-march=native",), ()),
+    )
+    if target == "automatic":
+        candidates += (
+            jit.HostJitPolicy(
+                "automatic",
+                "portable",
+                "x86-64-v3",
+                ("-ffast-math", "-march=x86-64-v3"),
+                (),
+            ),
+        )
+    if target == "explicit-flags":
+        candidates = (
+            jit.HostJitPolicy(
+                "automatic", "explicit-flags", "x86-64-v3", ("-march=x86-64-v3",), ()
+            ),
+        )
+    monkeypatch.setattr(jit, "host_policy_candidates", lambda: candidates)
+    monkeypatch.setattr(native, "_resolve_mh1_stage_set", lambda model, policy: policy)
+    monkeypatch.setattr(native, "_retarget_mh1_stage_set", lambda base, policy: policy)
+    probes = []
+
+    def lookup(policy, options):
+        tier = policy["host_policy"]["requested"]
+        probes.append((tier, options["compile_on_miss"]))
+        if tier == "portable":
+            assert not options["requested_roots"]
+            assert options["stage_jobs"] == 0
+            assert policy["cxx_flags"] == [*candidates[-1].flags, "-fopenmp"]
+            return {"status": "ready", "outcomes": [{"source": source}]}
+        return {"status": "failed"}
+
+    monkeypatch.setattr(native, "_resolve_stage_set", lookup)
+    result = resolve_mh1_stage_set_bundle(
+        {"model_type": "MACE_Nonlinear"},
+        evaluator=None,
+        target="host",
+        precision=precision,
+        package_roots=(tmp_path,),
+        requested_roots=(tmp_path / "requested",),
+        compile_policy="prepare-on-miss",
+    )
+    assert (result["source"] or result["status"]) == expected
+    ordinary = [(requested, False)] * len(candidates)
+    if target == "automatic" and precision == "float32":
+        ordinary.append(("portable", False))
+    if expected == "failed":
+        ordinary.extend([(requested, True)] * len(candidates))
+    assert probes == ordinary
+
+
+def test_standalone_portable_mh1_package_runs_automatic_ase(tmp_path, monkeypatch):
+    """Exercise the standalone producer and calculator with independent policies."""
+    import numpy as np
+    from symmetrix import Symmetrix
+    from symmetrix.mh1_pipeline_stages import stage_order
+
+    executable = os.environ.get("SYMMETRIX_STAGE_PREPARE_EXECUTABLE")
+    if not executable or shutil.which("c++") is None:
+        pytest.skip("needs the standalone stage prepare executable and a host compiler")
+    if _native()._kokkos_default_execution_space() not in {"OpenMP", "Serial"}:
+        pytest.skip("needs a CPU backend")
+    for variable in (
+        jit.HOST_TARGET_ENVIRONMENT_VARIABLE,
+        jit.HOST_FLAGS_ENVIRONMENT_VARIABLE,
+        jit.HOST_FP_MODE_ENVIRONMENT_VARIABLE,
+        "SYMMETRIX_STAGE_PACKAGE_ROOTS",
+    ):
+        monkeypatch.delenv(variable, raising=False)
+    if not any(c.selected == "portable" for c in jit.host_policy_candidates()):
+        pytest.skip("automatic host policy requires x86-64-v3 for portable packages")
+
+    from test_mh1 import (
+        MACECalculator,
+        MH1_GENERATED_FLOAT32_ATOL,
+        _generalized_mh1_atoms,
+        _make_generalized_mh1,
+    )
+    from test_prepare_cli_compatibility import _private_root, _run, _sentinel_compiler
+
+    model, data = _make_generalized_mh1((8, 4, 8, 2, [7, 9]))
+    path = tmp_path / "model.json"
+    path.write_text(json.dumps(data, separators=(",", ":")))
+    installed = tmp_path / "symmetrix"
+    root = _private_root(installed / "_stage_artifacts")
+    result = _run(
+        Path(executable),
+        path,
+        output_root=root,
+        cache_root=_private_root(tmp_path / "producer"),
+        directory=tmp_path,
+        pipeline="mh1",
+        stage_jobs=2,
+    )
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    atoms = _generalized_mh1_atoms()
+    properties = ["energy", "forces", "stress"]
+    reference = MACECalculator(models=model, device="cpu", default_dtype="float64")
+    reference.calculate(atoms.copy(), properties=properties)
+
+    cache = _private_root(tmp_path / "consumer")
+    monkeypatch.setenv("SYMMETRIX_JIT_CACHE", str(cache))
+    monkeypatch.setenv("CXX", str(_sentinel_compiler(tmp_path)))
+    monkeypatch.setattr(jit.resources, "files", lambda name: _Traversable(installed))
+    calculator = Symmetrix(str(path), dtype="float32", execution_pipeline="staged")
+    calculator.calculate(atoms, properties=properties)
+    records = calculator._mh1_pipeline_records
+    assert set(records) == set(stage_order())
+    for row in records.values():
+        assert row["source"] == "package" and row["source_free"]
+        assert Path(row["path"]).parent == root / row["stage_key"]
+    assert calculator._mh1_session.state_summary()["finished"]
+    assert calculator.evaluator.factorized_fallback_evaluation_count == 0
+    for name in properties:
+        assert np.isfinite(calculator.results[name]).all()
+        np.testing.assert_allclose(
+            calculator.results[name],
+            reference.results[name],
+            atol=MH1_GENERATED_FLOAT32_ATOL,
+            rtol=0,
+        )
+    assert not any(cache.iterdir())
+    assert not (tmp_path / "compiler-launches.log").exists()

@@ -151,23 +151,31 @@ sequential); warm reuse loads validated entries without a compiler.
 
 Host stages carry a semantic portability tag and effective ISA identity.
 `automatic` tries native then portable (x86-64-v3) candidates without a
-compiler probe; portable bytes are never published under a native key. A stage
-package built for a declared tier must be consumed with
-`SYMMETRIX_JIT_HOST_TARGET` set to the same tier.
+compiler probe. The requested and selected tiers both contribute to the key.
+On x86-64-v3 capable CPUs the Python MH1 FP32 resolver also checks for a
+complete package built with `--host-target portable` after both automatic
+candidates miss. This last probe requires all rows from package roots and
+never compiles. Explicit targets or flags disable this extra probe. Other
+declared tiers require a matching `SYMMETRIX_JIT_HOST_TARGET`.
 
 An optional standalone prebuild uses the same native registry, resolver,
 hashing, scheduler, and loader after a native build:
 
 ```bash
 python tools/symmetrix_build.py stage-package \
-    --model model.json --pipeline mh1 --target host \
+    --model model.json --pipeline mh1 --target host --host-target portable \
     --output-root /path/to/stage-package --stage-jobs 4
 ```
 
 It is not a CMake configure or build dependency, and `--wheel/--output-wheel`
 injects a validated source-free root into a new wheel rather than editing one
-in place. This section covers staged artifacts only; the operator-artifact
-modes below remain a separate catalog.
+in place. After repair, run
+`python tools/check_wheel_contents.py --require-cpu-runtime --require-stage-package /path/to/stage-package final.whl`
+for a CPU wheel. This requires the exact producer manifests and binaries
+beside the backend, including stages that a particular walk may skip.
+An installed calculator still needs the matching model and explicit
+`execution_pipeline="staged"`. The operator-artifact modes below remain a
+separate catalog.
 
 ## Package modes and release policy
 

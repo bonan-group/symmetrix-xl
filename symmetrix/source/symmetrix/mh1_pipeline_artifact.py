@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import hashlib
 from collections.abc import Mapping
+from dataclasses import replace
 from pathlib import Path
 
 from .foundation_pipeline_artifact import (
@@ -658,7 +659,9 @@ def resolve_mh1_stage_set_bundle(
     user cache -> compile-on-miss order. CPU ``automatic`` derives native then
     portable candidates from one render (only the semantic target-policy block
     changes) and probes without a compiler; compilation follows only after
-    every candidate misses. Explicit native/portable/target:<isa>/flags have
+    every candidate misses. On eligible hosts FP32 also probes a complete
+    explicitly portable package before compiling. This extra identity is
+    never used for compilation. Explicit native/portable/target:<isa>/flags have
     one candidate and never fall back. A CUDA target has no portability
     fallback.
     """
@@ -700,38 +703,51 @@ def resolve_mh1_stage_set_bundle(
         precision=precision,
     )
     resolution = native._resolve_mh1_stage_set(model_data, policy)
-    resolutions = [(policy, resolution)]
-    if target == "host":
-        for candidate in candidates[1:]:
-            candidate_policy = _mh1_stage_set_policy(
-                model_data,
-                variants=variants,
-                source_root=source_root,
-                target=target,
-                evaluator=evaluator,
-                model_file_sha256=model_identity,
-                candidate=candidate,
-                precision=precision,
-            )
-            resolutions.append(
-                (
-                    candidate_policy,
-                    native._retarget_mh1_stage_set(resolution, candidate_policy),
-                )
-            )
+    # The standalone --host-target portable producer records the requested
+    # tier as well as the selected tier. Only the native policy engine can
+    # admit automatic/portable (v3 CPU, no explicit target or flags). Retain
+    # its exact ISA and FP flags when probing the producer's distinct key.
+    probes = candidates
+    if (
+        target == "host"
+        and precision == "float32"
+        and package_roots
+        and candidates[-1].requested == "automatic"
+        and candidates[-1].selected == "portable"
+    ):
+        probes = (*candidates, replace(candidates[-1], requested="portable"))
 
     compile_allowed = compile_policy == "prepare-on-miss"
-    for candidate_policy, candidate_resolution in resolutions:
+    resolutions = []
+    for index, candidate in enumerate(probes):
+        package_probe = index == len(candidates)
+        candidate_policy, candidate_resolution = policy, resolution
+        if index:
+            identity, flags = _host_policy_for_precision(candidate, precision)
+            candidate_policy = {
+                **policy,
+                "host_policy": identity,
+                "cxx_flags": [*flags, "-fopenmp"],
+            }
+            candidate_resolution = native._retarget_mh1_stage_set(
+                resolution, candidate_policy
+            )
+        if not package_probe:
+            resolutions.append((candidate_policy, candidate_resolution))
         options = _mh1_lookup_options(
             candidate_policy,
             cache_root=cache_root,
             compile_on_miss=False,
             stage_jobs=0,
             package_roots=package_roots,
-            requested_roots=requested_roots,
+            requested_roots=() if package_probe else requested_roots,
         )
         probe = native._resolve_stage_set(candidate_resolution, options)
-        if probe["status"] == "ready":
+        # The scheduler can also return user-cache or mixed hits on a
+        # read-only probe. Keep those scoped to the original candidates.
+        if probe["status"] == "ready" and (
+            not package_probe or _mh1_stage_set_source(probe) == "package"
+        ):
             return {
                 "status": "ready",
                 "source": _mh1_stage_set_source(probe),

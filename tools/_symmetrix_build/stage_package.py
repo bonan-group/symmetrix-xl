@@ -221,9 +221,7 @@ def _validate_tree(files: Mapping[str, bytes]) -> dict:
     }
 
 
-def validate_stage_package_root(root: str | Path) -> dict:
-    """Validate one installed package tree and report its actual bytes."""
-
+def _stage_package_files(root: str | Path) -> dict[str, bytes]:
     root = Path(root)
     if root.is_symlink() or not root.is_dir():
         raise BuildError(f"installed stage root is not a real directory: {root}")
@@ -240,7 +238,36 @@ def validate_stage_package_root(root: str | Path) -> dict:
                     f"{entry.name}/{member.name}"
                 )
             files[f"{entry.name}/{member.name}"] = member.read_bytes()
-    return _validate_tree(files)
+    return files
+
+
+def validate_stage_package_root(root: str | Path) -> dict:
+    """Validate one installed package tree and report its actual bytes."""
+
+    return _validate_tree(_stage_package_files(root))
+
+
+def verify_wheel_stage_package(archive: zipfile.ZipFile, root: Path) -> None:
+    """Require the exact producer payload beside the selected wheel backend."""
+
+    expected = _stage_package_files(root)
+    _validate_tree(expected)
+    prefix = _wheel_package_prefix(set(archive.namelist()))
+    members = {
+        f"{prefix}/{STAGE_ARTIFACT_DIRECTORY}/{name}": data
+        for name, data in expected.items()
+    }
+    actual = [
+        info
+        for info in archive.infolist()
+        if not info.is_dir()
+        and STAGE_ARTIFACT_DIRECTORY in PurePosixPath(info.filename).parts
+    ]
+    if sorted(info.filename for info in actual) != sorted(members):
+        raise BuildError("wheel stage members differ from the required stage package")
+    for info in actual:
+        if archive.read(info) != members[info.filename]:
+            raise BuildError(f"wheel stage differs from producer: {info.filename}")
 
 
 def audit_stage_package_files(files: Mapping[str, bytes]) -> dict:
@@ -279,21 +306,16 @@ def inject_stage_package(
     from . import cpu_wheel_runtime
 
     root = Path(root)
+    payload = _stage_package_files(root)
     report: dict[str, object] = (
-        validate_stage_package_root(root)
-        if validate
-        else {"artifact_count": sum(1 for _ in root.glob("*/*"))}
+        _validate_tree(payload) if validate else {"artifact_count": len(payload)}
     )
     files = cpu_wheel_runtime._read_wheel(Path(wheel))
     prefix = _wheel_package_prefix(set(files))
     stage_root = f"{prefix}/{STAGE_ARTIFACT_DIRECTORY}"
     if any(name.startswith(stage_root + "/") for name in files):
         raise BuildError(f"wheel already carries installed stage entries: {stage_root}")
-    members = {
-        f"{stage_root}/{path.relative_to(root).as_posix()}": path.read_bytes()
-        for path in sorted(root.rglob("*"))
-        if path.is_file()
-    }
+    members = {f"{stage_root}/{name}": data for name, data in payload.items()}
     files.update(members)
     cpu_wheel_runtime._rewrite_record(files)
     cpu_wheel_runtime._verify_record(files)
