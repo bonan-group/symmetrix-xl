@@ -867,7 +867,8 @@ def resolve_foundation_stage_set(
             missing = [
                 row["stage"]
                 for row in probe.get("outcomes", ())
-                if row.get("status") == "pending"
+                if row.get("failed")
+                or row.get("status") == "pending"
                 or (package_probe and row.get("source") != "package")
             ]
             if missing:

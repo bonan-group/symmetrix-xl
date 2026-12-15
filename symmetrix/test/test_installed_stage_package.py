@@ -950,3 +950,88 @@ def test_standalone_portable_mh1_package_runs_automatic_ase(tmp_path, monkeypatc
         )
     assert not any(cache.iterdir())
     assert not (tmp_path / "compiler-launches.log").exists()
+
+
+def test_standalone_mh0_portable_reuse_and_partial_miss(tmp_path, monkeypatch):
+    """Resolve the producer's keys independently after a learned-table change."""
+    from symmetrix.foundation_pipeline_artifact import resolve_foundation_stage_set
+    from symmetrix.foundation_pipeline_source import load_foundation_stage_registry
+
+    executable = os.environ.get("SYMMETRIX_STAGE_PREPARE_EXECUTABLE")
+    if not executable or shutil.which("c++") is None:
+        pytest.skip("needs the standalone stage prepare executable and a host compiler")
+    if _native()._kokkos_default_execution_space() not in {"OpenMP", "Serial"}:
+        pytest.skip("needs a CPU backend")
+    for variable in (
+        jit.HOST_TARGET_ENVIRONMENT_VARIABLE,
+        jit.HOST_FLAGS_ENVIRONMENT_VARIABLE,
+        jit.HOST_FP_MODE_ENVIRONMENT_VARIABLE,
+        "SYMMETRIX_STAGE_PACKAGE_ROOTS",
+    ):
+        monkeypatch.delenv(variable, raising=False)
+    if not any(c.selected == "portable" for c in jit.host_policy_candidates()):
+        pytest.skip("automatic host policy requires x86-64-v3 for portable packages")
+
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("mace")
+    from e3nn import o3
+    from test_extract_mace_data import _small_mace_model
+    from test_prepare_cli_compatibility import _private_root, _run, _sentinel_compiler
+    from symmetrix.extract_mace_data import _extract_single_head_data
+
+    model = _small_mace_model(
+        hidden_irreps=o3.Irreps("32x0e + 32x1o"), MLP_irreps=o3.Irreps("16x0e")
+    )
+    data = _extract_single_head_data(model)
+    path = tmp_path / "model.json"
+    path.write_text(json.dumps(data, separators=(",", ":")))
+    installed = tmp_path / "symmetrix"
+    root = _private_root(installed / "_stage_artifacts")
+    result = _run(
+        Path(executable),
+        path,
+        output_root=root,
+        cache_root=_private_root(tmp_path / "producer"),
+        directory=tmp_path,
+        stage_jobs=2,
+    )
+    assert result.returncode == 0, (result.stdout, result.stderr)
+    expected = {r["stage"]: r["stage_key"] for r in json.loads(result.stdout)["stages"]}
+    with torch.no_grad():
+        model.readouts[-1].linear_1.weight.mul_(1.5)
+    other = _extract_single_head_data(model)
+    assert data["readout_2_weights_1"] != other["readout_2_weights_1"]
+    registry = load_foundation_stage_registry(None)
+    monkeypatch.setenv("CXX", str(_sentinel_compiler(tmp_path)))
+    monkeypatch.setattr(jit.resources, "files", lambda name: _Traversable(installed))
+
+    def resolve(payload, name):
+        cache = _private_root(tmp_path / name)
+        selection = resolve_foundation_stage_set(
+            None,
+            payload,
+            variants=registry.HOST_STAGE_VARIANTS,
+            registry=registry,
+            precision="float32",
+            cache_root=cache,
+            compile_policy="package-only",
+        )
+        assert not any(cache.iterdir())
+        assert not (tmp_path / "compiler-launches.log").exists()
+        return selection
+
+    for name, payload in (("first", data), ("second", other)):
+        selection = resolve(payload, name)
+        assert selection["source"] == "package", selection.get("reason")
+        assert selection["policy"]["abi"]["version"] == 8
+        assert selection["lookup"]["row_package_hits"] == len(expected) == 9
+        for row in selection["lookup"]["outcomes"]:
+            assert row["source_free"] and row["source"] == "package"
+            assert row["record"]["stage_key"] == expected[row["stage"]]
+
+    changed = _extract_single_head_data(model, r1_num_spline_points=128)
+    refused = resolve(changed, "novel")
+    assert refused["status"] == "failed"
+    assert "portable/portable missing r1_forward, r1_reverse" in refused["reason"]
+    monkeypatch.setenv(jit.HOST_TARGET_ENVIRONMENT_VARIABLE, "native")
+    assert resolve(data, "native")["status"] == "failed"

@@ -152,7 +152,7 @@ sequential); warm reuse loads validated entries without a compiler.
 Host stages carry a semantic portability tag and effective ISA identity.
 `automatic` tries native then portable (x86-64-v3) candidates without a
 compiler probe. The requested and selected tiers both contribute to the key.
-On x86-64-v3 capable CPUs the Python MH1 FP32 resolver also checks for a
+On x86-64-v3 capable CPUs the Python MH0 and MH1 FP32 resolvers also check for a
 complete package built with `--host-target portable` after both automatic
 candidates miss. This last probe requires all rows from package roots and
 never compiles. Explicit targets or flags disable this extra probe. Other
@@ -176,6 +176,21 @@ beside the backend, including stages that a particular walk may skip.
 An installed calculator still needs the matching model and explicit
 `execution_pipeline="staged"`. The operator-artifact modes below remain a
 separate catalog.
+
+For two-interaction compact MACE, use `--pipeline mh0`. Learned table
+values can vary across exports when all nine rendered stage keys and access
+contracts still match. For example, changing only the R1 spline count
+invalidates both R1 stages. An incomplete explicitly portable set cannot
+satisfy the extra automatic probe. With preparation enabled the resolver
+resumes the original automatic candidate order. An explicitly portable
+request can reuse the matching rows and compile only the missing ones.
+Package-only lookup still permits ordinary cache hits, so use an empty
+private cache to verify installed coverage.
+
+The calculator also needs the direct R1 plugin and any R0, M0 and M1
+operators requested by the execution plan. Verify their installed identities
+and origins separately. A stage package alone does not guarantee a
+compiler-free launch.
 
 ## Package modes and release policy
 
