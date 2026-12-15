@@ -721,6 +721,15 @@ def test_prepare_cli_dry_run_keeps_whole_module_mh1_default(tmp_path, capsys):
         ({"model_type": "MACE"}, ["--stages", "--backend", "hip"], "float32"),
         ({"model_type": "MACE_Nonlinear"}, ["--backend", "cuda"], "host backend only"),
     ],
+    ids=[
+        "field-default",
+        "les-default",
+        "polar-default",
+        "field-fp64",
+        "single-layer-fp64",
+        "hip-fp64",
+        "mh1-whole-cuda",
+    ],
 )
 def test_prepare_cli_dry_run_matches_request_refusals(
     tmp_path, capsys, monkeypatch, model_data, options, message
