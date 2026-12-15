@@ -760,6 +760,29 @@ class _GuardedStateArray(np.lib.mixins.NDArrayOperatorsMixin):
         return getattr(ufunc, method)(*unwrapped, **kwargs)
 
 
+@dataclass(frozen=True)
+class _CandidateVectors:
+    """Materialize the diagnostic candidate rows only when inspected."""
+
+    positions: np.ndarray
+    cell: np.ndarray
+    receivers: np.ndarray
+    sources: np.ndarray
+    shifts: np.ndarray
+
+    @property
+    def size(self):
+        return 3 * self.sources.size
+
+    def __array__(self, dtype=None, copy=None):
+        if copy is False:
+            raise ValueError("candidate vectors require materialization")
+        xyz = edge_vectors(
+            self.positions, self.cell, self.receivers, self.sources, self.shifts
+        )
+        return np.asarray(xyz.reshape(-1), dtype=dtype)
+
+
 class PipelineSession:
     """One thread-confined evaluator/cursor at ``initial``.
 
@@ -859,6 +882,7 @@ class PipelineSession:
         self._closed = False
         self._final_result: dict[str, Any] | None = None
         self._failure: BaseException | None = None
+        self._cartesian_shifts_ready = False
         self._reuse_reference_positions: np.ndarray | None = None
         self._reuse_cell: np.ndarray | None = None
         self._topology_reference_positions: np.ndarray | None = None
@@ -1011,22 +1035,21 @@ class PipelineSession:
                     f"requested geometry ({displacement}half-skin bound "
                     f"{bound:.6g} A); prepare a new session"
                 )
-            candidate_sources = np.asarray(payload["candidate_sources"], dtype=np.int64)
-            candidate_receivers = np.asarray(
-                payload["candidate_receivers"], dtype=np.int64
+            # Keep the periodic translation in the native reference buffer.
+            # Sending only positions between cell changes avoids a host gather
+            # and a candidate-sized copy on every in-skin step.
+            shifts = payload["candidate_shifts"]
+            translations = None
+            if decision.cell_changed or not self._cartesian_shifts_ready:
+                translations = np.ascontiguousarray(shifts @ current_cell).reshape(-1)
+            new_reference_positions = np.array(positions, order="C", copy=True)
+            new_reference_xyz = _CandidateVectors(
+                new_reference_positions,
+                current_cell.copy(),
+                payload["candidate_receivers"],
+                payload["candidate_sources"],
+                shifts,
             )
-            candidate_shifts = np.asarray(payload["candidate_shifts"], dtype=np.int32)
-            new_reference_xyz = np.ascontiguousarray(
-                edge_vectors(
-                    positions,
-                    current_cell,
-                    candidate_receivers,
-                    candidate_sources,
-                    candidate_shifts,
-                ),
-                dtype=np.float64,
-            ).reshape(-1)
-            new_reference_positions = np.ascontiguousarray(positions, dtype=np.float64)
             new_reuse_reference_positions = self._reuse_reference_positions
             if decision.cell_changed:
                 new_reuse_reference_positions = np.ascontiguousarray(
@@ -1056,14 +1079,16 @@ class PipelineSession:
                     if cell is None
                     else np.ascontiguousarray(current_inverse_cell, dtype=np.float64)
                 ),
-                new_reference_positions,
-                new_reference_xyz,
+                None,
+                translations,
                 current_volume,
+                cartesian_shifts=True,
             )
+            self._cartesian_shifts_ready = True
             payload["reference_positions"] = new_reference_positions
             payload["reference_xyz"] = new_reference_xyz
             if cell is not None:
-                payload["cell"] = np.ascontiguousarray(current_cell, dtype=np.float64)
+                payload["cell"] = new_reference_xyz.cell
                 payload["inverse_cell"] = np.ascontiguousarray(
                     current_inverse_cell, dtype=np.float64
                 )

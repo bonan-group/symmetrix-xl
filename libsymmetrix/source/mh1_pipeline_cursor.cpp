@@ -2238,7 +2238,8 @@ void Mh1PipelineCursorT<Scalar>::compact_current_geometry()
     topology.global_type_count = plan_.tables[0].global_type_count;
     topology.cutoff = workspace_.read_only_tables.cutoff;
     Mh1PipelineCompactGeometryT<Scalar> geometry;
-    geometry.mode = Mh1PipelineCompactMode::positions;
+    geometry.mode = cartesian_shifts_ ? Mh1PipelineCompactMode::cartesian_shifts
+                                      : Mh1PipelineCompactMode::positions;
     geometry.positions = graph.positions;
     geometry.reference_positions = graph.reference_positions;
     geometry.reference_xyz = graph.reference_xyz;
@@ -2272,7 +2273,8 @@ void Mh1PipelineCursorT<Scalar>::update_geometry(
     const double* reference_positions,
     const std::size_t reference_position_count,
     const double* reference_xyz,
-    const std::size_t reference_xyz_count, const double volume)
+    const std::size_t reference_xyz_count, const double volume,
+    const bool cartesian_shifts)
 {
     if (checkpoint_ != Checkpoint::initial || in_reverse_)
         throw std::logic_error(
@@ -2291,6 +2293,13 @@ void Mh1PipelineCursorT<Scalar>::update_geometry(
     if (storage.positions.size() != count)
         throw std::logic_error(
             "mh1 cursor: the stored positions extent changed");
+    if (graph.candidate_edges != 0 && reference_xyz == nullptr
+        && (cartesian_shifts != cartesian_shifts_
+            || (cartesian_shifts && cell != nullptr
+                && !std::equal(storage.cell.begin(), storage.cell.end(), cell))))
+        throw std::invalid_argument(
+            "mh1 cursor: switching geometry representation or changing the "
+            "translation cell requires refreshed candidate vectors");
     std::copy(positions, positions + count, storage.positions.begin());
     if (reference_positions != nullptr) {
         if (reference_position_count != 3 * graph.num_nodes)
@@ -2383,6 +2392,7 @@ void Mh1PipelineCursorT<Scalar>::update_geometry(
     }
 
 
+    cartesian_shifts_ = cartesian_shifts;
     // The compact stream refreshes now so the active count is current before
     // (and without) an evaluation; the next evaluation rebuilds it again from
     // this same geometry, exactly as spec 3.4 requires.

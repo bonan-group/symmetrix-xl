@@ -16,7 +16,7 @@
 //     edges stay receiver-major and in ascending candidate order, so node
 //     numbering never changes.
 //
-// Three geometry routes feed the one producer:
+// Four geometry routes feed the one producer:
 //
 //   1. `explicit_geometry` — the caller's FP64 displacement triples and FP64
 //      radius (the prepared explicit-geometry entry and the pair style's
@@ -26,6 +26,8 @@
 //      entry).
 //   3. `segmented_positions` — current positions plus each edge's lattice
 //      shift and its segment cell (the segmented positions entry).
+//   4. `cartesian_shifts` — current positions plus a retained FP64 periodic
+//      translation per candidate, refreshed when the cell changes.
 //
 // The producer runs count -> scan -> fill each evaluation:
 //
@@ -64,6 +66,7 @@ enum class Mh1PipelineCompactMode {
     explicit_geometry,
     positions,
     segmented_positions,
+    cartesian_shifts,
 };
 
 template <typename Scalar>
@@ -231,6 +234,7 @@ struct Mh1PipelineCompactGeometryT {
     // geometry.
     const double* positions = nullptr;
     const double* reference_positions = nullptr;
+    // In cartesian_shifts mode this holds shift @ cell, without positions.
     const double* reference_xyz = nullptr;
     const double* cell = nullptr;
     const double* inverse_cell = nullptr;

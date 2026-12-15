@@ -249,6 +249,44 @@ def test_safe_affine_cell_update_matches_fresh_prepare_including_stress(
         session.close()
 
 
+def test_reuse_cartesian_shifts_until_cell_changes(pipeline, atoms, monkeypatch):
+    from symmetrix import pipeline as pipeline_module
+
+    atoms.set_cell([[12.0, 0.2, 0.1], [0.1, 12.0, 0.3], [0.2, 0.0, 12.0]])
+    atoms.positions[1] -= atoms.cell[0]
+    with pipeline.prepare(atoms) as session:
+        assert np.any(session._graph.payload["candidate_shifts"])
+        moved = atoms.copy()
+        for scale in (1.0, 1.0, 1.001, 1.001):
+            moved.set_cell(atoms.cell.array * scale, scale_atoms=True)
+            moved.positions[2, 1] += 0.01
+            with monkeypatch.context() as patch:
+                patch.setattr(
+                    pipeline_module,
+                    "edge_vectors",
+                    lambda *args: pytest.fail("eager candidate gather"),
+                )
+                session.update_geometry(moved.positions, moved.cell.array)
+            _assert_matches_fresh(pipeline, session, moved)
+
+
+def test_cursor_requires_translations_on_mode_and_cell_changes(pipeline, atoms):
+    with pipeline.prepare(atoms) as session:
+        with pytest.raises(ValueError, match="refreshed candidate vectors"):
+            session._cursor.update_geometry(atoms.positions, cartesian_shifts=True)
+        session.update_geometry(atoms.positions)
+        cell = atoms.cell.array * 1.001
+        with pytest.raises(ValueError, match="refreshed candidate vectors"):
+            session._cursor.update_geometry(
+                atoms.positions,
+                cell,
+                np.linalg.inv(cell),
+                volume=abs(np.linalg.det(cell)),
+                cartesian_shifts=True,
+            )
+        _assert_matches_fresh(pipeline, session, atoms)
+
+
 def test_topology_invalid_cell_update_is_refused(pipeline, atoms):
     session = pipeline.prepare(atoms)
     try:

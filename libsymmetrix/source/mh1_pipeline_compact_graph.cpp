@@ -118,13 +118,19 @@ struct GeometryEvaluator {
             }
             return true;
         }
-        if (geometry.mode == Mh1PipelineCompactMode::positions) {
+        if (geometry.mode == Mh1PipelineCompactMode::positions
+            || geometry.mode == Mh1PipelineCompactMode::cartesian_shifts) {
             double squared = 0.0;
             for (int component = 0; component < 3; ++component) {
+                const double reference = geometry.reference_xyz[3 * candidate + component];
+                // Match edge_vectors even at a cutoff crossing. Subtract
+                // positions before adding the precomputed periodic shift.
                 const double value =
-                    geometry.reference_xyz[3 * candidate + component]
-                    + atom_displacements[3 * source + component]
-                    - atom_displacements[3 * receiver + component];
+                    geometry.mode == Mh1PipelineCompactMode::cartesian_shifts
+                    ? (geometry.positions[3 * source + component]
+                        - geometry.positions[3 * receiver + component]) + reference
+                    : reference + atom_displacements[3 * source + component]
+                        - atom_displacements[3 * receiver + component];
                 vector[component] = value;
                 squared += value * value;
             }
@@ -501,6 +507,11 @@ void compact_mh1_pipeline_graph(Mh1PipelineCompactGraphT<Scalar>& graph,
             && topology.capacity > 0)
             reject("the explicit-geometry route needs a displacement array "
                 "or the caller's harmonic table");
+        break;
+    case Mh1PipelineCompactMode::cartesian_shifts:
+        if (geometry.positions == nullptr
+            || (topology.capacity > 0 && geometry.reference_xyz == nullptr))
+            reject("the Cartesian shift route needs positions and translations");
         break;
     case Mh1PipelineCompactMode::positions:
         if (geometry.positions == nullptr

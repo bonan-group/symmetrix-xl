@@ -522,7 +522,8 @@ public:
         const double* reference_positions = nullptr,
         std::size_t reference_position_count = 0,
         const double* reference_xyz = nullptr,
-        std::size_t reference_xyz_count = 0, double volume = 0.0);
+        std::size_t reference_xyz_count = 0, double volume = 0.0,
+        bool cartesian_shifts = false);
 
     // The current evaluation's active (within-cutoff) edge count, read from
     // the compact stream. A geometry update refreshes it without rebuilding
@@ -620,6 +621,8 @@ private:
         launched_module_paths_{};
     std::array<std::string, mh1_pipeline_artifact_stage_count>
         preflight_module_paths_{};
+    // The candidate-sized reference buffer can instead hold shift @ cell.
+    bool cartesian_shifts_ = false;
     bool stage_timing_enabled_ = false;
     Mh1PipelineForwardCheckpoint checkpoint_ =
         Mh1PipelineForwardCheckpoint::initial;

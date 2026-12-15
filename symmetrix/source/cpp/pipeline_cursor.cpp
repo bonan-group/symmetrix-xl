@@ -1599,7 +1599,7 @@ void bind_pipeline_cursor(py::module_& m)
                const py::object& inverse_cell_object,
                const py::object& reference_positions_object,
                const py::object& reference_xyz_object,
-               const double volume) {
+               const double volume, const bool cartesian_shifts) {
                 self.require_current_generation();
                 ++self.state_access_generation;
                 if (positions.ndim() == 2) {
@@ -1679,17 +1679,20 @@ void bind_pipeline_cursor(py::module_& m)
                     self.cursor64->update_geometry(data, count, cell_data,
                         inverse_cell_data, reference_positions_data,
                         reference_position_count, reference_xyz_data,
-                        reference_xyz_count, volume);
+                        reference_xyz_count, volume, cartesian_shifts);
                 else
                     self.cursor->update_geometry(data, count, cell_data,
                         inverse_cell_data, reference_positions_data,
                         reference_position_count, reference_xyz_data,
-                        reference_xyz_count, volume);
+                        reference_xyz_count, volume, cartesian_shifts);
             },
             py::arg("positions"), py::arg("cell") = py::none(),
             py::arg("inverse_cell") = py::none(),
             py::arg("reference_positions") = py::none(),
             py::arg("reference_xyz") = py::none(), py::arg("volume") = 0.0,
+            py::arg("cartesian_shifts") = false,
+            "With cartesian_shifts, reference_xyz supplies periodic translations "
+            "on first use and when the cell changes. "
             "Re-run the compact producer over the retained candidate topology "
             "with new positions (and optionally a new cell). Optional "
             "reference arrays advance the retained reference geometry to the "
