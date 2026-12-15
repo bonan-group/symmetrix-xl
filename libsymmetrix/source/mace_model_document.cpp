@@ -28,11 +28,15 @@ SelectedMACEModel read_selected_mace_model(
     std::ifstream stream(filename);
     const auto parse_start = std::chrono::steady_clock::now();
     auto parsed = nlohmann::json::parse(stream);
+    const auto model_type = parsed.value("model_type", std::string("MACE"));
+    if (model_type == "MACE_Nonlinear")
+        throw std::invalid_argument(
+            "MACE_Nonlinear JSON must be loaded through the nonlinear MACE "
+            "Kokkos evaluator, not legacy MACEKokkos.");
     require_compact_radial(parsed);
     auto data = select_prediction_head(std::move(parsed), requested_head);
     const auto json_parse_ms = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - parse_start).count();
-    const auto model_type = data.value("model_type", std::string("MACE"));
 
     MACEModelKind kind;
     if (model_type == "MACE")
@@ -41,10 +45,6 @@ SelectedMACEModel read_selected_mace_model(
         kind = MACEModelKind::mace_field;
     else if (model_type == "MACELES")
         kind = MACEModelKind::mace_les;
-    else if (model_type == "MACE_Nonlinear")
-        throw std::invalid_argument(
-            "MACE_Nonlinear JSON must be loaded through the nonlinear MACE "
-            "Kokkos evaluator, not legacy MACEKokkos.");
     else
         throw std::invalid_argument(
             "Unsupported MACE model_type '" + model_type + "'.");

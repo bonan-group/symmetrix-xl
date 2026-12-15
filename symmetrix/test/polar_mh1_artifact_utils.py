@@ -173,3 +173,52 @@ def prepare_polar_mh1_cuda_artifact(
         projected_contract=projected,
         launch_plan=published,
     )
+
+
+def prepare_polar_mh1_hip_artifact(
+    model_path, *, precision: str = "float64", cache_root=None
+) -> PolarMh1Artifact:
+    """Compile the Polar MH-1 HIP module with the native target's launch plan."""
+
+    import symmetrix
+    from symmetrix import mace_nonlinear_jit_codegen as jit_codegen
+    from symmetrix.jit import prepare_hiprtc_jit_artifact
+
+    contract, projected = _polar_contract(model_path)
+    target = symmetrix.load_backend()._execution_device_execution_environment()
+    policy = {"node_state_policy": DEFAULT_NODE_STATE_POLICY}
+    metadata = jit_codegen.execution_mh1_hip_module_v4_metadata(
+        contract, target, **policy
+    )
+    source = jit_codegen.render_execution_mh1_hip_module_v4(
+        contract, target, precision=precision, **policy
+    )
+    launch_plan = jit_codegen.execution_mh1_hip_module_v4_launch_plan(
+        contract, target, precision=precision, **policy
+    )
+    result = prepare_hiprtc_jit_artifact(
+        source,
+        abi={
+            "tag": jit_codegen.MH1_HIP_MODULE_ABI,
+            "version": jit_codegen.MH1_HIP_MODULE_ABI_VERSION,
+        },
+        build={
+            "generator": "symmetrix.jit.mh1-hip-module-v1",
+            "precision": precision,
+            "contract": metadata,
+            "launch_plan": launch_plan,
+        },
+        target=target,
+        cache_root=cache_root,
+        artifact_name="execution_mh1_hip_module",
+    )
+    if not result.available or not result.artifact_path or not result.manifest_path:
+        raise RuntimeError(f"the Polar MH-1 HIP module did not build: {result.reason}")
+    manifest = json.loads(Path(result.manifest_path).read_text())
+    return PolarMh1Artifact(
+        artifact_path=Path(result.artifact_path),
+        manifest_path=Path(result.manifest_path),
+        contract=contract,
+        projected_contract=projected,
+        launch_plan=manifest["key_inputs"]["build"]["request"]["launch_plan"],
+    )

@@ -113,10 +113,15 @@ std::optional<FileIdentity> file_identity(const std::string& path)
     struct stat metadata;
     if (::stat(path.c_str(), &metadata) != 0)
         return std::nullopt;
+#if defined(__APPLE__)
+    const auto& mtime = metadata.st_mtimespec;
+#else
+    const auto& mtime = metadata.st_mtim;
+#endif
     return FileIdentity{
         static_cast<long long>(metadata.st_size),
-        static_cast<long long>(metadata.st_mtim.tv_sec) * 1000000000LL
-            + static_cast<long long>(metadata.st_mtim.tv_nsec)};
+        static_cast<long long>(mtime.tv_sec) * 1000000000LL
+            + static_cast<long long>(mtime.tv_nsec)};
 #endif
 }
 
@@ -208,8 +213,8 @@ std::optional<std::vector<std::string>> sanitized_host_cxx_environment(
     return std::nullopt;
 #else
     std::vector<std::string> environment;
-    for (char** entry = ::environ; entry != nullptr && *entry != nullptr;
-         ++entry) {
+    for (char** entry = process::current_environment();
+         entry != nullptr && *entry != nullptr; ++entry) {
         const std::string_view variable(*entry);
         const std::size_t separator = variable.find('=');
         const std::string name(variable.substr(0, separator));

@@ -23,6 +23,7 @@ from pathlib import Path
 import pytest
 
 import symmetrix
+from symmetrix import jit
 from symmetrix import symmetrix as native
 from symmetrix.foundation_pipeline_source import load_foundation_stage_registry
 from symmetrix.foundation_pipeline_stages import HOST_STAGE_VARIANTS, STAGE_ORDER
@@ -35,19 +36,18 @@ from test_cpp_stage_prepare import _scheduler_options  # noqa: E402
 from test_foundation_pipeline_stages import _compact_model  # noqa: E402
 from test_mh0_stage_registry import MPA_INPUT, _policy  # noqa: E402
 
-# Pinned BASE 19a612ef MH0 identities. An admission-only change must never
-# re-key a semantic stage source; the reference model for the compact fixture
-# and the MPA medium model keep these exact digests.
+# Host keys use the same explicit portable policy for both model fixtures.
+# The stage fingerprints were pinned at 19a612ef.
 COMPACT_STAGE_KEYS = {
-    "r0_forward": "7b07a3141cfa7c3577c8c11f33dd4c478f10e388184aec398cdd89863d97ac59",
-    "m0_forward": "91756e537c5a76e3f3c1333bc2e65e577c961926016d14a23e9eef05dd862381",
-    "r1_forward": "f649ad5ae38686cf238c11e4603c57673b18b729a5d2a81684d78e77246c9d4f",
-    "m1_forward": "0967c21176e39637c275ebd87a0033f37f968241d4e9f0ba169c052a41b0b9b3",
-    "readout": "2352da15b3ffa88003585f472141a837a792ecb380854b127b9d246351632074",
-    "m1_reverse": "3317c9b64615923907b3709c04ba2ce2034c8e9376443aa4a3e7f367f04cc28d",
-    "r1_reverse": "3de5c0cf686eecccb9300ede7ce11614ccdd88b2039eb9e6e66653df5facf2e8",
-    "m0_reverse": "c8df80940e27c376f8a43d44b4eb623468563bc95e6a7c3a675846e52be76419",
-    "r0_reverse": "898cf3cc87e8aaa107d540fd75213e586116f5c8c844c3fda201d3e0a00e22f5",
+    "r0_forward": "b48dd56b8232b937ea51023e1b61dace80aff3267d33874a46476caf2c89a6fc",
+    "m0_forward": "c5aa4c82bcb8785a567a9f743eb0c67b2fb693be92ae8fea0614f457819168c3",
+    "r1_forward": "bd36b4356b3bfb26fe27c10322bc153d8ccaae95fde9caa4e51fcf31097e8980",
+    "m1_forward": "e09760c1593a1caeb8b43835c25d166fbd12e7c38a964499dd25a4e993aa69a8",
+    "readout": "87bcaab5ac7e3274dc06bcd5e73bf53dee9f7f4f8e7a8dad2cf3844199d7ab1a",
+    "m1_reverse": "b2265e3f924cbb8eb29f19f54431b0a1b708d0fc03279bccaa180c34a43b6c11",
+    "r1_reverse": "068d360fe97f39e7743c12d85eb7995360d80000d9aeb1e3070ebde27eb8de03",
+    "m0_reverse": "1c0e3a95531d7309a35683b0da4f674c333a73c224ffaa4260c76a939a152372",
+    "r0_reverse": "09e1be7b0a54e2cb8e857b48b7694d7289671753187c5e31f3466ba44744f17c",
 }
 COMPACT_FINGERPRINTS = {
     "r0_forward": "1d9355c27861b2115fc90bf7fef2f3eae4bcbe7a9659a019f2aa9ba443078bdc",
@@ -62,13 +62,13 @@ COMPACT_FINGERPRINTS = {
 }
 MPA_STAGE_KEYS = {
     "r0_forward": COMPACT_STAGE_KEYS["r0_forward"],
-    "m0_forward": "c7cd778e66565bc060f23cec6ec5cd9204310dc5e78049cb13cdc9f6a311319d",
-    "r1_forward": "3533cefe3ff4a73d3ebd25227d4177b880062325b40621f9ef4ea8d64a68bcdc",
-    "m1_forward": "9f5e4955bc52753914669d7027d8482909e73f8a4bb86d11da96c70b13625e1e",
+    "m0_forward": "25dfe12019efb85e0d5efbf999c7c78861a74aeb01cc363bca7a9e42b872e451",
+    "r1_forward": "8cecfc0463a8d14bc530ebe7245e4a4739ad9d8236b24daf50d25ff30422df8d",
+    "m1_forward": "adf415e7d94fc253cdc44e46c5ddfab78c9b232ad03d694335aea7fd8874a8da",
     "readout": COMPACT_STAGE_KEYS["readout"],
-    "m1_reverse": "9682782cd45918565043481e3c137b8381cdee30481d37045c8c1248a58bdd5f",
-    "r1_reverse": "5c1aca5f9ea5484d6e64d27f9cfe087b9338d24742c3d8cf12b11ecd7ab203bd",
-    "m0_reverse": "ff8f407e6269b026fbd7c6ad6ff3257c952d03d1d22db44a161f32cc160587e1",
+    "m1_reverse": "59f0783bcaa67e02b75519cf014b54a744a3aa85a7be0f356e6af4c29c4fd53c",
+    "r1_reverse": "ed1915b2fd28e7cf8c388086909e14e239991cbbb95ffb1835230e77368e0114",
+    "m0_reverse": "cadc88e17519e53d5b32e8dc2735433c500ffd3c080f090859795462eb3d9aac",
     "r0_reverse": COMPACT_STAGE_KEYS["r0_reverse"],
 }
 MPA_FINGERPRINTS = {
@@ -409,10 +409,18 @@ def test_stage_package_schema_validates_optional_access_digest(tmp_path):
         stage_package.validate_stage_package_root(root)
 
 
-def test_compact_reference_mh0_stage_identities_are_unchanged():
-    model = _compact_model()
+def _assert_reference_identities(model, fingerprints, stage_keys):
     registry = load_foundation_stage_registry(None)
-    policy = _policy(model, registry, target="host", variants=HOST_STAGE_VARIANTS)
+    (host_policy,) = jit.host_policy_candidates(
+        "portable", flags=("-ffast-math", "-march=x86-64-v3")
+    )
+    policy = _policy(
+        model,
+        registry,
+        target="host",
+        variants=HOST_STAGE_VARIANTS,
+        host_policy=host_policy,
+    )
     resolution = symmetrix._resolve_mh0_stage_set(model, policy)
     identities = {
         row["stage"]: (row["stage_fingerprint"], row["stage_key"])
@@ -421,8 +429,14 @@ def test_compact_reference_mh0_stage_identities_are_unchanged():
     assert set(identities) == set(STAGE_ORDER)
     for stage in STAGE_ORDER:
         fingerprint, stage_key = identities[stage]
-        assert fingerprint == COMPACT_FINGERPRINTS[stage]
-        assert stage_key == COMPACT_STAGE_KEYS[stage]
+        assert fingerprint == fingerprints[stage]
+        assert stage_key == stage_keys[stage]
+
+
+def test_compact_reference_mh0_stage_identities_are_unchanged():
+    _assert_reference_identities(
+        _compact_model(), COMPACT_FINGERPRINTS, COMPACT_STAGE_KEYS
+    )
 
 
 @pytest.mark.skipif(
@@ -430,15 +444,4 @@ def test_compact_reference_mh0_stage_identities_are_unchanged():
 )
 def test_mpa_reference_mh0_stage_identities_are_unchanged():
     model = json.loads(MPA_INPUT.read_text(encoding="utf-8"))
-    registry = load_foundation_stage_registry(None)
-    policy = _policy(model, registry, target="host", variants=HOST_STAGE_VARIANTS)
-    resolution = symmetrix._resolve_mh0_stage_set(model, policy)
-    identities = {
-        row["stage"]: (row["stage_fingerprint"], row["stage_key"])
-        for row in resolution["stages"]
-    }
-    assert set(identities) == set(STAGE_ORDER)
-    for stage in STAGE_ORDER:
-        fingerprint, stage_key = identities[stage]
-        assert fingerprint == MPA_FINGERPRINTS[stage]
-        assert stage_key == MPA_STAGE_KEYS[stage]
+    _assert_reference_identities(model, MPA_FINGERPRINTS, MPA_STAGE_KEYS)

@@ -13,6 +13,11 @@
 // platform instead of pretending to run a child.
 namespace symmetrix::process {
 
+char** current_environment()
+{
+    return nullptr;
+}
+
 RunResult run(const RunRequest&)
 {
     RunResult result;
@@ -41,9 +46,22 @@ std::optional<std::string> which(const std::string&)
 #include <sys/wait.h>
 #include <unistd.h>
 
+#if defined(__APPLE__)
+#include <crt_externs.h>
+#else
 extern char** environ;
+#endif
 
 namespace symmetrix::process {
+
+char** current_environment()
+{
+#if defined(__APPLE__)
+    return *_NSGetEnviron();
+#else
+    return ::environ;
+#endif
+}
 
 namespace {
 
@@ -162,7 +180,7 @@ RunResult run(const RunRequest& request)
 
     std::vector<std::string> environment_storage;
     std::vector<char*> environment_pointers;
-    char** environment = environ;
+    char** environment = current_environment();
     if (request.environment.has_value()) {
         environment_storage = *request.environment;
         environment =

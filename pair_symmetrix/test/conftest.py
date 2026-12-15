@@ -3,6 +3,7 @@ import json
 import os
 import subprocess
 import sys
+from functools import lru_cache
 from pathlib import Path
 
 import pytest
@@ -20,6 +21,21 @@ _R1_CONTRACT = (
 def pytest_sessionfinish(session, exitstatus):
     if exitstatus == 0:
         os._exit(0)
+
+
+@pytest.fixture(scope="module")
+def prepare_host_r1(tmp_path_factory):
+    from symmetrix.mace_jit_host_artifact import prepare_jit_host_artifact
+
+    cache = tmp_path_factory.mktemp("pair-r1-jit")
+
+    @lru_cache(maxsize=None)
+    def prepare(model, precision):
+        result = prepare_jit_host_artifact(model, precision=precision, cache_root=cache)
+        assert result.artifact_path.is_file()
+        return result.artifact_path
+
+    return prepare
 
 
 @pytest.fixture(scope="session")

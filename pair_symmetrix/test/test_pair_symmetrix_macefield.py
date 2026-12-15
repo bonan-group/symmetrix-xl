@@ -159,6 +159,7 @@ def rank2_macefield_json_path(tmp_path_factory):
 )
 def test_lammps_kokkos_macefield_energy_forces_match_native(
     macefield_json_path,
+    prepare_host_r1,
     pair_style,
     formula,
     crystal,
@@ -176,6 +177,8 @@ def test_lammps_kokkos_macefield_energy_forces_match_native(
     native = native_symmetrix.MACEKokkos(str(macefield_json_path))
     # The Kokkos evaluator serves the prepared direct edge representation.
     native.set_streamed_edges("direct")
+    artifact = prepare_host_r1(macefield_json_path, "float64")
+    native._load_jit_host_plugin(str(artifact))
     atomic_numbers = atoms.get_atomic_numbers().tolist()
     mace_atomic_numbers = native.atomic_numbers
     i_list, j_list, r, xyz = neighbor_list("ijdD", atoms, native.r_cut)
@@ -184,7 +187,7 @@ def test_lammps_kokkos_macefield_energy_forces_match_native(
         [mace_atomic_numbers.index(atomic_numbers[i]) for i in range(num_nodes)],
         dtype=np.int32,
     )
-    num_neigh = np.asarray(np.bincount(j_list, minlength=num_nodes), dtype=np.int32)
+    num_neigh = np.asarray(np.bincount(i_list, minlength=num_nodes), dtype=np.int32)
     neigh_types = np.asarray(
         [mace_atomic_numbers.index(atomic_numbers[j]) for j in j_list], dtype=np.int32
     )
@@ -234,7 +237,7 @@ def test_lammps_kokkos_macefield_energy_forces_match_native(
             mass            1 {masses[0]}
             mass            2 {masses[1]}
 
-            pair_style      {pair_style}
+            pair_style      {pair_style} profile speed jit_host_artifact {artifact}
             pair_coeff      * * {macefield_json_path} {symbols[0]} {symbols[1]}
 
             run 0
@@ -252,9 +255,11 @@ def test_lammps_kokkos_macefield_energy_forces_match_native(
 
 def test_lammps_kokkos_rank2_macefield_energy_forces_match_native(
     rank2_macefield_json_path,
+    prepare_host_r1,
 ):
     test_lammps_kokkos_macefield_energy_forces_match_native(
         rank2_macefield_json_path,
+        prepare_host_r1,
         "symmetrix/mace/kk electric_field 0.01 0.0 0.0 no_domain_decomposition",
         "AlN",
         "wurtzite",

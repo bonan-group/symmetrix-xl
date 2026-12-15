@@ -162,7 +162,7 @@ void MACEKokkos<Precision>::load_mace_backbone(
 
     // Defensive check for already-selected model inputs that bypass
     // read_selected_mace_model, which applies the same guard before head
-    // selection and model-type validation.
+    // selection.
     require_compact_radial(file);
     const int format_version = file.value("symmetrix_format_version", 1);
     const std::string radial_representation = file.value(

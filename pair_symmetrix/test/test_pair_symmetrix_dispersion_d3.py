@@ -9,12 +9,11 @@ so no checkpoint is downloaded. Each LAMMPS run happens in a fresh process from
 by the Python extension.
 """
 
-import importlib.util
-import json
 import os
 import re
 import shutil
 import subprocess
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -27,21 +26,16 @@ except ImportError as exc:  # pragma: no cover - ase is a package dependency
 
 import symmetrix
 
-_REPOSITORY = Path(__file__).resolve().parents[2]
-_SYMMETRIX_TESTS = _REPOSITORY / "symmetrix" / "test"
-_R1_CONTRACT = (
-    _SYMMETRIX_TESTS
-    / "data"
-    / "execution_contracts"
-    / "jit_r1_mace_off23_small_contract.json"
-)
-
 _FUNCTIONAL = "pbe"
 _DAMPING = "bj"
 _PAIR_CUTOFF = 10.0
 _COORDINATION_CUTOFF = 10.0
 _SKIN = 2.0
 _BAR = 6.241509074460763e-7  # eV/A^3 per bar
+_PAIR_STYLES = {
+    "symmetrix/mace/kk": "float64",
+    "symmetrix/mace/float32/kk": "float32",
+}
 
 
 @pytest.fixture(scope="module")
@@ -54,22 +48,36 @@ def executable() -> str:
     return path
 
 
-def _compact_model(*atomic_numbers) -> dict:
-    helper = _SYMMETRIX_TESTS / "compact_r1_model.py"
-    if not helper.is_file() or not _R1_CONTRACT.is_file():
-        pytest.skip(f"the compact R1 test model helper is missing: {helper}")
-    spec = importlib.util.spec_from_file_location("compact_r1_model", helper)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    contract = json.loads(_R1_CONTRACT.read_text())
-    return module.foundation_r1_test_model(contract, atomic_numbers=atomic_numbers)
+@dataclass(frozen=True)
+class _DirectModel:
+    path: Path
+    artifacts: dict[str, Path]
+
+    def pair_style(self, style: str) -> str:
+        command, name, *settings = style.split(maxsplit=2)
+        precision = _PAIR_STYLES.get(name)
+        if precision is None:
+            return style
+        # This compact two-layer fixture carries R1, but no capacity R0
+        # contract. Provide the matching generated R1 for its speed profile.
+        return " ".join(
+            [
+                command,
+                name,
+                "profile speed jit_host_artifact",
+                str(self.artifacts[precision]),
+                *settings,
+            ]
+        )
 
 
 @pytest.fixture(scope="module")
-def model_path(tmp_path_factory) -> Path:
-    path = tmp_path_factory.mktemp("dispersion-d3") / "compact-mace.json"
-    path.write_text(json.dumps(_compact_model(1, 8), separators=(",", ":")))
-    return path
+def model(executable, direct_compact_model, prepare_host_r1) -> _DirectModel:
+    path, artifact = direct_compact_model((1, 8))
+    return _DirectModel(
+        path,
+        {"float64": artifact, "float32": prepare_host_r1(path, "float32")},
+    )
 
 
 @pytest.fixture(scope="module")
@@ -136,7 +144,7 @@ def _grid_gas(cells: int, spacing: float, *, seed: int = 5) -> Atoms:
 
 def _setup(
     data: Path,
-    model: Path,
+    model: _DirectModel,
     *,
     dispersion: bool,
     symbols: str = "H O",
@@ -145,7 +153,7 @@ def _setup(
     boundary: str = "p p p",
     base_style: str = "pair_style symmetrix/mace/kk",
 ) -> str:
-    style = pair_style or base_style
+    style = model.pair_style(pair_style or base_style)
     if dispersion and pair_style is None:
         style += (
             f" dispersion d3 {_FUNCTIONAL} {_DAMPING}"
@@ -159,7 +167,7 @@ def _setup(
             f"boundary {boundary}",
             f"read_data {data}",
             style,
-            f"pair_coeff * * {model} {coefficients or symbols}",
+            f"pair_coeff * * {model.path} {coefficients or symbols}",
             "neighbor 2.0 bin",
             "run_style verlet/kk",
             "thermo 1",
@@ -170,7 +178,12 @@ def _setup(
 
 
 def _execute(
-    executable: str, input_path: Path, *, processes: int = 1, mpiexec: str | None = None
+    executable: str,
+    input_path: Path,
+    *,
+    processes: int = 1,
+    mpiexec: str | None = None,
+    timeout: int = 1800,
 ) -> tuple[int, str]:
     # `-screen none` sends LAMMPS print output to the log, which is where the
     # RESULT line is read from; a run is otherwise silent.
@@ -196,8 +209,13 @@ def _execute(
         ],
         capture_output=True,
         text=True,
-        timeout=1800,
-        env={**os.environ, "OMP_NUM_THREADS": "1", "OMP_PROC_BIND": "false"},
+        timeout=timeout,
+        env={
+            **os.environ,
+            "OMP_NUM_THREADS": "1",
+            "OPENBLAS_NUM_THREADS": "1",
+            "OMP_PROC_BIND": "false",
+        },
     )
     log = log_path.read_text() if log_path.is_file() else ""
     return completed.returncode, log + completed.stdout + completed.stderr
@@ -212,7 +230,7 @@ def _read_dump(path: Path, columns: int) -> list[list[str]]:
 def run_case(
     tmp_path: Path,
     executable: str,
-    model: Path,
+    model: _DirectModel,
     data: Path,
     *,
     tag: str,
@@ -266,7 +284,12 @@ def run_case(
 
 
 def correction(
-    tmp_path: Path, executable: str, model: Path, atoms: Atoms, tag: str, **kwargs
+    tmp_path: Path,
+    executable: str,
+    model: _DirectModel,
+    atoms: Atoms,
+    tag: str,
+    **kwargs,
 ):
     """LAMMPS(corrected) - LAMMPS(plain): the correction alone."""
 
@@ -332,14 +355,14 @@ def assert_matches(
         assert np.max(np.abs(lammps_stress - expected["stress"])) < 1e-6 * stress_scale
 
 
-def test_dispersion_matches_native_evaluator(tmp_path, executable, model_path, native):
+def test_dispersion_matches_native_evaluator(tmp_path, executable, model, native):
     atoms = _sparse_gas()
-    measured = correction(tmp_path, executable, model_path, atoms, "parity")
+    measured = correction(tmp_path, executable, model, atoms, "parity")
     assert_matches(measured, native_reference(native, atoms))
 
 
 def test_dispersion_forces_match_finite_differences(
-    tmp_path, executable, model_path, native
+    tmp_path, executable, model, native
 ):
     atoms = _sparse_gas()
 
@@ -348,9 +371,9 @@ def test_dispersion_forces_match_finite_differences(
         positions = displaced.get_positions()
         positions[index, component] += offset
         displaced.set_positions(positions)
-        return correction(tmp_path, executable, model_path, displaced, tag)["energy"]
+        return correction(tmp_path, executable, model, displaced, tag)["energy"]
 
-    measured = correction(tmp_path, executable, model_path, atoms, "fd-reference")
+    measured = correction(tmp_path, executable, model, atoms, "fd-reference")
     assert_matches(measured, native_reference(native, atoms), stress=False)
 
     step = 1e-3
@@ -365,12 +388,12 @@ def test_dispersion_forces_match_finite_differences(
 
 
 def test_dispersion_element_symbols_set_atomic_numbers(
-    tmp_path, executable, model_path, native
+    tmp_path, executable, model, native
 ):
     atoms = _sparse_gas()
-    hydrogen = correction(tmp_path, executable, model_path, atoms, "symbols")
+    hydrogen = correction(tmp_path, executable, model, atoms, "symbols")
     swapped = correction(
-        tmp_path, executable, model_path, atoms, "symbols-swapped", symbols="O H"
+        tmp_path, executable, model, atoms, "symbols-swapped", symbols="O H"
     )
     swap_numbers = np.where(np.asarray(atoms.get_atomic_numbers()) == 1, 8, 1).astype(
         np.int32
@@ -382,17 +405,17 @@ def test_dispersion_element_symbols_set_atomic_numbers(
 
 
 def test_dispersion_triclinic_cell_matches_native_evaluator(
-    tmp_path, executable, model_path, native
+    tmp_path, executable, model, native
 ):
     atoms = _sparse_gas(
         cell=[[16.0, 0.0, 0.0], [5.0, 15.0, 0.0], [4.0, 3.0, 14.0]], seed=11
     )
-    measured = correction(tmp_path, executable, model_path, atoms, "triclinic")
+    measured = correction(tmp_path, executable, model, atoms, "triclinic")
     assert_matches(measured, native_reference(native, atoms))
 
 
 def test_dispersion_nonperiodic_axis_matches_native_evaluator(
-    tmp_path, executable, model_path, native
+    tmp_path, executable, model, native
 ):
     # The fixed axis must be longer than the widest D3 separation plus its
     # cutoff, otherwise the periodic reference would count image pairs that a
@@ -400,14 +423,12 @@ def test_dispersion_nonperiodic_axis_matches_native_evaluator(
     atoms = _sparse_gas(seed=13, shift=(0.5, 0.5, 0.5))
     atoms.cell[2, 2] = 24.0
     atoms.pbc = (True, True, False)
-    measured = correction(
-        tmp_path, executable, model_path, atoms, "slab", boundary="p p f"
-    )
+    measured = correction(tmp_path, executable, model, atoms, "slab", boundary="p p f")
     assert_matches(measured, native_reference(native, atoms), stress=False, rel=1e-6)
 
 
 def test_dispersion_float32_style_matches_native_evaluator(
-    tmp_path, executable, model_path, native
+    tmp_path, executable, model, native
 ):
     # The float32 pair style runs the same native D3 kernel at single precision;
     # the correction still has to land on the reference within float32 noise.
@@ -415,7 +436,7 @@ def test_dispersion_float32_style_matches_native_evaluator(
     measured = correction(
         tmp_path,
         executable,
-        model_path,
+        model,
         atoms,
         "float32",
         base_style="pair_style symmetrix/mace/float32/kk",
@@ -425,14 +446,14 @@ def test_dispersion_float32_style_matches_native_evaluator(
     assert_matches(measured, native_reference(native, atoms), stress=False, rel=1e-5)
 
 
-def test_dispersion_energy_is_accounted_per_atom(tmp_path, executable, model_path):
+def test_dispersion_energy_is_accounted_per_atom(tmp_path, executable, model):
     atoms = _sparse_gas()
     data = tmp_path / "per-atom.data"
     atoms.write(data, format="lammps-data", masses=True)
     record = run_case(
         tmp_path,
         executable,
-        model_path,
+        model,
         data,
         tag="per-atom",
         dispersion=True,
@@ -484,7 +505,7 @@ def test_dispersion_energy_is_accounted_per_atom(tmp_path, executable, model_pat
     ],
 )
 def test_dispersion_rejects_malformed_requests(
-    tmp_path, executable, model_path, pair_style, coefficients, expected
+    tmp_path, executable, model, pair_style, coefficients, expected
 ):
     atoms = _sparse_gas()
     data = tmp_path / "refused.data"
@@ -492,7 +513,7 @@ def test_dispersion_rejects_malformed_requests(
     code, output = run_case(
         tmp_path,
         executable,
-        model_path,
+        model,
         data,
         tag="refused",
         dispersion=True,
@@ -518,7 +539,7 @@ def test_dispersion_rejects_malformed_requests(
     "builder", [_sparse_gas, lambda: _grid_gas(3, 7.0)], ids=["eight", "twenty-seven"]
 )
 def test_dispersion_matches_native_evaluator_on_distributed_ranks(
-    tmp_path, executable, model_path, native, builder, ranks, base_style, rel
+    tmp_path, executable, model, native, builder, ranks, base_style, rel
 ):
     mpiexec = os.environ.get("MPIEXEC_EXECUTABLE") or shutil.which("mpiexec")
     if not mpiexec:
@@ -534,46 +555,17 @@ def test_dispersion_matches_native_evaluator_on_distributed_ranks(
         input_path.write_text(
             "\n".join(
                 [
-                    _setup(
-                        data, model_path, dispersion=dispersion, base_style=base_style
-                    ),
+                    _setup(data, model, dispersion=dispersion, base_style=base_style),
                     "run 0",
                     'print "RESULT pe=$(pe:%.17g)"',
                     "",
                 ]
             )
         )
-        log_path = input_path.with_suffix(".log")
-        completed = subprocess.run(
-            [
-                mpiexec,
-                "-n",
-                str(ranks),
-                executable,
-                "-screen",
-                "none",
-                "-log",
-                str(log_path),
-                "-k",
-                "on",
-                "t",
-                "1",
-                "-in",
-                str(input_path),
-            ],
-            capture_output=True,
-            text=True,
-            timeout=600,
-            env={
-                **os.environ,
-                "OMP_NUM_THREADS": "1",
-                "OPENBLAS_NUM_THREADS": "1",
-                "OMP_PROC_BIND": "false",
-            },
+        code, output = _execute(
+            executable, input_path, processes=ranks, mpiexec=mpiexec, timeout=600
         )
-        output = log_path.read_text() if log_path.is_file() else ""
-        output += completed.stdout + completed.stderr
-        assert completed.returncode == 0, output[-4000:]
+        assert code == 0, output[-4000:]
         marker = [line for line in output.splitlines() if line.startswith("RESULT ")]
         assert marker, output[-4000:]
         energies[dispersion] = float(marker[-1].split("pe=")[1])
@@ -599,9 +591,7 @@ def _energies(executable: str, input_path: Path) -> tuple[list[float], int]:
 @pytest.mark.parametrize(
     "ranks", [1, 2, 4], ids=["one-rank", "two-ranks", "four-ranks"]
 )
-def test_dispersion_reused_graph_matches_a_rebuild(
-    tmp_path, executable, model_path, ranks
-):
+def test_dispersion_reused_graph_matches_a_rebuild(tmp_path, executable, model, ranks):
     # Between reneighbour rebuilds only the coordinates are refreshed. An
     # evaluation that reuses the topology must therefore land on the same
     # energy a rebuilt graph gives at those same coordinates; a stale refresh
@@ -613,7 +603,7 @@ def test_dispersion_reused_graph_matches_a_rebuild(
     moving.write_text(
         "\n".join(
             [
-                _setup(data, model_path, dispersion=True),
+                _setup(data, model, dispersion=True),
                 "velocity all set 0.0 0.05 0.0 units box",
                 "fix integrate all nve",
                 "run 2",
@@ -627,36 +617,13 @@ def test_dispersion_reused_graph_matches_a_rebuild(
             ]
         )
     )
-    executed = [executable]
-    if ranks > 1:
-        executed = ["mpiexec", "-n", str(ranks)] + executed
-    log_path = moving.with_suffix(".log")
-    completed = subprocess.run(
-        [
-            *executed,
-            "-screen",
-            "none",
-            "-log",
-            str(log_path),
-            "-k",
-            "on",
-            "t",
-            "1",
-            "-in",
-            str(moving),
-        ],
-        capture_output=True,
-        text=True,
-        timeout=600,
-        env={
-            **os.environ,
-            "OMP_NUM_THREADS": "1",
-            "OPENBLAS_NUM_THREADS": "1",
-            "OMP_PROC_BIND": "false",
-        },
+    mpiexec = os.environ.get("MPIEXEC_EXECUTABLE") or shutil.which("mpiexec")
+    if ranks > 1 and not mpiexec:
+        pytest.skip("mpiexec is unavailable.")
+    code, output = _execute(
+        executable, moving, processes=ranks, mpiexec=mpiexec, timeout=600
     )
-    output = (log_path.read_text() if log_path.is_file() else "") + completed.stdout
-    assert completed.returncode == 0, output[-4000:]
+    assert code == 0, output[-4000:]
     values = [
         float(line.split("pe=")[1].split()[0])
         for line in output.splitlines()
@@ -667,9 +634,7 @@ def test_dispersion_reused_graph_matches_a_rebuild(
     assert values[0] == pytest.approx(values[1], rel=1e-12), values
 
 
-def test_dispersion_reissued_style_rebuilds_the_evaluator(
-    tmp_path, executable, model_path
-):
+def test_dispersion_reissued_style_rebuilds_the_evaluator(tmp_path, executable, model):
     # A re-issued same-style pair_style line rewrites the parameters on the
     # surviving instance, so the correction has to follow the new damping form
     # rather than the one the evaluator was first built with.
@@ -678,9 +643,9 @@ def test_dispersion_reissued_style_rebuilds_the_evaluator(
     atoms.write(data, format="lammps-data", masses=True)
 
     def run(tag: str, styles: list[str]) -> float:
-        lines = [_setup(data, model_path, dispersion=False)]
-        lines[5:6] = styles
-        lines += ["pair_coeff * * " + str(model_path) + " H O", "run 0"]
+        lines = [_setup(data, model, dispersion=False)]
+        lines.extend(model.pair_style(style) for style in styles)
+        lines += [f"pair_coeff * * {model.path} H O", "run 0"]
         lines.append('print "RESULT pe=$(pe:%.17g)"')
         input_path = tmp_path / f"{tag}.in"
         input_path.write_text("\n".join(lines) + "\n")
@@ -720,7 +685,7 @@ def test_dispersion_reissued_style_rebuilds_the_evaluator(
 )
 @pytest.mark.parametrize("ranks", [2, 4], ids=["two-ranks", "four-ranks"])
 def test_dispersion_distributed_correction_matches_one_rank(
-    tmp_path, executable, model_path, boundary, ranks
+    tmp_path, executable, model, boundary, ranks
 ):
     # Only a single fully periodic rank can use the native periodic graph; every
     # other configuration draws its edges from the pair's own list, whose ghost
@@ -747,7 +712,7 @@ def test_dispersion_distributed_correction_matches_one_rank(
         return correction(
             tmp_path,
             executable,
-            model_path,
+            model,
             atoms,
             tag=f"shell-{tag}",
             boundary=boundary,
@@ -778,7 +743,7 @@ def test_dispersion_distributed_correction_matches_one_rank(
 
 
 def test_dispersion_energy_is_stable_across_repeated_evaluations(
-    tmp_path, executable, model_path
+    tmp_path, executable, model
 ):
     # The correction's own forces would move the atoms over the run, so the
     # geometry is held fixed with `setforce`; every evaluation then sees the
@@ -791,7 +756,7 @@ def test_dispersion_energy_is_stable_across_repeated_evaluations(
     input_path.write_text(
         "\n".join(
             [
-                _setup(data, model_path, dispersion=True),
+                _setup(data, model, dispersion=True),
                 "fix hold all setforce 0.0 0.0 0.0",
                 "fix integrate all nve",
                 "run 4",

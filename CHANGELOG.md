@@ -86,9 +86,8 @@ All notable changes to Symmetrix-XL are documented in this file.
   target was passed on as `device`. `jit_product_artifact LAYER PATH BLOCKS`
   now names each layer's module, `jit_device_artifact` selects the CUDA or HIP
   backend of the build, and `pair_coeff` stops when an artifact comes without
-  its complete product set. `polar_lammps_jit_arguments` returns the settings
-  for a prepared calculator, and `format_lammps_arguments` quotes them for the
-  LAMMPS input.
+  its complete product set. Supply explicitly prepared Polar artifacts for
+  this LAMMPS route. The ASE direct route needs no generated Polar artifacts.
 - Fixed the CUDA dual-layer fixed-workspace plan (`mh0-dual-layer-tiled-v1`)
   for format-4 models when it runs more than one tile: each tile's
   second-interaction reverse added its direct M0 adjoint to rows that still

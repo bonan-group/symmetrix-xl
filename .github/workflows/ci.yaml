@@ -211,6 +211,8 @@ jobs:
         deactivate
 
     - name: Run pair style test suite
+      env:
+        PRTE_MCA_rmaps_default_mapping_policy: ":oversubscribe"
       run: |
         source .venv/bin/activate
         cd pair_symmetrix/test

@@ -3310,9 +3310,14 @@ def test_mh1_kokkos_repeated_calculations(mh1_si_artifact, dtype):
         assert np.allclose(
             kokkos.results["forces"], upstream.results["forces"], atol=tolerance
         )
-        assert np.allclose(
-            kokkos.results["stress"], upstream.results["stress"], atol=tolerance
+        # MACE expands the nonperiodic axes of its neighbor cell and uses
+        # that volume for stress. Compare both virials in the ASE cell.
+        upstream_cell = upstream._atoms_to_batch(moved)["cell"].reshape(3, 3)
+        upstream_volume = torch.linalg.det(upstream_cell).abs().item()
+        upstream_stress = upstream.results["stress"] * (
+            upstream_volume / moved.get_volume()
         )
+        assert np.allclose(kokkos.results["stress"], upstream_stress, atol=tolerance)
         if first_energy is None:
             first_energy = kokkos.results["energy"]
         elif displacement != 0.0:
@@ -4762,9 +4767,10 @@ def test_mh1_kokkos_exposes_synchronized_linear_controls(mh1_si_artifact):
         evaluator.set_e3_linear_backend("invalid")
 
     double_evaluator = native_symmetrix.MACENonlinearKokkos(str(model_path))
-    assert (
-        double_evaluator.tensor_product_execution_backend == "official_kokkos_mdrange"
-    )
+    assert double_evaluator.streamed_edges_mode == "direct"
+    assert double_evaluator.tensor_product_execution_backend == "mixed"
+    assert double_evaluator.tensor_product_channel_team_size == -1
+    assert double_evaluator.tensor_product_harmonic_team_size == -1
     expected_double_fused_gate = execution_space not in ("Cuda", "HIP")
     assert (
         double_evaluator.fused_gate_normalization_reverse_available

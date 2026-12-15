@@ -356,33 +356,11 @@ pair style never falls back to the portable backbone. After the first
 evaluation the log reports `MACE Polar JIT executed N/N product layers;
 backbone fallbacks 0`.
 
-The ASE calculator prepares the complete set. Construct it with the precision
-and backend of the pair style, then print the settings:
-
-```python
-from symmetrix.calculator import Symmetrix
-from symmetrix.mace_nonlinear_jit_artifact import (
-    format_lammps_arguments,
-    polar_lammps_jit_arguments,
-)
-
-calculator = Symmetrix("MACE-POLAR-1-M.json", dtype="float32", streamed_edges="direct")
-print(format_lammps_arguments(polar_lammps_jit_arguments(calculator)))
-```
-
-`format_lammps_arguments` quotes each path for the LAMMPS input. Pass the
-printed text as one variable and end the `pair_style` line with
-`${jit_arguments}`:
-
-```bash
-lmp -k on t 1 -var jit_arguments "$(python polar_settings.py)" -in in.polar
-```
-
-Use `-k on g 1` for a CUDA or HIP build. If the script fails, the variable is
-empty and the pair style runs the portable backbone, so check that the log
-shows `MACE Polar JIT executed N/N product layers`. Product modules that the
-calculator takes from an installed prebuilt catalog have no JIT manifest; the
-helper refuses them.
+The ASE calculator's `streamed_edges="direct"` route needs no generated
+Polar artifacts. Prepare the backbone and all product modules explicitly for
+the model, precision, and backend of the LAMMPS build. Use the
+`pair_style` settings above to point LAMMPS at those cache entries.
+Use `-k on g 1` for a CUDA or HIP build.
 
 For MACEField JSON models, use the Kokkos pair style with an explicit
 uniform electric field:

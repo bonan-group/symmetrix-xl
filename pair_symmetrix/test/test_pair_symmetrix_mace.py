@@ -47,6 +47,9 @@ def test_pair_coeff_rejects_format_one_pair_spline_model(tmp_path):
     path.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
     lmp = lammps(cmdargs=["-screen", "none", "-k", "on", "t", "1", "-sf", "kk"])
     try:
+        lmp.commands_string(
+            "units metal\nregion box block 0 1 0 1 0 1\ncreate_box 2 box"
+        )
         lmp.command("pair_style symmetrix/mace/kk")
         with pytest.raises(Exception, match=re.escape(MESSAGE)):
             lmp.command(f"pair_coeff * * {path} H O")

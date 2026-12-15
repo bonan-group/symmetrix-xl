@@ -17,6 +17,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 from symmetrix.cli import main as cli
@@ -393,19 +394,134 @@ def test_standalone_rejects_a_model_digest_mismatch(
     assert not (base / "package").exists() or not any((base / "package").iterdir())
 
 
-def test_standalone_rejects_mh1_float64(prepare_executable, mh1_model, tmp_path):
+def test_standalone_mh1_host_float64_package(
+    prepare_executable, mh1_model, tmp_path, monkeypatch
+):
+    from test_mh1_pipeline_device_walk import _edge_geometry, _two_species_graph
+
+    from symmetrix import symmetrix as native
+    from symmetrix.mace_nonlinear_execution_contract import (
+        make_execution_mh1_v4_contract,
+    )
+    from symmetrix.mh1_pipeline_artifact import (
+        _mh1_lookup_options,
+        _mh1_stage_set_policy,
+    )
+    from symmetrix.mh1_pipeline_topology import (
+        load_mh1_pipeline_bundle,
+        mh1_model_extents,
+        mh1_packet_extents,
+        mh1_pipeline_artifact_stages,
+        mh1_pipeline_bundle_json,
+    )
+
+    if native._kokkos_default_execution_space() not in {"OpenMP", "Serial"}:
+        pytest.skip("standalone host package execution requires a CPU backend")
+    if not native._kokkos_is_initialized():
+        native._init_kokkos()
+
     base = _private_root(tmp_path)
+    output = base / "package"
     completed = _run(
         prepare_executable,
         mh1_model,
-        output_root=base / "package",
+        output_root=output,
         cache_root=base / "cache",
         directory=base,
         pipeline="mh1",
         precision="float64",
+        stage_jobs=2,
     )
-    assert completed.returncode == 2
-    assert "float32" in _result(completed)["reason"]
+    assert completed.returncode == 0, completed.stderr or completed.stdout
+    result = _result(completed)
+    assert result["status"] == "ready"
+    assert result["precision"] == "float64"
+    stages = mh1_pipeline_artifact_stages()
+    assert result["compiled"] == len(stages)
+    _assert_package_layout(output, result, stages)
+
+    monkeypatch.setenv("SYMMETRIX_JIT_HOST_TARGET", "portable")
+    monkeypatch.delenv("SYMMETRIX_JIT_HOST_FLAGS", raising=False)
+    monkeypatch.setenv("CXX", str(_sentinel_compiler(base)))
+    walk = native.MACENonlinearKokkos(str(mh1_model))
+    model_data = json.loads(mh1_model.read_text())
+    # Resolve with the standalone producer's identity and host policy.
+    manifest = json.loads(Path(result["stages"][0]["manifest"]).read_text())
+    host_policy = manifest["provenance"]["host_jit_policy"]
+    policy = _mh1_stage_set_policy(
+        model_data,
+        variants={},
+        source_root=None,
+        target="host",
+        evaluator=walk,
+        precision="float64",
+    )
+    policy.update(
+        result["provenance"],
+        host_policy=host_policy,
+        cxx_flags=[*host_policy["flags"], "-fopenmp"],
+        git_provenance=manifest["provenance"]["git"],
+    )
+    resolution = native._resolve_mh1_stage_set(model_data, policy)
+    options = _mh1_lookup_options(
+        policy,
+        cache_root=_private_root(base / "consumer-cache"),
+        compile_on_miss=False,
+        stage_jobs=0,
+        package_roots=(output,),
+        requested_roots=(),
+    )
+    lookup = native._resolve_stage_set(resolution, options)
+    assert lookup["status"] == "ready", lookup["reason"]
+    assert lookup["row_package_hits"] == len(stages)
+    assert all(stage["source_free"] for stage in lookup["outcomes"])
+    records = [
+        dict(stage["record"], artifact_sha256=stage["record"]["so_sha256"])
+        for stage in lookup["outcomes"]
+    ]
+    packet_extents = mh1_packet_extents(make_execution_mh1_v4_contract(model_data))
+    model_extents = mh1_model_extents(model_data)
+    bundle = mh1_pipeline_bundle_json(packet_extents, records)
+    load_mh1_pipeline_bundle(walk, bundle, packet_extents, model_extents)
+    assert walk.mh1_pipeline_bundle_ready
+    walk.set_mh1_pipeline_walk("native")
+    oracle = native.MACENonlinearKokkos(str(mh1_model))
+    oracle.set_mh1_pipeline_walk("whole-module")
+
+    graph = _two_species_graph((8, 16))
+    num_nodes, node_types, num_neigh, sources, neigh_types, xyz, radius = graph
+    receivers, edge_sources = _edge_geometry(num_nodes, num_neigh, sources)
+    token = walk._prepare_factorized_graph(
+        num_nodes, node_types, num_neigh, sources, neigh_types
+    )
+    walk._compute_prepared_factorized(token, xyz.reshape(-1), radius)
+    oracle.compute_node_energies_forces(*graph)
+    assert walk.mh1_last_evaluation_ran_walk
+    assert walk.factorized_fallback_evaluation_count == 0
+    assert not oracle.mh1_last_evaluation_ran_walk
+    np.testing.assert_allclose(
+        walk.node_energies, oracle.node_energies, rtol=0, atol=1e-5, equal_nan=False
+    )
+    np.testing.assert_allclose(
+        walk._reduce_atom_forces(num_nodes, receivers, edge_sources),
+        oracle._reduce_atom_forces(num_nodes, receivers, edge_sources),
+        rtol=0,
+        atol=1e-4,
+        equal_nan=False,
+    )
+    np.testing.assert_allclose(
+        walk._reduce_stress(1.0, xyz),
+        oracle._reduce_stress(1.0, xyz),
+        rtol=0,
+        atol=1e-5,
+        equal_nan=False,
+    )
+
+    fp32 = native.MACENonlinearKokkosFloat(str(mh1_model))
+    with pytest.raises(RuntimeError, match="scalar_kind: 2 != 1"):
+        load_mh1_pipeline_bundle(fp32, bundle, packet_extents, model_extents)
+    assert not fp32.mh1_pipeline_bundle_ready
+    assert not (base / "compiler-launches.log").exists()
 
 
 def test_selection_policy_show_renders_the_persisted_document(capsys):

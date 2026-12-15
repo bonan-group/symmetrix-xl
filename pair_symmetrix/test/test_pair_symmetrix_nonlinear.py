@@ -33,7 +33,6 @@ def _kokkos_cmdargs():
 def _lmp_executable():
     candidates = [
         os.environ.get("SYMMETRIX_LAMMPS_BINARY"),
-        "/tmp/m7a-lammps-cpu.YwYqLH/build/lmp",
         shutil.which("lmp"),
     ]
     for candidate in candidates:

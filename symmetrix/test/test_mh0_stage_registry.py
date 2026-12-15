@@ -41,7 +41,16 @@ DEVICE_TARGET = {
 }
 
 
-def _policy(model, registry, *, target, variants, edge_tile=64, profile="generic_abi3"):
+def _policy(
+    model,
+    registry,
+    *,
+    target,
+    variants,
+    edge_tile=64,
+    profile="generic_abi3",
+    host_policy=None,
+):
     native = symmetrix
     build_base = dict(registry.STAGE_BUILD)
     if profile != "generic_abi3":
@@ -70,7 +79,8 @@ def _policy(model, registry, *, target, variants, edge_tile=64, profile="generic
         "model_file_sha256": _canonical_fingerprint({"model_file": model}),
     }
     if target == "host":
-        host_policy = jit.resolve_host_jit_policy(jit._compiler_argv(None))
+        if host_policy is None:
+            host_policy = jit.resolve_host_jit_policy(jit._compiler_argv(None))
         policy["host_policy"] = dict(host_policy.identity)
         policy["cxx_flags"] = [*host_policy.flags, "-fopenmp"]
     else:

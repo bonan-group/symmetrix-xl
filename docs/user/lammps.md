@@ -277,13 +277,12 @@ unit it is launched with. `jit_device_artifact` selects the CUDA or HIP
 backend of the build and is refused by a CPU build. `pair_coeff` stops when an
 artifact comes without one module per layer; nothing falls back to the portable
 backbone. Every artifact is read with the `manifest.json` of its own JIT cache
-entry, so keep the entries where the calculator prepared them. A calculator
-constructed with `streamed_edges="direct"` prepares the complete set, and
-`format_lammps_arguments(polar_lammps_jit_arguments(calculator))` from
-`symmetrix.mace_nonlinear_jit_artifact` returns the quoted settings to append
-to `pair_style`; `pair_symmetrix/README.md` shows the recipe. An empty
-settings variable selects the portable backbone, so check that the log shows
-`MACE Polar JIT executed N/N product layers`.
+entry. Prepare the matching backbone and product modules explicitly for
+generated LAMMPS execution. The ASE calculator's
+`streamed_edges="direct"` route needs no generated Polar artifacts.
+The `pair_symmetrix/README.md` file shows the `pair_style` settings.
+The LAMMPS log reports
+`MACE Polar JIT executed N/N product layers` after a generated evaluation.
 
 Backbone artifact selection is independent of the electrostatic solver. The
 JSON remains solver-neutral: `polar_electrostatics auto` chooses real space

@@ -54,6 +54,9 @@ struct RunResult {
 // only an unrecoverable temp-file/pipe setup problem propagates.
 RunResult run(const RunRequest& request);
 
+// Borrow this process's null-terminated environment on POSIX.
+char** current_environment();
+
 // Python: shutil.which (PATH lookup; absolute/relative paths with a slash are
 // resolved directly). Returns nullopt when no executable is found.
 std::optional<std::string> which(const std::string& executable);

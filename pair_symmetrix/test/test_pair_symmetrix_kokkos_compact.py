@@ -962,13 +962,17 @@ def test_a_model_that_fails_to_load_is_a_lammps_error(
     assert completed.stdout.splitlines()[-1] == "CLOSED"
 
 
-def test_pair_style_requires_metal_units(tmp_path, compact_model_path):
+def test_pair_style_requires_metal_units(
+    tmp_path, compact_model_path, host_artifact_path
+):
     # Positions are read in the input's length unit and energies returned in
     # its energy unit; the models use Angstrom and eV.
     completed, log_text = _run_deck(
         tmp_path,
         "units-real",
-        _static_deck(compact_model_path, _REISSUE_BASE, units="real"),
+        _static_deck(
+            compact_model_path, _reissue_style(host_artifact_path), units="real"
+        ),
         stages=[["first", "run 0"]],
         timeout=300,
     )
