@@ -751,10 +751,8 @@ def test_prepare_cli_dry_run_matches_request_refusals(
     assert list(tmp_path.iterdir()) == [model]
 
 
-def test_prepare_cli_dry_run_matches_real_single_layer_bundle(
-    tmp_path, capsys, monkeypatch
-):
-    from symmetrix.cli import main as cli
+@pytest.fixture
+def single_layer_prepare_model(tmp_path, monkeypatch):
     from test_single_layer_foundation_pipeline import _executable_single_layer_model
 
     model = tmp_path / "model.json"
@@ -762,9 +760,24 @@ def test_prepare_cli_dry_run_matches_real_single_layer_bundle(
     cache = tmp_path / "jit"
     monkeypatch.setenv("SYMMETRIX_JIT_CACHE", str(cache))
     monkeypatch.setenv("SYMMETRIX_JIT_HOST_TARGET", "portable")
-    args = ["prepare", str(model), "--stages", "--precision", "float32"]
+    return model, cache
 
-    planned = _dry_run(capsys, model, "--stages", "--precision", "float32")
+
+@pytest.mark.parametrize(
+    "backend",
+    [
+        pytest.param("host", marks=pytest.mark.host),
+        pytest.param("cuda", marks=pytest.mark.cuda),
+    ],
+)
+def test_prepare_cli_dry_run_matches_real_single_layer_bundle(
+    tmp_path, capsys, single_layer_prepare_model, backend
+):
+    from symmetrix.cli import main as cli
+
+    model, cache = single_layer_prepare_model
+    options = ["--stages", "--precision", "float32", "--backend", backend]
+    planned = _dry_run(capsys, model, *options)
     assert list(tmp_path.iterdir()) == [model]
     assert planned.pop("dry_run") is True
     assert planned["stages"] == [
@@ -776,12 +789,23 @@ def test_prepare_cli_dry_run_matches_real_single_layer_bundle(
     ]
     assert set(planned["stage_variants"]) == set(planned["stages"])
 
-    assert cli.main(args) == 0
+    assert cli.main(["prepare", str(model), *options]) == 0
     actual = json.loads(capsys.readouterr().out)
     artifacts = [Path(path) for path in actual.pop("artifacts")]
     assert len(artifacts) == len(planned["stages"])
     assert all(path.is_file() and cache in path.parents for path in artifacts)
     assert actual == planned
+
+
+@pytest.mark.cuda
+def test_prepare_cli_cuda_evaluator_refuses_default_host_bundle(
+    capsys, single_layer_prepare_model
+):
+    from symmetrix.cli import main as cli
+
+    model, _ = single_layer_prepare_model
+    assert cli.main(["prepare", str(model), "--stages", "--precision", "float32"]) == 1
+    assert "target does not match the CUDA device" in capsys.readouterr().err
 
 
 def test_prepare_cli_dry_run_accepts_hip_backend(tmp_path, capsys):
