@@ -443,6 +443,7 @@ def test_staged_mh1_one_joined_walk(mh1_model_path, dtype, monkeypatch):
     make_cursor = pipeline_artifacts.make_mh1_cursor
 
     def record_cursor(handle, model, graph, **kwargs):
+        assert handle.evaluator is calculator.evaluator
         assert graph.payload["nodes"] == sum(map(len, structures))
         cursor, carrier = make_cursor(handle, model, graph, **kwargs)
         cursors.append(cursor)
@@ -456,7 +457,7 @@ def test_staged_mh1_one_joined_walk(mh1_model_path, dtype, monkeypatch):
     (cursor,) = cursors
     assert cursor.position() == "finished"
     assert cursor.precision == dtype
-    assert cursor.bundle_generation == calculator._mh1_pipeline_generation
+    assert calculator.evaluator.mh1_pipeline_module_count == 17
     for stage in ("r1_forward", "r1_reverse"):
         assert cursor._launched_module_path(stage)
     for result, atoms in zip(results, structures, strict=True):
