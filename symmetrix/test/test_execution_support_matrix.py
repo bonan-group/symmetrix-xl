@@ -76,6 +76,20 @@ def test_generated_matrix_describes_complete_maceles_models(matrix):
     assert "MACELES is not supported in LAMMPS" in generated
 
 
+def test_staged_mh1_batch_admission(matrix):
+    batch = matrix.render_matrix().split("## Multi-structure batch evaluation")[1]
+    batch = batch.split("\n## ")[0]
+    assert "`mh1-bundle`" in batch
+    assert 'mh1_pipeline_walk="native"' in batch
+    assert "untiled" in batch
+    assert "host-built neighbor lists" in batch
+    assert "`float32` or `float64` where admitted" in batch
+    refused = batch.split("Refused by name")[1]
+    assert "SYMMETRIX_NEIGHBOR_BACKEND=kokkos" in refused
+    assert "use_tiled_execution=True" in refused
+    assert "MH-1 staged," not in refused
+
+
 def test_check_mode_reports_a_drifted_document(matrix, tmp_path, monkeypatch):
     drifted = tmp_path / "execution_support_matrix.md"
     drifted.write_text(

@@ -572,7 +572,9 @@ Admitted routes are:
   compact edge arrays.
 - Staged MH-1 (`execution_pipeline="staged"`, `staged_mechanism="mh1-bundle"`)
   for `MACE_Nonlinear` in `float32` or `float64` where admitted. The native
-  walk uses one cursor over host-built candidate lists. Each segment supplies
+  walk (`mh1_pipeline_walk="native"`) requires an untiled plan and uses one
+  cursor over host-built candidate lists. Set `SYMMETRIX_NEIGHBOR_BACKEND`
+  to `host` or leave it at `automatic`. Each segment supplies
   its own periodic images and cell. In-skin motion reuses the cursor and a
   cell change refreshes reference edge vectors. The native stress reduction
   uses each structure's compact receiver rows and volume.

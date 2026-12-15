@@ -486,11 +486,7 @@ REMOVED_STAGE_INTERFACES: tuple[RemovedInterfaceRow, ...] = (
 #: capability-based at runtime -- any backend whose evaluator exposes the
 #: batch surfaces is admitted, and a backend that does not refuses by name --
 #: so ``qualified_backend`` records the qualification evidence, not the
-#: admission rule. The recorded evidence is the host CPU/OpenMP build, a CUDA
-#: ``sm_120`` build (RTX 5090), and a HIP ``gfx1151`` build (flask), with zero
-#: backend fallbacks, for the two admitted families and both dtypes; the
-#: whole-module arm serves both families, and the staged arm serves standard
-#: ``MACE`` through its MH-0 foundation cursor.
+#: admission rule. Qualification varies by family and route.
 BATCH_FAMILIES: tuple[BatchFamilyRow, ...] = (
     BatchFamilyRow(
         family="`MACE` (MH-0)",
@@ -508,8 +504,10 @@ BATCH_FAMILIES: tuple[BatchFamilyRow, ...] = (
         dtypes="`float32`, `float64`",
         qualified_backend="host CPU/OpenMP, CUDA `sm_120`",
         parity=(
-            "bit-exact energy and forces, `dS 1.4e-20` (float32); "
-            "`dF 1.4e-17 eV/A`, `dS 5.1e-20` (float64)"
+            "whole-module bit-exact energy and forces, `dS 1.4e-20` (float32); "
+            "`dF 1.4e-17 eV/A`, `dS 5.1e-20` (float64). Staged batch tests "
+            "compare energy, per-atom energies, forces and stress with absolute "
+            "tolerances of `1e-5` (float32) and `1e-12` (float64)"
         ),
     ),
 )
@@ -1005,20 +1003,29 @@ def render_matrix(entries: Sequence | None = None) -> str:
             'Voigt 6) is present only when `"stress"` is requested. '
             "Unrequested keys are absent. The whole-module direct route "
             "serves the standard `MACE` (MH-0) and `MACE_Nonlinear` (MH-1) "
-            "families, and the staged route serves standard `MACE` through "
-            "its MH-0 foundation cursor (`staged_mechanism == "
-            "`foundation-cursor``); admission is capability-based (any "
-            "backend whose evaluator exposes the batch surfaces is admitted, "
-            "and one that does not refuses by name), with zero backend "
-            "fallbacks."
+            "families. Staged execution uses the MH-0 foundation cursor "
+            "(`foundation-cursor`) or the MH-1 bundle (`mh1-bundle`). "
+            "Admission requires the evaluator's batch surfaces and the "
+            "requested precision on the selected target. There is no backend "
+            "fallback."
+        ),
+        "",
+        (
+            "Staged MH-1 requires an untiled native walk "
+            '(`mh1_pipeline_walk="native"`) and host-built neighbor lists '
+            "(`SYMMETRIX_NEIGHBOR_BACKEND=automatic` or `host`). One retained "
+            "cursor evaluates the joined graph in `float32` or `float64` "
+            "where admitted. Each structure keeps its own periodic images, "
+            "cell and stress normalization."
         ),
         "",
         *_batch_table(),
         "",
         (
             "Refused by name, each a `ValueError` naming the limit and the "
-            "remedy: a non-foundation staged route (MH-1 staged, `MACELES` "
-            "staged, `MACE_Polar` staged); an evaluator execution mode that "
+            "remedy: an inactive MH-1 bundle, a staged MH-1 Python reference "
+            "walk or an explicit `SYMMETRIX_NEIGHBOR_BACKEND=kokkos` request "
+            "on staged MH-1; any other staged family; an execution mode that "
             "is not a prepared direct mode; the alchemical route; an "
             "electric-field coupled (MACEField) model; the MACE_Polar "
             "family; MACELES; a configured dispersion correction; a selected "
