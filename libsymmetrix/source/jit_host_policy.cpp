@@ -28,6 +28,43 @@
 
 namespace symmetrix::hostpolicy {
 
+// Python: jit._HOST_CXX_AMBIENT_INCLUDE_VARIABLES. The host compile and its
+// flag probes run without these so an ambient include path cannot change what
+// a probe or a generated artifact compiles against.
+std::optional<std::vector<std::string>> sanitized_host_cxx_environment(
+    std::vector<std::string>* diagnostics)
+{
+    static constexpr std::string_view ambient[] = {
+        "CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH"};
+#if defined(_WIN32)
+    // Inherit the ambient environment: the native prepare path reports the
+    // unsupported platform before any child is spawned.
+    (void)diagnostics;
+    return std::nullopt;
+#else
+    std::vector<std::string> environment;
+    for (char** entry = process::current_environment();
+         entry != nullptr && *entry != nullptr; ++entry) {
+        const std::string_view variable(*entry);
+        const std::size_t separator = variable.find('=');
+        const std::string name(variable.substr(0, separator));
+        bool dropped = false;
+        for (const auto candidate : ambient) {
+            if (name != candidate)
+                continue;
+            dropped = true;
+            if (diagnostics != nullptr)
+                diagnostics->push_back(
+                    "ignored ambient " + std::string(candidate)
+                    + " for deterministic host C++ compilation");
+        }
+        if (!dropped)
+            environment.emplace_back(variable);
+    }
+    return environment;
+#endif
+}
+
 namespace {
 
 std::string trim(const std::string& value)
@@ -196,43 +233,6 @@ std::string resolved_path(const std::string& path)
     std::error_code ignored;
     const auto canonical = std::filesystem::weakly_canonical(path, ignored);
     return ignored ? path : canonical.string();
-}
-
-// Python: jit._HOST_CXX_AMBIENT_INCLUDE_VARIABLES. The host compile and its
-// flag probes run without these so an ambient include path cannot change what
-// a probe or a generated artifact compiles against.
-std::optional<std::vector<std::string>> sanitized_host_cxx_environment(
-    std::vector<std::string>* diagnostics)
-{
-    static constexpr std::string_view ambient[] = {
-        "CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH"};
-#if defined(_WIN32)
-    // Inherit the ambient environment: the native prepare path reports the
-    // unsupported platform before any child is spawned.
-    (void)diagnostics;
-    return std::nullopt;
-#else
-    std::vector<std::string> environment;
-    for (char** entry = process::current_environment();
-         entry != nullptr && *entry != nullptr; ++entry) {
-        const std::string_view variable(*entry);
-        const std::size_t separator = variable.find('=');
-        const std::string name(variable.substr(0, separator));
-        bool dropped = false;
-        for (const auto candidate : ambient) {
-            if (name != candidate)
-                continue;
-            dropped = true;
-            if (diagnostics != nullptr)
-                diagnostics->push_back(
-                    "ignored ambient " + std::string(candidate)
-                    + " for deterministic host C++ compilation");
-        }
-        if (!dropped)
-            environment.emplace_back(variable);
-    }
-    return environment;
-#endif
 }
 
 // x86-64 microarchitecture level feature tables (jit._X86_64_V3_FEATURES,

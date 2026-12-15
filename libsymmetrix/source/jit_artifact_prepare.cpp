@@ -131,41 +131,6 @@ void make_private_directories(const std::filesystem::path& path)
     }
 }
 
-// Python: jit._sanitized_host_cxx_environment. Ambient include paths are
-// removed before any host compile so an environment variable cannot change
-// what a generated artifact is compiled against; each removal is reported.
-std::optional<std::vector<std::string>> sanitized_host_cxx_environment(
-    std::vector<std::string>& diagnostics)
-{
-    static constexpr std::string_view ambient[] = {
-        "CPATH", "C_INCLUDE_PATH", "CPLUS_INCLUDE_PATH"};
-#if defined(_WIN32)
-    // Inherit the ambient environment; the native prepare path reports the
-    // unsupported platform before any child process is spawned.
-    (void)diagnostics;
-    return std::nullopt;
-#else
-    std::vector<std::string> environment;
-    for (char** entry = ::environ; entry != nullptr && *entry != nullptr;
-         ++entry) {
-        const std::string_view variable(*entry);
-        const std::string name(variable.substr(0, variable.find('=')));
-        bool dropped = false;
-        for (const auto candidate : ambient) {
-            if (name != candidate)
-                continue;
-            dropped = true;
-            diagnostics.push_back(
-                "ignored ambient " + std::string(candidate)
-                + " for deterministic host C++ compilation");
-        }
-        if (!dropped)
-            environment.emplace_back(variable);
-    }
-    return environment;
-#endif
-}
-
 std::filesystem::path make_staging_directory(
     const std::filesystem::path& root, const std::string& cache_key)
 {
@@ -826,7 +791,8 @@ PrepareResult prepare_artifact(const PrepareRequest& request)
             std::optional<std::vector<std::string>> environment =
                 request.compile.environment;
             if (!environment.has_value())
-                environment = sanitized_host_cxx_environment(diagnostics);
+                environment = hostpolicy::sanitized_host_cxx_environment(
+                    &diagnostics);
             const auto completed = process::run(
                 {invocation, std::nullopt, environment,
                  request.compile.timeout});

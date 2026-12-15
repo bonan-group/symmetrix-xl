@@ -65,6 +65,10 @@ std::vector<std::string> compiler_argv(
     const std::optional<std::string>& cxx,
     const std::optional<std::vector<std::string>>& command = std::nullopt);
 
+// Compiler probes and builds ignore ambient include paths.
+std::optional<std::vector<std::string>> sanitized_host_cxx_environment(
+    std::vector<std::string>* diagnostics);
+
 struct CompilerIdentity {
     std::vector<std::string> command; // resolved, argv[0]-first
     nlohmann::json identity;          // cache-key compiler identity object

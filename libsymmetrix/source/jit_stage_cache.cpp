@@ -5,6 +5,7 @@
 #include <chrono>
 #include <clocale>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
@@ -735,13 +736,6 @@ constexpr unsigned kRenameNoreplace = 1;
 #  endif
 #endif
 
-#if defined(__APPLE__)
-// Python: jit._darwin_renameatx_np.
-extern "C" int renameatx_np(const char*, int, const char*, int, unsigned int);
-constexpr int kDarwinAtFdCwd = -2;
-constexpr unsigned kDarwinRenameExcl = 0x00000004;
-#endif
-
 enum class RenameFailureKind {
     // The rename succeeded or lost the race; not an error.
     published,
@@ -849,8 +843,8 @@ bool publish_directory_no_replace(
         failure = errno;
 #elif defined(__APPLE__)
         if (::renameatx_np(
-                source.c_str(), kDarwinAtFdCwd, destination.c_str(),
-                kDarwinAtFdCwd, kDarwinRenameExcl)
+                AT_FDCWD, source.c_str(), AT_FDCWD, destination.c_str(),
+                RENAME_EXCL)
             == 0)
             return true;
         failure = errno;
