@@ -513,7 +513,12 @@ function(symmetrix_add_prebuilt_operator_artifacts)
                 target_compile_options(${_symmetrix_binary_target} PRIVATE
                     "-march=${SYMMETRIX_HOST_ARCH}")
             endif()
-            if(SYMMETRIX_FAST_MATH)
+            # Host R0 has only a strict identity in the installed catalog.
+            # Keep the extension's fast-math setting out of those modules.
+            if(_symmetrix_operator STREQUAL "R0")
+                target_compile_options(${_symmetrix_binary_target} PRIVATE
+                    "$<$<COMPILE_LANG_AND_ID:CXX,GNU,Clang,AppleClang>:-fno-fast-math;-ffp-contract=off>")
+            elseif(SYMMETRIX_FAST_MATH)
                 target_compile_options(${_symmetrix_binary_target} PRIVATE
                     "$<$<COMPILE_LANGUAGE:CXX>:-ffast-math>")
             endif()

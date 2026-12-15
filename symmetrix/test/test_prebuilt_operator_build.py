@@ -521,6 +521,7 @@ def test_host_prebuilt_target_binds_ambient_isa_flags(tmp_path):
         "-B",
         build,
         "-DCMAKE_CXX_FLAGS=-mavx512f",
+        "-DSYMMETRIX_FAST_MATH=ON",
         "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
     )
 
@@ -538,6 +539,10 @@ def test_host_prebuilt_target_binds_ambient_isa_flags(tmp_path):
     ]
     assert generated_commands
     assert all("-mavx512f" in command for command in generated_commands)
+    for command in generated_commands:
+        assert "-ffast-math" not in command
+        assert "-fno-fast-math" in command
+        assert "-ffp-contract=off" in command
     assert all("-march=x86-64-v3" in command for command in generated_commands)
 
 
