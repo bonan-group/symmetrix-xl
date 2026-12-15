@@ -4249,39 +4249,41 @@ std::string mh1_node_program_host_node_reverse_body_tile(
                 "        pre_gate_adjoint, nodes, linear_parameters + "
             + std::to_string(contract.linear_res.pack_offset)
             + ",\n        up_adjoint);\n";
-        text += "    if (density_scale != Scalar(0)) {\n"
-                "        for (std::int32_t node = 0; node < nodes; ++node) {\n"
-                "            const Scalar normalization = Scalar(1)\n"
-                "                + density_scale * density[node];\n"
-                "            const Scalar density_value =\n"
-                "                mh1_node_program_density_adjoint_tile(\n"
-                "                    pre_gate_adjoint, messages, node, nodes,\n"
-                "                    linear_parameters + "
-            + std::to_string(contract.linear_1.pack_offset)
-            + ",\n                    tile_first, resident_stride);\n"
-                "            density_adjoint[node] = -density_scale * density_value\n"
-                "                / (normalization * normalization);\n"
-                "        }\n"
-                "    } else {\n"
-                "        for (std::int32_t node = 0; node < nodes; ++node)\n"
-                "            density_adjoint[node] = Scalar(0);\n"
-                "    }\n";
-        text += "    for (std::int32_t node = 0; node < nodes; ++node) {\n"
-                "        const Scalar normalization = Scalar(1)\n"
-                "            + density_scale * density[node];\n";
-        for (const Mh1LmajorLevel& level : contract.linear_res.output_levels) {
-            const int extent = level.rows_per_node * level.row_width;
-            text += "        for (std::int32_t index = 0; index < "
-                + std::to_string(extent) + "; ++index) {\n"
-                "            const std::int64_t offset = static_cast<std::int64_t>(nodes) * "
-                + std::to_string(level.prefix_elems)
-                + " + static_cast<std::int64_t>(node) * "
-                + std::to_string(extent) + " + index;\n"
-                "            pre_gate_adjoint[offset] /= normalization;\n"
-                "        }\n";
-        }
-        text += "    }\n";
     }
+    // Both layers normalize the message contribution. Differentiate the
+    // density before scaling the pre-gate adjoint for linear_1.
+    text += "    if (density_scale != Scalar(0)) {\n"
+            "        for (std::int32_t node = 0; node < nodes; ++node) {\n"
+            "            const Scalar normalization = Scalar(1)\n"
+            "                + density_scale * density[node];\n"
+            "            const Scalar density_value =\n"
+            "                mh1_node_program_density_adjoint_tile(\n"
+            "                    pre_gate_adjoint, messages, node, nodes,\n"
+            "                    linear_parameters + "
+        + std::to_string(contract.linear_1.pack_offset)
+        + ",\n                    tile_first, resident_stride);\n"
+            "            density_adjoint[node] = -density_scale * density_value\n"
+            "                / (normalization * normalization);\n"
+            "        }\n"
+            "    } else {\n"
+            "        for (std::int32_t node = 0; node < nodes; ++node)\n"
+            "            density_adjoint[node] = Scalar(0);\n"
+            "    }\n";
+    text += "    for (std::int32_t node = 0; node < nodes; ++node) {\n"
+            "        const Scalar normalization = Scalar(1)\n"
+            "            + density_scale * density[node];\n";
+    for (const Mh1LmajorLevel& level : contract.linear_res.output_levels) {
+        const int extent = level.rows_per_node * level.row_width;
+        text += "        for (std::int32_t index = 0; index < "
+            + std::to_string(extent) + "; ++index) {\n"
+            "            const std::int64_t offset = static_cast<std::int64_t>(nodes) * "
+            + std::to_string(level.prefix_elems)
+            + " + static_cast<std::int64_t>(node) * "
+            + std::to_string(extent) + " + index;\n"
+            "            pre_gate_adjoint[offset] /= normalization;\n"
+            "        }\n";
+    }
+    text += "    }\n";
     text += "    mh1_node_program_linear_1_reverse_rows(\n"
             "        pre_gate_adjoint, nodes, linear_parameters + "
         + std::to_string(contract.linear_1.pack_offset)

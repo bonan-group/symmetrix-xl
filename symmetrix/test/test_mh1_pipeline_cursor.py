@@ -27,7 +27,7 @@ import json
 
 import numpy as np
 import pytest
-from mh1_stage_set_utils import prepare_mh1_stage_set
+from mh1_stage_set_utils import DENSITY_BETAS, prepare_mh1_stage_set
 from test_mh1_pipeline_forward import (
     PROVISIONAL_BAND,
     QUALIFIED_SHAPE,
@@ -2302,6 +2302,73 @@ def _build_calculator(model_path, **kwargs):
         **kwargs,
     )
     return calculator, atoms
+
+
+@pytest.mark.parametrize("precision", ["float32", "float64"])
+def test_host_tiled_h0_reverse_normalizes_nonzero_density(tmp_path, precision):
+    """Exercise both the density derivative and the normalized message gradient."""
+    if _backend() != "cpu":
+        pytest.skip("exercises the host tiled H reverse renderer")
+    from symmetrix.pipeline import Pipeline
+    from test_mh1 import _make_generalized_mh1, _mh1_partial_node_tile_atoms
+
+    # The generalized fixture defaults to beta=0, making normalization an identity.
+    _, data = _make_generalized_mh1(QUALIFIED_SHAPE)
+    for interaction, beta in zip(data["interactions"], DENSITY_BETAS, strict=True):
+        interaction["beta"] = beta
+    model = tmp_path / "density.json"
+    model.write_text(json.dumps(data))
+    atoms = _mh1_partial_node_tile_atoms(265)
+
+    def prepare(rows):
+        return Pipeline(
+            model,
+            target="host",
+            precision=precision,
+            cache_root=tmp_path,
+            staged={
+                "tile_mode": "tiled" if rows else "untiled",
+                "tile_rows": rows,
+                "l0_route": "legacy",
+                "node_state_policy": "full-retention-v1",
+            },
+        ).prepare(atoms)
+
+    def observe(session):
+        session.run_until("h0_reverse")
+        fields = {
+            name: np.array(session.state_array(name), copy=True)
+            for name in ("l0.density_adjoint", "l0.message_adjoint")
+        }
+        session.run_until("finished")
+        for name in ("node_energies", "node_forces", "stress"):
+            fields[name] = np.array(session.state_array(name), copy=True)
+        return fields
+
+    with prepare(0) as reference:
+        expected = observe(reference)
+    assert np.any(expected["l0.density_adjoint"])
+    for rows, count in ((512, 1), (128, 3)):
+        with prepare(rows) as session:
+            actual = observe(session)
+            forward = session._cursor.report()
+            reverse = session._cursor.reverse_report()
+            assert list(forward["tile_launches"]) == [count, count]
+            assert reverse["retained_pre_gate_launches"] == 2 * count
+            assert reverse["recompute_launches"] == 0
+            assert reverse["radial_tile_launches"] == 2 * count
+            assert reverse["fold_launches"] == count
+            size = session._cursor.workspace_bytes
+            session.reset()
+            repeated = observe(session)
+            assert session._cursor.workspace_bytes == size
+            for name, values in expected.items():
+                np.testing.assert_array_equal(
+                    repeated[name], actual[name], err_msg=name
+                )
+                np.testing.assert_allclose(
+                    actual[name], values, rtol=0, atol=PROVISIONAL_BAND, err_msg=name
+                )
 
 
 def test_calculator_tiled_walk_runs_and_matches_untiled(tmp_path, monkeypatch):
