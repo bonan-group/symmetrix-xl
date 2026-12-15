@@ -14,13 +14,14 @@ import tempfile
 import time
 from pathlib import Path
 
+from ..workload_structure import perovskite_structure as _structure
 
 _DEFAULT_MODEL = "mace-omat-0-medium"
 _MODEL_ALIASES = {
     "mace-mpa-0-medium": "medium-mpa-0",
     "mace-omat-0-medium": "medium-omat-0",
 }
-_EXTRACTION_CACHE_VERSION = 1
+_EXTRACTION_CACHE_VERSION = 2
 _CORRECTNESS_TOLERANCES = {
     "energy_abs_eV_per_atom": 1.0e-4,
     "forces_max_abs_eV_per_A": 2.0e-3,
@@ -170,7 +171,6 @@ def _prepare_benchmark_model(model: Path, species: list[int]) -> tuple[Path, boo
         ),
         "species": sorted(set(int(value) for value in species)),
         "num_spline_points": 256,
-        "radial_format": "compact",
     }
     key = hashlib.sha256(
         json.dumps(options, sort_keys=True, separators=(",", ":")).encode()
@@ -193,7 +193,6 @@ def _prepare_benchmark_model(model: Path, species: list[int]) -> tuple[Path, boo
         model,
         species=options["species"],
         num_spline_points=options["num_spline_points"],
-        radial_format=options["radial_format"],
     )
     cache_root.mkdir(parents=True, exist_ok=True)
     temporary_name = None
@@ -210,28 +209,6 @@ def _prepare_benchmark_model(model: Path, species: list[int]) -> tuple[Path, boo
         if temporary_name is not None:
             Path(temporary_name).unlink(missing_ok=True)
     return cached, False
-
-
-def _structure(repeat: int, rattle: float, seed: int):
-    import numpy as np
-    from ase.spacegroup import crystal
-
-    if repeat < 1:
-        raise ValueError("--supercell-repeat must be positive")
-    if rattle < 0.0:
-        raise ValueError("--rattle must be non-negative")
-    atoms = crystal(
-        symbols=["Sr", "Ti", "O"],
-        basis=[(0, 0, 0), (0.5, 0.5, 0.5), (0.5, 0.5, 0)],
-        spacegroup=221,
-        cellpar=[3.905, 3.905, 3.905, 90, 90, 90],
-    )
-    atoms *= (repeat, repeat, repeat)
-    if rattle:
-        atoms.positions += np.random.default_rng(seed).normal(
-            scale=rattle, size=atoms.positions.shape
-        )
-    return atoms
 
 
 def _max_abs_difference(left, right) -> float:

@@ -444,7 +444,7 @@ def run_qualification(
     sigma = float(les["ewald"]["sigma"])
     dl = float(les["ewald"]["dl"])
     explicit_calculator = Symmetrix(
-        model_path, dtype="float64", streamed_edges="reference", neighbor_skin=0.0
+        model_path, dtype="float64", streamed_edges="direct", neighbor_skin=0.0
     )
     if explicit_calculator.model_type != "MACELES":
         raise RuntimeError("model did not construct a MACELES evaluator")
@@ -505,7 +505,7 @@ def run_qualification(
                 calculator = Symmetrix(
                     model_path,
                     dtype="float64",
-                    streamed_edges="reference",
+                    streamed_edges="direct",
                     neighbor_skin=0.0,
                 )
                 calculator.evaluator._configure_les_particle_mesh_for_testing(

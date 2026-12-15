@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       suite:
-        description: MACE-MH-1 CUDA test scope
+        description: CUDA test scope (full requires sm_120)
         required: true
         default: focused
         type: choice
@@ -192,3 +192,26 @@ jobs:
           cp "$HOME/.cache/symmetrix/test-models/mace-mh-1.model" "$SYMMETRIX_MH1_MODEL"
           cd symmetrix/test
           pytest -q test_mh1.py
+
+      - name: Require staged parity on sm_120
+        if: inputs.suite == 'full'
+        env:
+          SYMMETRIX_JIT_CUDA_JIT_BACKEND: nvrtc
+          SYMMETRIX_REQUIRED_TEST_MANIFEST: test/cuda_staged_required_tests.json
+        run: |
+          source .venv/bin/activate
+          uv pip uninstall mace-torch
+          uv pip install 'mace-field-torch==1.1.0'
+          cd symmetrix
+          python - <<'PYTEST'
+          import json
+          import os
+          from pathlib import Path
+
+          import pytest
+
+          manifest = json.loads(
+              Path(os.environ["SYMMETRIX_REQUIRED_TEST_MANIFEST"]).read_text()
+          )
+          raise SystemExit(pytest.main(["-q", *manifest["required_nodes"]]))
+          PYTEST

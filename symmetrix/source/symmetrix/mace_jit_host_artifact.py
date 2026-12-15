@@ -25,6 +25,7 @@ from .mace_jit_codegen import (
     jit_r1_host_plugin_metadata,
     render_jit_r1_host_plugin,
 )
+from .mace_jit_operator_artifact import prepare_low_memory_operator_modules
 
 
 class JitHostArtifactError(RuntimeError):
@@ -51,6 +52,7 @@ class JitHostArtifactResult:
     artifact_id: str
     environment: dict[str, Any]
     diagnostics: tuple[str, ...]
+    operator_modules: dict[str, dict[str, Any]]
 
     @property
     def available(self) -> bool:
@@ -68,6 +70,7 @@ class JitHostArtifactResult:
             "artifact_path": str(self.artifact_path),
             "manifest_path": str(self.manifest_path),
             "artifact_id": self.artifact_id,
+            "operator_modules": self.operator_modules,
             "environment": self.environment,
             "diagnostics": list(self.diagnostics),
         }
@@ -84,6 +87,60 @@ def _host_environment() -> dict[str, Any]:
     return {"available": True, "backend": "host", "execution_space": execution_space}
 
 
+def _prepare_operator_only_host_artifact(
+    evaluator,
+    *,
+    model_path,
+    model_data,
+    precision,
+    model_type,
+    cache_root,
+    host_target,
+) -> JitHostArtifactResult:
+    """Prepare the state-free M0/R0 host operators of a one-interaction model.
+
+    The result carries no R1 artifact because none exists for this model shape;
+    the pair-style fragment it formats names only the operator keywords.
+    """
+
+    environment = _host_environment()
+    require_matching_generation_version(error_type=JitHostArtifactError)
+    try:
+        operator_target = {} if host_target is None else {"host_target": host_target}
+        operator_modules, diagnostics = prepare_low_memory_operator_modules(
+            evaluator,
+            model_data=model_data,
+            precision=precision,
+            backend="host",
+            target=operator_target,
+            jit_generation_version=JIT_GENERATION_VERSION,
+            source_content_sha256=native_source_content_sha256(symmetrix),
+            prefer_host_m0_plugin=True,
+            apply_edge_weights=False,
+            cache_root=cache_root,
+        )
+    except Exception as error:
+        raise JitHostArtifactError(error) from error
+    if not operator_modules:
+        raise JitHostArtifactError(
+            "the one-interaction model prepared no state-free M0/R0 operators"
+        )
+    return JitHostArtifactResult(
+        status="ready",
+        backend="host",
+        precision=precision,
+        model_type=model_type,
+        model_path=model_path,
+        cache_key="",
+        artifact_path=Path(),
+        manifest_path=Path(),
+        artifact_id="",
+        environment=environment,
+        diagnostics=tuple(diagnostics),
+        operator_modules=operator_modules,
+    )
+
+
 def prepare_jit_host_artifact(
     model_file,
     *,
@@ -92,6 +149,7 @@ def prepare_jit_host_artifact(
     cache_root=None,
     host_target: str | None = None,
     host_flags=None,
+    include_low_memory_operators: bool = False,
 ) -> JitHostArtifactResult:
     """Prepare and validate a host Execution R1 shared library for a model JSON.
 
@@ -128,7 +186,8 @@ def prepare_jit_host_artifact(
             "the model does not contain an Execution contracts object"
         )
     contract = contracts.get("R1")
-    if not isinstance(contract, dict):
+    operator_only = not isinstance(contract, dict)
+    if operator_only and model_data.get("single_layer_readout") is not True:
         raise JitHostArtifactError(
             "the model does not contain an Execution R1 contract"
         )
@@ -140,13 +199,28 @@ def prepare_jit_host_artifact(
         error_type=JitHostArtifactError,
         streamed_edges="direct",
     )
+    if operator_only:
+        # A one-interaction model has no R1 network, so the whole-model artifact
+        # that admits a two-layer direct graph does not exist for it. Its staged
+        # route still needs the state-free M0/R0 operators, which are generated
+        # from the M0/R0 payloads the model carries.
+        return _prepare_operator_only_host_artifact(
+            evaluator,
+            model_path=model_path,
+            model_data=model_data,
+            precision=precision,
+            model_type=model_type,
+            cache_root=cache_root,
+            host_target=host_target,
+        )
     environment = _host_environment()
     require_matching_generation_version(error_type=JitHostArtifactError)
     try:
         metadata = jit_r1_host_plugin_metadata(contract, precision=precision)
         source = render_jit_r1_host_plugin(contract, precision=precision)
+        source_content_sha256 = native_source_content_sha256(symmetrix)
         arguments = {
-            "source_content_sha256": native_source_content_sha256(symmetrix),
+            "source_content_sha256": source_content_sha256,
             "abi": artifact_cache_inputs(metadata, R1_ARTIFACT_ENVELOPE),
             "build": {
                 "generator": "symmetrix.jit.r1-host-v2",
@@ -200,6 +274,39 @@ def prepare_jit_host_artifact(
         for quarantine in attempt.quarantines:
             diagnostics = (*diagnostics, *remove_jit_quarantine(quarantine))
 
+        # The pair-style fragment for staged MH0 execution carries the R1
+        # artifact plus the state-free M0/R0 host plugins the capacity direct
+        # plan admits. They are prepared through the same planner/submitted
+        # jobs as the device route, and the returned records are where the
+        # artifact paths, schedule, and origin come from.
+        operator_modules: dict[str, dict[str, Any]] = {}
+        if include_low_memory_operators:
+            operator_target: dict[str, Any] = (
+                {} if host_target is None else {"host_target": host_target}
+            )
+            try:
+                operator_modules, operator_diagnostics = (
+                    prepare_low_memory_operator_modules(
+                        evaluator,
+                        model_data=model_data,
+                        precision=precision,
+                        backend="host",
+                        target=operator_target,
+                        jit_generation_version=JIT_GENERATION_VERSION,
+                        source_content_sha256=source_content_sha256,
+                        prefer_host_m0_plugin=True,
+                        apply_edge_weights=False,
+                        cache_root=cache_root,
+                    )
+                )
+            except Exception as error:
+                raise JitHostArtifactError(
+                    error,
+                    diagnostics=diagnostics,
+                    cache_key=result.cache_key,
+                ) from error
+            diagnostics = (*diagnostics, *operator_diagnostics)
+
         return JitHostArtifactResult(
             status=result.status,
             backend="host",
@@ -212,6 +319,7 @@ def prepare_jit_host_artifact(
             artifact_id=str(evaluator.jit_host_plugin_artifact_id),
             environment=environment,
             diagnostics=diagnostics,
+            operator_modules=operator_modules,
         )
     except JitHostArtifactError:
         raise

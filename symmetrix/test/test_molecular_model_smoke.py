@@ -59,7 +59,7 @@ def test_water_model_family_smoke(
     from symmetrix import Symmetrix
 
     atoms, _ = build_system(system_name)
-    calculator = Symmetrix(model, dtype="float32", streamed_edges="reference")
+    calculator = Symmetrix(model, dtype="float32", streamed_edges="direct")
     atoms.calc = calculator
     try:
         calculator.calculate(atoms, properties=list(properties))

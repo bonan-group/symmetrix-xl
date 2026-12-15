@@ -136,7 +136,7 @@ def test_synthetic_single_layer_exact_memory_boundary(dtype):
             dtype=dtype,
             streamed_edges="direct",
             execution_profile="capacity",
-            allow_fixed_workspace=True,
+            use_tiled_execution=True,
             neighbor_skin=0.5,
         )
         calculator.evaluator._set_single_layer_workspace_receiver_limit_for_testing(4)

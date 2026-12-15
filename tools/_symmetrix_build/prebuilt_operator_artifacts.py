@@ -7,7 +7,9 @@ import hashlib
 import importlib.util
 import json
 import re
+import stat
 import time
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -367,6 +369,247 @@ def write_installed_operator_catalog(
     return provenance
 
 
+_CANONICAL_MODEL_IDENTITY_SCHEMA = "symmetrix.canonical-model-identity/1"
+_CANONICAL_MODEL_PRECISIONS = ("float32", "float64")
+
+
+def _canonical_json_bytes(value: Any) -> bytes:
+    return json.dumps(
+        value,
+        allow_nan=False,
+        ensure_ascii=True,
+        separators=(",", ":"),
+        sort_keys=True,
+    ).encode("ascii")
+
+
+def _reject_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"canonical model JSON repeats key {key!r}")
+        result[key] = value
+    return result
+
+
+def _read_canonical_model_json(path: Path, label: str) -> dict[str, Any]:
+    try:
+        raw = path.read_bytes()
+    except OSError as error:
+        raise ValueError(f"cannot read {label} {path}: {error}") from error
+    try:
+        value = json.loads(
+            raw.decode("utf-8"), object_pairs_hook=_reject_duplicate_keys
+        )
+    except (UnicodeError, json.JSONDecodeError, ValueError) as error:
+        raise ValueError(f"invalid canonical model JSON {path}: {error}") from error
+    if not isinstance(value, dict):
+        raise ValueError(f"canonical model JSON {path} must contain an object")  # noqa: TRY004
+    return value
+
+
+def _confined_canonical_model_path(root: Path, relative: str, model_id: str) -> Path:
+    """Resolve one manifest-confined regular JSON file under ``root``."""
+
+    unresolved = root.joinpath(*Path(relative).parts)
+    try:
+        resolved = unresolved.resolve(strict=True)
+    except (OSError, RuntimeError) as error:
+        raise ValueError(
+            f"canonical model JSON {relative!r} for {model_id!r} is missing: {error}"
+        ) from error
+    if not resolved.is_relative_to(root):
+        raise ValueError(
+            f"canonical model JSON {relative!r} for {model_id!r} escapes the "
+            f"canonical JSON root {root}"
+        )
+    try:
+        mode = resolved.stat().st_mode
+    except OSError as error:
+        raise ValueError(
+            f"canonical model JSON {relative!r} for {model_id!r} is missing: {error}"
+        ) from error
+    if not stat.S_ISREG(mode):
+        raise ValueError(
+            f"canonical model JSON {relative!r} for {model_id!r} is not a regular file"
+        )
+    return resolved
+
+
+def _canonical_model_identity_sha256(row: dict[str, Any]) -> str:
+    payload = {
+        "schema": _CANONICAL_MODEL_IDENTITY_SCHEMA,
+        "model_type": row["model_type"],
+        "pipeline": row["pipeline"],
+        "artifact_mode": row["artifact_mode"],
+        "model_json_sha256": row["model_json_sha256"],
+        "atomic_numbers": list(row["atomic_numbers"]),
+        "expansion": row["expansion"],
+    }
+    return "sha256:" + hashlib.sha256(_canonical_json_bytes(payload)).hexdigest()
+
+
+def _validate_canonical_model_data(
+    *, entry: dict[str, Any], model_id: str, data: dict[str, Any]
+) -> None:
+    model_type = data.get("model_type")
+    if model_type != entry["model_type"]:
+        raise ValueError(
+            f"canonical model JSON for {model_id!r} declares model type "
+            f"{model_type!r}, expected {entry['model_type']!r}"
+        )
+    if "pipeline" in data and data["pipeline"] != entry["pipeline"]:
+        raise ValueError(
+            f"canonical model JSON for {model_id!r} declares pipeline "
+            f"{data['pipeline']!r}, expected {entry['pipeline']!r}"
+        )
+    atomic_numbers = data.get("atomic_numbers")
+    if atomic_numbers != entry["atomic_numbers"]:
+        raise ValueError(
+            f"canonical model JSON for {model_id!r} does not carry the pinned "
+            "training atomic_numbers element set"
+        )
+    if data.get("num_elements", len(entry["atomic_numbers"])) != len(
+        entry["atomic_numbers"]
+    ):
+        raise ValueError(
+            f"canonical model JSON for {model_id!r} expansion mode "
+            f"{entry['expansion']!r} disagrees with num_elements"
+        )
+    foundation = data.get("foundation_pipeline")
+    if foundation is not None:
+        if not isinstance(foundation, Mapping):
+            raise ValueError(  # noqa: TRY004
+                f"canonical model JSON for {model_id!r} foundation_pipeline "
+                "must be an object"
+            )
+        if foundation.get("atomic_numbers") != entry["atomic_numbers"]:
+            raise ValueError(
+                f"canonical model JSON for {model_id!r} foundation pipeline "
+                "element set disagrees with the pinned training elements"
+            )
+
+
+def _canonical_model_selection(
+    manifest: dict[str, Any], models: list[str] | tuple[str, ...] | None
+) -> list[dict[str, Any]]:
+    candidates = {
+        model["id"]: model for model in manifest["models"] if "prebuilt" in model
+    }
+    aliases = {alias["id"]: alias["target"] for alias in manifest["aliases"]}
+    if models is None:
+        return [candidates[key] for key in sorted(candidates)]
+    selected: dict[str, dict[str, Any]] = {}
+    for name in models:
+        if name in aliases:
+            target = aliases[name]
+            if target in selected:
+                raise ValueError(f"duplicate alias {name!r} selects {target!r}")
+            selected[target] = candidates[target]
+            continue
+        if name not in candidates:
+            raise ValueError(
+                f"canonical model input {name!r} is neither a prebuilt model nor "
+                "an alias"
+            )
+        if name in selected:
+            raise ValueError(f"duplicate prebuilt model input {name!r}")
+        selected[name] = candidates[name]
+    return [selected[key] for key in sorted(selected)]
+
+
+def resolve_canonical_model_inputs(
+    *,
+    manifest_path: Path | str,
+    canonical_json_root: Path | str,
+    backend: str,
+    target: str,
+    precisions: list[str] | tuple[str, ...] = _CANONICAL_MODEL_PRECISIONS,
+    models: list[str] | tuple[str, ...] | None = None,
+) -> list[dict[str, Any]]:
+    """Resolve verified, manifest-confined canonical model JSON rows.
+
+    Every selected model row must name a regular JSON file below
+    ``canonical_json_root`` whose complete SHA-256 equals the manifest pin and
+    whose model type, pipeline, full training element set, and expansion mode
+    agree with that row. All checks run before compilation; no network or
+    runtime import is performed.
+    """
+
+    if backend not in _BACKENDS:
+        raise ValueError(f"backend must be one of {', '.join(_BACKENDS)}")
+    if not target:
+        raise ValueError("target must not be empty")
+    if backend == "host":
+        target = _canonical_host_target(target)
+    if isinstance(precisions, (str, bytes)):
+        raise ValueError(  # noqa: TRY004
+            "precisions must be an iterable of precision names"
+        )
+    precision_values = sorted(set(precisions))
+    if not precision_values:
+        raise ValueError("precisions must not be empty")
+    for precision in precision_values:
+        if precision not in _CANONICAL_MODEL_PRECISIONS:
+            raise ValueError(f"unsupported canonical model precision {precision!r}")
+
+    root = Path(canonical_json_root).expanduser()
+    try:
+        root = root.resolve(strict=True)
+    except OSError as error:
+        raise ValueError(
+            f"canonical JSON root {canonical_json_root} is unavailable: {error}"
+        ) from error
+    if not root.is_dir():
+        raise ValueError(f"canonical JSON root {root} is not a directory")
+
+    foundation, _ = _build_modules()
+    manifest = foundation.load_foundation_operator_manifest(manifest_path)
+    selected = _canonical_model_selection(manifest, models)
+    rows: list[dict[str, Any]] = []
+    claimed: dict[Path, str] = {}
+    for model in selected:
+        entry = model["prebuilt"]
+        relative = entry["model_json"]
+        resolved = _confined_canonical_model_path(root, relative, model["id"])
+        previous = claimed.setdefault(resolved, model["id"])
+        if previous != model["id"]:
+            raise ValueError(
+                f"canonical model JSON {relative!r} for {model['id']!r} resolves to "
+                f"the same file as {previous!r}"
+            )
+        digest = "sha256:" + hashlib.sha256(resolved.read_bytes()).hexdigest()
+        if digest != entry["model_json_sha256"]:
+            raise ValueError(
+                f"canonical model JSON {relative!r} for {model['id']!r} hashes to "
+                f"{digest}, expected {entry['model_json_sha256']}"
+            )
+        data = _read_canonical_model_json(
+            resolved, f"canonical model JSON {relative!r}"
+        )
+        _validate_canonical_model_data(entry=entry, model_id=model["id"], data=data)
+        identity = _canonical_model_identity_sha256(entry)
+        for precision in precision_values:
+            rows.append(
+                {
+                    "id": model["id"],
+                    "model_type": entry["model_type"],
+                    "pipeline": entry["pipeline"],
+                    "artifact_mode": entry["artifact_mode"],
+                    "target": target,
+                    "precision": precision,
+                    "model_json": relative,
+                    "model_json_sha256": entry["model_json_sha256"],
+                    "atomic_numbers": list(entry["atomic_numbers"]),
+                    "expansion": entry["expansion"],
+                    "model_identity_sha256": identity,
+                    "bundle_ids": [model["bundle"]],
+                }
+            )
+    rows.sort(key=lambda row: (row["id"], row["precision"]))
+    return rows
+
+
 def plan_foundation_operator_artifacts(
     *,
     manifest_path: Path | str,
@@ -381,7 +624,11 @@ def plan_foundation_operator_artifacts(
     if mode not in _MODES:
         raise ValueError(f"mode must be one of {', '.join(_MODES)}")
     if mode == "off":
-        return {"mode": "off", "artifacts": []}
+        plan: dict[str, Any] = {
+            "mode": "off",
+            "artifacts": [],
+        }
+        return plan
     if backend not in _BACKENDS:
         raise ValueError(f"backend must be one of {', '.join(_BACKENDS)}")
     if not target:
@@ -494,7 +741,11 @@ def plan_foundation_operator_artifacts(
         # Two dependency lanes bound artifact compilation without starting a
         # nested worker pool, so the outer build tool retains job ownership.
         artifact["build_lane"] = index % 2
-    return {"mode": mode, "artifacts": artifacts}
+    result: dict[str, Any] = {
+        "mode": mode,
+        "artifacts": artifacts,
+    }
+    return result
 
 
 def _foundation_requests(
@@ -782,6 +1033,19 @@ def _parser() -> argparse.ArgumentParser:
         )
     plan.add_argument("--mode", choices=_MODES, required=True)
     plan.add_argument("--output", type=Path, required=True)
+    model_inputs = commands.add_parser("model-inputs")
+    model_inputs.add_argument("--manifest", type=Path, required=True)
+    model_inputs.add_argument("--canonical-json-root", type=Path, required=True)
+    model_inputs.add_argument("--backend", choices=_BACKENDS, required=True)
+    model_inputs.add_argument("--target", required=True)
+    model_inputs.add_argument(
+        "--precision",
+        action="append",
+        choices=_CANONICAL_MODEL_PRECISIONS,
+        required=True,
+    )
+    model_inputs.add_argument("--model", action="append", default=[])
+    model_inputs.add_argument("--output", type=Path, required=True)
     render.add_argument("--operator", choices=("R1", "R0", "M0", "M1"), default="R0")
     render.add_argument("--artifact-id")
     render.add_argument("--artifact-input-id")
@@ -828,6 +1092,19 @@ def main(argv: list[str] | None = None) -> int:
             target=args.target,
             source_content_sha256=args.source_content_sha256,
             floating_point_policy=args.floating_point_policy,
+        )
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        args.output.write_text(
+            json.dumps(value, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        )
+    elif args.command == "model-inputs":
+        value = resolve_canonical_model_inputs(
+            manifest_path=args.manifest,
+            canonical_json_root=args.canonical_json_root,
+            backend=args.backend,
+            target=args.target,
+            precisions=tuple(args.precision),
+            models=tuple(args.model) or None,
         )
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(
@@ -898,6 +1175,7 @@ __all__ = [
     "plan_foundation_operator_artifacts",
     "render_foundation_operator_artifact",
     "render_foundation_r0_artifact",
+    "resolve_canonical_model_inputs",
     "sha256_file",
     "validate_generated_operator_catalog",
     "write_build_start_timestamp",

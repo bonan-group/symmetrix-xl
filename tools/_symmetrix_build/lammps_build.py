@@ -262,6 +262,11 @@ def lammps_cmake_definitions(
         definitions.update(
             {
                 "CMAKE_CXX_COMPILER": manifest.toolchain.cxx,
+                # The in-tree native library embeds this exact target as
+                # SYMMETRIX_HIP_DEVICE_TARGET; its staged admission refuses a
+                # gfx stage request that does not match the build's
+                # architecture, so an empty value would reject every request.
+                "SYMMETRIX_DEVICE_COMPILER_TARGET": target,
                 "CMAKE_PREFIX_PATH": manifest.toolchain.toolkit_root,
                 "CMAKE_BUILD_RPATH": runtime_path,
                 "CMAKE_INSTALL_RPATH": runtime_path,

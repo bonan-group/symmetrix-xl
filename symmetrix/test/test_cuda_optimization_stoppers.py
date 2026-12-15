@@ -20,19 +20,22 @@ def test_gpu_global_field_reverse_remains_bounded_and_wave32_reduced():
     header = (NATIVE / "mace_kokkos.hpp").read_text()
     source = (NATIVE / "mace_kokkos_h1_phi1.cpp").read_text()
     runtime = (NATIVE / "mace_kokkos_runtime.cpp").read_text()
+    # The wave32 reduction bodies live in the extracted field-kernel header;
+    # the caller and its stage bookkeeping stay in the translation unit.
+    field_source = (NATIVE / "mace_h1_field_kernels.hpp").read_text() + source
 
     assert "field_H1_global_partial" in header
     assert "bool use_gpu_field_h1_reverse() const;" in header
-    assert "double deterministic_gpu_wave32_sum(double value)" in source
-    assert "threadIdx.x+blockDim.x*(threadIdx.y+blockDim.y*threadIdx.z)" in source
-    assert "defined(__HIP_DEVICE_COMPILE__)" in source
-    assert '"MACEKokkos::reverse_field_H1_global_features"' in source
-    assert '"MACEKokkos::reverse_field_H1_global_reduce"' in source
-    assert "symmetrix::execution::field_h1_reverse_id" in source
-    assert "execution_space, persistent_blocks, threads_per_block" in source
-    assert "partial_count = worker_count/wave_size" in source
-    assert "(input_count+wave_size-1)/wave_size" not in source
-    assert "if (use_gpu_field_h1_reverse())" in source
+    assert "double deterministic_gpu_wave32_sum(double value)" in field_source
+    assert "threadIdx.x+blockDim.x*(threadIdx.y+blockDim.y*threadIdx.z)" in field_source
+    assert "defined(__HIP_DEVICE_COMPILE__)" in field_source
+    assert '"MACEKokkos::reverse_field_H1_global_features"' in field_source
+    assert '"MACEKokkos::reverse_field_H1_global_reduce"' in field_source
+    assert "symmetrix::execution::field_h1_reverse_id" in field_source
+    assert ", persistent_blocks, threads_per_block)" in field_source
+    assert "partial_count = worker_count/wave_size" in field_source
+    assert "(input_count+wave_size-1)/wave_size" not in field_source
+    assert "use_gpu_field_h1_reverse()" in source
     assert "const auto execution_space = use_factorized_async_inference()" in source
     assert 'complete_device_stage("MACEKokkos::reverse_field_H1")' in source
     predicate = runtime[

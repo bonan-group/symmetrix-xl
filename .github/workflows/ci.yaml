@@ -53,7 +53,7 @@ jobs:
       run: |
         uv venv --clear
         source .venv/bin/activate
-        uv pip install scikit-build-core pybind11 ninja pytest numpy scipy ase matscipy
+        uv pip install scikit-build-core pybind11 ninja pytest numpy scipy ase matscipy sympy
         source_fingerprint=$(python -c 'from pathlib import Path; from tools._symmetrix_build.source_provenance import symmetrix_source_fingerprint; print(symmetrix_source_fingerprint(Path.cwd()))')
         uv pip install ./symmetrix \
           --config-settings=build-dir="$RUNNER_TEMP/symmetrix-cpu-build" \
@@ -218,6 +218,13 @@ jobs:
           pytest -q -k 'not test_manual_schedules_match_whole_model_for_residual_first_models and not test_direct_mpi_rank_without_atoms_matches_single_rank and not test_mpi_message_passing_stops_on_a_type_filtered_overlay'
         deactivate
 
+    - name: Run required LAMMPSlib ZBL pair style tests
+      run: |
+        source .venv/bin/activate
+        python -c "import lammps"
+        pytest -q symmetrix/test/test_lammpslib.py
+        deactivate
+
     - name: Run required Polar pair style JIT tests
       run: |
         uv venv --clear "$RUNNER_TEMP/polar-jit-venv"
@@ -312,7 +319,7 @@ jobs:
           test_symmetrix_calc.py::test_compact_macefield_calculator_replaces_active_composition_cache \
           test_symmetrix_calc.py::test_macefield_native_json_ase_response_properties_match_pytorch \
           test_symmetrix_calc.py::test_macefield_json_with_kokkos_requested_constructs_kokkos_evaluator \
-          test_mace_streamed_edges.py::test_legacy_pair_spline_models_warn_and_default_to_legacy
+          test_mace_streamed_edges.py::test_pair_spline_models_are_refused_with_reexport_guidance
         deactivate
     - name: Cache MACE-MH-1 checkpoint
       if: matrix.mace_field_compatible
@@ -402,11 +409,7 @@ jobs:
         # check compact universal conversion and its default filename
         symmetrix_extract_mace --model MACE-OFF23_small.model
         python3 -c "from symmetrix import Symmetrix; calc = Symmetrix('MACE-OFF23_small-universal.json')"
-        # Compare a chemical-symbol subset export with the universal compact
-        # export.  The original pair-spline comparison is retired: the original
-        # Symmetrix pair-spline format (named v1 here) is no longer loadable
-        # through a calculator, and the LAMMPS job covers its retained
-        # materialized path end to end.
+        # Compare a chemical-symbol subset export with the universal compact export.
         symmetrix_extract_mace --model MACE-OFF23_small.model --chemical-symbols H O -o extract_test.json
         python3 - <<'PY'
         import numpy as np
@@ -418,26 +421,23 @@ jobs:
             ("float64", 1e-10, 1e-9),
             ("float32", 1e-4, 1e-4),
         ):
-            for routing in ("direct", "reference"):
-                universal_atoms = atoms.copy()
-                subset_atoms = atoms.copy()
-                universal_atoms.calc = Symmetrix(
-                    "MACE-OFF23_small-universal.json",
-                    dtype=dtype,
-                    streamed_edges=routing,
-                )
-                subset_atoms.calc = Symmetrix(
-                    "extract_test.json", dtype=dtype, streamed_edges=routing,
-                )
-                assert np.allclose(
-                    universal_atoms.get_potential_energy(),
-                    subset_atoms.get_potential_energy(),
-                    atol=energy_tolerance,
-                )
-                assert np.allclose(
-                    universal_atoms.get_forces(),
-                    subset_atoms.get_forces(),
-                    atol=force_tolerance,
-                )
+            universal_atoms = atoms.copy()
+            subset_atoms = atoms.copy()
+            universal_atoms.calc = Symmetrix(
+                "MACE-OFF23_small-universal.json", dtype=dtype, streamed_edges="direct",
+            )
+            subset_atoms.calc = Symmetrix(
+                "extract_test.json", dtype=dtype, streamed_edges="direct",
+            )
+            assert np.allclose(
+                universal_atoms.get_potential_energy(),
+                subset_atoms.get_potential_energy(),
+                atol=energy_tolerance,
+            )
+            assert np.allclose(
+                universal_atoms.get_forces(),
+                subset_atoms.get_forces(),
+                atol=force_tolerance,
+            )
         PY
         deactivate

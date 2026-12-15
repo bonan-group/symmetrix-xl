@@ -32,7 +32,9 @@ MACELESKokkos<Precision>::MACELESKokkos(
     std::string requested_head)
   : MACELESKokkos(
         read_selected_mace_model(filename, requested_head))
-{}
+{
+    this->record_model_file_sha256(filename);
+}
 
 template <typename Precision>
 MACELESKokkos<Precision>::MACELESKokkos(

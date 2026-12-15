@@ -8,14 +8,28 @@
 
 #include "mace_prediction_heads.hpp"
 
+void require_compact_radial(const nlohmann::json& data)
+{
+    const int format_version = data.value("symmetrix_format_version", 1);
+    const std::string radial_representation = data.value(
+        "radial_representation",
+        std::string(format_version == 1 ? "pair-splines" : ""));
+    if (radial_representation != "compact")
+        throw std::invalid_argument(
+            "the standard-MACE pair-spline radial representation (export format "
+            "v1) is no longer supported; re-export the checkpoint with "
+            "symmetrix_extract_mace");
+}
+
 SelectedMACEModel read_selected_mace_model(
     const std::string& filename,
     const std::string& requested_head)
 {
     std::ifstream stream(filename);
     const auto parse_start = std::chrono::steady_clock::now();
-    auto data = select_prediction_head(
-        nlohmann::json::parse(stream), requested_head);
+    auto parsed = nlohmann::json::parse(stream);
+    require_compact_radial(parsed);
+    auto data = select_prediction_head(std::move(parsed), requested_head);
     const auto json_parse_ms = std::chrono::duration<double, std::milli>(
         std::chrono::steady_clock::now() - parse_start).count();
     const auto model_type = data.value("model_type", std::string("MACE"));

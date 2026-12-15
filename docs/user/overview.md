@@ -49,15 +49,15 @@ and LAMMPS/MPI are unsupported where not stated below; repaired-wheel inclusion
 remains an open gate. Ordinary MACE HIP does not imply Polar HIP support.
 
 Released Polar-M CPU/CUDA FP32/FP64 remains qualified. Polar S/M/L HIP
-`gfx1151` source-build/runtime evidence covers FP32/FP64, `reference` and
-`direct`, single-GPU molecule, slab, and bulk energy/forces/stress. HIP wheels,
+`gfx1151` source-build/runtime evidence covers FP32/FP64 direct execution on
+single-GPU molecule, slab, and bulk energy/forces/stress. HIP wheels,
 other HIP architectures, multi-GPU/distributed execution, PME publication,
 and distributed Polar LAMMPS remain outside this support contract.
 
 MACELES is implemented for one fully periodic or nonperiodic ASE structure on
 CPU/OpenMP, CUDA, and HIP in FP32/FP64. The checkpoint-free qualification
-packet passed on CPU/OpenMP and HIP `gfx1151` for FP32/FP64, reference/direct
-routing, periodic and nonperiodic structures, and energy, forces, stress, and
+packet passed on CPU/OpenMP and HIP `gfx1151` for FP32/FP64 direct execution,
+periodic and nonperiodic structures, and energy, forces, stress, and
 latent charges. Mixed periodicity, batches, fixed workspace, alchemical
 mixing, Metal, multi-GPU/distributed execution, and LAMMPS are excluded. HIP
 remains experimental and source-build/runtime only; HIP wheels and other HIP
@@ -109,12 +109,9 @@ capacity mode on CPU and GPU backends. Request `dtype="float64"` explicitly
 when a calculation requires higher numerical precision; JIT artifacts are
 precision-specific.
 
-`non-compiled` is the explicit compiler-free debug path. It is useful when
-diagnosing a direct artifact or checking compatibility, but it is not optimized
-and has no performance guarantee. `generic` is its deprecated compatibility
-alias.
-Historical `materialized` and other compatibility modes remain available only
-where the current support matrix permits them.
+mace-torch is the reference implementation and comparison path. Symmetrix
+serves only the prepared direct route; incompatibilities fail clearly rather
+than silently changing algorithms or falling back to another implementation.
 
 ## What Is Installed
 

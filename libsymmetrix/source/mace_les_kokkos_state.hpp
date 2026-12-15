@@ -23,6 +23,7 @@ struct MACELESState {
     Kokkos::View<double*> charge_readout_1;
     Kokkos::View<double*> charge_readout_2;
     Kokkos::View<double**, Kokkos::LayoutRight> charge_readout_2_gradient;
+    Kokkos::View<double**, Kokkos::LayoutRight> staged_h2;
     Kokkos::View<double*> latent_charges;
     Kokkos::View<double*> charge_adjoints;
     Kokkos::View<double*> positions;
@@ -53,7 +54,7 @@ struct MACELESState {
     std::array<std::int64_t, 3> particle_mesh_shape{};
     std::int64_t particle_mesh_spline_order = 0;
     bool particle_mesh_owner_valid = false;
-    ExecutionMode particle_mesh_owner_mode = ExecutionMode::materialized;
+    ExecutionMode particle_mesh_owner_mode = ExecutionMode::direct;
     Kokkos::DefaultExecutionSpace particle_mesh_owner_execution_space;
     std::uint32_t particle_mesh_execution_instance_id = 0;
     std::uint64_t particle_mesh_owner_generation = 0;

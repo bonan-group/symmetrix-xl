@@ -56,7 +56,7 @@ def _result(kind, checkpoint, converted, structure, delta=0.0):
         "implementation": kind,
         "precision": "float64",
         "backend": "cpu",
-        "mode": "reference" if kind == "symmetrix" else "upstream",
+        "mode": "direct" if kind == "symmetrix" else "upstream",
         "checkpoint": identity(checkpoint),
         "converted_model": identity(converted),
         "structure": {
@@ -213,7 +213,7 @@ def test_validator_enforces_each_property_threshold(validator, tmp_path, field, 
 
 
 @pytest.mark.parametrize(
-    "mutation", ["implementation", "mode", "backend", "stress_shape"]
+    "mutation", ["implementation", "mode", "precision", "stress_shape"]
 )
 def test_validator_rejects_mislabeled_pair_and_shape(validator, tmp_path, mutation):
     checkpoint = tmp_path / "model.pt"
@@ -222,18 +222,15 @@ def test_validator_rejects_mislabeled_pair_and_shape(validator, tmp_path, mutati
     checkpoint.write_bytes(b"checkpoint")
     converted.write_text("{}")
     structure.write_text("fixture")
-    reference = _result("symmetrix", checkpoint, converted, structure)
-    reference["mode"] = "reference"
-    reference["backend"] = "hip"
+    reference = _result("upstream", checkpoint, converted, structure)
     candidate = _result("symmetrix", checkpoint, converted, structure)
-    candidate["mode"] = "direct"
     candidate["backend"] = "hip"
     if mutation == "implementation":
-        candidate["implementation"] = "upstream"
+        reference["implementation"] = "symmetrix"
     elif mutation == "mode":
-        candidate["mode"] = "reference"
-    elif mutation == "backend":
-        candidate["backend"] = "cuda"
+        candidate["mode"] = "upstream"
+    elif mutation == "precision":
+        candidate["precision"] = "float32"
     else:
         candidate["stress"] = [[0.0] * 3 for _ in range(3)]
     with pytest.raises(validator.CorrectnessError):

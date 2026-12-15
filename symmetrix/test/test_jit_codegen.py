@@ -1111,6 +1111,36 @@ def test_cuda_module_codegen_is_device_only_with_stable_symbols(codegen):
     assert "const EvaluationPoint point = edge_active" in source
 
 
+def test_cuda_mh0_prepared_reverse_module_exports_complete_identity(
+    codegen, monkeypatch
+):
+    import sys
+
+    native = pytest.importorskip("symmetrix.symmetrix")
+    package = sys.modules[codegen.__package__]
+    monkeypatch.setattr(package, "symmetrix", native, raising=False)
+    contract = json.loads(MH0_CONTRACT.read_text())
+    metadata = codegen.jit_r1_cuda_plugin_metadata(
+        contract, 120, precision="float32", reverse_edge_tile=64
+    )
+    source = codegen.render_jit_r1_cuda_module(
+        contract, 120, precision="float32", reverse_edge_tile=64
+    )
+
+    assert metadata["artifact_id"].endswith("-fr-shared-rt-64")
+    assert metadata["prepared_edge_capability"] is True
+    assert metadata["prepared_edge_schema_version"] == 3
+    assert metadata["prepared_edge_mode"] == "staged_reverse_v3"
+    assert metadata["capabilities"] == 0xB
+    assert (
+        metadata["generated_identity"]["generation_revision"]
+        == codegen.JIT_GENERATION_VERSION
+    )
+    assert "symmetrix_factorized_packet_abi_version = 4;" in source
+    assert "symmetrix_factorized_prepared_reverse_v3" in source
+    assert "symmetrix_factorized_prepared_reverse_threads_per_block" in source
+
+
 def test_cuda_mh0_fp32_module_caches_source_features_in_fused_reverse(codegen):
     contract = json.loads(MH0_CONTRACT.read_text())
     source = codegen.render_jit_r1_cuda_module(contract, 120, precision="float32")

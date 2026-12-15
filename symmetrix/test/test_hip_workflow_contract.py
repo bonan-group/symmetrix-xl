@@ -71,12 +71,15 @@ def test_hip_manifest_excludes_uncollected_mh1_nodes():
         (WORKFLOW.parents[2] / "symmetrix/test/hip_required_tests.json").read_text()
     )
     nodes = manifest["required_nodes"]
+    assert any(node.startswith("test/test_mh1") for node in nodes)
     assert (
         "test/test_mh1.py::test_generated_retention_and_reverse_tap_match_portable[c4-e2-b4-l2-linear]"
-        in nodes
+        not in nodes
     )
     assert not any(
-        "[c8-e4-b8-l2]" in node or "[c12-e6-b16-l3]" in node for node in nodes
+        node.startswith("test/test_mh1.py::")
+        and ("[c8-e4-b8-l2]" in node or "[c12-e6-b16-l3]" in node)
+        for node in nodes
     )
 
 

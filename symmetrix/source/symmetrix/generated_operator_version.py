@@ -1,6 +1,6 @@
 """Version inputs shared by runtime and package-time operator generation."""
 
-JIT_GENERATION_VERSION = 19
+JIT_GENERATION_VERSION = 20
 R0_DEVICE_SCHEDULE_REVISION = 7
 R0_HOST_SCHEDULE_REVISION = 4
 

@@ -1544,7 +1544,7 @@ def test_mh1_persistent_launch_depth_is_backend_specific():
     repository = Path(__file__).resolve().parents[2]
     source = (
         repository / "libsymmetrix" / "source" / "mace_nonlinear_kokkos_impl.tpp"
-    ).read_text(encoding="ascii")
+    ).read_text(encoding="utf-8")
     helper_start = source.index("int execution_mh1_persistent_blocks()")
     helper_end = source.index("\n}\n#endif", helper_start)
     helper = source[helper_start:helper_end]
@@ -1558,7 +1558,7 @@ def test_mh1_spline_reverse_wider_depth_is_backend_agnostic():
     repository = Path(__file__).resolve().parents[2]
     source = (
         repository / "libsymmetrix" / "source" / "mace_nonlinear_kokkos_impl.tpp"
-    ).read_text(encoding="ascii")
+    ).read_text(encoding="utf-8")
     device_guard = "#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)"
     helper_start = source.index("int execution_mh1_spline_reverse_persistent_blocks()")
     helper_end = source.index("\n}\n#endif", helper_start)
@@ -1584,10 +1584,10 @@ def test_mh1_node_arena_policy_decouples_throughput_from_retained_state():
     repository = Path(__file__).resolve().parents[2]
     header = (
         repository / "libsymmetrix" / "source" / "mace_nonlinear_kokkos.hpp"
-    ).read_text(encoding="ascii")
+    ).read_text(encoding="utf-8")
     source = (
         repository / "libsymmetrix" / "source" / "mace_nonlinear_kokkos_impl.tpp"
-    ).read_text(encoding="ascii")
+    ).read_text(encoding="utf-8")
     loader_start = source.index(
         "void MaceBackboneKokkosT<Precision>::load_jit_mh1_cuda_plugin_v4("
     )
@@ -1679,7 +1679,7 @@ def test_mh1_module_edge_phi_launch_geometry(
     repository = Path(__file__).resolve().parents[2]
     adapter = (
         repository / "libsymmetrix" / "source" / "mace_nonlinear_jit_cuda_plugin.cpp"
-    ).read_text(encoding="ascii")
+    ).read_text(encoding="utf-8")
     assert 'strategy=="compact_fused"||phi_schedule=="path_tiled"?4:1' in adapter
     assert "args->samples/plan.edge_phi_edge_batch" in adapter
     assert "args->samples%plan.edge_phi_edge_batch!=0?1:0" in adapter

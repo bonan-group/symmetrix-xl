@@ -61,7 +61,15 @@ def _record():
                 "forces_sha256": "8" * 64,
                 "stress_sha256": "9" * 64,
                 "factorized_fallback_evaluation_count": 0,
-                "evaluator": {"samples_ms": [1.0] * 30},
+                "evaluator": {
+                    "metric": "us_per_atom_eval",
+                    "atoms": 256,
+                    "evaluations": 30,
+                    "median_us_per_atom_eval": 3.90625,
+                    "min_us_per_atom_eval": 3.90625,
+                    "max_us_per_atom_eval": 3.90625,
+                    "samples_us_per_atom_eval": [3.90625] * 30,
+                },
                 "mh1_product_runtime": {
                     "full_plugin": {
                         "artifact_id": "plugin",
@@ -70,7 +78,7 @@ def _record():
                         "manifest_sha256": "f" * 64,
                         "module_identity": "sha256:plugin-module",
                         "abi": {"version": 5},
-                        "jit_generation_version": 19,
+                        "jit_generation_version": 20,
                         "launch_plan_schema": "symmetrix.jit.mh1.cuda-launch-plan/7",
                         "launch_plan_version": 7,
                         "split_phase_composition": True,
@@ -95,7 +103,7 @@ def _record():
                             },
                             "schedule": "chunk32",
                             "abi": {"version": 3},
-                            "jit_generation_version": 19,
+                            "jit_generation_version": 20,
                             "forward_launch_count": 30,
                             "reverse_launch_count": 30,
                             "launch_counter_scope": {
@@ -204,6 +212,57 @@ def test_validator_accepts_exact_release_record():
         expected_outputs=_expected_outputs(),
     )
     assert summary["status"] == "ok"
+
+
+def test_validator_accepts_current_generation_20_record():
+    validator = _load_validator()
+    record = _record()
+    runtime = record["systems"][0]["mh1_product_runtime"]
+    assert runtime["full_plugin"]["jit_generation_version"] == 20
+    assert {layer["jit_generation_version"] for layer in runtime["layers"]} == {20}
+    summary = validator.validate_record(
+        record,
+        expected_commit="a" * 40,
+        expected_source_sha256="b" * 64,
+        expected_native_sha256="c" * 64,
+        expected_extension_sha256="d" * 64,
+        expected_properties=("energy", "forces", "stress"),
+        expected_samples=30,
+        expected_atoms=256,
+        expected_directed_edges=27904,
+        expected_artifact_ids=("m0", "m1"),
+        expected_full_plugin=_expected_full_plugin(),
+        expected_layers=_expected_layers(),
+        expected_outputs=_expected_outputs(),
+    )
+    assert summary["status"] == "ok"
+
+
+@pytest.mark.parametrize("generation", (19, 21, True))
+def test_validator_rejects_noncurrent_jit_generation(generation):
+    """Generation 19 is historical evidence and no longer admissible."""
+
+    validator = _load_validator()
+    record = _record()
+    record["systems"][0]["mh1_product_runtime"]["full_plugin"][
+        "jit_generation_version"
+    ] = generation
+    with pytest.raises(validator.ValidationError, match="JIT generation is not 20"):
+        validator.validate_record(
+            record,
+            expected_commit="a" * 40,
+            expected_source_sha256="b" * 64,
+            expected_native_sha256="c" * 64,
+            expected_extension_sha256="d" * 64,
+            expected_properties=("energy", "forces", "stress"),
+            expected_samples=30,
+            expected_atoms=256,
+            expected_directed_edges=27904,
+            expected_artifact_ids=("m0", "m1"),
+            expected_full_plugin=_expected_full_plugin(),
+            expected_layers=_expected_layers(),
+            expected_outputs=_expected_outputs(),
+        )
 
 
 def test_validator_fails_closed_on_artifact_identity_drift():
@@ -488,7 +547,15 @@ def _attach_realistic_product_timing(record, tmp_path):
     profiled = copy.deepcopy(record)
     profiled["metadata"]["exact_command"] = profiled_command
     profiled["metadata"]["repeats"] = 5
-    profiled["systems"][0]["evaluator"]["samples_ms"] = [1.0] * 5
+    profiled["systems"][0]["evaluator"] = {
+        "metric": "us_per_atom_eval",
+        "atoms": 256,
+        "evaluations": 5,
+        "median_us_per_atom_eval": 3.90625,
+        "min_us_per_atom_eval": 3.90625,
+        "max_us_per_atom_eval": 3.90625,
+        "samples_us_per_atom_eval": [3.90625] * 5,
+    }
     profiled["systems"][0]["mh1_product_runtime"]["product_timings"] = None
     profiled_path.write_text(json.dumps(profiled))
     runtime = record["systems"][0]["mh1_product_runtime"]
@@ -515,8 +582,8 @@ def _attach_realistic_product_timing(record, tmp_path):
         timings.append(
             {
                 "layer": index,
-                "forward_us": float(2 + 2 * index),
-                "reverse_us": float(3 + 2 * index),
+                "forward_us_per_atom_eval": float(2 + 2 * index) / 256.0,
+                "reverse_us_per_atom_eval": float(3 + 2 * index) / 256.0,
             }
         )
     binding = {
@@ -524,6 +591,7 @@ def _attach_realistic_product_timing(record, tmp_path):
         "source_content_sha256": "b" * 64,
         "native_source_content_sha256": "c" * 64,
         "native_extension_sha256": "d" * 64,
+        "atoms": 256,
         "profiled_command": profiled_command,
         "profiled_command_sha256": hashlib.sha256(
             profiled_command.encode()
@@ -560,6 +628,7 @@ def _attach_realistic_product_timing(record, tmp_path):
     evidence = {
         "source": "Nsight Systems 2026.1.3 cuda_gpu_kern_sum",
         "statistic": "median",
+        "metric": "us_per_atom_eval",
         "binding": binding,
         "layers": timings,
     }
@@ -644,3 +713,118 @@ def test_validator_externally_binds_and_parses_product_timings(tmp_path):
         target[path[-1]] = replacement
         with pytest.raises(validator.ValidationError, match=message):
             validator.validate_record(mutated, **kwargs)
+
+
+def _validation_kwargs(record=None):
+    record = _record() if record is None else record
+    return {
+        "expected_commit": "a" * 40,
+        "expected_source_sha256": "b" * 64,
+        "expected_native_sha256": "c" * 64,
+        "expected_extension_sha256": "d" * 64,
+        "expected_properties": ("energy", "forces", "stress"),
+        "expected_samples": 30,
+        "expected_atoms": 256,
+        "expected_directed_edges": 27904,
+        "expected_artifact_ids": ("m0", "m1"),
+        "expected_full_plugin": _expected_full_plugin(),
+        "expected_layers": _expected_layers(),
+        "expected_outputs": _expected_outputs(),
+    }
+
+
+def _assert_rejected(validator, record, match, product_timings=None):
+    kwargs = _validation_kwargs(record)
+    if product_timings is not None:
+        kwargs["expected_product_timings"] = product_timings
+    with pytest.raises(validator.ValidationError, match=match):
+        validator.validate_record(record, **kwargs)
+
+
+@pytest.mark.parametrize(
+    "field",
+    (
+        "median_ms",
+        "median_ms_per_atom",
+        "median_us_per_atom",
+        "samples_ms",
+        "min_ms",
+        "max_ms",
+        "min_ms_per_atom",
+        "max_ms_per_atom",
+    ),
+)
+def test_validator_rejects_millisecond_evaluator_timing_fields(field):
+    """Only us/atom/eval may satisfy the normalized record schema."""
+
+    validator = _load_validator()
+    record = _record()
+    record["systems"][0]["evaluator"][field] = 1.0
+    _assert_rejected(validator, record, "us_per_atom_eval")
+
+
+def test_validator_requires_evaluator_median_us_per_atom_eval():
+    validator = _load_validator()
+    record = _record()
+    del record["systems"][0]["evaluator"]["median_us_per_atom_eval"]
+    _assert_rejected(validator, record, "median_us_per_atom_eval")
+
+
+def test_validator_requires_evaluator_metric_declaration():
+    validator = _load_validator()
+    record = _record()
+    record["systems"][0]["evaluator"]["metric"] = "ms_per_atom"
+    _assert_rejected(validator, record, "us_per_atom_eval")
+
+
+def test_validator_requires_evaluator_sample_count_and_atoms():
+    validator = _load_validator()
+    record = _record()
+    record["systems"][0]["evaluator"]["samples_us_per_atom_eval"] = [3.90625] * 29
+    _assert_rejected(validator, record, "evaluator samples")
+
+    validator = _load_validator()
+    record = _record()
+    record["systems"][0]["evaluator"]["atoms"] = 128
+    _assert_rejected(validator, record, "evaluator atoms")
+
+
+def test_validator_rejects_unreduced_stage_microseconds(tmp_path):
+    """Bare stage microseconds cannot satisfy the per-atom-eval schema."""
+
+    validator = _load_validator()
+    record = _record()
+    _attach_realistic_product_timing(record, tmp_path)
+    layer = record["systems"][0]["mh1_product_runtime"]["product_timings"]["layers"][0]
+    layer["forward_us"] = 2.0
+    del layer["forward_us_per_atom_eval"]
+    timings = record["systems"][0]["mh1_product_runtime"]["product_timings"]
+    _assert_rejected(validator, record, "us_per_atom_eval", copy.deepcopy(timings))
+
+
+def test_validator_requires_stage_metric_and_atom_binding(tmp_path):
+    validator = _load_validator()
+    record = _record()
+    _attach_realistic_product_timing(record, tmp_path)
+    timings = record["systems"][0]["mh1_product_runtime"]["product_timings"]
+    timings["metric"] = "us_per_eval"
+    _assert_rejected(validator, record, "us_per_atom_eval", copy.deepcopy(timings))
+
+    validator = _load_validator()
+    record = _record()
+    _attach_realistic_product_timing(record, tmp_path)
+    timings = record["systems"][0]["mh1_product_runtime"]["product_timings"]
+    del timings["binding"]["atoms"]
+    _assert_rejected(validator, record, "atoms", copy.deepcopy(timings))
+
+
+def test_validator_rejects_stage_atom_normalization_drift(tmp_path):
+    validator = _load_validator()
+    record = _record()
+    _attach_realistic_product_timing(record, tmp_path)
+    layer = record["systems"][0]["mh1_product_runtime"]["product_timings"]["layers"][0]
+    layer["forward_us_per_atom_eval"] *= 2.0
+    timings = record["systems"][0]["mh1_product_runtime"]["product_timings"]
+    _assert_rejected(
+        validator, record, "does not match declared timing", copy.deepcopy(timings)
+    )

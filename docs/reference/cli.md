@@ -54,21 +54,31 @@ reports the device and the stages it executes.
 Artifact preparation commands are exposed as `symmetrix_prepare_jit_host_artifact`
 and `symmetrix_prepare_jit_device_artifact`. The converter is
 `symmetrix_extract_mace --model MODEL [--output PATH]`; it accepts species,
-head, compact/pair-spline format, and device-artifact preparation options and
+head, and device-artifact preparation options and
 requires the optional `symmetrix-xl[mace]` dependencies for native MACE files.
 Metatrain MACE training checkpoints (`.ckpt`) and exported metatomic deployment
 models (`.pt`) are also accepted with `symmetrix-xl[metatrain]`; their external
 energy scaler and composition baseline are folded back into the compact MACE
 parameters during conversion. Omitting the species
 options creates the preferred universal compact export. Explicit species
-selection is limited to restricted exports or pair-spline radial data;
+selection is limited to restricted exports;
 nonlinear models always retain the complete checkpoint domain. Exports use
 format version 4. `symmetrix_recompose_mace_json --input OLD --output NEW`
-converts a format-1/2 JSON (which carries the inverse of `linear_up`; such
-files still load, with a warning; re-export to v4 is recommended but optional)
-to format 4 without the checkpoint;
-`--validate-only FILE...` checks files and prints the warning and cancellation
-estimate of old ones.
+converts a format-2 compact JSON (which carries the inverse of `linear_up`)
+to format 4 without the checkpoint; a format-1 pair-spline file is rejected
+and must be re-exported with `symmetrix_extract_mace`.
+`--validate-only FILE...` checks files and reports the cancellation estimate
+of a format-2 one.
 `symmetrix_calibrate_kernel_launch` explicitly calibrates bounded GPU launch
 profiles for a model and structure; normal `kernel_launch_policy="automatic"`
 execution consumes a compatible calibration record but does not benchmark.
+
+`symmetrix oracle list [--corpus-root DIR] [--json]` validates and lists the
+active upstream numerical cases. `symmetrix oracle show --case NAME
+[--corpus-root DIR] --json` emits one JSON object containing the case `manifest`
+and all stored `arrays`, including structure inputs, properties, and array-backed
+stages. NumPy scalars become JSON scalars and arrays become nested lists. These
+commands only retrieve reference data; they do not evaluate a model or compare
+candidates. Exit status is 0 for success and 2 for a loader or validation error.
+See `docs/developer/oracle_corpus.md` for the immutable corpus schema,
+generation provenance, and slow live-torch boundary.

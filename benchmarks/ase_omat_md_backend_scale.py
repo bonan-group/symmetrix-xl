@@ -27,7 +27,7 @@ import numpy as np
 
 
 SCHEMA_VERSION = 3
-BACKENDS = ("kokkos_all", "factorized", "torch_cueq")
+BACKENDS = ("factorized", "torch_cueq")
 ENSEMBLES = ("nve", "npt")
 EXPECTED_CHECKPOINT_SHA256 = (
     "d4b14be9afa294eebdbe31a0280b26a0fa29715771e978cbfd3ca24e0d90307a"
@@ -253,7 +253,7 @@ def derive_compact_model(
     from symmetrix.extract_mace_data import extract_mace_data
 
     started = time.perf_counter()
-    model = extract_mace_data(checkpoint_record["path"], radial_format="compact")
+    model = extract_mace_data(checkpoint_record["path"])
     contracts = model.get("execution_contracts", {})
     missing = sorted({"M0", "R0", "R1"} - set(contracts))
     if missing:
@@ -610,7 +610,7 @@ def capture_telemetry(backend: str, calculator=None) -> dict[str, Any]:
             }
         except (ImportError, RuntimeError):
             record["torch_cuda"] = None
-    if backend in {"kokkos_all", "factorized"} and calculator is not None:
+    if backend == "factorized" and calculator is not None:
         evaluator = getattr(calculator, "evaluator", None)
         record["kokkos"] = {
             name: _plain(getattr(evaluator, name, None)) for name in KOKKOS_METRICS
@@ -728,8 +728,8 @@ def make_calculator(
         raise RuntimeError(
             f"Kokkos execution space is {execution_space}, expected Cuda"
         )
-    streamed_edges = "all_interactions" if backend == "kokkos_all" else "factorized"
-    jit = "off" if backend == "kokkos_all" else "required"
+    streamed_edges = "direct"
+    jit = "required"
     calculator = Symmetrix(
         compact_model,
         dtype="float32",
@@ -738,7 +738,7 @@ def make_calculator(
     )
     if getattr(calculator.evaluator, "scalar_size_bytes", None) != 4:
         raise RuntimeError("Kokkos calculator is not float32")
-    expected_routing = "direct" if streamed_edges == "factorized" else "reference"
+    expected_routing = "direct"
     if calculator.streamed_edges != expected_routing:
         raise RuntimeError(
             f"requested streamed_edges={streamed_edges} resolved the "
@@ -898,13 +898,11 @@ def run_md_worker(
         "workload": {
             "model_cutoff_A": MODEL_CUTOFF_A,
             "neighbor_skin_A": (
-                SYMMETRIX_NEIGHBOR_SKIN_A
-                if backend in {"kokkos_all", "factorized"}
-                else None
+                SYMMETRIX_NEIGHBOR_SKIN_A if backend == "factorized" else None
             ),
             "effective_neighbor_cutoff_A": (
                 MODEL_CUTOFF_A + SYMMETRIX_NEIGHBOR_SKIN_A
-                if backend in {"kokkos_all", "factorized"}
+                if backend == "factorized"
                 else MODEL_CUTOFF_A
             ),
             "initial_directed_edges_at_model_cutoff": _directed_edges(
@@ -913,11 +911,7 @@ def run_md_worker(
             "initial_directed_edges_at_effective_cutoff": _directed_edges(
                 atoms,
                 MODEL_CUTOFF_A
-                + (
-                    SYMMETRIX_NEIGHBOR_SKIN_A
-                    if backend in {"kokkos_all", "factorized"}
-                    else 0.0
-                ),
+                + (SYMMETRIX_NEIGHBOR_SKIN_A if backend == "factorized" else 0.0),
             ),
         },
         "m1_polynomial_request": {
@@ -1070,7 +1064,7 @@ def run_md_worker(
         gibbs_drift_per_atom = None
     final_effective_cutoff = (
         MODEL_CUTOFF_A + SYMMETRIX_NEIGHBOR_SKIN_A
-        if backend in {"kokkos_all", "factorized"}
+        if backend == "factorized"
         else MODEL_CUTOFF_A
     )
     record.update(
@@ -1530,7 +1524,7 @@ def ensure_state(root: pathlib.Path, repeat: int, seed: int) -> pathlib.Path:
 
 def check_initial_parity(records: dict[str, dict[str, Any]]) -> dict[str, Any]:
     if set(records) != set(BACKENDS):
-        raise RuntimeError("initial parity requires all three backends")
+        raise RuntimeError("initial parity requires every backend")
     reference = records["torch_cueq"]
     ref_forces = np.asarray(reference["initial"]["forces_eV_per_A"], dtype=float)
     atom_count = int(reference["atoms"])
@@ -1638,14 +1632,12 @@ def assemble_report(
         speed_rows.append(
             {
                 "repeat": repeat,
-                "atoms": records["kokkos_all"]["atoms"],
-                "state_sha256": records["kokkos_all"]["state_sha256"],
+                "atoms": records["factorized"]["atoms"],
+                "state_sha256": records["factorized"]["state_sha256"],
                 "median_ms": medians,
                 "speedup": {
-                    "factorized_vs_all": medians["kokkos_all"] / medians["factorized"],
                     "factorized_vs_torch_cueq": medians["torch_cueq"]
                     / medians["factorized"],
-                    "all_vs_torch_cueq": medians["torch_cueq"] / medians["kokkos_all"],
                 },
             }
         )
@@ -1670,10 +1662,8 @@ def write_csv_report(path: pathlib.Path, report: dict[str, Any]) -> None:
             [
                 "repeat",
                 "atoms",
-                "kokkos_all_median_us_per_atom",
                 "factorized_median_us_per_atom",
                 "torch_cueq_median_us_per_atom",
-                "factorized_vs_all",
                 "factorized_vs_torch_cueq",
             ]
         )
@@ -1682,10 +1672,8 @@ def write_csv_report(path: pathlib.Path, report: dict[str, Any]) -> None:
                 [
                     row["repeat"],
                     row["atoms"],
-                    1000.0 * row["median_ms"]["kokkos_all"] / row["atoms"],
                     1000.0 * row["median_ms"]["factorized"] / row["atoms"],
                     1000.0 * row["median_ms"]["torch_cueq"] / row["atoms"],
-                    row["speedup"]["factorized_vs_all"],
                     row["speedup"]["factorized_vs_torch_cueq"],
                 ]
             )
@@ -1724,20 +1712,18 @@ def write_markdown_report(path: pathlib.Path, report: dict[str, Any]) -> None:
                 "",
                 "## Speed",
                 "",
-                "| Repeat | Atoms | Kokkos all (us/atom) | Factorized (us/atom) | Torch/cuEq (us/atom) | Factorized/all | Factorized/cuEq |",
-                "|---:|---:|---:|---:|---:|---:|---:|",
+                "| Repeat | Atoms | Factorized (us/atom) | Torch/cuEq (us/atom) | Factorized/cuEq |",
+                "|---:|---:|---:|---:|---:|",
             ]
         )
         for row in report["speed_comparison"]:
             lines.append(
-                "| {repeat} | {atoms} | {all:.3f} | {factorized:.3f} | "
-                "{torch:.3f} | {vs_all:.3f}x | {vs_torch:.3f}x |".format(
+                "| {repeat} | {atoms} | {factorized:.3f} | "
+                "{torch:.3f} | {vs_torch:.3f}x |".format(
                     repeat=row["repeat"],
                     atoms=row["atoms"],
-                    all=1000.0 * row["median_ms"]["kokkos_all"] / row["atoms"],
                     factorized=(1000.0 * row["median_ms"]["factorized"] / row["atoms"]),
                     torch=1000.0 * row["median_ms"]["torch_cueq"] / row["atoms"],
-                    vs_all=row["speedup"]["factorized_vs_all"],
                     vs_torch=row["speedup"]["factorized_vs_torch_cueq"],
                 )
             )

@@ -8,8 +8,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <vector>
-
-
+#include <mutex>
 
 namespace {
 
@@ -46,6 +45,28 @@ std::string compiler_version()
 }
 
 } // namespace
+
+#ifdef KOKKOS_ENABLE_CUDA
+// Device properties are immutable for the process lifetime, and the
+// runtime/driver versions are process constants, so the per-ordinal probe
+// runs once and every later call reuses the cached values. Per-evaluation
+// callers (the result-marshaling path) previously paid the full
+// cudaGetDeviceProperties query on every call.
+struct CachedCudaDevice {
+    std::mutex mutex;
+    int device = -1;
+    cudaDeviceProp properties{};
+    int runtime = 0;
+    int driver = 0;
+    bool queried = false;
+};
+
+CachedCudaDevice& cached_cuda_device()
+{
+    static CachedCudaDevice cache;
+    return cache;
+}
+#endif
 
 
 
@@ -92,14 +113,27 @@ DeviceExecutionEnvironment execution_device_execution_environment()
     if (!result.available)
         return result;
     int device = -1;
-    cudaDeviceProp properties{};
-    int runtime = 0;
-    int driver = 0;
-    if (cudaGetDevice(&device) != cudaSuccess
-        || cudaGetDeviceProperties(&properties, device) != cudaSuccess)
+    if (cudaGetDevice(&device) != cudaSuccess)
         return result;
-    cudaRuntimeGetVersion(&runtime);
-    cudaDriverGetVersion(&driver);
+    auto& cache = cached_cuda_device();
+    const std::lock_guard<std::mutex> guard(cache.mutex);
+    if (!cache.queried || cache.device != device) {
+        cudaDeviceProp properties{};
+        int runtime = 0;
+        int driver = 0;
+        if (cudaGetDeviceProperties(&properties, device) != cudaSuccess)
+            return result;
+        cudaRuntimeGetVersion(&runtime);
+        cudaDriverGetVersion(&driver);
+        cache.device = device;
+        cache.properties = properties;
+        cache.runtime = runtime;
+        cache.driver = driver;
+        cache.queried = true;
+    }
+    const cudaDeviceProp& properties = cache.properties;
+    const int runtime = cache.runtime;
+    const int driver = cache.driver;
     result.device_ordinal = device;
     result.device_name = properties.name;
     result.architecture = "sm_" + std::to_string(properties.major)

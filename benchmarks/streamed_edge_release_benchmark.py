@@ -280,11 +280,11 @@ def make_calculator(args):
             head=args.head,
         )
         identity = {
-            "implementation": "symmetrix-origin-develop-materialized",
+            "implementation": "symmetrix-origin-develop-direct",
             "execution_space": execution_space,
             "execution_space_query_available": callable(execution_space_query),
             "species": list(species),
-            "streamed_edges": "materialized",
+            "streamed_edges": "direct",
             "low_memory": False,
         }
     else:
@@ -562,7 +562,7 @@ def parser():
     run_parser.add_argument("--head", default="default")
     run_parser.add_argument(
         "--mode",
-        choices=("materialized", "non-compiled", "generic", "direct"),
+        choices=("direct",),
         default="direct",
     )
     run_parser.add_argument(

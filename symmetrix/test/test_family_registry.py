@@ -93,13 +93,10 @@ def _synthetic_entry(key, precedence, model_type):
             aliases={"direct": "direct"}, primary=("direct",)
         ),
         # The registry validates every entry's routings, so the minimal entry
-        # declares the two routings through one surface of its own.
+        # declares the one direct routing through a surface of its own.
         routings=(
             registry_module.Routing(
                 key="direct", native_mode="direct", surface="synthetic"
-            ),
-            registry_module.Routing(
-                key="reference", native_mode="generic", surface="synthetic"
             ),
         ),
         schema=symbol,
@@ -476,10 +473,10 @@ def test_a_missing_class_reports_the_declared_error_before_initializing():
             assert native.init_calls == 0
 
 
-def test_declared_routings_are_the_two_declared_keys():
-    """Every family declares exactly ``direct`` and ``reference``."""
+def test_declared_routings_are_the_one_declared_key():
+    """Every family declares exactly the direct routing."""
 
-    assert registry_module.ROUTING_KEYS == ("direct", "reference")
+    assert registry_module.ROUTING_KEYS == ("direct",)
 
     for entry in registry_module.declared_entries():
         keys = tuple(routing.key for routing in entry.routings)
@@ -502,9 +499,11 @@ def test_routing_of_resolves_each_declared_routing_and_rejects_others():
         for routing in entry.routings:
             resolved = registry_module.routing_of(entry, routing.key)
             assert resolved is routing
-        # ``auto`` and an unknown spelling are not routings, which leaves the
-        # frontend's own rejection message in charge of reporting them.
+        # ``auto``, a removed spelling, and an unknown spelling are not
+        # routings, which leaves the frontend's own rejection message in charge
+        # of reporting them.
         assert registry_module.routing_of(entry, "auto") is None
+        assert registry_module.routing_of(entry, "reference") is None
         assert registry_module.routing_of(entry, "materialized") is None
         assert registry_module.routing_of(entry, "generic") is None
 
@@ -512,14 +511,12 @@ def test_routing_of_resolves_each_declared_routing_and_rejects_others():
 def test_each_family_resolves_its_documented_spellings_to_a_declared_routing():
     """The vocabulary's canonical modes are the routing keys a frontend resolves."""
 
-    compact_modes = {"auto", "direct", "reference"}
+    compact_modes = {"direct"}
     for entry in registry_module.declared_entries():
         expected = compact_modes
         assert entry.modes.canonical_modes == expected, entry.key
         for spelling in entry.modes.aliases:
             canonical = entry.modes.canonical_mode(spelling)
-            if canonical == "auto":
-                continue
             assert registry_module.routing_of(entry, canonical) is not None, (
                 entry.key,
                 spelling,
@@ -640,7 +637,7 @@ def test_nonpolar_family_rejects_explicit_polar_options(tmp_path, option):
         Symmetrix(
             model_path,
             dtype="float64",
-            streamed_edges="reference",
+            streamed_edges="direct",
             **option,
         )
 
@@ -651,7 +648,7 @@ def test_nonpolar_family_keeps_omitted_polar_defaults_inert(tmp_path):
     calculator = Symmetrix(
         _mh1_model_path(tmp_path),
         dtype="float64",
-        streamed_edges="reference",
+        streamed_edges="direct",
     )
     assert calculator._family_frontend_adapter is None
 
@@ -792,7 +789,7 @@ def test_mh1_node_program_preserves_historical_python_kind(tmp_path):
     calculator = Symmetrix(
         _mh1_model_path(tmp_path),
         dtype="float64",
-        streamed_edges="non-compiled",
+        streamed_edges="direct",
     )
     evaluator = calculator.evaluator
     try:
@@ -827,10 +824,42 @@ def test_mh1_declares_both_nonlinear_and_canonical_product_codegen():
 
 def test_unknown_model_type_is_rejected_exactly_as_before(tmp_path):
     model_path = tmp_path / "unknown.json"
-    model_path.write_text(json.dumps({"model_type": "UndeclaredFamily"}))
+    model_path.write_text(
+        json.dumps(
+            {
+                "model_type": "UndeclaredFamily",
+                "symmetrix_format_version": 4,
+                "radial_representation": "compact",
+            }
+        )
+    )
 
     with pytest.raises(
         ValueError,
         match=re.escape("Unsupported Symmetrix model_type 'UndeclaredFamily'."),
     ):
         Symmetrix(model_path)
+
+
+@pytest.mark.parametrize(
+    "spelling",
+    ["reference", "non-compiled", "materialized", "generic", "all_interactions"],
+)
+def test_removed_streamed_edge_spellings_are_refused(compact_mace_model, spelling):
+    with pytest.raises(ValueError, match="mace-torch"):
+        Symmetrix(
+            str(compact_mace_model),
+            dtype="float64",
+            streamed_edges=spelling,
+        )
+
+
+def test_auto_and_aliases_resolve_to_direct(compact_mace_model):
+    for spelling in ("auto", "factorized", "direct_streamed", "direct"):
+        calculator = Symmetrix(
+            str(compact_mace_model),
+            dtype="float64",
+            streamed_edges=spelling,
+        )
+        assert calculator.streamed_edges == "direct"
+        assert calculator.evaluator.streamed_edges_mode == "direct"

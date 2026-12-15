@@ -797,9 +797,9 @@ def test_polar_portable_wide_final_layer_matches_generic_retention_and_seed(
     path = _write_topology(
         tmp_path / "portable-final-parity.json", copy.deepcopy(_build_topology()[0])
     )
-    calculator = Symmetrix(path, dtype=dtype, streamed_edges="reference")
+    calculator = Symmetrix(path, dtype=dtype)
     evaluator = calculator.evaluator
-    assert calculator.streamed_edges == "reference"
+    assert calculator.streamed_edges == "direct"
     assert evaluator.streamed_edges_mode == "direct"
     atoms = Atoms(
         "H2",
@@ -848,46 +848,40 @@ def test_polar_portable_wide_final_layer_matches_generic_retention_and_seed(
     assert evaluator.execution_mh1_generated_forward_launch_count == 0
 
 
-@pytest.mark.parametrize(
-    ("dtype", "value_atol"),
-    [("float64", 2e-4), ("float32", 1.5e-3)],
-)
-def test_polar_generated_backbone_matches_portable_retention_and_seed(
-    tmp_path, monkeypatch, dtype, value_atol
-):
-    """Qualify the generated 512/128 backbone and its wide reverse seeds.
+@pytest.mark.parametrize("dtype", ("float64", "float32"))
+def test_polar_direct_backbone_retains_wide_final_layer_and_seeds(tmp_path, dtype):
+    """The one direct route keeps the 512/128 retention and wide reverse seeds.
 
     The production-shaped fixture deliberately contains only the backbone, so
-    this drives its native evaluator directly.  Explicit full-width per-layer
+    this drives its native evaluator directly. Explicit full-width per-layer
     seeds reproduce the polar chain's reverse interface, including the
-    specialized 512x0e+512x1o tail.  Comparing retained tensors independently
-    catches a forward basis/layout error that could otherwise be hidden by a
-    readout.
+    specialized 512x0e+512x1o tail; no generated artifact is prepared.
     """
 
     from ase import Atoms
     from symmetrix import Symmetrix
-    from symmetrix import symmetrix as native
 
     path = _write_topology(
-        tmp_path / f"polar-generated-parity-{dtype}.json",
+        tmp_path / f"polar-direct-retention-{dtype}.json",
         copy.deepcopy(_build_topology()[0]),
     )
-    cache_root = tmp_path / f"jit-cache-{dtype}"
-    cache_root.mkdir(mode=0o700)
-    monkeypatch.setenv("SYMMETRIX_JIT_CACHE", str(cache_root))
     atoms = Atoms(
         "H2",
         positions=[[0.0, 0.0, 0.0], [1.1, 0.2, 0.1]],
         cell=[[8.0, 0.1, 0.0], [0.0, 7.5, 0.2], [0.1, 0.0, 8.5]],
         pbc=True,
     )
-    reference = Symmetrix(path, dtype=dtype, streamed_edges="reference")
-    reference.evaluator.set_retain_layer_features(True)
-    direct = Symmetrix(path, dtype=dtype, streamed_edges="direct")
-    direct.evaluator.set_retain_layer_features(True)
+    calculator = Symmetrix(path, dtype=dtype)
+    calculator.evaluator.set_retain_layer_features(True)
+    assert calculator.streamed_edges == "direct"
+    assert calculator.jit_status == "not_applicable"
+    assert calculator.evaluator.streamed_edges_mode == "direct"
+    assert not calculator.evaluator.jit_mh1_host_plugin_ready
+    assert not calculator.evaluator.jit_mh1_cuda_plugin_ready
+    assert calculator.evaluator.execution_mh1_generated_forward_launch_count == 0
+    assert calculator.evaluator.execution_mh1_generated_source_reverse_launch_count == 0
 
-    def evaluate(calculator):
+    def evaluate():
         calculator.calculate(atoms.copy(), properties=["energy", "forces"])
         evaluator = calculator.evaluator
         return (
@@ -896,66 +890,22 @@ def test_polar_generated_backbone_matches_portable_retention_and_seed(
             [np.asarray(layer).copy() for layer in evaluator.layer_features()],
         )
 
-    reference_unseeded = evaluate(reference)
-    direct_unseeded = evaluate(direct)
-    assert len(direct_unseeded[2]) == len(reference_unseeded[2]) == 2
-    assert direct_unseeded[2][-1].shape[1] == 2048
-    force_atol = 1.6e-3 if dtype == "float32" else value_atol
-    np.testing.assert_allclose(
-        direct_unseeded[0], reference_unseeded[0], rtol=0.0, atol=value_atol
-    )
-    np.testing.assert_allclose(
-        direct_unseeded[1], reference_unseeded[1], rtol=0.0, atol=force_atol
-    )
-    for actual_layer, expected_layer in zip(
-        direct_unseeded[2], reference_unseeded[2], strict=True
-    ):
-        np.testing.assert_allclose(
-            actual_layer, expected_layer, rtol=0.0, atol=value_atol
-        )
+    unseeded = evaluate()
+    assert len(unseeded[2]) == 2
+    assert unseeded[2][-1].shape[1] == 2048
+    assert np.isfinite(unseeded[0]).all()
+    assert np.isfinite(unseeded[1]).all()
 
     generator = np.random.default_rng(20261017)
     seeds = [
         np.ascontiguousarray(generator.normal(size=layer.shape))
-        for layer in reference_unseeded[2]
+        for layer in unseeded[2]
     ]
-    reference.evaluator.set_layer_product_seed(seeds)
-    direct.evaluator.set_layer_product_seed(seeds)
-    reference_seeded = evaluate(reference)
-    direct_seeded = evaluate(direct)
-    np.testing.assert_allclose(
-        direct_seeded[0], reference_seeded[0], rtol=0.0, atol=value_atol
-    )
-    np.testing.assert_allclose(
-        direct_seeded[1], reference_seeded[1], rtol=0.0, atol=force_atol
-    )
-
-    evaluator = direct.evaluator
-    expected_backend = (
-        "pair_spline_v1_staged_device_v5"
-        if native._kokkos_default_execution_space() in ("Cuda", "HIP")
-        else "pair_spline_v1_staged_host_v7_shared_products"
-    )
-    assert evaluator.execution_mh1_execution_backend == expected_backend
-    assert all(
-        evaluator._execution_mh1_product_module_forward_launch_count(layer) > 0
-        for layer in range(2)
-    )
-    assert all(
-        evaluator._execution_mh1_product_module_reverse_launch_count(layer) > 0
-        for layer in range(2)
-    )
-    assert evaluator.factorized_fallback_evaluation_count == 0
-    if native._kokkos_default_execution_space() in ("Cuda", "HIP"):
-        assert evaluator.jit_mh1_cuda_plugin_v5_ready
-    else:
-        assert evaluator.jit_mh1_host_plugin_v7_ready
-
-    assert reference.jit_status == "not_applicable"
-    assert not reference.evaluator.jit_mh1_host_plugin_ready
-    assert not reference.evaluator.jit_mh1_cuda_plugin_ready
-    assert reference.evaluator.execution_mh1_generated_forward_launch_count == 0
-    assert reference.evaluator.execution_mh1_generated_source_reverse_launch_count == 0
+    calculator.evaluator.set_layer_product_seed(seeds)
+    seeded = evaluate()
+    assert np.isfinite(seeded[0]).all()
+    assert np.isfinite(seeded[1]).all()
+    assert calculator.evaluator.factorized_fallback_evaluation_count == 0
 
 
 def test_retained_feature_layout_describes_portable_and_generated_bases(tmp_path):

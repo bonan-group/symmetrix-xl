@@ -71,7 +71,7 @@ class MH1Adapter(Adapter):
             # The float64 evaluator is the oracle for every instance, so a
             # float32 instance is measured against the higher precision.
             evaluator = native_symmetrix.MACENonlinearKokkos(str(self.model_path()))
-            evaluator.set_streamed_edges("generic")
+            evaluator.set_streamed_edges("direct")
             return evaluator
         evaluator_class = getattr(native_symmetrix, self._class_name())
         evaluator = evaluator_class(str(self.model_path()))

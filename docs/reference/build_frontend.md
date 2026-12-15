@@ -10,6 +10,7 @@ for the target environment.
 |---|---|
 | `detect` | Resolve a CPU, CUDA, or HIP target and print or write its manifest. |
 | `preflight` | Validate the requested target and toolchain without compiling. |
+| `verify` | Check that the active environment is bound to this worktree's source; exits non-zero when it is stale or another checkout's copy. |
 | `install` | Build and install the selected frontend/backend into the active Python environment. |
 | `develop` | Incrementally rebuild and replace only an already installed native runtime. |
 | `wheel` | Build one backend-specific wheel into a required output directory. |

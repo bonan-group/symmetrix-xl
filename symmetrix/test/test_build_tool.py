@@ -1099,6 +1099,42 @@ def test_lammps_cmake_definitions_select_explicit_openblas(tmp_path):
 
 
 @pytest.mark.parametrize(
+    ("backend", "target", "compiler_target"),
+    (("hip", "gfx1151", "gfx1151"),),
+)
+def test_lammps_cmake_definitions_forward_exact_device_compiler_target(
+    tmp_path, backend, target, compiler_target
+):
+    # The in-tree native library embeds SYMMETRIX_HIP_DEVICE_TARGET from this
+    # definition; an empty target makes the native staged admission refuse
+    # every gfx stage request as a build-architecture mismatch.
+    definitions = lammps_cmake_definitions(
+        _manifest(backend, target),
+        prefix=tmp_path / "prefix",
+        mpi_enabled=False,
+        mpi_cxx="",
+        lammps_source=_lammps_source(tmp_path / "lammps"),
+    )
+
+    assert definitions["SYMMETRIX_DEVICE_COMPILER_TARGET"] == compiler_target
+
+
+def test_lammps_cmake_cuda_definitions_leave_device_compiler_target_unset(tmp_path):
+    # The sm_120 stage route reads the runtime compute-capability record
+    # rather than a build macro, so adding the definition here would only
+    # invalidate qualified CUDA LAMMPS build fingerprints.
+    definitions = lammps_cmake_definitions(
+        _manifest("cuda", "sm120"),
+        prefix=tmp_path / "prefix",
+        mpi_enabled=False,
+        mpi_cxx="",
+        lammps_source=_lammps_source(tmp_path / "lammps", with_wrapper=True),
+    )
+
+    assert "SYMMETRIX_DEVICE_COMPILER_TARGET" not in definitions
+
+
+@pytest.mark.parametrize(
     ("backend", "target", "distribution", "module"),
     (
         ("cpu", "x86-64-v3", "symmetrix-xl", "_native_cpu"),
@@ -1173,6 +1209,23 @@ def test_cuda12_external_cufft_uses_library_abi_not_toolkit_major():
         package_identity(manifest), "0.2.0"
     )
     assert "nvidia-cufft-cu12>=11.4,<12" in requirements
+
+
+@pytest.mark.parametrize("operation", ("install", "wheel"))
+def test_build_sets_frontend_version_on_reused_cmake_roots(tmp_path, operation):
+    invocation = python_build_invocation(
+        _manifest(),
+        repo_root=REPOSITORY_ROOT,
+        operation=operation,
+        build_root=tmp_path / "build",
+        wheel_directory=tmp_path / "dist",
+    )
+
+    version = build_python._frontend_version(REPOSITORY_ROOT / "symmetrix")
+    assert any(
+        argument.endswith(f"cmake.define.SYMMETRIX_FRONTEND_VERSION={version}")
+        for argument in invocation.command
+    )
 
 
 def test_wheel_build_redacts_private_build_paths(tmp_path):
@@ -2429,29 +2482,24 @@ def test_release_metadata_accepts_unreleased_until_publication(tmp_path):
         destination = prepared / relative
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(REPOSITORY_ROOT / relative, destination)
-    changelog = (REPOSITORY_ROOT / "CHANGELOG.md").read_text()
-    prepared_changelog = changelog[changelog.index("## 0.2.0") :]
-    (prepared / "CHANGELOG.md").write_text("# Changelog\n\n" + prepared_changelog)
+    version = build_python._frontend_version(prepared / "symmetrix")
+    changelog = prepared / "CHANGELOG.md"
+    template = f"# Changelog\n\n## {version} - {{date}}\n\n## 0.0.1 - 2020-01-02\n"
+    changelog.write_text(template.format(date="Unreleased"))
 
-    metadata = release_check.release_metadata(prepared)
-    assert metadata["version"] == "0.2.0"
-    assert metadata["tag"] == "v0.2.0"
-    if metadata["date"] == "Unreleased":
-        with pytest.raises(ValueError, match="no dated"):
-            release_check.release_metadata(prepared, require_dated=True)
-        dated = prepared_changelog.replace(
-            "## 0.2.0 - Unreleased", "## 0.2.0 - 2026-11-05", 1
-        )
-    else:
-        # The release may already be dated on the branch under release.
-        dated = prepared_changelog
-    (prepared / "CHANGELOG.md").write_text("# Changelog\n\n" + dated)
-    assert (
-        release_check.release_metadata(prepared, require_dated=True)["date"]
-        == metadata["date"]
-    )
-    chronology_error = dated.replace(metadata["date"], "2026-10-25", 1)
-    (prepared / "CHANGELOG.md").write_text("# Changelog\n\n" + chronology_error)
+    assert release_check.release_metadata(prepared) == {
+        "version": version,
+        "tag": f"v{version}",
+        "date": "Unreleased",
+    }
+    with pytest.raises(ValueError, match="no dated"):
+        release_check.release_metadata(prepared, require_dated=True)
+
+    changelog.write_text(template.format(date="2020-01-03"))
+    metadata = release_check.release_metadata(prepared, require_dated=True)
+    assert metadata["date"] == "2020-01-03"
+
+    changelog.write_text(template.format(date="2020-01-01"))
     with pytest.raises(ValueError, match="predates the latest prior release"):
         release_check.release_metadata(prepared, require_dated=True)
 

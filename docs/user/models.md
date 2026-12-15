@@ -9,13 +9,13 @@
   free energy, per-atom energies, forces, stress, `les_energy`,
   `mace_les_energy`, and `latent_charges`.
 - **MACE-MH-1** supports generated direct execution for admitted nonlinear
-  contracts and an artifact-free optimized `reference` route. Each interaction
+  contracts. Each interaction
   declares and validates its own tied UVU channel multiplicity; the second
   edge width is not derived from the first. A model trained with
-  `apply_cutoff=True` (mace-torch's default) runs on the `reference` route,
-  which the default and `auto` select: its edge functions do not vanish at
-  `r_max`, and an explicit `direct` refuses it. `direct` serves models
-  trained with `apply_cutoff=False`, such as MACE-MH-1.
+  `apply_cutoff=True` (mace-torch's default) is refused: its edge functions
+  do not vanish at `r_max`, so only `apply_cutoff=False` models, such as
+  MACE-MH-1, run on the direct route. Use mace-torch for the reference
+  implementation.
 
 ## MACE-POLAR-1
 
@@ -38,9 +38,9 @@ exist, but PME remains outside the qualified public release contract. Select
 periodic frozen-oracle configuration. FP32 and FP64 are
 qualified on CPU and CUDA for the released M checkpoint, including E, EF,
 EFS, and dipole; isolated public stress is exactly zero. HIP `gfx1151` is
-runtime-qualified from source builds only for Polar S/M/L in FP32/FP64, both
-`reference` and `direct`, on single-GPU molecule, slab, and bulk energy,
-forces, and stress workloads. HIP wheels, other HIP architectures,
+runtime-qualified from source builds only for Polar S/M/L in FP32/FP64
+direct execution on single-GPU molecule, slab, and bulk energy, forces, and
+stress workloads. HIP wheels, other HIP architectures,
 multi-GPU/distributed execution, and PME publication remain excluded.
 CUDA real-space reverse automatically uses the bounded-memory
 `pair_atomic` strategy.
@@ -56,15 +56,14 @@ tight force and stress tolerances.
 In recorded CPU FP64 singlet checks for the S/M checkpoints (molecule, slab,
 and bulk, with direct-reciprocal electrostatics), the default 256 points gave
 force errors up to `7.4e-4 eV/Angstrom` and an M bulk dipole error of
-`2.3e-6 e Angstrom`. Both reference and direct exceeded the corresponding
+`2.3e-6 e Angstrom`. Direct execution exceeded the corresponding
 strict frozen bounds (`5e-6 eV/Angstrom` and `1e-6 e Angstrom`). Explicit
 4096-point sampling met those bounds for the measured cases; this is not a
 universal convergence guarantee for other models or configurations. Selecting
 FP64 alone does not remove radial interpolation error.
 
-The `reference` routing uses the artifact-free backbone. The `direct`
-routing loads a matching generated backbone artifact while the Polar program
-remains native. Generated keep-last execution recognizes the single-layer
+Direct execution loads a matching generated backbone artifact while the Polar
+program remains native. Generated keep-last execution recognizes the single-layer
 scalar-only S topology with a linear energy readout, and the canonical
 `512x0e+512x1o` final product with a scalar-only nonlinear energy readout.
 Unsupported keep-last layouts fail explicitly. Checkpoint extraction may use
@@ -73,8 +72,8 @@ same native evaluator through `symmetrix/mace/polar/kk`, currently only with
 exactly one MPI rank owning the complete system. Distributed Polar LAMMPS is
 a separate future delivery.
 
-The scalar-only, one-interaction S backbone supports both native `reference`
-execution and specialized generated `direct` execution, including its linear
+The scalar-only, one-interaction S backbone supports specialized generated
+`direct` execution, including its linear
 energy readout, retained features, and the Polar chain's seeded reverse.
 Focused CPU, CUDA sm120, and HIP gfx1151 checks cover FP32/FP64, released-S
 frozen comparisons, and synthetic force/stress derivatives. HIP evidence is
@@ -90,10 +89,9 @@ channel counts; admission reports the failing layer and invariant when a layer
 is internally inconsistent. Ordinary MH-1 still requires its scalar-final
 layout. Polar generated keep-last admission requires consistent hidden,
 product, retained-feature, and readout layouts under the scalar-only S policy
-or the supported scalar-plus-vector policy. `reference` never compiles or
-loads a model-specific artifact.
-`direct` requires a contract-matched artifact and refuses a missing, stale, or
-unrecognized keep-last schedule instead of falling back to `reference`.
+or the supported scalar-plus-vector policy. `direct` requires a
+contract-matched artifact and refuses a missing, stale, or unrecognized
+keep-last schedule instead of falling back to another implementation.
 
 MACE-MH-1 direct execution is compositional. Each non-final layer's symmetric
 product uses the canonical M0 operator shared with standard MACE, while the
@@ -151,22 +149,20 @@ Omitting `--chemical-symbols` and `--atomic-numbers` produces the preferred
 universal export and retains the checkpoint's complete element domain. The
 compact radial representation stores the shared radial model once with
 element-indexed parameters, and nonlinear MACE models use the same full-domain
-principle. Unlike pair-spline radial tables (`--radial-format pair-splines`),
-it does not add a separate radial spline table for every element pair, avoiding
-quadratic pair-table growth. A
-universal file still contains the checkpoint's element-indexed learned
-parameters and can therefore be larger than a deliberately restricted
-subset, but it can be reused across compositions. Use an explicit element
-subset only for an intentionally restricted deployment or with
-`--radial-format pair-splines`; nonlinear MACE models reject subsets.
+principle. It does not add a separate radial spline table for every element
+pair, avoiding quadratic pair-table growth. A universal file still contains
+the checkpoint's element-indexed learned parameters and can therefore be
+larger than a deliberately restricted subset, but it can be reused across
+compositions. Use an explicit element subset only for an intentionally
+restricted deployment; nonlinear MACE models reject subsets.
 
 Every export is written in format version 4: the first readout and the
 H1->H2 skip are stored without the inverse of `interactions[1].linear_up`
 (`h1_affine_mode` `m0_composite`, or `pre_linear_up` for first-interaction
-residual and MACEField models). Format-1/2 files carry that inverse; they still
-load with the old arithmetic and print a warning with an fp32 cancellation
-estimate computed from the file. Re-export to v4 is recommended but optional.
-Convert them without the checkpoint, or re-export:
+residual and MACEField models). Format-1 files (the retired pair-spline
+format) are rejected and the checkpoint must be re-exported with
+`symmetrix_extract_mace`. Format-2 compact files carry that inverse; convert
+one without the checkpoint:
 
 ```bash
 symmetrix_recompose_mace_json --input old.json --output new.json
@@ -192,8 +188,8 @@ les_energy = calculator.results["les_energy"]
 latent_charges = calculator.results["latent_charges"]
 ```
 
-The `reference` routing evaluates the same model with the generic full-graph
-implementation. MACELES requires exactly two interactions and supports fully
+mace-torch is the reference implementation. MACELES requires exactly two
+interactions and supports fully
 periodic or nonperiodic structures. Mixed periodicity, fixed-workspace plans,
 alchemical coefficients, distributed evaluation, Metal, and LAMMPS are outside
 its supported boundary. See {doc}`/mace_les` for schema, diagnostics, and
@@ -214,9 +210,6 @@ per layer (for example `correlation=[3, 2]`); higher orders are refused. A
 multi-head model needs the same order in every layer: selecting a head with
 MACE's `remove_pt_head` rebuilds every product with the first one's order, so
 mixed orders are refused there.
-Pair-spline tables (`--radial-format pair-splines`) of a model trained with
-`apply_cutoff=False` include the polynomial cutoff that MACE applies in its
-interaction blocks, so they vanish at the cutoff as in the compact format.
 
 The installed generated-operator catalog covers the verified foundation-model
 contracts, not every valid compact model. Aliases of a verified model share its

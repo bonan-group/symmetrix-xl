@@ -349,6 +349,10 @@ template<typename Precision>
 MacePolarKokkosT<Precision>::MacePolarKokkosT(const nlohmann::json& data)
     :Backbone(data,MaceBackboneSchema::polar,false)
 {
+    // The family mounts its backbone's own sequence-v3 stage set, so the
+    // backbone's compiler-free bundle loader is part of this evaluator's
+    // surface. The family's remaining global half stays native tier-1.
+    this->admit_mh1_pipeline_backbone_schema();
     try {
         symmetrix::mace_polar::validate_mace_polar_schema(data);
         set_polar_long_range_contract(

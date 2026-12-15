@@ -853,6 +853,32 @@ def test_r0_device_source_covers_density_and_coordinate_reverse(precision, scala
     assert 109_020_492 * 3 * 16 > 2**31 - 1
 
 
+def test_r0_prepared_csr_module_preserves_generated_identity_and_exports_kernels():
+    pytest.importorskip("symmetrix.symmetrix")
+    source, metadata = render_jit_r0_device_module(
+        _contract("standard_r0_contract.json"),
+        precision="float32",
+        target="sm_120",
+        prepared_csr=True,
+    )
+
+    assert metadata["artifact_id"] == metadata["generated_identity"]["artifact_id"]
+    assert metadata["capabilities"] == R0_CAPABILITIES_V1 | (1 << 15)
+    assert metadata["geometry_mode"] == "compact-unit-f32"
+    assert metadata["density_mode"] == "inverse-density"
+    assert metadata["prepared_schedule"] == "receiver-csr-ordered-pair-v2"
+    assert "symmetrix_r0_forward_prepared_v2" in source
+    assert "symmetrix_r0_coordinate_reverse_prepared_v2" in source
+    assert "symmetrix_operator_abi_version_v1 = 5u;" in source
+    assert "symmetrix_operator_r0_schedule_v1" in source
+    assert source.count("density_scaling && args.apply_density_scale") == 3
+    assert (
+        "channel == 0 && density_scaling\n                            && args.apply_density_scale"
+        in source
+    )
+    assert metadata["artifact_id"] in source
+
+
 @pytest.mark.parametrize(
     ("target", "precision", "forward_owner", "persistent_blocks", "candidates"),
     (

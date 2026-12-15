@@ -7,6 +7,7 @@
 #include "model_metadata.hpp"
 #include "jit_generation_version.hpp"
 #include "prebuilt_operator_build_info.hpp"
+#include "jit_stage_package_report.hpp"
 #ifdef SYMMETRIX_CUFFT_RUNTIME_LOAD
 #include "cufft_runtime.hpp"
 #endif
@@ -41,6 +42,27 @@ void bind_multivariate_polynomial_kokkos(py::module_ &m);
 //void bind_spherical_harmonic(py::module_ &m);
 void bind_tools_kokkos(py::module_ &m);
 void bind_zbl_kokkos(py::module_ &m);
+// Native Execution JIT substrate: generic codegen core identities, the
+// content-addressed stage cache, and the native prepare engine.
+void bind_jit_codegen_core(py::module_ &m);
+void bind_jit_stage_cache(py::module_ &m);
+void bind_jit_prepare(py::module_ &m);
+void bind_jit_bundle_lookup(py::module_ &m);
+void bind_pipeline_state(py::module_ &m);
+// Task-2 persistent forward cursor handle: native transition stepping, the
+// Task-1 logical state view, and native comparison.
+void bind_pipeline_cursor(py::module_ &m);
+// M7-A Task 4: bounded process-local source-keyed stage scheduler.
+void bind_stage_scheduler(py::module_ &m);
+// M7-A Task 3: native MH1 stage-set resolution and payload projection.
+void bind_mh1_stage_projector(py::module_ &m);
+// MH1 pipeline qualification surface: packet/admission, the sequence
+// manifest and executor walk, its workspace carrier, and the interlude seams.
+namespace symmetrix::mh1_pipeline {
+void bind_mh1_pipeline_packet(py::module_ &m);
+void bind_mh1_pipeline_executor(py::module_ &m);
+}
+void bind_mh1_interlude_seams_kokkos(py::module_ &m);
 
 #if defined(SYMMETRIX_PARTICLE_MESH_AVAILABLE) && SYMMETRIX_PARTICLE_MESH_AVAILABLE
 void bind_particle_mesh(py::module_& m);
@@ -171,6 +193,8 @@ PYBIND11_MODULE(SYMMETRIX_PYTHON_MODULE, m)
         prebuilt["build_duration_seconds"] =
             symmetrix::build::prebuilt_operator_build_duration_seconds;
         result["prebuilt_operator_artifacts"] = prebuilt;
+        result["stage_artifacts"] = py::module_::import("json").attr("loads")(
+            symmetrix::stagepackage::loaded_stage_package_report().dump());
         result["fourier_d3"] = fourier_d3_capability();
         return result;
     });
@@ -202,6 +226,17 @@ PYBIND11_MODULE(SYMMETRIX_PYTHON_MODULE, m)
     //bind_spherical_harmonic_kokkos(m);
     bind_tools_kokkos(m);
     bind_zbl_kokkos(m);
+    bind_jit_codegen_core(m);
+    bind_jit_stage_cache(m);
+    bind_jit_prepare(m);
+    bind_jit_bundle_lookup(m);
+    bind_pipeline_state(m);
+    bind_pipeline_cursor(m);
+    bind_stage_scheduler(m);
+    bind_mh1_stage_projector(m);
+    symmetrix::mh1_pipeline::bind_mh1_pipeline_packet(m);
+    symmetrix::mh1_pipeline::bind_mh1_pipeline_executor(m);
+    bind_mh1_interlude_seams_kokkos(m);
 #if SYMMETRIX_PARTICLE_MESH_AVAILABLE
     bind_particle_mesh(m);
 #endif

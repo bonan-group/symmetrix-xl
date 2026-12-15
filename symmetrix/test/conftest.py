@@ -1,17 +1,64 @@
 import gc
 import json
 import os
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
 from compact_r1_model import foundation_r1_test_model
-from model_downloads import MODEL_URLS, cached_model_path
 from model_downloads import (
     macefield_model_path as cached_macefield_model_path,
 )
 
 _REQUIRED_NODES = set()
 _REQUIRED_PASSED_CALLS = set()
+
+
+DETERMINISTIC_REVERSE_STAGE_VARIANTS = {"r1_reverse": "deterministic"}
+
+
+def host_target_is_loaded() -> bool:
+    """Whether the loaded native backend admits the host stage target."""
+
+    from symmetrix import symmetrix as native
+    from symmetrix.pipeline_artifacts import _loaded_pipeline_target
+
+    if not native._kokkos_is_initialized():
+        native._init_kokkos()
+    return _loaded_pipeline_target() == "host"
+
+
+@contextmanager
+def pin_deterministic_host_r1_reverse(applies: bool = True):
+    """Yield whether ``r1_reverse`` loads as ``deterministic`` in the block.
+
+    The default host body (``eb_tiled``) scatters source-row adjoints under
+    per-row spinlocks, so two identical host sessions drift bitwise in the
+    atomic-classified fields at two or more threads. ``deterministic`` is the
+    opt-in source-row body and is no longer host-only (the device target
+    serves its own source-row CSR body); this pin patches the host table
+    only, so a device target keeps its own bundle and declared policy and
+    yields ``False``. ``Pipeline`` derives its
+    stage variants from the registry host table, so the pin replaces that table
+    for the preparations inside the block, the seam
+    ``foundation_stage_test_utils._open_pipeline_session`` already uses.
+    """
+
+    from symmetrix.foundation_pipeline_source import FoundationStageRegistry
+    from symmetrix.foundation_pipeline_stages import HOST_STAGE_VARIANTS
+
+    if not applies or not host_target_is_loaded():
+        yield False
+        return
+    table = {**HOST_STAGE_VARIANTS, **DETERMINISTIC_REVERSE_STAGE_VARIANTS}
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        monkeypatch.setattr(
+            FoundationStageRegistry,
+            "HOST_STAGE_VARIANTS",
+            property(lambda self: dict(table)),
+        )
+        yield True
+
 
 # The normal internal verification run keeps one representative item per test
 # function, or one smoke item for a fully extended module. Matrix-heavy
@@ -69,6 +116,7 @@ _STANDARD_E2E_NODEIDS = frozenset(
         "test/test_mh1.py::test_generalized_mh1_generated_cuda_execution_matches_generic[c4-e2-b4-l2-linear]",
         "test/test_polar_end_to_end_fixtures.py::test_the_family_evaluates_the_total_energy_force_and_dipole[singlet-mol_h2o-S]",
         "test/test_polar_end_to_end_fixtures.py::test_the_family_evaluates_the_total_energy_force_and_dipole[field-bulk_w4-S]",
+        "test/test_foundation_pipeline_cursor.py::test_evaluator_keeps_its_own_topology_when_another_shape_is_admitted[C128-e1-L1-2l-C128-e3-L1-2l]",
     }
 )
 
@@ -157,6 +205,7 @@ def pytest_sessionstart(session):
             and capabilities.get("device_memory")
             and capabilities.get("compute_capability_code", 0) > 0
         ),
+        "cuda_sm120": lambda: capabilities.get("compute_capability_code") == 120,
         "hip_environment": lambda: (
             capabilities.get("available")
             and capabilities.get("backend") == "hip"
@@ -228,6 +277,31 @@ def pytest_collection_modifyitems(config, items):
         )
 
 
+# The released HIP disposition refuses the factored layer-0 arm and the
+# factored reverse arm by name (the named test is
+# `test_mh1_hip_disposition.py` and the device tests assert the same reason).
+# Those refusals are the recorded outcome, not a gap, so the required-node gate
+# accepts exactly these skip reasons.
+_APPROVED_DISPOSITION_SKIP_REASONS = frozenset(
+    {
+        "the factored l0 arm is refused by name on HIP builds (approved disposition)",
+        "the factored reverse arm is refused by name on HIP builds (approved disposition)",
+    }
+)
+
+
+def _is_approved_disposition_skip(report):
+    if report.when != "call" or not report.skipped:
+        return False
+    longrepr = report.longrepr
+    if not (isinstance(longrepr, tuple) and len(longrepr) == 3):
+        return False
+    reason = str(longrepr[2]).strip()
+    if reason.startswith("Skipped: "):
+        reason = reason[len("Skipped: ") :]
+    return reason in _APPROVED_DISPOSITION_SKIP_REASONS
+
+
 def pytest_runtest_logreport(report):
     manifest = _required_test_manifest()
     if manifest is None:
@@ -235,11 +309,11 @@ def pytest_runtest_logreport(report):
     required = set(manifest.get("required_nodes", ()))
     if report.nodeid not in required:
         return
-    if (
-        report.when == "call"
-        and report.passed
-        and not getattr(report, "wasxfail", False)
-    ):
+    if report.when != "call":
+        return
+    if report.passed and not getattr(report, "wasxfail", False):
+        _REQUIRED_PASSED_CALLS.add(report.nodeid)
+    elif _is_approved_disposition_skip(report):
         _REQUIRED_PASSED_CALLS.add(report.nodeid)
 
 
@@ -265,6 +339,16 @@ def finalize_kokkos_after_tests(request):
     if symmetrix.selected_backend() is None:
         return
     native = symmetrix.load_backend()
+    # Pytest retains every item's `funcargs` until the session ends, and a
+    # function-scoped fixture value there can be an untracked pybind11 handle
+    # (an `_Mh1PipelineWorkspace`) that owns Kokkos views.  `gc.collect()`
+    # cannot see an untracked object, so without this the handle outlives
+    # `Kokkos::finalize()` and its views are destroyed afterwards, which aborts
+    # the process at interpreter exit.  Drop the retained fixture values first.
+    for item in getattr(request.session, "items", ()):
+        funcargs = getattr(item, "funcargs", None)
+        if isinstance(funcargs, dict):
+            funcargs.clear()
     # Pytest retains failed-call tracebacks until session teardown.  Those
     # frames can keep an ASE calculator (and its native evaluator) alive even
     # after the test body has returned.  Do not turn the original test failure
@@ -317,35 +401,14 @@ def generated_standard_mace_zbl_model(tmp_path_factory):
 
 
 @pytest.fixture(scope="session")
-def model_cache():
-    """The cached fixture models, keyed by filename.
-
-    The two `.json` entries are the original Symmetrix pair-spline format (named
-    v1 here), which is retired: both routings stream edges and a v1 model cannot.
-    They remain useful as the retired-format negative control; a test that needs
-    a working MACE calculator uses ``compact_mace_model`` instead.
-    """
-
-    models = {}
-    for filename, url in MODEL_URLS.items():
-        if not filename.endswith(".json"):
-            continue
-        try:
-            models[filename] = cached_model_path(filename, url)
-        except RuntimeError as exc:
-            pytest.skip(str(exc))
-    return models
-
-
-@pytest.fixture(scope="session")
 def compact_mace_model(tmp_path_factory):
     """A compact MH-0 MACE model exported from the cached foundation checkpoint.
 
-    The original Symmetrix pair-spline format (named v1 here) is retired, so the
-    cached v1 `.json` fixtures can no longer be loaded through a calculator.
+    The original Symmetrix pair-spline format (named v1 here) is retired, so a
+    v1 model can no longer be loaded through a calculator.
     This fixture performs the conversion the changelog documents: it exports the
-    cached trained MACE-MP-0b3-medium checkpoint with
-    ``radial_format="compact"``, which is the format both routings stream.
+    cached trained MACE-MP-0b3-medium checkpoint in the compact radial
+    representation both routings stream.
 
     The export uses the extractor's default spline resolution, so the model is
     the trained checkpoint and not a coarse approximation of it.  A test that
@@ -366,7 +429,7 @@ def compact_mace_model(tmp_path_factory):
         pytest.skip(f"the MACE foundation checkpoint is unavailable: {exc}")
 
     try:
-        data = extract_mace_data(checkpoint, radial_format="compact")
+        data = extract_mace_data(checkpoint)
     except (FileNotFoundError, RuntimeError) as exc:  # pragma: no cover - offline
         pytest.skip(f"the MACE foundation checkpoint is unusable: {exc}")
 

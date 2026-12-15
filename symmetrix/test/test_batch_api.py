@@ -1,0 +1,659 @@
+"""Contract and lifecycle tests for the unified multi-structure batch API.
+
+Covers both public entry points in ``symmetrix.batch``:
+
+* ``Symmetrix.evaluate_batch`` (one-shot joined evaluation)
+* ``JoinedBatchEvaluator`` (persistent per-trajectory amortization, optional
+  ``native_atoms`` routing, and ``Source``/``SOURCE_KEY`` lifecycle)
+
+Both entry points share one strict admission: the whole-module direct route
+(``MACE`` and ``MACE_Nonlinear``) and the MH-0 staged foundation route
+(``execution_pipeline='staged'``, ``staged_mechanism='foundation-cursor'``) are
+served; every other configuration refuses by name with ``ValueError``.
+"""
+
+from __future__ import annotations
+
+import gc
+import json
+import weakref
+from pathlib import Path
+
+import numpy as np
+import pytest
+from ase.atoms import Atoms
+from ase.calculators.calculator import all_changes
+
+from symmetrix import (
+    JOINED_BATCH_SOURCE_KEY,
+    JoinedBatchEvaluator,
+    JoinedBatchSource,
+    Symmetrix,
+)
+from symmetrix.batch import SOURCE_KEY, Source
+
+_WHOLE_MODULE_SURFACES = (
+    "_prepare_factorized_batch",
+    "_prepare_factorized_segment_geometry",
+    "_update_factorized_segment_cells",
+    "_reduce_atom_forces",
+    "_reduce_segmented_stress",
+    "node_energies",
+)
+
+
+class _BatchEvaluator:
+    """Fake evaluator exposing every surface the batch admission probes."""
+
+    atomic_numbers = (29,)
+    streamed_edges_mode = "direct"
+    has_field_coupling = False
+
+    def __init__(self):
+        self.node_energies = np.zeros(4)
+
+    def _prepare_factorized_graph(self, *args):
+        return 1
+
+    def _prepare_factorized_batch(self, *args):
+        return 1
+
+    def _prepare_factorized_segment_geometry(self, *args):
+        return None
+
+    def _update_factorized_segment_cells(self, *args):
+        return None
+
+    def _prepare_prepared_factorized_positions(self, *args):
+        return None
+
+    def _reduce_atom_forces(self, *args):
+        return np.zeros((4, 3))
+
+    def _reduce_segmented_stress(self, *args):
+        return np.zeros((2, 3, 3))
+
+
+def _bare_calculator(evaluator, **attrs):
+    calculator = object.__new__(Symmetrix)
+    calculator._alchemical = None
+    calculator.evaluator = evaluator
+    for key, value in attrs.items():
+        setattr(calculator, key, value)
+    return calculator
+
+
+def _two_cu_atoms():
+    return [
+        Atoms("Cu", positions=[[0.0, 0.0, 0.0]], cell=[3.6] * 3, pbc=True),
+        Atoms("Cu", positions=[[0.0, 0.0, 0.0]], cell=[3.7] * 3, pbc=True),
+    ]
+
+
+def _water_structures(count=3, *, seed=0):
+    rng = np.random.default_rng(seed)
+
+    def make(atom_count, cell):
+        atoms = Atoms("O" + "H" * (atom_count - 1))
+        atoms.positions = rng.normal(0.3, 0.15, (atom_count, 3))
+        atoms.set_cell([cell] * 3)
+        atoms.pbc = True
+        return atoms
+
+    sizes = (3, 3, 5, 4)
+    cells = (6.0, 6.5, 7.0, 6.8)
+    return [make(sizes[i % len(sizes)], cells[i % len(cells)]) for i in range(count)]
+
+
+def _with_sources(structures):
+    for atoms in structures:
+        atoms.info[SOURCE_KEY] = Source()
+    return structures
+
+
+def _write_model(directory: Path, name: str, model) -> Path:
+    path = directory / f"{name}.json"
+    path.write_text(json.dumps(model, separators=(",", ":")))
+    return path
+
+
+@pytest.fixture(scope="module")
+def foundation_model_path(tmp_path_factory):
+    from foundation_stage_test_utils import _pipeline_capture_model
+
+    directory = tmp_path_factory.mktemp("unified-batch-api")
+    return _write_model(directory, "two_layer", _pipeline_capture_model())
+
+
+@pytest.fixture(scope="module")
+def batch_calculator(generated_standard_mace_zbl_model):
+    return Symmetrix(
+        generated_standard_mace_zbl_model,
+        dtype="float32",
+        streamed_edges="direct",
+        execution_profile="speed",
+        neighbor_skin=0.5,
+    )
+
+
+def _reference_results(calculator, atoms, properties):
+    copy = atoms.copy()
+    copy.info.pop(SOURCE_KEY, None)
+    calculator.calculate(copy, list(properties), all_changes)
+    return {
+        key: np.array(value, copy=True) for key, value in calculator.results.items()
+    }
+
+
+# --- public exports and compatibility contract ------------------------------
+
+
+def test_top_level_exports_and_atombatch_source_key():
+    assert JOINED_BATCH_SOURCE_KEY == SOURCE_KEY == "atombatch_source"
+    assert JoinedBatchSource is Source
+    source = Source()
+    atoms = Atoms("H", positions=[[0.0, 0.0, 0.0]])
+    atoms.info[SOURCE_KEY] = source
+    assert atoms.copy().info[SOURCE_KEY] is source
+
+
+# --- ordering / length / result contract ------------------------------------
+
+
+def test_evaluate_batch_returns_index_aligned_results(batch_calculator):
+    structures = _water_structures()
+    properties = ("energy", "forces", "stress")
+
+    results = batch_calculator.evaluate_batch(structures, properties)
+
+    assert isinstance(results, list)
+    assert len(results) == len(structures)
+    references = [
+        _reference_results(batch_calculator, atoms, properties) for atoms in structures
+    ]
+    for result, reference, atoms in zip(results, references, structures):
+        assert set(result) == {
+            "energy",
+            "free_energy",
+            "energies",
+            "forces",
+            "stress",
+        }
+        assert result["energy"] == pytest.approx(float(reference["energy"]), abs=1e-4)
+        assert result["free_energy"] == result["energy"]
+        np.testing.assert_allclose(result["energies"], reference["energies"], atol=1e-4)
+        np.testing.assert_allclose(result["forces"], reference["forces"], atol=1e-5)
+        np.testing.assert_allclose(result["stress"], reference["stress"], atol=1e-6)
+        assert result["energies"].shape == (len(atoms),)
+        assert result["forces"].shape == (len(atoms), 3)
+
+
+def test_evaluate_batch_omits_stress_unless_requested(batch_calculator):
+    structures = _water_structures()[:2]
+    results = batch_calculator.evaluate_batch(structures, ("energy", "forces"))
+    assert len(results) == 2
+    for result in results:
+        assert set(result) == {"energy", "free_energy", "energies", "forces"}
+        assert "stress" not in result
+
+
+@pytest.mark.parametrize("pipeline", ["whole-module", "staged"])
+def test_empty_sequence_returns_empty_list(foundation_model_path, pipeline):
+    calculator = Symmetrix(
+        str(foundation_model_path), dtype="float32", execution_pipeline=pipeline
+    )
+    assert calculator.evaluate_batch([], ("energy",)) == []
+    assert JoinedBatchEvaluator(calculator).evaluate([], ("energy",)) == []
+
+
+@pytest.mark.parametrize("pipeline", ["whole-module", "staged"])
+def test_single_structure_refuses_on_both_entries(foundation_model_path, pipeline):
+    calculator = Symmetrix(
+        str(foundation_model_path), dtype="float32", execution_pipeline=pipeline
+    )
+    atoms = _water_structures(1)[0]
+    with pytest.raises(ValueError, match="at least two structures"):
+        calculator.evaluate_batch([atoms], ("energy", "forces"))
+    with pytest.raises(ValueError, match="at least two structures"):
+        JoinedBatchEvaluator(calculator).evaluate([atoms], ("energy", "forces"))
+
+
+# --- input validation -------------------------------------------------------
+
+
+def test_evaluate_batch_refuses_unknown_property(batch_calculator):
+    atoms = _water_structures()[0]
+    with pytest.raises(ValueError, match="'dipole'") as refused:
+        batch_calculator.evaluate_batch([atoms, atoms], ("energy", "dipole"))
+    assert "energy" in str(refused.value)
+    assert "forces" in str(refused.value)
+    assert "stress" in str(refused.value)
+
+
+def test_evaluate_batch_refuses_non_atoms_element(batch_calculator):
+    with pytest.raises(ValueError, match="structure 1 is not an ase.Atoms"):
+        batch_calculator.evaluate_batch(
+            [_water_structures()[0], "not atoms"], ("energy",)
+        )
+
+
+def test_evaluate_batch_refuses_empty_properties(batch_calculator):
+    atoms = _water_structures()[0]
+    with pytest.raises(ValueError, match="at least one property"):
+        batch_calculator.evaluate_batch([atoms, atoms], ())
+
+
+def test_evaluate_batch_validates_properties_before_empty_sequence(batch_calculator):
+    with pytest.raises(ValueError, match="'dipole'"):
+        batch_calculator.evaluate_batch([], ("dipole",))
+
+
+# --- strict admission refusals ----------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "mechanism", [None, "mh1-bundle", "foundation-in-evaluator", "polar-mh1-bundle"]
+)
+def test_evaluate_batch_refuses_non_foundation_staged_pipeline(mechanism):
+    calculator = _bare_calculator(
+        _BatchEvaluator(),
+        execution_pipeline="staged",
+        staged_mechanism=mechanism,
+    )
+    with pytest.raises(ValueError, match="staged"):
+        calculator.evaluate_batch(_two_cu_atoms(), ("energy",))
+    with pytest.raises(ValueError, match="staged"):
+        JoinedBatchEvaluator(calculator).evaluate(_two_cu_atoms(), ("energy",))
+
+
+def test_evaluate_batch_refuses_non_direct_execution_mode():
+    evaluator = _BatchEvaluator()
+    evaluator.streamed_edges_mode = "streamed"
+    calculator = _bare_calculator(evaluator)
+    with pytest.raises(ValueError, match="prepared direct execution mode"):
+        calculator.evaluate_batch(_two_cu_atoms(), ("energy",))
+
+
+def test_evaluate_batch_refuses_alchemical():
+    calculator = _bare_calculator(_BatchEvaluator(), _alchemical=object())
+    with pytest.raises(ValueError, match="alchemical"):
+        calculator.evaluate_batch(_two_cu_atoms(), ("energy",))
+
+
+def test_evaluate_batch_refuses_field_coupling():
+    evaluator = _BatchEvaluator()
+    evaluator.has_field_coupling = True
+    calculator = _bare_calculator(evaluator)
+    with pytest.raises(ValueError, match="MACEField"):
+        calculator.evaluate_batch(_two_cu_atoms(), ("energy",))
+
+
+def test_evaluate_batch_refuses_polar_family():
+    calculator = _bare_calculator(_BatchEvaluator(), _family_frontend_adapter=object())
+    with pytest.raises(ValueError, match="MACE_Polar"):
+        calculator.evaluate_batch(_two_cu_atoms(), ("energy",))
+
+
+def test_evaluate_batch_refuses_les():
+    calculator = _bare_calculator(_BatchEvaluator(), _is_mace_les=True)
+    with pytest.raises(ValueError, match="MACELES"):
+        calculator.evaluate_batch(_two_cu_atoms(), ("energy",))
+
+
+def test_evaluate_batch_refuses_dispersion():
+    calculator = _bare_calculator(
+        _BatchEvaluator(), _correction_configurations=(object(),)
+    )
+    with pytest.raises(ValueError, match="dispersion"):
+        calculator.evaluate_batch(_two_cu_atoms(), ("energy",))
+
+
+def test_evaluate_batch_refuses_fixed_workspace_tiled_plan():
+    evaluator = _BatchEvaluator()
+    evaluator.execution_plan_report = {"selected_id": "mh0-single-layer-tiled-v1"}
+    calculator = _bare_calculator(evaluator)
+    with pytest.raises(ValueError, match="fixed-workspace tiled plan"):
+        calculator.evaluate_batch(_two_cu_atoms(), ("energy",))
+
+
+def test_evaluate_batch_refuses_use_tiled_execution():
+    calculator = _bare_calculator(_BatchEvaluator(), use_tiled_execution=True)
+    with pytest.raises(ValueError, match="fixed-workspace tiled plan"):
+        calculator.evaluate_batch(_two_cu_atoms(), ("energy",))
+
+
+@pytest.mark.parametrize("missing", _WHOLE_MODULE_SURFACES)
+def test_evaluate_batch_refuses_missing_whole_module_surface(missing):
+    evaluator = _BatchEvaluator()
+    if missing == "node_energies":
+        del evaluator.node_energies
+    else:
+        setattr(evaluator, missing, None)
+    calculator = _bare_calculator(evaluator)
+    with pytest.raises(ValueError, match=missing):
+        calculator.evaluate_batch(_two_cu_atoms(), ("energy", "forces", "stress"))
+
+
+@pytest.mark.parametrize(
+    "missing",
+    (
+        "_prepare_factorized_graph",
+        "_prepare_factorized_batch",
+        "_prepare_factorized_segment_geometry",
+        "_update_factorized_segment_cells",
+        "_prepare_prepared_factorized_positions",
+        "node_energies",
+    ),
+)
+def test_evaluate_batch_refuses_missing_staged_surface(missing):
+    evaluator = _BatchEvaluator()
+    if missing == "node_energies":
+        del evaluator.node_energies
+    else:
+        setattr(evaluator, missing, None)
+    calculator = _bare_calculator(
+        evaluator,
+        execution_pipeline="staged",
+        staged_mechanism="foundation-cursor",
+    )
+    with pytest.raises(ValueError, match=missing):
+        calculator.evaluate_batch(_two_cu_atoms(), ("energy", "forces"))
+
+
+@pytest.mark.parametrize("key", ("total_charge", "total_spin", "electric_field"))
+def test_evaluate_batch_refuses_per_structure_graph_input(key):
+    structures = _two_cu_atoms()
+    structures[1].info[key] = 1.0
+    calculator = _bare_calculator(_BatchEvaluator())
+    with pytest.raises(ValueError, match=key):
+        calculator.evaluate_batch(structures, ("energy",))
+
+
+def test_evaluate_batch_refuses_stress_without_3d_cell():
+    structures = _two_cu_atoms()
+    structures[1].set_cell([3.6, 3.6, 0.0])
+    structures[1].pbc = [True, True, False]
+    calculator = _bare_calculator(_BatchEvaluator())
+    with pytest.raises(ValueError, match="three-dimensional cell"):
+        calculator.evaluate_batch(structures, ("energy", "forces", "stress"))
+
+
+def test_evaluate_batch_refuses_unsupported_atomic_number():
+    structures = _two_cu_atoms()
+    structures[1] = Atoms("O", positions=[[0.0, 0.0, 0.0]], cell=[3.6] * 3, pbc=True)
+    calculator = _bare_calculator(_BatchEvaluator())
+    with pytest.raises(ValueError, match="does not support atomic numbers"):
+        calculator.evaluate_batch(structures, ("energy",))
+
+
+def test_evaluate_batch_refuses_non_invertible_cell_structure(batch_calculator):
+    good = _water_structures()[0]
+    bad = Atoms(
+        "OH2",
+        positions=[[0.0, 0.0, 0.0], [0.96, 0.0, 0.0], [0.0, 0.96, 0.0]],
+        cell=[[6.0, 0.0, 0.0], [0.0, 6.0, 0.0], [0.0, 0.0, 0.0]],
+        pbc=[True, True, False],
+    )
+    with pytest.raises(ValueError, match="structure 1") as refused:
+        batch_calculator.evaluate_batch([good, bad], ("energy", "forces"))
+    assert "native-geometry eligible" in str(refused.value)
+
+
+# --- immutability and state hygiene -----------------------------------------
+
+
+@pytest.mark.parametrize("pipeline", ["whole-module", "staged"])
+def test_evaluate_batch_does_not_mutate_inputs(foundation_model_path, pipeline):
+    calculator = Symmetrix(
+        str(foundation_model_path), dtype="float32", execution_pipeline=pipeline
+    )
+    structures = _water_structures()
+    snapshots = [
+        (
+            atoms.positions.copy(),
+            atoms.numbers.copy(),
+            atoms.cell.array.copy(),
+            dict(atoms.info),
+        )
+        for atoms in structures
+    ]
+
+    calculator.evaluate_batch(structures, ("energy", "forces", "stress"))
+
+    for atoms, (positions, numbers, cell, info) in zip(structures, snapshots):
+        np.testing.assert_array_equal(atoms.positions, positions)
+        np.testing.assert_array_equal(atoms.numbers, numbers)
+        np.testing.assert_array_equal(atoms.cell.array, cell)
+        assert dict(atoms.info) == info
+        assert SOURCE_KEY not in atoms.info
+
+
+@pytest.mark.parametrize("pipeline", ["whole-module", "staged"])
+def test_evaluate_batch_leaves_no_state_that_changes_later_single_calculate(
+    foundation_model_path, pipeline
+):
+    def make_calculator():
+        return Symmetrix(
+            str(foundation_model_path),
+            dtype="float32",
+            streamed_edges="direct",
+            neighbor_skin=0.5,
+            execution_pipeline=pipeline,
+        )
+
+    atoms = _water_structures()[2]
+    properties = ("energy", "forces")
+
+    batched_calculator = make_calculator()
+    batched_calculator.evaluate_batch(_water_structures(), properties)
+    after = _reference_results(batched_calculator, atoms, properties)
+
+    fresh_calculator = make_calculator()
+    fresh = _reference_results(fresh_calculator, atoms, properties)
+
+    assert after["energy"] == pytest.approx(fresh["energy"], abs=1e-5)
+    np.testing.assert_allclose(after["forces"], fresh["forces"], atol=1e-5)
+    np.testing.assert_allclose(after["energies"], fresh["energies"], atol=1e-5)
+
+
+# --- JoinedBatchEvaluator lifecycle, amortization, and native_atoms ---------
+
+
+def test_staged_joined_admits_wider_joined_neighbor_skin(foundation_model_path):
+    calculator = Symmetrix(
+        str(foundation_model_path),
+        dtype="float32",
+        execution_pipeline="staged",
+        neighbor_skin=0.5,
+        joined_neighbor_skin=2.0,
+    )
+    assert calculator.joined_neighbor_skin == 2.0
+    assert calculator.neighbor_skin == 0.5
+
+
+def test_staged_joined_reuses_topology_within_skin(foundation_model_path, monkeypatch):
+    from symmetrix import calculator as calculator_module
+
+    def unexpected_segment(*args, **kwargs):
+        pytest.fail("staged topology lookup assembled a whole-module segment")
+
+    monkeypatch.setattr(
+        calculator_module, "_PendingExplicitSegment", unexpected_segment
+    )
+    structures = _with_sources(_water_structures(3, seed=7))
+    properties = ("energy", "forces")
+    calculator = Symmetrix(
+        str(foundation_model_path), dtype="float32", execution_pipeline="staged"
+    )
+    batcher = JoinedBatchEvaluator(calculator)
+    first = batcher.evaluate(structures, properties)
+    builds_after_first = calculator.neighbor_cache_build_count
+    prepares_after_first = batcher.joined_graph_prepare_count
+    host_mat_after_first = calculator.neighbor_cache_host_geometry_materialization_count
+    for atoms in structures:
+        atoms.positions[0] += 0.05
+    second = batcher.evaluate(structures, properties)
+    assert calculator.neighbor_cache_build_count == builds_after_first
+    assert batcher.joined_graph_prepare_count == prepares_after_first
+    assert (
+        calculator.neighbor_cache_host_geometry_materialization_count
+        == host_mat_after_first
+    )
+    reference_calc = Symmetrix(
+        str(foundation_model_path), dtype="float32", execution_pipeline="staged"
+    )
+    for result, atoms in zip(second, structures):
+        expected = _reference_results(reference_calc, atoms, properties)
+        assert result["energy"] == pytest.approx(float(expected["energy"]), abs=1e-4)
+        np.testing.assert_allclose(result["forces"], expected["forces"], atol=1e-4)
+    assert first[0]["energy"] != second[0]["energy"]
+
+
+@pytest.mark.parametrize("tracked_trajectory", [False, True])
+def test_staged_joined_refreshes_species_at_unchanged_geometry(
+    foundation_model_path, tracked_trajectory
+):
+    structures = _water_structures(2, seed=7)
+    if tracked_trajectory:
+        _with_sources(structures)
+    properties = ("energy", "forces", "stress")
+    calculator = Symmetrix(
+        str(foundation_model_path), dtype="float32", execution_pipeline="staged"
+    )
+    batcher = JoinedBatchEvaluator(calculator)
+    before = batcher.evaluate(structures, properties)
+    prepares = batcher.joined_graph_prepare_count
+    structures[0].numbers[0] = 1
+    actual = batcher.evaluate(structures, properties)
+    expected = calculator.evaluate_batch(structures, properties)
+
+    assert batcher.joined_graph_prepare_count == prepares + 1
+    assert not np.allclose(actual[0]["forces"], before[0]["forces"])
+    for result, reference in zip(actual, expected, strict=True):
+        for key in reference:
+            np.testing.assert_allclose(result[key], reference[key], atol=1e-5)
+
+
+def test_staged_joined_rebuilds_topology_after_skin_violation(foundation_model_path):
+    structures = _with_sources(_water_structures(3, seed=11))
+    properties = ("energy", "forces")
+    calculator = Symmetrix(
+        str(foundation_model_path), dtype="float32", execution_pipeline="staged"
+    )
+    batcher = JoinedBatchEvaluator(calculator)
+    batcher.evaluate(structures, properties)
+    builds_after_first = calculator.neighbor_cache_build_count
+    prepares_after_first = batcher.joined_graph_prepare_count
+    structures[1].positions[0] += 0.8
+    second = batcher.evaluate(structures, properties)
+    assert calculator.neighbor_cache_build_count > builds_after_first
+    assert batcher.joined_graph_prepare_count > prepares_after_first
+    reference_calc = Symmetrix(
+        str(foundation_model_path), dtype="float32", execution_pipeline="staged"
+    )
+    for result, atoms in zip(second, structures):
+        expected = _reference_results(reference_calc, atoms, properties)
+        assert result["energy"] == pytest.approx(float(expected["energy"]), abs=1e-4)
+        np.testing.assert_allclose(result["forces"], expected["forces"], atol=1e-4)
+
+
+def test_staged_joined_tracks_cell_strain_without_rebuilding_graph(
+    foundation_model_path,
+):
+    structures = _with_sources(_water_structures(3, seed=13))
+    properties = ("energy", "forces", "stress")
+    calculator = Symmetrix(
+        str(foundation_model_path), dtype="float32", execution_pipeline="staged"
+    )
+    batcher = JoinedBatchEvaluator(calculator)
+    batcher.evaluate(structures, properties)
+    prepares_after_first = batcher.joined_graph_prepare_count
+    for atoms in structures:
+        atoms.set_cell(np.asarray(atoms.cell) * 1.01, scale_atoms=True)
+    strained = batcher.evaluate(structures, properties)
+    assert batcher.joined_graph_prepare_count == prepares_after_first
+    reference_calc = Symmetrix(
+        str(foundation_model_path), dtype="float32", execution_pipeline="staged"
+    )
+    for result, atoms in zip(strained, structures):
+        expected = _reference_results(reference_calc, atoms, properties)
+        assert result["energy"] == pytest.approx(float(expected["energy"]), abs=1e-4)
+        np.testing.assert_allclose(result["forces"], expected["forces"], atol=1e-4)
+        np.testing.assert_allclose(result["stress"], expected["stress"], atol=1e-5)
+
+
+def test_interleaved_single_evaluation_rebuilds_staged_joined_graph(
+    foundation_model_path,
+):
+    structures = _with_sources(_water_structures(3, seed=17))
+    properties = ("energy", "forces")
+    calculator = Symmetrix(
+        str(foundation_model_path), dtype="float32", execution_pipeline="staged"
+    )
+    batcher = JoinedBatchEvaluator(calculator)
+    batcher.evaluate(structures, properties)
+    prepares_after_first = batcher.joined_graph_prepare_count
+    single = structures[0].copy()
+    single.info.pop(SOURCE_KEY, None)
+    calculator.calculate(single, properties=list(properties))
+    second = batcher.evaluate(structures, properties)
+    assert batcher.joined_graph_prepare_count > prepares_after_first
+    reference_calc = Symmetrix(
+        str(foundation_model_path), dtype="float32", execution_pipeline="staged"
+    )
+    for result, atoms in zip(second, structures):
+        expected = _reference_results(reference_calc, atoms, properties)
+        assert result["energy"] == pytest.approx(float(expected["energy"]), abs=1e-4)
+        np.testing.assert_allclose(result["forces"], expected["forces"], atol=1e-4)
+
+
+@pytest.mark.parametrize("pipeline", ["whole-module", "staged"])
+def test_joined_batches_release_source_state_on_gc(foundation_model_path, pipeline):
+    structures = _with_sources(_water_structures(3, seed=19))
+    calculator = Symmetrix(
+        str(foundation_model_path), dtype="float32", execution_pipeline=pipeline
+    )
+    batcher = JoinedBatchEvaluator(calculator)
+    batcher.evaluate(structures, ("energy", "forces"))
+    assert calculator._trajectory_neighbor_caches
+    sources = [atoms.info[SOURCE_KEY] for atoms in structures]
+    references = [weakref.ref(source) for source in sources]
+    for atoms in structures:
+        atoms.info.pop(SOURCE_KEY, None)
+    del sources, structures
+    gc.collect()
+    assert all(reference() is None for reference in references)
+    assert not calculator._trajectory_neighbor_caches
+
+
+@pytest.mark.parametrize("pipeline", ["whole-module", "staged"])
+def test_joined_batch_native_atoms_routes_large_structures(
+    foundation_model_path, pipeline
+):
+    # Two 3-atom structures are joined; one 5-atom structure routes via native_atoms.
+    structures = _water_structures(3, seed=23)
+    properties = ("energy", "forces", "stress")
+    calculator = Symmetrix(
+        str(foundation_model_path), dtype="float32", execution_pipeline=pipeline
+    )
+    batcher = JoinedBatchEvaluator(calculator, native_atoms=5)
+    results = batcher.evaluate(structures, properties)
+    reference_calc = Symmetrix(
+        str(foundation_model_path), dtype="float32", execution_pipeline=pipeline
+    )
+    for result, atoms in zip(results, structures):
+        expected = _reference_results(reference_calc, atoms, properties)
+        assert result["energy"] == pytest.approx(float(expected["energy"]), abs=1e-4)
+        np.testing.assert_allclose(result["forces"], expected["forces"], atol=1e-4)
+        np.testing.assert_allclose(result["stress"], expected["stress"], atol=1e-5)
+
+
+def test_ase_neighbor_list_warns_on_evaluator_construction(
+    foundation_model_path, monkeypatch
+):
+    from symmetrix import batch as module
+
+    monkeypatch.setattr(module, "uses_ase_neighbor_list", lambda: True)
+    calculator = Symmetrix(str(foundation_model_path), dtype="float32")
+    with pytest.warns(UserWarning, match="matscipy"):
+        JoinedBatchEvaluator(calculator)

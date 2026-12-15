@@ -28,6 +28,21 @@ on:
         required: true
         default: false
         type: boolean
+      stage_package_model:
+        description: >-
+          Checkout-relative model JSON for an optional standalone stage package
+          (empty disables it). Runs only after the native wheel build.
+        required: false
+        default: ""
+        type: string
+      stage_package_pipeline:
+        description: Pipeline for the optional stage package
+        required: false
+        default: mh0
+        type: choice
+        options:
+          - mh0
+          - mh1
 
 permissions:
   contents: read
@@ -116,6 +131,37 @@ jobs:
             --build-root /tmp/symmetrix-cpu-addon-build \
             --wheel-dir dist
 
+      - name: Build optional standalone stage package
+        if: ${{ inputs.stage_package_model != '' }}
+        env:
+          STAGE_PACKAGE_MODEL: ${{ inputs.stage_package_model }}
+          STAGE_PACKAGE_PIPELINE: ${{ inputs.stage_package_pipeline }}
+        run: |
+          set -euo pipefail
+          export PATH="/opt/python/${{ matrix.python }}/bin:/usr/local/bin:$PATH"
+          test -n "${STAGE_PACKAGE_MODEL}"
+          test -f "${STAGE_PACKAGE_MODEL}"
+          # The standalone tool is a product of the native build above; it is
+          # never a configure/build dependency. Refuse to run without it.
+          wheel="$(ls dist/*.whl)"
+          # --host-target is key-bearing: every packaged stage key records the
+          # selected host tier, so a consuming process must select the same
+          # tier (SYMMETRIX_JIT_HOST_TARGET=portable here). Omitting the flag
+          # records the default automatic tier, which is what an unconfigured
+          # consumer requests.
+          python tools/symmetrix_build.py stage-package \
+            --model "${STAGE_PACKAGE_MODEL}" \
+            --pipeline "${STAGE_PACKAGE_PIPELINE}" \
+            --target host \
+            --host-target portable \
+            --output-root /tmp/symmetrix-stage-package \
+            --cache-root /tmp/symmetrix-stage-package-cache \
+            --stage-jobs 4 \
+            --build-root /tmp/symmetrix-cpu-addon-build \
+            --wheel "${wheel}" \
+            --output-wheel dist/staged.whl
+          mv dist/staged.whl "${wheel}"
+
       - name: Repair the wheel to manylinux
         run: |
           /opt/python/${{ matrix.python }}/bin/python -m pip install auditwheel
@@ -185,6 +231,7 @@ jobs:
           import hashlib
           import importlib.metadata as md
           import json
+          import re
           from pathlib import Path
 
           dist = md.distribution("symmetrix-xl-cpu-avx512")
@@ -275,7 +322,25 @@ jobs:
           assert prebuilt["catalog_sha256"] == hashlib.sha256(
               catalog_bytes
           ).hexdigest(), prebuilt
-          print("installed repaired wheel metadata and catalog OK")
+          stage_root = package_root / "_stage_artifacts"
+          if stage_root.is_dir():
+              entries = sorted(stage_root.iterdir())
+              assert entries, "installed stage root is empty"
+              for entry in entries:
+                  assert re.fullmatch(r"[0-9a-f]{64}", entry.name), entry.name
+                  members = {member.name for member in entry.iterdir()}
+                  manifest = json.loads((entry / "manifest.json").read_text())
+                  artifact = manifest["artifact"]["name"]
+                  assert members == {"manifest.json", artifact}, members
+                  assert manifest["source_identity"]["stage_key"] == entry.name
+                  assert hashlib.sha256(
+                      (entry / artifact).read_bytes()
+                  ).hexdigest() == manifest["artifact"]["sha256"]
+                  assert not any(
+                      member.suffix in {".cpp", ".cu", ".cuh"}
+                      for member in entry.iterdir()
+                  ), members
+          print("installed repaired wheel metadata, catalog, and stages OK")
           PY
           so="$(find /tmp/wheelcheck -type f -name '_native_cpu_avx512*.so' | head -n 1)"
           test -n "$so"
@@ -329,6 +394,13 @@ jobs:
           assert prebuilt["artifact_count"] == len(
               _catalog["artifacts"]
           ), (prebuilt, len(_catalog["artifacts"]))
+          stage = build_info.get("stage_artifacts") or {}
+          if stage.get("present"):
+              assert stage["artifact_count"] == len(stage["stages"]), stage
+              assert stage["installed_bytes"] == sum(
+                  item["artifact_bytes"] for item in stage["stages"]
+              ), stage
+              assert set(stage["pipeline_counts"]) <= {"mh0", "mh1"}, stage
           native._init_kokkos()
           try:
               assert native._kokkos_default_execution_space() == "OpenMP"

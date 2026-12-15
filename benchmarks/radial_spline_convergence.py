@@ -337,11 +337,10 @@ def _sweep_count(
     candidate["compact_radial"]["num_spline_points"] = spline_points
     candidate_path = model_path / f"compact-{spline_points}.json"
     candidate_path.write_text(json.dumps(candidate, separators=(",", ":")) + "\n")
-    # The radial network is read through the retained Kokkos evaluator in the
-    # reference routing's native mode, so the sweep measures the artifact-free
-    # generic implementation.  ``MACEKokkos`` is the float64 evaluator.
+    # The radial network is read through the retained Kokkos evaluator, so the
+    # sweep measures the shipped radial table.  ``MACEKokkos`` is the float64
+    # evaluator.
     evaluator = native_symmetrix.MACEKokkos(str(candidate_path))
-    evaluator.set_streamed_edges("generic")
     type_count = len(candidate["atomic_numbers"])
     evaluator.prepare_active_types(np.arange(type_count, dtype=np.int32))
     physical_mask = radius >= physical_minimum
@@ -583,8 +582,8 @@ def _end_to_end(
         atoms.calc = Symmetrix(
             path,
             dtype="float64",
-            streamed_edges="all_interactions",
-            jit="off",
+            streamed_edges="direct",
+            jit="required",
         )
         energy = float(atoms.get_potential_energy())
         forces = np.asarray(atoms.get_forces(), dtype=np.float64)

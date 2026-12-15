@@ -10,7 +10,7 @@ from .backend_loader import available_backends as _available_backends
 from .backend_loader import load_backend as _load_backend
 from .backend_loader import selected_backend as selected_backend
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 _FRONTEND_EXPORTS = {
     "AlchemicalConfig": (".mace_alchemical", "AlchemicalConfig"),
@@ -23,6 +23,9 @@ _FRONTEND_EXPORTS = {
     "FieldAwareCalculator": (".calculator", "FieldAwareCalculator"),
     "FieldContributionCalculator": (".calculator", "FieldContributionCalculator"),
     "SymmetrixEnsemble": (".ensemble", "SymmetrixEnsemble"),
+    "JoinedBatchEvaluator": (".batch", "JoinedBatchEvaluator"),
+    "JoinedBatchSource": (".batch", "Source"),
+    "JOINED_BATCH_SOURCE_KEY": (".batch", "SOURCE_KEY"),
     "JitDeviceArtifactError": (".mace_jit_device_artifact", "JitDeviceArtifactError"),
     "JitDeviceArtifactResult": (".mace_jit_device_artifact", "JitDeviceArtifactResult"),
     "prepare_jit_device_artifact": (

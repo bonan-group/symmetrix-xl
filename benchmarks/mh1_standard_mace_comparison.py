@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import pathlib
+import subprocess
 import sys
 
 import numpy as np
@@ -31,6 +32,8 @@ _MH1_NODE_STATE_POLICIES = (
 )
 _MH1_NODE_ARENA_POLICIES = ("throughput-v1", "capacity-v1")
 _MH1_DENSE_POLICIES = ("auto", "generated", "vendor_fp32", "vendor_tf32")
+_DTYPES = ("float32", "float64")
+_EXECUTION_PIPELINES = ("whole-module", "staged")
 
 
 def _make_atoms(repeat: int = 10) -> Atoms:
@@ -60,6 +63,39 @@ def _state_sha256(atoms: Atoms) -> str:
     for value in (atoms.numbers, atoms.positions, atoms.cell.array):
         digest.update(np.ascontiguousarray(value).view(np.uint8))
     return digest.hexdigest()
+
+
+def _query_nvidia_smi(query: str, fields: str) -> str | None:
+    try:
+        completed = subprocess.run(
+            [
+                "nvidia-smi",
+                f"--query-{query}={fields}",
+                "--format=csv,noheader,nounits",
+            ],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        # A missing binary or a hung query is diagnostics-only: record
+        # no GPU identity instead of failing the record assembly.
+        return None
+    return completed.stdout.strip() if completed.returncode == 0 else None
+
+
+def _gpu_identity() -> dict:
+    """The CUDA device identity the comparison ran on, from ``nvidia-smi``."""
+
+    return {
+        "device": _query_nvidia_smi(
+            "gpu", "name,driver_version,compute_cap,memory.total"
+        ),
+        "processes": _query_nvidia_smi(
+            "compute-apps", "pid,process_name,used_gpu_memory"
+        ),
+    }
 
 
 def _model_summary(path: pathlib.Path) -> dict:
@@ -97,12 +133,17 @@ def _model_summary(path: pathlib.Path) -> dict:
 
 def _calculator_kwargs(args: argparse.Namespace) -> dict:
     kwargs = {
-        "dtype": "float32",
+        "dtype": args.dtype,
         "streamed_edges": "direct",
         "execution_profile": args.profile,
         "neighbor_skin": 0.5,
         "_debug_execution_plan": args.debug_execution_plan,
     }
+    # An explicit execution_pipeline='whole-module' is a different request
+    # from an unset one in the calculator's selection policy, so the
+    # pipeline is forwarded only when the staged arm asks for it.
+    if args.execution_pipeline == "staged":
+        kwargs["execution_pipeline"] = args.execution_pipeline
     node_state_policy = getattr(args, "mh1_node_state_policy", None)
     if node_state_policy is not None:
         kwargs["execution_mh1_node_state_policy"] = node_state_policy
@@ -141,12 +182,38 @@ def run(args: argparse.Namespace) -> dict:
         getattr(calculator.evaluator, "is_mh1_family", False)
     ):
         raise RuntimeError("standard-MACE model selected the MH-1 family")
+    # The staged arm is pinned before any timing so a route that silently
+    # fell back to a host or whole-module stage set cannot produce a record.
+    staged_route = None
+    if args.execution_pipeline == "staged":
+        prepared = calculator._mh0_pipeline_prepared
+        if (
+            calculator.staged_mechanism != "foundation-cursor"
+            or prepared is None
+            or prepared.precision != args.dtype
+            or tuple(prepared.scalar or ())
+            != ((2, 8) if args.dtype == "float64" else (1, 4))
+            or calculator.staged_target != "sm_120"
+        ):
+            raise RuntimeError(
+                "the staged arm must load the sm_120 foundation stage set "
+                f"in {args.dtype} precision with the matching scalar pair; "
+                f"got mechanism {calculator.staged_mechanism!r}, target "
+                f"{calculator.staged_target!r}, bundle {prepared!r}"
+            )
+        staged_route = {
+            "mechanism": calculator.staged_mechanism,
+            "target": calculator.staged_target,
+            "bundle_precision": prepared.precision,
+            "bundle_scalar": list(prepared.scalar),
+            "stage_order": list(prepared.records),
+        }
 
     result = _evaluate(
         model,
         atoms,
         "kokkos",
-        "float32",
+        args.dtype,
         "direct",
         args.warmups,
         args.repeats,
@@ -157,6 +224,14 @@ def run(args: argparse.Namespace) -> dict:
         args.nvtx,
         calculator=calculator,
     )
+    if staged_route is not None:
+        report = dict(calculator.evaluator.foundation_pipeline_report)
+        launches = int(report["stage_launch_count"])
+        if report["ready"] != "true" or launches % len(staged_route["stage_order"]):
+            raise RuntimeError(
+                "the staged arm did not run its loaded stages: " f"{report!r}"
+            )
+        staged_route["stage_launch_count"] = launches
     forces = np.asarray(result.pop("forces_eV_per_A"), dtype=np.float64)
     stress = np.asarray(result.pop("stress_eV_per_A3"), dtype=np.float64)
     if args.arrays_output is not None:
@@ -178,7 +253,7 @@ def run(args: argparse.Namespace) -> dict:
     if callable(execution_plan):
         execution_plan = execution_plan()
     return {
-        "schema": "symmetrix.mh1-standard-mace-comparison/1",
+        "schema": "symmetrix.mh1-standard-mace-comparison/2",
         "family": args.family,
         "execution_profile": args.profile,
         "mh1_dense_policy": {
@@ -200,15 +275,17 @@ def run(args: argparse.Namespace) -> dict:
             "backend_build": native._backend_build_info(),
             "execution_space": native._kokkos_default_execution_space(),
             "jit_cache": os.environ.get("SYMMETRIX_JIT_CACHE"),
+            "gpu": _gpu_identity(),
         },
         "contract": {
-            "dtype": "float32",
+            "dtype": args.dtype,
+            "execution_pipeline": args.execution_pipeline,
             "streamed_edges": "direct",
             "properties": ["energy", "forces", "stress"],
             "neighbor_skin_A": 0.5,
             "warmups": args.warmups,
             "repeats": args.repeats,
-            "allow_fixed_workspace": False,
+            "use_tiled_execution": False,
             "debug_execution_plan": args.debug_execution_plan,
             "mh1_dense_policy": args.mh1_dense_policy,
             "mh1_node_state_policy": args.mh1_node_state_policy,
@@ -216,6 +293,7 @@ def run(args: argparse.Namespace) -> dict:
             "mh1_node_arena_tile_rows": args.mh1_node_arena_tile_rows,
             "nvtx": args.nvtx,
         },
+        "staged_route": staged_route,
         "execution_plan": execution_plan,
         "result": result,
     }
@@ -226,6 +304,10 @@ def main() -> int:
     parser.add_argument("model", type=pathlib.Path)
     parser.add_argument("--family", choices=("mh1", "standard"), required=True)
     parser.add_argument("--profile", choices=("speed", "capacity"), required=True)
+    parser.add_argument("--dtype", choices=_DTYPES, default="float32")
+    parser.add_argument(
+        "--execution-pipeline", choices=_EXECUTION_PIPELINES, default="whole-module"
+    )
     parser.add_argument("--debug-execution-plan", choices=_DEBUG_EXECUTION_PLANS)
     parser.add_argument(
         "--mh1-dense-policy", choices=_MH1_DENSE_POLICIES, default="auto"
@@ -248,6 +330,8 @@ def main() -> int:
         parser.error("--mh1-node-arena-tile-rows must be positive")
     if args.nvtx and args.repeats != 1:
         parser.error("--nvtx requires --repeats=1")
+    if args.execution_pipeline == "staged" and args.family != "standard":
+        parser.error("--execution-pipeline staged requires --family standard")
     report = run(args)
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, indent=2, sort_keys=True) + "\n")

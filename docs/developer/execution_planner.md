@@ -1,7 +1,7 @@
 # Execution Planner
 
 The public defaults are `streamed_edges="direct"` and
-`execution_profile="capacity"`, with `allow_fixed_workspace=False`. The Python
+`execution_profile="capacity"`, with `use_tiled_execution=False`. The Python
 frontend owns artifact discovery and compatibility diagnostics; native code
 provides contract validation, backend capability, graph-size and memory
 information. Fixed-workspace candidates require explicit frontend opt-in.
@@ -133,6 +133,70 @@ The public direct-execution matrix is maintained in
 {doc}`/reference/execution_support_matrix`; architecture and planner invariants
 are described in {doc}`/streamed_edge_execution`. Exact debug-plan identifiers
 remain private implementation details in `symmetrix.calculator`.
+
+Staged execution is a separate policy pipeline. The promoted defaults remain
+unchanged: `MACE_Nonlinear` uses the whole-module plugin and `MACE` uses the
+direct R1 route; `execution_pipeline="staged"` is an explicit opt-in. The policy's
+`artifact_recipes` table names every pipeline a cell can select, and the
+generated support matrix documents one preparation route per pipeline. Stage
+sources are identified by the SHA-256 of their semantic generated source,
+resolved independently in requested/installed/user-cache/compile order, and
+compiled with four workers by default. The staged route never replaces the
+whole-module or R1 default silently.
+
+### MH0 staged R1 compact-radial resolution
+
+Ordinary compact-MH0 extraction remains R0=R1=256 points with
+`spline_grid_min=1e-12`, and the retained direct and whole-module routes are
+unchanged. Explicit export controls can request a separate R1 grid and grid
+minimum:
+
+```json
+"compact_radial": {
+  "num_spline_points": 256,
+  "num_spline_points_by_interaction": {"0": 256, "1": 1024},
+  "spline_grid_min": 0.5
+}
+```
+
+The controls are `r1_num_spline_points` (`--r1-spline-points`) and
+`spline_grid_min` (`--spline-grid-min`). With both absent, extraction is
+byte-identical to the ordinary 256-point, `1e-12` export. MH1/nonlinear and
+Polar reject them by family; a single-interaction compact model rejects an R1
+count. The canonical exporter
+forwards an optional per-model `canonical_export` block, so canonical release
+inputs are generated rather than hand-edited.
+
+The per-interaction field is consumed by the Python and native R1 renderers and
+by the runtime table owner. R0 and R1 materialize independent point counts,
+spacings, coefficient tables, derivative operators, active-stream metadata, and
+packet extents. The selected R1 point count is part of semantic R1 source
+identity; the whole-model/native payload identity continues to cover the grid
+minimum, basis, networks, and every other numerical input. No second cache-key
+scheme is introduced.
+
+The best measured experimental recipe is all R0/R1 `upstream_v03` stage
+variants under `v3_segmented_fp32`, with R0=256, R1=1024, and
+`spline_grid_min=0.5`. The independent runtime tables are numerically
+qualified. The nine-stage arm loaded all nine stages, added +9 stage launches
+per evaluation, and recorded zero fallback and no graph replay. On the 40-atom
+SrTiO3 oracle it matches mace-torch FP64 to energy relative `3.0772292e-09`,
+maximum force `1.272009810822372e-05 eV/A`, and maximum stress
+`4.747860106110724e-08`; on the 5000-atom SrTiO3 comparison its deltas against
+fresh upstream v0.3.0 are energy `3.855640170513652e-04 eV`, maximum force
+`1.573912834373914e-05 eV/A`, and maximum stress `2.10958470414635e-08`. These
+are the established FP32 cross-implementation scale, not an admission or
+default claim.
+
+At `X0-Staged-SM120 / T-NativeCompute`, three fresh processes x 200 samples
+after warmup measured **0.7601727732 us/atom** for this arm against
+**0.7193628699 us/atom** for a fresh upstream v0.3.0 eager control, a ratio of
+**1.0567306**. The ratio misses the 1.05 default-promotion gate, so R1=1024 and
+all-`upstream_v03` remain an explicit experimental recipe. A mixed schedule
+with forward `upstream_v03` and reverse `packed_edge` was slower at
+**0.7623688318 us/atom** (ratio **1.0597836**) and is not recommended. A
+shared-1024 grid control (R0 also raised to 1024 points) was benchmark evidence
+only, not the production candidate. CUDA-graph implementation is excluded.
 
 ```{toctree}
 :hidden:

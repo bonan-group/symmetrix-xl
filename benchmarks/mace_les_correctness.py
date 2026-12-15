@@ -147,14 +147,14 @@ def _evaluate_upstream(atoms, checkpoint, precision, device):
     return results
 
 
-def _evaluate_symmetrix(atoms, converted_model, precision, mode):
+def _evaluate_symmetrix(atoms, converted_model, precision):
     from symmetrix import Symmetrix
     from symmetrix.calculator import _mace_stress_volume, _mace_torch_stress_volume
 
     calculator = Symmetrix(
         converted_model,
         dtype=precision,
-        streamed_edges="direct" if mode == "direct" else "reference",
+        streamed_edges="direct",
         neighbor_skin=0.0,
     )
     calculator.calculate(atoms, properties=["energy", "forces", "stress"])
@@ -221,12 +221,10 @@ def run(args):
     else:
         from symmetrix import selected_backend
 
-        results = _evaluate_symmetrix(
-            atoms, args.converted_model, args.precision, args.mode
-        )
+        results = _evaluate_symmetrix(atoms, args.converted_model, args.precision)
         descriptor = selected_backend()
         backend = "unknown" if descriptor is None else descriptor["backend"]
-        mode = args.mode
+        mode = "direct"
     return build_result_document(
         implementation=args.implementation,
         precision=args.precision,
@@ -262,7 +260,6 @@ def _parser():
     parser.add_argument("--structure", type=Path, required=True)
     parser.add_argument("--frame", type=int, default=0)
     parser.add_argument("--precision", choices=("float32", "float64"), required=True)
-    parser.add_argument("--mode", choices=("reference", "direct"), default="reference")
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--output", type=Path)
     return parser

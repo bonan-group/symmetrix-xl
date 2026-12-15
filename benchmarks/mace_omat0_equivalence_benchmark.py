@@ -133,10 +133,8 @@ def make_calculator(args: argparse.Namespace):
         raise RuntimeError(
             f"Symmetrix execution space is {execution_space}, expected {expected_space}"
         )
-    streamed_edges = (
-        "factorized" if args.symmetrix_mode == "factorized" else "all_interactions"
-    )
-    jit = "required" if args.symmetrix_mode == "factorized" else "off"
+    streamed_edges = "direct"
+    jit = "required"
     calculator = Symmetrix(
         args.compact_model,
         dtype="float32",
@@ -454,7 +452,7 @@ def make_parser() -> argparse.ArgumentParser:
     run_parser.add_argument("--head")
     run_parser.add_argument(
         "--symmetrix-mode",
-        choices=("all_interactions", "factorized"),
+        choices=("factorized",),
         default="factorized",
     )
     run_parser.add_argument("--repeat", type=int, required=True)

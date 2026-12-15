@@ -31,7 +31,6 @@ from conformance.contract import (
     FLOAT32_RUNNER,
     Graph,
     Unqualified,
-    _diagnostic,
     native_symmetrix,
 )
 from conformance.registry import (
@@ -49,21 +48,34 @@ from conformance.surface import (
 )
 
 
+def _admit_artifact_free_direct_execution(evaluator) -> None:
+    """Admit the compiler-free tiers on the direct route.
+
+    Direct execution refuses to prepare a graph, and to run a production
+    evaluation, without a qualified R1 artifact: it does not fall back to
+    another algorithm.  The artifact-free route the evaluator still serves is
+    the stateful one the execution observer admits, so the reference and
+    portable tiers enable the observer and stay free of generated code.
+    """
+
+    evaluator._set_factorized_observer(True)
+
+
 class MH0Adapter(Adapter):
     """MH-0 through the MACE evaluator (standard or field-coupled contract).
 
     Two host instances are driven.  The compiler-free instance runs the
-    ``generic`` (all-interactions) plan, which binds its geometry from prepared
-    positions alone; the generated instance runs the ``direct`` (factorized)
-    plan against a prepared R1 receiver-owned artifact.  A field-coupled model
-    has no compiler-free *prepared* plan -- direct execution is gated on the R1
-    artifact -- so its compiler-free instance is asserted through the family's
-    whole-evaluator field entry point instead.
+    ``direct`` plan, which binds its geometry from prepared positions alone;
+    the generated instance runs the same plan against a prepared R1
+    receiver-owned artifact.  A field-coupled model has no compiler-free
+    *prepared* plan -- direct execution is gated on the R1 artifact -- so its
+    compiler-free instance is asserted through the family's whole-evaluator
+    field entry point instead.
     """
 
     model_key = "standard"
     structure_key = "mh0"
-    stream_plan = "generic"
+    stream_plan = "direct"
 
     def structure(self) -> Atoms:
         return crystal(self.structure_key)
@@ -80,18 +92,20 @@ class MH0Adapter(Adapter):
         ):
             raise Unqualified("MH-0 float32 execution", FLOAT32_RUNNER)
         if tier == "reference":
-            # The consolidated T0 reference: the generic streamed
-            # implementation driven through the whole-evaluator entry point on
-            # the default host execution space, with no artifact at all.  It is
-            # the float64 evaluator for every instance, because the reference is
-            # the oracle a lower-precision instance is measured against.
+            # The consolidated T0 reference: the single prepared plan driven
+            # through the whole-evaluator entry point on the default host
+            # execution space, with no artifact at all.  It is the float64
+            # evaluator for every instance, because the reference is the oracle
+            # a lower-precision instance is measured against.
             evaluator = native_symmetrix.MACEKokkos(str(self.model_path()))
-            evaluator.set_streamed_edges("generic")
+            evaluator.set_streamed_edges("direct")
+            _admit_artifact_free_direct_execution(evaluator)
             return evaluator
         evaluator_class = getattr(native_symmetrix, self._class_name())
         evaluator = evaluator_class(str(self.model_path()))
         if tier == "portable":
             evaluator.set_streamed_edges(self.stream_plan)
+            _admit_artifact_free_direct_execution(evaluator)
             return evaluator
         if shutil.which("c++") is None:
             raise Unqualified("the MH-0 host R1 artifact", CXX_RUNNER)
@@ -102,14 +116,6 @@ class MH0Adapter(Adapter):
         ).evaluator
 
     def bindings_on(self, evaluator) -> dict[str, str]:
-        if evaluator.streamed_edges_mode == "generic":
-            return {
-                "prepare_graph": "_prepare_all_interactions_graph",
-                "prepare_geometry": "_prepare_all_interactions_geometry",
-                "compute_prepared": "_compute_prepared_all_interactions_positions",
-                "reduce_forces": "_reduce_atom_forces",
-                "reduce_stress": "_reduce_stress",
-            }
         return {
             "prepare_graph": "_prepare_factorized_graph",
             "prepare_geometry": "_prepare_factorized_geometry",
@@ -119,19 +125,11 @@ class MH0Adapter(Adapter):
         }
 
     def prepare_graph(self, evaluator, graph: Graph) -> int:
-        plan = (
-            evaluator._prepare_all_interactions_graph
-            if evaluator.streamed_edges_mode == "generic"
-            else evaluator._prepare_factorized_graph
-        )
+        plan = evaluator._prepare_factorized_graph
         return plan(*graph.topology())
 
     def prepare_geometry(self, evaluator, generation: int, graph: Graph) -> None:
-        plan = (
-            evaluator._prepare_all_interactions_geometry
-            if evaluator.streamed_edges_mode == "generic"
-            else evaluator._prepare_factorized_geometry
-        )
+        plan = evaluator._prepare_factorized_geometry
         plan(
             generation,
             graph.reference_positions,
@@ -150,10 +148,6 @@ class MH0Adapter(Adapter):
                 graph.xyz,
                 graph.distances,
                 self.field_vector if field is None else field,
-            )
-        elif evaluator.streamed_edges_mode == "generic":
-            evaluator._compute_prepared_all_interactions_positions(
-                generation, graph.positions
             )
         else:
             evaluator._compute_prepared_factorized(
@@ -181,7 +175,6 @@ class MH0Adapter(Adapter):
 
     def generated_execution_evidence(self, evaluator) -> dict:
         assert self.artifact_ready(evaluator) is True
-        diagnostic = _diagnostic(evaluator)
         return {
             "artifact_id": evaluator.family_artifact_readiness["artifact_id"],
             "active_plugin_ready": bool(
@@ -190,7 +183,12 @@ class MH0Adapter(Adapter):
                 or native_symmetrix._kokkos_default_execution_space() == "Serial"
                 else evaluator.jit_device_plugin_ready
             ),
-            "direct_generated_strategy": "direct_jit" in diagnostic,
+            # The generated tier's source is the admitted artifact.  Which
+            # generated plan serves it -- the fixed-weight direct one or the
+            # compiled tiled one -- is the model's own, so the evidence is the
+            # plugin-backed source rather than one execution strategy's name.
+            "generated_source_strategy": evaluator.factorized_source_strategy
+            == "jit_plugin",
             "generated_m1_forward_launches": evaluator.generated_m1_module_forward_launch_count,
             "generated_m1_reverse_launches": evaluator.generated_m1_module_reverse_launch_count,
         }
@@ -201,18 +199,9 @@ class MH0Adapter(Adapter):
         return ("serial_reference",)
 
     def accepted_generation(self, evaluator) -> int:
-        return int(
-            evaluator.all_interactions_graph_generation
-            if evaluator.streamed_edges_mode == "generic"
-            else evaluator.factorized_graph_generation
-        )
+        return int(evaluator.factorized_graph_generation)
 
     def prepared_counters(self, evaluator) -> tuple[str, str] | None:
-        if evaluator.streamed_edges_mode == "generic":
-            return (
-                "all_interactions_prepared_graph_count",
-                "all_interactions_prepared_evaluation_count",
-            )
         return (
             "factorized_prepared_graph_count",
             "factorized_prepared_evaluation_count",
@@ -318,8 +307,8 @@ class MaceFieldAdapter(MH0Adapter):
 
 
 MH0_ORACLE = (
-    "the consolidated MH-0 reference: the generic streamed implementation "
-    "(`MACEKokkos` in `generic` mode) whole-evaluator entry point (T0 tier)"
+    "the consolidated MH-0 reference: the direct prepared implementation "
+    "(`MACEKokkos` in `direct` mode) whole-evaluator entry point (T0 tier)"
 )
 
 MH0_KEYS = frozenset(
@@ -341,7 +330,7 @@ MH0_KEYS = frozenset(
 )
 MH0_LAYOUTS = frozenset(("node_major", "lane_major", "edge_major"))
 MH0_REDUCTIONS = frozenset(("reduce_forces", "reduce_stress"))
-MH0_GENERATED = frozenset(("r0", "phi1", "m1", "readout"))
+MH0_GENERATED = frozenset(("m0", "r0", "phi1", "m1", "readout"))
 
 # Each entry is one admitted contract instance.  ``parameters`` states the
 # instance's shape, layout, precision, and derivative requirements so a failure

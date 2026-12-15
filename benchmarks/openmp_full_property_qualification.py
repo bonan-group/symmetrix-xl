@@ -1,4 +1,4 @@
-"""Qualify 1/2/4/8-thread non-compiled/direct MACEField OpenMP correctness."""
+"""Qualify 1/2/4/8-thread direct MACEField OpenMP correctness."""
 
 from __future__ import annotations
 
@@ -216,7 +216,7 @@ def _worker(args) -> int:
         args.model,
         dtype=args.dtype,
         streamed_edges=args.worker_mode,
-        low_memory=args.worker_mode == "direct",
+        low_memory=True,
     )
     for _ in range(args.warmups):
         calculator.calculate(atoms, properties=PROPERTIES)
@@ -387,8 +387,8 @@ def _parser():
     parser.add_argument(
         "--modes",
         nargs="+",
-        choices=("non-compiled", "generic", "direct"),
-        default=("non-compiled", "direct"),
+        choices=("direct",),
+        default=("direct",),
     )
     parser.add_argument(
         "--cpu-sets",
@@ -412,7 +412,7 @@ def _parser():
     parser.add_argument("--worker-output", type=Path, help=argparse.SUPPRESS)
     parser.add_argument(
         "--worker-mode",
-        choices=("non-compiled", "generic", "direct"),
+        choices=("direct",),
         help=argparse.SUPPRESS,
     )
     parser.add_argument("--worker-cpu-set", help=argparse.SUPPRESS)
@@ -490,10 +490,7 @@ def main(argv=None) -> int:
                 m0_tile=tile,
             )
 
-    reference_key = next(
-        (key for key in ("non-compiled-1", "generic-1", "direct-1") if key in workers),
-        "direct-1",
-    )
+    reference_key = "direct-1"
     reference = workers[reference_key]
     passed = True
     differences = {}

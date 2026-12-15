@@ -1,0 +1,137 @@
+{
+  "atoms": 48,
+  "checkpoint": {
+    "checkpoint_id": "mace-mpa-0-medium",
+    "checkpoint_url": "https://github.com/ACEsuit/mace-mp/releases/download/mace_mpa_0/mace-mpa-0-medium.model",
+    "head": null,
+    "model_type": "MACE",
+    "sha256": "75428afe3a1d7d8062e19bcaabd5c433623cabf308242ec9fb493e38604fb638"
+  },
+  "checkpoint_id": "mace-mpa-0-medium",
+  "compact_model_sha256": "85c60f9f4bc303183f719c0361486bebb3fc36dad1d849c6e68f5814b7b374bc",
+  "cutoff": 6.0,
+  "decomposition_residual": 2.842170943040401e-14,
+  "directed_edges": 2598,
+  "dtype": "float64",
+  "family": "MACE",
+  "generation": {
+    "command": "./oracle-work/foundation/venv/bin/python tools/generate_oracle_corpus.py --oracle-mace ./oracle-work/foundation/mace --oracle-graph-electrostatics ./oracle-work/foundation/graph_electrostatics --checkpoint ./oracle-work/foundation/supported-no-cutoff.model --model-output ./oracle-work/foundation/polar-oracle-corpus20g.json --omat0-mh1-checkpoint ./oracle-work/checkpoints/mace-mh-1.model --omat0-mh1-model-output ./oracle-work/foundation/mh1-oracle-corpus20g.json --mpa0-checkpoint ./oracle-work/foundation/mace-mpa-0-medium.model --mpa0-model-output ./oracle-work/foundation/mpa0-oracle-corpus20g.json --output-dir ./oracle-work/foundation/corpus20g",
+    "generation_date": "2026-11-29T03:48:18.180502+00:00",
+    "generation_id": "2026-11-29T03:48:18.180502+00:00",
+    "generator": "tools/generate_oracle_corpus.py",
+    "generator_sha256": "b34e5b363557595fe14ed2cde18cc18141744ce3fabaf3ffa4f935ee39c3beb9",
+    "support_sha256": {
+      "tools/foundation_oracle.py": "a18d1f535246b903830a97654fc723b7fff0f92decfb7b4a64043322f97ff40c"
+    }
+  },
+  "head": null,
+  "model_sha256": "75428afe3a1d7d8062e19bcaabd5c433623cabf308242ec9fb493e38604fb638",
+  "name": "water48_bulk_mpa0_float64",
+  "properties": {
+    "energies": {
+      "array_key": "energies",
+      "atol": 0.0002,
+      "shape": [
+        48
+      ],
+      "units": "eV"
+    },
+    "energy": {
+      "array_key": "energy",
+      "atol": 0.0002,
+      "shape": [],
+      "units": "eV"
+    },
+    "forces": {
+      "array_key": "forces",
+      "atol": 0.0002,
+      "shape": [
+        48,
+        3
+      ],
+      "units": "eV/A"
+    },
+    "node_energies": {
+      "array_key": "node_energies",
+      "atol": 0.0002,
+      "shape": [
+        48
+      ],
+      "units": "eV"
+    },
+    "stress": {
+      "array_key": "stress",
+      "atol": 0.0002,
+      "shape": [
+        3,
+        3
+      ],
+      "units": "eV/A^3"
+    }
+  },
+  "schema": "symmetrix.external-oracle-case-v1",
+  "stages": {
+    "atomic_reference": {
+      "array_key": "stage__atomic_reference",
+      "atol": 0.0002,
+      "dtype": "float64",
+      "sha256": "a7e389870ecb31c36abb68368263577f53ec4e6171906b28444de7b2990b1412",
+      "shape": [
+        48
+      ],
+      "storage": "array",
+      "summary": {
+        "l2_norm": 8.849318718914967,
+        "max": -1.1173400799999982,
+        "mean": -1.2610226666666666,
+        "min": -1.5483878400000002
+      }
+    },
+    "readout_output": {
+      "array_key": "stage__readout_output",
+      "atol": 0.0002,
+      "dtype": "float64",
+      "sha256": "832b675bc34483d9879fc2627b96827a9b6ffdf859cd3a5965789ce452a3e305",
+      "shape": [
+        48
+      ],
+      "storage": "array",
+      "summary": {
+        "l2_norm": 63.587227651176605,
+        "max": 36.84679714674073,
+        "mean": -0.5218581986260648,
+        "min": -5.346611374074049
+      }
+    }
+  },
+  "structure": {
+    "cell": [
+      3,
+      3
+    ],
+    "geometry": "bulk",
+    "input_cell": [
+      3,
+      3
+    ],
+    "numbers": [
+      48
+    ],
+    "pbc": [
+      3
+    ],
+    "positions": [
+      48,
+      3
+    ]
+  },
+  "upstream": {
+    "ase_version": "3.30.0",
+    "graph_electrostatics_commit": "e0eb8945c21e203656f4e0bbece5d1da488b6753",
+    "mace_commit": "22f0809735bd4dd1deba80cf8e16f89913a35ff4",
+    "numpy_version": "2.5.5",
+    "python_version": "3.12.13",
+    "torch_version": "2.8.0+cpu"
+  },
+  "values_sha256": "ffc630f83e39c69a6a4b36ea467b816594de5888919650f19220b89aa7483ba7"
+}

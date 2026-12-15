@@ -530,6 +530,128 @@ def test_topology_reuse_validates_affine_contraction_from_topology_cell(
         assert decision.inverse_cell is None
 
 
+def test_topology_reuse_returns_the_displacement_it_decided_on():
+    atoms = Atoms(
+        "H2",
+        scaled_positions=[[0.1, 0.2, 0.3], [0.6, 0.2, 0.3]],
+        cell=[10.0] * 3,
+        pbc=True,
+    )
+    reference = _topology_reference(atoms)
+    atoms.positions += np.array([0.3, -0.2, 0.1])
+
+    decision = neighbor_graph_module.neighbor_topology_reuse(
+        reference=reference,
+        atomic_numbers=atoms.numbers,
+        positions=atoms.positions,
+        cell=np.asarray(atoms.cell),
+        pbc=np.asarray(atoms.pbc),
+        cutoff=8.0,
+        skin=1.0,
+    )
+
+    expected = neighbor_graph_module.minimum_image_displacements(
+        atoms.positions,
+        reference.reference_positions,
+        np.asarray(atoms.cell),
+        np.asarray(atoms.pbc),
+    )
+    assert decision.reusable
+    np.testing.assert_array_equal(decision.displacements, expected)
+
+
+def test_topology_reuse_wraps_the_only_displacement_it_computes(monkeypatch):
+    atoms = Atoms(
+        "H",
+        positions=[[0.1, 1.0, 1.0]],
+        cell=[10.0] * 3,
+        pbc=[True, False, False],
+    )
+    reference = _topology_reference(atoms)
+    atoms.positions[0, 0] = 9.9
+
+    calls = []
+    original = neighbor_graph_module.minimum_image_displacements
+
+    def counting(*args, **kwargs):
+        calls.append(1)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(neighbor_graph_module, "minimum_image_displacements", counting)
+    decision = neighbor_graph_module.neighbor_topology_reuse(
+        reference=reference,
+        atomic_numbers=atoms.numbers,
+        positions=atoms.positions,
+        cell=np.asarray(atoms.cell),
+        pbc=np.asarray(atoms.pbc),
+        cutoff=8.0,
+        skin=1.0,
+    )
+
+    assert decision.reusable
+    assert len(calls) == 1
+    assert decision.displacements is not None
+    np.testing.assert_allclose(decision.displacements[0, 0], -0.2)
+
+
+def test_topology_reuse_decides_a_periodic_cell_from_one_displacement(monkeypatch):
+    atoms = Atoms(
+        "H2",
+        scaled_positions=[[0.1, 0.2, 0.3], [0.6, 0.2, 0.3]],
+        cell=[10.0] * 3,
+        pbc=True,
+    )
+    reference = _topology_reference(atoms)
+    atoms.positions += 0.2
+
+    produced = []
+    original = neighbor_graph_module.minimum_image_displacements
+
+    def counting(*args, **kwargs):
+        produced.append(original(*args, **kwargs))
+        return produced[-1]
+
+    monkeypatch.setattr(neighbor_graph_module, "minimum_image_displacements", counting)
+
+    decision = neighbor_graph_module.neighbor_topology_reuse(
+        reference=reference,
+        atomic_numbers=atoms.numbers,
+        positions=atoms.positions,
+        cell=np.asarray(atoms.cell),
+        pbc=np.asarray(atoms.pbc),
+        cutoff=8.0,
+        skin=1.0,
+    )
+
+    # Comparing a periodic geometry against its own cell used to displace it
+    # twice: once against the fractional topology reference and once against
+    # the cached reference.  One array now answers both the decision and the
+    # geometry update.
+    assert decision.reusable
+    assert len(produced) == 1
+    assert decision.displacements is produced[0]
+    np.testing.assert_allclose(np.abs(decision.displacements), 0.2, atol=1e-12)
+
+
+def test_topology_reuse_reports_no_displacement_when_it_rebuilds():
+    atoms = Atoms("H", positions=[[1.0, 1.0, 1.0]], cell=[10.0] * 3, pbc=True)
+    reference = _topology_reference(atoms)
+    atoms.positions[0, 0] += 0.6
+
+    decision = neighbor_graph_module.neighbor_topology_reuse(
+        reference=reference,
+        atomic_numbers=atoms.numbers,
+        positions=atoms.positions,
+        cell=np.asarray(atoms.cell),
+        pbc=np.asarray(atoms.pbc),
+        cutoff=8.0,
+        skin=1.0,
+    )
+
+    assert not decision.reusable
+    assert decision.displacements is None
+
+
 def _general_reuse(reference, atoms, cutoff, skin):
     return neighbor_graph_module.neighbor_topology_reuse(
         reference=reference,

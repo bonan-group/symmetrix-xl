@@ -52,6 +52,189 @@ Kokkos, architecture, `SYMMETRIX_*`, and `PKG_*` definitions remain managed by
 the frontend; select packages with `--lammps-package` instead of passing
 `PKG_NAME=ON` directly.
 
+## Staged MH0 and MH1 execution
+
+`pair_style symmetrix/mace/kk` evaluates MACE-MH-1 through the whole-module
+plugin by default and MACE through the native monolith direct route. Staged
+execution is an explicit opt-in for both families:
+
+```text
+pair_style symmetrix/mace/kk no_domain_decomposition execution_stage_pipeline staged
+pair_coeff * * model.json H O
+```
+
+The current keywords are `execution_stage_pipeline staged|whole-module`,
+`execution_deterministic yes|no`, `stage_prepare_request <path>`,
+`stage_package_root <dir>` (repeatable),
+`stage_compile_on_miss yes|no|package-only`, and
+`mh1_walk auto|native|whole-module`. `stage_prepare_request` supplies
+high-level policy only: `target`, `precision`, `profile`, `edge_tile`,
+`stage_jobs`, and `variants`. `stage_package_root` names source-free,
+hash-addressed stage entries; the user stage cache follows those roots, and
+compile-on-miss follows the cache. Compilation writes only to the user cache
+and never into a package root.
+
+Staged execution is implemented for host CPU, CUDA, and HIP `gfx1151` builds:
+the MH0 CUDA stage target derives from the loaded device's compute capability
+(`sm_120` is the qualified reference; MH1 stays on `sm_120`). A HIP device
+other than gfx1151, or an MH1 request on a CUDA device other than SM120,
+refuses an explicit staged request by name; it does not
+fall back to host, whole-module, or another device. The staged qualification
+covers single-rank execution on every admitted backend and, on host CPU,
+multi-rank `mpi_message_passing`. On host CPU, a staged single-layer model is
+served under `mpi_message_passing` on one rank and on two and four ranks --
+the `processors` grids 2x1x1, 1x2x1 and 2x2x1, over periodic orthogonal and
+triclinic cells: a rank evaluates its owned atoms as receivers with its local
+ghosts as feature sources and publishes the ghost force rows for LAMMPS's own
+reverse communication. A staged two-layer model is served on one rank through
+the serial path and on two and four ranks through the staged distributed
+entries, which exchange the angular H1 and H1-adjoint slabs in LAMMPS's
+forward and reverse communication. The multi-rank runs over these grids
+match one staged rank and the whole-module route on the same rank grid in
+energy, forces, and virials over repeated steps with re-neighboring, on
+triclinic as on orthogonal cells. Under ownership migration, atoms directed
+across a rank boundary over forced rebuilds keep per-step and per-atom
+parity against the one-rank staged run. On a CUDA `sm_120` build, two ranks
+on one GPU over the `processors` grid 2x1x1 with `-k on g 1` match the host
+two-rank run in energy, forces, and virials at the two-rank tolerance.
+Four ranks on one GPU are not qualified: the triclinic 2x2x1 grid diverges
+between the staged and whole-module routes by 2.045e-4 relative in one
+final force component against the 2e-4 tolerance, and the four-rank staged
+net force differs from the one-rank staged net by 0.1 in z while per-atom
+forces stay within tolerance. A staged MACEField model is refused by
+name at `pair_coeff` under `mpi_message_passing` at every rank count, and the
+native distributed entries refuse alchemical weights and a non-identity
+receiver map by name. See
+`pair_symmetrix/README.md` for the artifact preparation recipes and
+{doc}`/user/execution` for the source-keyed cache behavior.
+
+`execution_deterministic yes` (default `no`) is the deterministic selection
+beside `execution_stage_pipeline staged`: the native stage-set request's
+`deterministic` flag overlays the `deterministic` variant of every reverse
+radial stage the model's stage order declares (`r0_reverse`, and `r1_reverse`
+for a two-layer model) on top of the admitted stage recipe; the recipe's other
+variants stay, and a single-layer model names no `r1_reverse`. The selection
+takes the ordered finalize and the ordered stress fold, so energy, forces, and
+virials are bitwise equal across repeated evaluations of the same atoms on the
+same graph and target. That promise is qualified in LAMMPS on host CPU; the
+device arm runs the same resolver and the same stage kernels as the calculator
+route, whose CUDA `sm_120` qualification is the calculator's evidence, and no
+LAMMPS device run is part of it. It is served on one rank and refused by
+name, those messages naming `execution_deterministic`: `yes` without
+`execution_stage_pipeline staged`, a value other than `yes` or `no`, two MPI
+ranks (refused at the keyword), an MH1 model (`MACE_Nonlinear` or
+`MACE_Polar`; the refusal message names `MACE_Nonlinear`), `MACEField`,
+`MACELES`, and the tiled plan (`use_tiled_execution yes` or a fixed-workspace
+`_debug_execution_plan`); an R0 hidden width other than 32 or 64 is refused
+by the stage renderer naming the width, and FP64 on a device target the
+FP64 staged route does not serve — every HIP target — by the route's own
+named precision refusal, neither message naming the keyword. No
+`SYMMETRIX_*` environment variable selects it. Without the switch nothing
+changes: the default variants, recorded numbers, pins, and messages are as
+before.
+
+### Staged tiled execution on CUDA
+
+Beside `execution_stage_pipeline staged`, `use_tiled_execution yes` requests
+the staged tiled plan `foundation-pipeline-v3-tiled`. The plan prepares the
+reduced graph its walk reads, evaluates the staged walk tile by tile, and
+returns the same energy, forces, and virial as the untiled staged route. It is
+served on a CUDA build (`sm_120` is the qualified reference) in FP32 only: use the
+`symmetrix/mace/float32/kk` style with `profile capacity` (its default) and
+`streamed_edges direct`. Prepare the R1/M0/R0 fragment once, then append the
+option to the staged line:
+
+```text
+pair_style symmetrix/mace/float32/kk no_domain_decomposition &
+           streamed_edges direct execution_stage_pipeline staged &
+           stage_compile_on_miss no ${jit_arguments} &
+           use_tiled_execution yes
+pair_coeff * * model.json Sr Ti O
+```
+
+One rank runs the one-call walk under `no_domain_decomposition`. Two ranks on
+one GPU run the three-phase walk under `mpi_message_passing`, with both ranks
+on the same device:
+
+```bash
+mpirun -n 2 /path/to/lammps-cuda-sm120/bin/lmp \
+    -k on g 1 -sf kk -pk kokkos neigh half newton on \
+    -in in.tiled 2>&1 | tee tiled-2rank.log
+```
+
+Four ranks on one GPU are not qualified. The tile size is the plan's
+`single_layer_workspace_receiver_limit`; no pair-style keyword sets it. After
+the first tiled evaluation, rank 0 prints the plan and its published
+workspace once per run command:
+
+```text
+Symmetrix staged tiled plan: plan=foundation-pipeline-v3-tiled \
+workspace_nodes=... workspace_edges=... tile_row_capacity=... \
+tile_edge_capacity=... workspace_estimate_bytes=... \
+measured_workspace_bytes=...
+```
+
+Without the option the staged route names its plan on the rank-0 graph
+capacity line instead: `...; plan=foundation-pipeline-v2-active-csr; fixed
+workspace=disabled; ...`. The tiled request is refused by name on a host or
+HIP build (`use_tiled_execution yes under execution_stage_pipeline staged
+requires a CUDA build`); with `execution_deterministic yes`; for a field-coupled or
+`MACELES` model; and for a model the walk does not serve. Under
+`mpi_message_passing` every owned atom must stay in the neighbor list, as for
+the untiled staged route.
+
+The untiled staged plan is planned by its own byte estimate, and the tiled
+plan by its smaller workspace bound plus the graph's arrays. A cell whose
+untiled plan requires more device bytes than are available is therefore
+refused when the option is absent and completes when it is present: the
+untiled arm stops at setup with `Foundation pipeline memory plan requires ...
+device bytes ... but only ... bytes are available after the reserve`, while
+the tiled arm runs and prints its plan line.
+
+The measured records use a two-layer OMAT-0 medium model on cubic SrTiO3 (5
+atoms per 3.905 Angstrom cell, cutoff 6.0 Angstrom) on one RTX 5090 (CUDA
+`sm_120`, FP32, driver 610.43.02, 32,607 MiB), with no foreign compute process
+and one fresh `lmp` per arm. On 5,000 atoms and ten one-step runs after a
+two-step warm-up, the one-rank tiled plan measured 1.208 `us/atom/step`
+(1.196 to 1.219 across the runs) at a sampled peak of 1,582 MiB, against the
+untiled staged plan's 0.800 `us/atom/step` at 1,402 MiB: the tiled walk costs
+1.51 times the untiled route at this size, where the whole 5,000-row graph is
+one tile (`workspace_nodes` 5,000, `workspace_edges` 369,824, estimate and
+measured 578,523,108 B). On the same cell with two ranks on the one GPU (four
+one-step runs after a one-step warm-up) the three-phase walk measured 423.7
+`us/atom/step` at a sampled peak of 4,119 MiB; the H1 exchange dominates this
+small cell, so the two-rank route is qualified for correctness and capacity,
+not throughput. Capacity is the route's point: on 625,000 atoms (a
+50x50x50 cell, two one-step runs) the tiled plan measured 0.928
+`us/atom/step` at a sampled peak of 13,140 MiB with 32,768-row tiles
+(`workspace_edges` 2,817,658; estimate and measured 6,593,770,020 B), while
+the untiled staged plan was refused at setup, requiring 44,337,526,440 device
+bytes against 26,183,870,055 available. Both commands finished inside the
+benchmark's 60-second wall budget (17.8 s for the tiled arm and 13.5 s for the
+refused untiled arm).
+
+Staged execution admits field-free foundation models only. A MACEField model is
+refused before any stage is compiled: under `mpi_message_passing` by
+`execution_stage_pipeline staged does not support MACEField models under
+mpi_message_passing`, and on one rank with `no_domain_decomposition` the
+generated rank-2 model of the LAMMPS MACEField test by the stage resolution,
+`foundation R1 channels: 4 must be a multiple of 32`. A field-coupled evaluator
+is refused by `Foundation pipeline evaluation does not support this MACE model
+family`, because the field-coupled H1 pass and its split product/linear-up
+weights are not part of the stage sequence.
+Dispersion is outside the pair style for the same reason: the package's native
+D2, D3, and FourierD3 corrections are ASE-calculator corrections with no
+`pair_style` keyword, so a LAMMPS run adds dispersion only through
+`hybrid/overlay` with the LAMMPS `pair_style dispersion/d3` from EXTRA-PAIR.
+
+An optional source-free stage package can be prepared after a native build:
+
+```bash
+python tools/symmetrix_build.py stage-package \
+    --model model.json --pipeline mh1 --target host \
+    --output-root /path/to/stage-package --stage-jobs 4
+```
+
 ## MACE Polar
 
 `pair_style symmetrix/mace/polar/kk` calls the same family-owned native
@@ -122,7 +305,7 @@ and D3 terms:
 ```text
 atom_style charge
 pair_style hybrid/overlay &
-    symmetrix/mace/kk streamed_edges non-compiled &
+    symmetrix/mace/kk streamed_edges direct &
     coul/long 10.0 &
     dispersion/d3 original pbe 30.0 20.0
 pair_coeff * * symmetrix/mace/kk /absolute/path/model.json C H O
@@ -143,10 +326,11 @@ the full runtime syntax.
 A `pair_coeff` line that gives the pairs of some atom types to another
 sub-style, such as `pair_coeff 1 * zero` under `hybrid` or `pair_coeff 1 * none`
 under `hybrid/overlay`, removes those atoms from the Symmetrix neighbor list.
-`no_domain_decomposition` evaluates the model on the remaining atoms.
-`mpi_message_passing` requires every owned atom in the list and stops with an
-error; on more than one rank use `no_mpi_message_passing` with
-`streamed_edges generic` or `materialized`.
+`no_domain_decomposition` evaluates the model on the remaining atoms, on one
+rank. `mpi_message_passing` requires every owned atom in the list and stops with
+an error; on more than one rank a type-filtered list therefore needs
+`no_domain_decomposition` on one rank, or `mpi_message_passing` with every type
+pair kept.
 
 The Symmetrix pair styles require `units metal`.
 
@@ -267,10 +451,9 @@ requires the bounding fences.
 modify a build directory. It prints one JSON document containing the resolved
 commands, selected environment, fingerprint, and provenance.
 
-For a quick diagnostic CPU run without a prepared artifact, use the
-compiler-free Kokkos `non-compiled` debug path with a compact JSON model. It is
-not optimized and has no performance guarantee. The first-class production path
-is the direct example below. The atom-ID map and Newton pair setting are required:
+For a quick diagnostic CPU run, prepare a host direct artifact first; there is
+no compiler-free route. The first-class production path is the direct example
+below. The atom-ID map and Newton pair setting are required:
 
 ```text
 units metal
@@ -278,7 +461,7 @@ atom_style atomic
 atom_modify map yes
 package kokkos neigh half newton on
 newton on
-pair_style symmetrix/mace/kk streamed_edges non-compiled
+pair_style symmetrix/mace/kk streamed_edges direct
 pair_coeff * * /absolute/path/srtio3-mace.json Sr Ti O
 run 0
 ```
@@ -306,11 +489,11 @@ pair_coeff * * srtio3-mace.json Sr Ti O
 `profile speed` to select the retained throughput plan. The deprecated
 `low_memory yes|no` spelling maps to `profile capacity|speed`; the alias never
 enables fixed workspace.
-`allow_fixed_workspace` defaults to `no`. Set it to `yes` only with
+`use_tiled_execution` defaults to `no`. Set it to `yes` only with
 `profile capacity` to permit bounded tiled workspace selection; it does not
 force that plan when another qualified capacity plan is preferred.
 Fixed-workspace plans run under `mpi_message_passing`;
-`no_domain_decomposition` refuses `allow_fixed_workspace yes`.
+`no_domain_decomposition` refuses `use_tiled_execution yes`.
 Single-layer direct MPI does not require an R1 artifact. Its retained plan is
 backend-independent; its fixed-workspace plan requires CUDA or HIP.
 Dual-layer fixed-workspace MPI requires an ordinary two-layer standard-MACE

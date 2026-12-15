@@ -113,7 +113,7 @@ def test_maceles_backend_contract(mace_les_json, backend, precision, periodic):
     calculator = Symmetrix(
         mace_les_json,
         dtype=precision,
-        streamed_edges="reference",
+        streamed_edges="direct",
         neighbor_skin=0.0,
     )
     calculator.calculate(
@@ -424,56 +424,6 @@ def test_mace_les_benchmark_record_is_self_describing(mace_les_json, tmp_path):
     assert "host neighbor-list construction" in record["excluded_operations"]
 
 
-def test_mace_les_benchmark_reference_mode_emits_valid_record(mace_les_json, tmp_path):
-    benchmark = _load_benchmark_module()
-    environment = os.environ.copy()
-    environment["SYMMETRIX_BENCHMARK_THREADS"] = "1"
-    environment["SYMMETRIX_BENCHMARK_BLAS_THREADS"] = "1"
-    environment["SYMMETRIX_JIT_CACHE"] = str(tmp_path / "jit-cache")
-    environment["SYMMETRIX_JIT_POLICY"] = "required"
-    completed = subprocess.run(
-        [
-            sys.executable,
-            str(BENCHMARK_PATH),
-            str(mace_les_json),
-            "--precision",
-            "float64",
-            "--pbc",
-            "nonperiodic",
-            "--skin",
-            "0.0",
-            "--warmups",
-            "1",
-            "--samples",
-            "1",
-            "--streamed-edges",
-            "reference",
-        ],
-        cwd=REPOSITORY_ROOT,
-        env=environment,
-        check=True,
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
-
-    record = benchmark.parse_record(completed.stdout)
-    assert record["streamed_edges"] == "reference"
-    assert record["execution_mode"] == "generic-full-graph"
-    assert record["prepared_evaluation_count"] == 0
-    assert record["fallback_evaluation_count"] == 0
-    assert record["prepared_graph_count"] == 0
-    assert record["graph_generation"] == 0
-    assert record["native_graph_generation_before_warmup"] == 0
-    assert record["native_graph_generation_before_timing"] == 0
-    assert record["native_graph_generation_after_timing"] == 0
-    assert record["native_graph_rebuilds_during_warmup"] == 0
-    assert record["native_graph_rebuilds_during_timing"] == 0
-    assert record["host_graph_constructions_during_timing"] == 0
-    assert record["samples"] == 1
-    assert len(record["samples_ns"]) == 1
-
-
 def test_version_probe_reports_matching_selected_backend_provenance():
     command = Path(sys.executable).with_name("symmetrix")
     completed = subprocess.run(
@@ -506,6 +456,14 @@ def test_version_probe_reports_matching_selected_backend_provenance():
     assert descriptor_path.name == expected_name
 
 
+def test_execution_documentation_describes_one_route():
+    text = (REPOSITORY_ROOT / "docs" / "user" / "execution.md").read_text()
+
+    assert 'streamed_edges="direct"' in text
+    assert 'streamed_edges="reference"' not in text
+    assert "non-compiled" not in text
+
+
 def test_mace_les_documented_release_contract():
     documentation = DOCUMENTATION_PATH.read_text()
     normalized_documentation = " ".join(documentation.split())
@@ -516,8 +474,8 @@ def test_mace_les_documented_release_contract():
     assert 'model_type: "MACELES"' in documentation
     assert "symmetrix.model.mace_les" in documentation
     assert 'streamed_edges="direct"' in documentation
-    assert 'streamed_edges="reference"' in documentation
-    assert "generic full-graph" in documentation
+    assert 'streamed_edges="reference"' not in documentation
+    assert "generic full-graph" not in documentation
     assert "Direct execution uses the ordinary required-JIT policy" in documentation
     assert "MACE backbone's R0, M0, and R1 artifacts" in documentation
     assert "fixed-workspace/tiled plans" in documentation

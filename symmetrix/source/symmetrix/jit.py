@@ -28,6 +28,7 @@ import time
 import uuid
 import warnings
 from collections.abc import Iterator, Mapping, Sequence
+from importlib import resources
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -53,6 +54,8 @@ except ImportError:  # pragma: no cover - exercised only on non-POSIX platforms
 
 
 CACHE_ENVIRONMENT_VARIABLE = "SYMMETRIX_JIT_CACHE"
+STAGE_PACKAGE_ENVIRONMENT_VARIABLE = "SYMMETRIX_STAGE_PACKAGE_ROOTS"
+INSTALLED_STAGE_PACKAGE_DIRECTORY = "_stage_artifacts"
 HOST_TARGET_ENVIRONMENT_VARIABLE = "SYMMETRIX_JIT_HOST_TARGET"
 HOST_FLAGS_ENVIRONMENT_VARIABLE = "SYMMETRIX_JIT_HOST_FLAGS"
 HOST_FP_MODE_ENVIRONMENT_VARIABLE = "SYMMETRIX_JIT_HOST_FP_MODE"
@@ -352,6 +355,9 @@ class HostJitPolicy:
     effective_target: str
     flags: tuple[str, ...]
     diagnostics: tuple[str, ...]
+    # Semantic CPU portability tag of a compiler-free candidate ("portable" |
+    # "nonportable"); empty for policies resolved through the probing path.
+    portability: str = ""
 
     @property
     def identity(self) -> dict[str, Any]:
@@ -475,13 +481,29 @@ def execution_compiler_registry() -> dict[str, dict[str, str | None]]:
     }
 
 
+def default_jit_cache_root() -> Path:
+    """Return the production Execution JIT cache root.
+
+    This is the per-user default only: ``SYMMETRIX_JIT_CACHE`` is a session
+    override and is deliberately ignored here, so a caller can ask "is this
+    the root production would use" without depending on its own environment.
+    The directory is not created by this query.
+    """
+
+    xdg_cache = os.environ.get("XDG_CACHE_HOME")
+    if xdg_cache:
+        return Path(xdg_cache).expanduser() / "symmetrix" / "execution-jit"
+    return Path.home() / ".cache" / "symmetrix" / "execution-jit"
+
+
 def jit_cache_root(
     cache_root: str | os.PathLike[str] | None = None,
 ) -> Path:
     """Return the per-user Execution JIT cache root.
 
-    An explicit argument wins, followed by ``SYMMETRIX_JIT_CACHE`` and
-    ``XDG_CACHE_HOME``.  The directory is not created by this query.
+    An explicit argument wins, followed by ``SYMMETRIX_JIT_CACHE`` and the
+    production default of :func:`default_jit_cache_root`.  The directory is not
+    created by this query.
     """
 
     if cache_root is not None:
@@ -489,10 +511,107 @@ def jit_cache_root(
     override = os.environ.get(CACHE_ENVIRONMENT_VARIABLE)
     if override:
         return Path(override).expanduser()
-    xdg_cache = os.environ.get("XDG_CACHE_HOME")
-    if xdg_cache:
-        return Path(xdg_cache).expanduser() / "symmetrix" / "execution-jit"
-    return Path.home() / ".cache" / "symmetrix" / "execution-jit"
+    return default_jit_cache_root()
+
+
+def _installed_stage_package_candidates() -> tuple[str, ...]:
+    """Package names whose ``_stage_artifacts`` directory may ship stages."""
+
+    from .backend_loader import selected_backend
+
+    names: list[str] = []
+    try:
+        descriptor = selected_backend()
+    except Exception:
+        descriptor = None
+    if isinstance(descriptor, Mapping):
+        package = descriptor.get("package")
+        if isinstance(package, str) and package:
+            names.append(package)
+    if "symmetrix" not in names:
+        names.append("symmetrix")
+    return tuple(names)
+
+
+def installed_stage_package_roots() -> tuple[Path, ...]:
+    """Source-free stage roots installed inside Python packages, in order.
+
+    The selected backend package is consulted first, then the frontend
+    package. A root is the package's ``_stage_artifacts`` directory and holds
+    only ``<stage-key>/{manifest.json,artifact}`` entries. An absent directory
+    is not a candidate; the caller's lookup skips a root with no match, and a
+    package tree is read-only.
+    """
+
+    roots: list[Path] = []
+    for package in _installed_stage_package_candidates():
+        try:
+            resource = resources.files(package)
+        except (ModuleNotFoundError, TypeError):
+            continue
+        candidate = Path(
+            os.fspath(resource.joinpath(INSTALLED_STAGE_PACKAGE_DIRECTORY))
+        )
+        if candidate.is_dir():
+            roots.append(candidate)
+    return tuple(roots)
+
+
+def stage_package_roots() -> tuple[Path, ...]:
+    """Read-only stage roots in lookup order: installed package, then env.
+
+    ``SYMMETRIX_STAGE_PACKAGE_ROOTS`` is a colon-separated list, the same
+    convention the JIT cache uses. The user JIT cache follows these roots in
+    the native lookup; compilation never writes into either kind of root.
+    Duplicates are removed while preserving precedence.
+    """
+
+    raw = os.environ.get(STAGE_PACKAGE_ENVIRONMENT_VARIABLE, "")
+    ordered = list(installed_stage_package_roots())
+    ordered.extend(Path(item).expanduser() for item in raw.split(os.pathsep) if item)
+    roots: list[Path] = []
+    seen: set[Path] = set()
+    for root in ordered:
+        if root in seen:
+            continue
+        seen.add(root)
+        roots.append(root)
+    return tuple(roots)
+
+
+def host_policy_candidates(
+    target: str | None = None, flags: Sequence[str] | None = None
+) -> tuple[HostJitPolicy, ...]:
+    """Compiler-free CPU source candidates, in lookup order.
+
+    Host ``automatic`` policy returns native then portable (the portable
+    candidate is skipped when the host lacks the x86-64-v3 baseline). Explicit
+    native, portable, ``target:<isa>``, and explicit flags return exactly one
+    candidate. No compiler executable/version probe happens here; probes occur
+    only after requested/package/user-cache misses.
+    """
+
+    from . import symmetrix as native
+
+    query = getattr(native, "_host_policy_candidates", None)
+    if not callable(query):
+        raise JitError(
+            "the native extension predates compiler-free host policy candidates"
+        )
+    flag_text = None if flags is None else shlex.join(tuple(flags))
+    candidates = []
+    for item in query(target, flag_text):
+        candidates.append(
+            HostJitPolicy(
+                requested=str(item["requested"]),
+                selected=str(item["selected"]),
+                effective_target=str(item["effective_target"]),
+                flags=tuple(str(flag) for flag in item["flags"]),
+                diagnostics=(),
+                portability=str(item["portability"]),
+            )
+        )
+    return tuple(candidates)
 
 
 # The four observable signals of one failed direct-artifact preparation, and the
@@ -1044,6 +1163,17 @@ def resolve_host_jit_policy(
         flags=selected_flags,
         diagnostics=tuple(diagnostics),
     )
+
+
+def host_tier_name(policy: HostJitPolicy) -> str:
+    """Return the package-tier provenance name for a resolved host policy."""
+
+    selected = policy.selected
+    if selected == "portable":
+        return "x86-64-v3"
+    if selected.startswith("target:"):
+        return selected[len("target:") :]
+    return selected
 
 
 def _has_host_arch_argument(flags: Sequence[str]) -> bool:
@@ -2777,6 +2907,103 @@ def load_validated_jit_artifact(
     return JitLoadAttempt("exhausted", result, tuple(diagnostics), tuple(quarantines))
 
 
+class _NativePrepareFailure(Exception):
+    """Carries a native prepare's fallback result through the progress UI."""
+
+    def __init__(self, result: JitResult):
+        super().__init__(result.reason or "native JIT prepare failed")
+        self.result = result
+
+
+def _jit_result_from_native(raw: Mapping[str, Any]) -> JitResult:
+    """Wrap the native prepare binding's mapping in the JitResult dataclass."""
+
+    artifact = raw.get("artifact_path")
+    manifest_path = raw.get("manifest_path")
+    manifest = raw.get("manifest")
+    return JitResult(
+        status=str(raw.get("status")),
+        cache_key=(None if raw.get("cache_key") is None else str(raw.get("cache_key"))),
+        artifact_path=None if artifact is None else Path(artifact),
+        manifest_path=None if manifest_path is None else Path(manifest_path),
+        manifest=None if manifest is None else dict(manifest),
+        command=tuple(str(part) for part in raw.get("command") or ()),
+        diagnostics=tuple(str(item) for item in raw.get("diagnostics") or ()),
+        reason=None if raw.get("reason") is None else str(raw.get("reason")),
+    )
+
+
+def _native_prepare_fallback(error: BaseException) -> JitResult:
+    """The fallback shape jit._prepare_compiled_artifact's except arm returns."""
+
+    return JitResult(
+        status="fallback",
+        cache_key=None,
+        artifact_path=None,
+        manifest_path=None,
+        manifest=None,
+        command=(),
+        diagnostics=(f"{type(error).__name__}: {error}",),
+        reason=str(error),
+    )
+
+
+def _native_prepare_seam():
+    """Return the native prepare seam, or None when it is unavailable.
+
+    ``jit.py`` is also loaded as a standalone module by the cache tests (no
+    package context), where the relative import cannot resolve. Those callers
+    keep this module's own prepare arm.
+    """
+
+    try:
+        from .jit_prepare_native import native_enabled, prepare_artifact
+    except ImportError:
+        return None
+    if not native_enabled():
+        return None
+    return prepare_artifact
+
+
+def _native_prepare(
+    prepare_call,
+    *,
+    artifact_name: str,
+    compiler_label: str,
+    show_progress: bool,
+) -> JitResult:
+    """Run one native prepare call under the compile progress UI.
+
+    The fallback result the native engine returns is reported to the progress
+    UI as a failure and then returned unchanged: the caller's contract is the
+    same as this module's own compile arm.
+    """
+
+    try:
+        with _jit_compile_progress(
+            artifact_name, compiler_label, enabled=show_progress
+        ):
+            result = _prepare_with_native(prepare_call)
+            if result.status == "fallback":
+                raise _NativePrepareFailure(result)
+    except _NativePrepareFailure as failure:
+        return failure.result
+    return result
+
+
+def _prepare_with_native(prepare_call) -> JitResult:
+    """Run one native prepare call, preserving the fallback contract.
+
+    Everything outside the native engine keeps jit.py's behavior: an
+    environmental failure becomes a fallback result, never a raise.
+    """
+
+    try:
+        return _jit_result_from_native(prepare_call())
+    except Exception as error:  # noqa: BLE001 - JIT failures preserve fallback
+        return _native_prepare_fallback(error)
+
+
 def _prepare_compiled_artifact(
     source: str,
     *,
@@ -3454,7 +3681,39 @@ def prepare_jit_artifact(
     A caller that embeds the effective target in generated metadata may pass a
     previously resolved ``host_policy`` so metadata and compiler flags share
     one decision.
+
+    The default backend is the native prepare path: the compiler spawn, the
+    identity probes, and cache publication run in C++.
+    ``SYMMETRIX_JIT_PREPARE_BACKEND=python`` keeps this module's own arm
+    reachable.
     """
+
+    native_prepare = _native_prepare_seam()
+    if native_prepare is not None:
+        return _native_prepare(
+            lambda: native_prepare(
+                cache_root=cache_root,
+                source=source,
+                abi=abi,
+                build=build,
+                artifact_name=artifact_name,
+                compile_kind="host",
+                jit_generation_version=JIT_GENERATION_VERSION,
+                source_content_sha256=source_content_sha256,
+                cxx=cxx,
+                cpu=cpu,
+                cxx_flags=cxx_flags,
+                host_target=host_target,
+                host_flags=host_flags,
+                host_policy=host_policy,
+                compile_timeout=compile_timeout,
+                lock_timeout=lock_timeout,
+                stale_lock_age=stale_lock_age,
+            ),
+            artifact_name=artifact_name,
+            compiler_label="CXX",
+            show_progress=show_progress,
+        )
 
     def configure(diagnostics: list[str]) -> _CompileConfiguration:
         environment = _sanitized_host_cxx_environment(diagnostics)
@@ -3740,6 +3999,13 @@ def _preload_packaged_nvrtc_builtins(nvrtc_library: Path) -> str | None:
 
     if not nvrtc_library.is_absolute():
         return None
+    if nvrtc_library not in _NVRTC_PRELOAD_HANDLES:
+        # gpulite discovers an already-loaded library by the substring
+        # "libnvrtc". Load the real library before libnvrtc-builtins so that
+        # discovery cannot return the builtins handle for NVRTC API symbols.
+        _NVRTC_PRELOAD_HANDLES[nvrtc_library] = ctypes.CDLL(
+            str(nvrtc_library), mode=ctypes.RTLD_GLOBAL
+        )
     candidates = sorted(
         {
             candidate.resolve()
@@ -4054,6 +4320,11 @@ def prepare_nvrtc_jit_artifact(
     NVRTC runs in-process, so ``compile_timeout`` is validated for API
     consistency but cannot interrupt a compiler call safely. It remains a hard
     deadline only for subprocess compiler backends such as nvcc.
+
+    The default backend is the native prepare path (the compile identity, the
+    in-process compile, and the cache publication all run in C++). A
+    caller-supplied ``compile_source`` keeps this module's own arm;
+    ``SYMMETRIX_JIT_PREPARE_BACKEND=python`` selects it explicitly.
     """
 
     operator = build.get("operator") if isinstance(build, Mapping) else None
@@ -4076,6 +4347,41 @@ def prepare_nvrtc_jit_artifact(
             raise ValueError("R0 strict floating policy forbids --use_fast_math")
         if policy not in ("cuda-fast-math", "strict"):
             raise ValueError("R0 CUDA floating_point_policy is unsupported")
+
+    native_prepare = None if compile_source is not None else _native_prepare_seam()
+    if native_prepare is not None:
+
+        def prepare_native():
+            # Same packaged-wheel discovery this module performs through
+            # _native_nvrtc_module, so both arms resolve one NVRTC library.
+            # The discovery runs inside the prepare boundary: a failure there
+            # is an environmental prepare failure, so it becomes the caller's
+            # fallback result instead of escaping this API.
+            _native_nvrtc_module()
+            return native_prepare(
+                cache_root=cache_root,
+                source=source,
+                abi=abi,
+                build=build,
+                artifact_name=artifact_name,
+                compile_kind="nvrtc",
+                jit_generation_version=JIT_GENERATION_VERSION,
+                source_content_sha256=source_content_sha256,
+                compute_capability=compute_capability,
+                runtime_target=target,
+                nvrtc_options=nvrtc_options,
+                nvrtc_information=nvrtc_information,
+                compile_timeout=compile_timeout,
+                lock_timeout=lock_timeout,
+                stale_lock_age=stale_lock_age,
+            )
+
+        return _native_prepare(
+            prepare_native,
+            artifact_name=artifact_name,
+            compiler_label="NVRTC",
+            show_progress=show_progress,
+        )
 
     request = CompilerRequest(
         kind="nvrtc",
@@ -4121,6 +4427,8 @@ __all__ = [
     "JIT_POLICY_ENVIRONMENT_VARIABLE",
     "JIT_REQUIRED_POLICY",
     "NVRTC_LIBRARY_ENVIRONMENT_VARIABLE",
+    "INSTALLED_STAGE_PACKAGE_DIRECTORY",
+    "STAGE_PACKAGE_ENVIRONMENT_VARIABLE",
     "ArtifactEnvelope",
     "CompilerRequest",
     "HostJitPolicy",
@@ -4144,7 +4452,10 @@ __all__ = [
     "execution_hip_r1_edge_launch_policy",
     "execution_hip_r1_edge_strategy",
     "jit_cache_key",
+    "default_jit_cache_root",
     "jit_cache_root",
+    "installed_stage_package_roots",
+    "stage_package_roots",
     "jit_hiprtc_information",
     "jit_nvrtc_information",
     "load_validated_jit_artifact",

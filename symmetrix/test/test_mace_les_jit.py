@@ -304,7 +304,7 @@ def test_native_multihead_maceles_loads_default_and_requested_parameters(
     h1 = np.ones((1, 4), dtype=np.float64)
     h2 = np.zeros((1, 4), dtype=np.float64)
     for evaluator in (default, first):
-        evaluator.set_streamed_edges("generic")
+        evaluator.set_streamed_edges("direct")
         evaluator._evaluate_les_charge_readouts_for_testing(h1, h2)
 
     assert default.selected_head == "second"
@@ -376,13 +376,11 @@ def test_multihead_calculator_identity_uses_selected_maceles_parameters(
     default = Symmetrix(
         path,
         dtype="float64",
-        streamed_edges="reference",
         neighbor_skin=0.0,
     )
     first = Symmetrix(
         path,
         dtype="float64",
-        streamed_edges="reference",
         neighbor_skin=0.0,
         head="first",
     )
@@ -568,15 +566,11 @@ def test_maceles_rejected_execution_mode_does_not_mutate_state(mace_les_json):
         native_symmetrix._init_kokkos()
 
     evaluator = native_symmetrix.MACELESKokkos(str(model_path))
-    evaluator.set_streamed_edges("generic")
 
-    with pytest.raises(
-        ValueError,
-        match="MACELES streamed_edges='materialized'.*reference or direct",
-    ):
+    with pytest.raises(ValueError, match="mace-torch"):
         evaluator.set_streamed_edges("materialized")
 
-    assert evaluator.streamed_edges_mode == "generic"
+    assert evaluator.streamed_edges_mode == "direct"
     del evaluator
 
 
@@ -589,8 +583,8 @@ def test_maceles_native_rejects_fixed_workspace(mace_les_json):
     try:
         evaluator.set_streamed_edges("direct")
         with pytest.raises(ValueError, match="MACELES.*fixed-workspace"):
-            evaluator._set_allow_fixed_workspace(True)
-        assert not evaluator.allow_fixed_workspace
+            evaluator._set_use_tiled_execution(True)
+        assert not evaluator.use_tiled_execution
     finally:
         del evaluator
 
@@ -656,7 +650,7 @@ def test_les_base_artifact_loaders_continue_to_ordinary_validation(
 @pytest.mark.parametrize(
     ("loader", "arguments"),
     [
-        ("_load_metal_r1_module", ("invalid", 4, 16, 16, 1)),
+        ("_load_metal_r1_module", ({"tag": "invalid"},)),
         ("_load_metal_r0_module", ()),
         ("_load_metal_m0_module", ("invalid", 4, 16, 1, 1)),
         ("_load_metal_m1_module", ("invalid", 4, 16, 1, 1)),
@@ -669,7 +663,7 @@ def test_maceles_metal_artifact_loaders_remain_rejected(
     if not native_symmetrix._kokkos_is_initialized():
         native_symmetrix._init_kokkos()
     evaluator = native_symmetrix.MACELESKokkos(str(model_path))
-    evaluator.set_streamed_edges("generic")
+    evaluator.set_streamed_edges("direct")
 
     with pytest.raises(ValueError, match=rf"MACELES.*Metal.*{loader}"):
         getattr(evaluator, loader)(*arguments)
@@ -677,12 +671,11 @@ def test_maceles_metal_artifact_loaders_remain_rejected(
     del evaluator
 
 
-def test_reference_execution_diagnostic_records_maceles_identity(mace_les_json):
+def test_execution_diagnostic_records_maceles_identity(mace_les_json):
     model_path, model = mace_les_json
     calculator = Symmetrix(
         model_path,
         dtype="float64",
-        streamed_edges="reference",
         neighbor_skin=0.0,
     )
 

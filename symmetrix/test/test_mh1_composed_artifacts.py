@@ -29,8 +29,8 @@ from symmetrix.mace_nonlinear_jit_codegen import (
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def test_composed_product_generation_retires_generation_18():
-    assert jit_runtime.JIT_GENERATION_VERSION == 19
+def test_composed_product_generation_retires_generation_19():
+    assert jit_runtime.JIT_GENERATION_VERSION == 20
 
 
 def _contracts():

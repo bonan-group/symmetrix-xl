@@ -31,22 +31,21 @@ FAMILY_MODULE_PATTERN = "test_family_*_conformance_cases.py"
 
 @dataclass(frozen=True)
 class RoutingParityCase:
-    """One family's declaration for the routing-parity suite.
+    """One family's declaration for the single-route suite.
 
     ``key`` is the parametrization id the suite reports and ``structure`` names
     a structure the same family registered.  ``build_model`` receives the
     requesting fixture and a session root and returns the model path the case
     evaluates; ``calculator`` builds the family's frontend for one routing and
-    one precision, so a family whose reference routing needs a particular
-    execution space states that requirement in its own calculator.
+    one precision, so a family whose direct route needs a particular execution
+    space states that requirement in its own calculator.
 
     ``compact_frontend`` marks the cases whose models the shared compact
     frontend admits, which is what the retired-keyword contract is driven with.
-    ``preparer_guard`` optionally installs the refusal stub that makes a
-    reference request's artifact preparation observable, and the two call
-    tuples are the observed preparer calls after the reference and the refused
-    direct request -- empty and non-empty respectively when the guard is
-    declared.
+    ``preparer_guard`` optionally installs the refusal stub that makes a direct
+    request's artifact preparation observable, and ``direct_preparer_calls`` is
+    the observed preparer call tuple after the refused direct request -- empty
+    unless the guard is declared.
     """
 
     key: str
@@ -55,7 +54,6 @@ class RoutingParityCase:
     calculator: Callable[..., Any]
     compact_frontend: bool = False
     preparer_guard: Callable[[Any, list], None] | None = None
-    reference_preparer_calls: tuple = ()
     direct_preparer_calls: tuple = ()
 
 

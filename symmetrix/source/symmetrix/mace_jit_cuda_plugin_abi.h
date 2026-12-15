@@ -171,6 +171,81 @@ typedef struct SymmetrixJitCudaRadialSplineV2 {
     const void* coefficients;
 } SymmetrixJitCudaRadialSplineV2;
 
+// Additive prepared-edge packet.  V2 remains the generic launch contract;
+// this packet is intentionally not accepted by a V2 launcher.  A loader may
+// advertise the capability only after validating the complete prepared-edge
+// schema and its schedule/contract identity.
+enum SymmetrixJitCudaPreparedEdgeModeV3 {
+    SYMMETRIX_JIT_CUDA_PREPARED_EDGE_NONE_V3 = 0u,
+    SYMMETRIX_JIT_CUDA_PREPARED_EDGE_STAGED_REVERSE_V3 = 1u,
+};
+
+enum SymmetrixJitCudaPreparedReverseGradientModeV3 {
+    SYMMETRIX_JIT_CUDA_PREPARED_REVERSE_RECOMPUTE_GRADIENTS_V3 = 0u,
+    SYMMETRIX_JIT_CUDA_PREPARED_REVERSE_SUPPLIED_GRADIENTS_V3 = 1u,
+};
+
+typedef struct SymmetrixJitCudaR1PreparedEdgeMetaV3 {
+    uint32_t struct_size;
+    uint32_t mode;
+    uint32_t tile_size;
+    uint32_t subgroup_count;
+    int64_t num_edges;
+    const int32_t* active;
+    const int32_t* pair_types;
+    const int32_t* spline_intervals;
+    const void* local_coordinates;
+    const void* compact_direction;
+    const void* harmonic_gradients;
+    const char* contract_fingerprint;
+    const char* schedule_identity;
+} SymmetrixJitCudaR1PreparedEdgeMetaV3;
+
+// Additive prepared standard-MACE R1 reverse packet.  The prepared pair IDs
+// use the unordered lower-triangular convention: pair_types[e] is indexed by
+// min(receiver_type, neighbor_type) and max(receiver_type, neighbor_type).
+// This packet is a schema contract only; no V2 launcher accepts it.
+typedef struct SymmetrixJitCudaR1PreparedReverseArgsV3 {
+    uint32_t struct_size;
+    uint32_t mode;
+    uint32_t tile_size;
+    uint32_t subgroup_count;
+    uint32_t active_type_count;
+    uint32_t coordinate_scalar_size;
+    uint32_t coordinates_are_unit;
+    uint32_t gradient_mode;
+    int64_t num_nodes;
+    int64_t num_edges;
+    SymmetrixJitCudaRadialSplineV2 radial;
+    const double* radius;
+    const int32_t* source_offsets;
+    const int32_t* source_edges;
+    const int32_t* edge_receivers;
+    const int32_t* active;
+    const int32_t* prepared_pair_types;
+    const int32_t* spline_intervals;
+    const void* local_coordinates;
+    const void* compact_direction;
+    const void* harmonics_values;
+    const void* harmonic_gradients;
+    const void* neighbor_features;
+    const void* output_adjoint;
+    void* source_adjoint;
+    double* directed_forces;
+    const int32_t* edge_sources;
+    const int32_t* receiver_pair_offsets;
+    const int32_t* receiver_pair_edges;
+    const char* contract_fingerprint;
+    const char* schedule_identity;
+} SymmetrixJitCudaR1PreparedReverseArgsV3;
+
+typedef SymmetrixJitCudaR1PreparedReverseArgsV3
+    SymmetrixJitCudaR1PreparedReversePacketV3;
+
+enum SymmetrixJitCudaPluginCapabilityV3 {
+    SYMMETRIX_JIT_CUDA_R1_PREPARED_EDGE_REVERSE_V3 = 1u << 3,
+};
+
 typedef struct SymmetrixJitCudaR1ForwardArgsV2 {
     uint32_t struct_size;
     uint32_t active_type_count;

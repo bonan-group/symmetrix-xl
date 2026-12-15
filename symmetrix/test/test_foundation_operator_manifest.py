@@ -374,7 +374,10 @@ def test_test_registry_is_a_validated_view_of_production_data():
     production_bundles = {bundle["id"]: bundle for bundle in production["bundles"]}
     assert set(production_models) == {model["id"] for model in registry["models"]}
     for model in registry["models"]:
-        expected = production_models[model["id"]]
+        expected = {
+            key: production_models[model["id"]][key]
+            for key in ("id", "provenance", "head", "bundle")
+        }
         assert {
             key: model[key] for key in ("id", "provenance", "head", "bundle")
         } == expected
@@ -472,3 +475,143 @@ if "symmetrix" in sys.modules:
         capture_output=True,
         text=True,
     )
+
+
+def test_production_manifest_pins_canonical_json_for_stage_admitted_models():
+    module = _manifest_module()
+
+    manifest = module.load_foundation_operator_manifest()
+    models = {model["id"]: model for model in manifest["models"]}
+    admitted = {"mace-mpa-0-medium": "standard-l1"}
+    for model_id, bundle in admitted.items():
+        entry = models[model_id]["prebuilt"]
+        assert entry["model_type"] == "MACE"
+        assert entry["pipeline"] == "mh0"
+        assert entry["artifact_mode"] == "stage-bundle"
+        assert entry["model_json"].endswith(".json")
+        assert not Path(entry["model_json"]).is_absolute()
+        assert entry["model_json_sha256"].startswith("sha256:")
+        assert len(entry["model_json_sha256"]) == len("sha256:") + 64
+        assert entry["atomic_numbers"] == sorted(set(entry["atomic_numbers"]))
+        assert entry["expansion"] == "universal"
+        assert models[model_id]["bundle"] == bundle
+    for model_id in (
+        "mace-omat-0-small",
+        "mace-mp-0b2-large",
+        "mace-off23-small",
+        "mace-off23-large",
+    ):
+        assert "prebuilt" not in models[model_id]
+    manifest_dir = module.FOUNDATION_OPERATOR_MANIFEST_PATH.parent
+    for model in manifest["models"]:
+        if "prebuilt" in model:
+            assert not (manifest_dir / model["prebuilt"]["model_json"]).exists()
+
+
+@pytest.mark.parametrize(
+    ("mutation", "message"),
+    (
+        (
+            lambda entry: entry.pop("model_json"),
+            "model_json",
+        ),
+        (
+            lambda entry: entry.update(model_json="../escape.json"),
+            "manifest-confined",
+        ),
+        (
+            lambda entry: entry.update(model_json="/absolute/model.json"),
+            "manifest-confined",
+        ),
+        (
+            lambda entry: entry.update(model_json_sha256="sha256:abc"),
+            "SHA-256 fingerprint",
+        ),
+        (
+            lambda entry: entry.update(model_type="MACELES"),
+            "model_type",
+        ),
+        (
+            lambda entry: entry.update(pipeline="mh1"),
+            "pipeline",
+        ),
+        (
+            lambda entry: entry.update(artifact_mode="generated-operator"),
+            "artifact_mode",
+        ),
+        (
+            lambda entry: entry.update(expansion="restricted"),
+            "expansion",
+        ),
+        (
+            lambda entry: entry.update(atomic_numbers=[]),
+            "atomic_numbers",
+        ),
+        (
+            lambda entry: entry.update(atomic_numbers=[8, 1]),
+            "strictly increasing",
+        ),
+    ),
+)
+def test_foundation_manifest_rejects_invalid_prebuilt_model_input(mutation, message):
+    module = _manifest_module()
+    manifest = json.loads(module.FOUNDATION_OPERATOR_MANIFEST_PATH.read_text())
+    model = next(
+        value for value in manifest["models"] if value["id"] == "mace-mpa-0-medium"
+    )
+    mutation(model["prebuilt"])
+
+    with pytest.raises(ValueError, match=message):
+        module.normalize_foundation_operator_manifest(manifest)
+
+
+def test_foundation_manifest_rejects_prebuilt_input_on_generated_operator_rows():
+    module = _manifest_module()
+    manifest = json.loads(module.FOUNDATION_OPERATOR_MANIFEST_PATH.read_text())
+    source = next(
+        value for value in manifest["models"] if value["id"] == "mace-mpa-0-medium"
+    )
+    target = next(
+        value for value in manifest["models"] if value["id"] == "mace-off23-small"
+    )
+    target["prebuilt"] = deepcopy(source["prebuilt"])
+
+    with pytest.raises(ValueError, match="not declare canonical model JSON"):
+        module.normalize_foundation_operator_manifest(manifest)
+
+
+def test_foundation_manifest_rejects_duplicate_alias_ids():
+    module = _manifest_module()
+    manifest = json.loads(module.FOUNDATION_OPERATOR_MANIFEST_PATH.read_text())
+    manifest["aliases"].append(deepcopy(manifest["aliases"][0]))
+
+    with pytest.raises(ValueError, match="alias IDs must be unique"):
+        module.normalize_foundation_operator_manifest(manifest)
+
+
+@pytest.mark.parametrize(
+    "spelling",
+    ("./{path}", "{path}", "{dir}//{name}", "{dir}/./{name}"),
+)
+def test_foundation_manifest_normalizes_equivalent_model_json_spellings(spelling):
+    module = _manifest_module()
+    manifest = json.loads(module.FOUNDATION_OPERATOR_MANIFEST_PATH.read_text())
+    medium = next(
+        value for value in manifest["models"] if value["id"] == "mace-mpa-0-medium"
+    )
+    canonical = Path(medium["prebuilt"]["model_json"])
+    medium["prebuilt"]["model_json"] = (
+        spelling.format(
+            path=canonical.name,
+            dir=str(canonical.parent) if str(canonical.parent) != "." else ".",
+            name=canonical.name,
+        )
+        if "{name}" in spelling
+        else spelling.format(path=canonical.name)
+    )
+
+    normalized = module.normalize_foundation_operator_manifest(manifest)
+    normalized_medium = next(
+        value for value in normalized["models"] if value["id"] == "mace-mpa-0-medium"
+    )
+    assert normalized_medium["prebuilt"]["model_json"] == canonical.as_posix()

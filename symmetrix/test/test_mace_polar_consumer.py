@@ -9,6 +9,10 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from polar_mh1_artifact_utils import (
+    prepare_polar_mh1_cuda_artifact,
+    prepare_polar_mh1_host_artifact,
+)
 from symmetrix.calculator import Symmetrix
 from symmetrix.extract_mace_polar import extract_mace_polar_data
 from test_mace_polar_backbone import _build_polar_shaped_model
@@ -117,22 +121,33 @@ def test_native_consumer_rejects_inactive_artifact_targets_before_manifest(
 
 
 def test_native_consumer_resolves_empty_target_and_rejects_mislabeled_artifact(
-    polar_consumer_model, tmp_path, monkeypatch
+    polar_consumer_model, tmp_path
 ):
     import symmetrix.symmetrix as native_module
 
     cache = tmp_path / "jit"
     cache.mkdir(mode=0o700)
-    monkeypatch.setenv("SYMMETRIX_JIT_CACHE", str(cache))
-    calculator = Symmetrix(
-        str(polar_consumer_model), dtype="float64", streamed_edges="direct"
-    )
-    assert calculator.jit_artifact_path is not None
+    target = _artifact_target()
+    if target == "host":
+        artifact = prepare_polar_mh1_host_artifact(
+            polar_consumer_model, cache_root=cache
+        )
+    elif target == "cuda":
+        artifact = prepare_polar_mh1_cuda_artifact(
+            polar_consumer_model, cache_root=cache
+        )
+    else:
+        pytest.skip("the polar MH-1 module generator covers the CUDA and host targets")
+    # The polar family's only declared routing is the whole-model surface, so
+    # no calculator prepares this artifact (``jit_artifact_path`` stays
+    # ``None``). The published artifact -- the family's declared host adapter
+    # on the host, the maintained CUDA generator on the device -- is what the
+    # consumer resolves and mislabels here.
     consumer = _consumer(native_module, polar_consumer_model, "float64")
-    assert consumer.load_artifact(calculator.jit_artifact_path, "")
-    for target in {"host", "cuda", "hip"} - {_artifact_target()}:
+    assert consumer.load_artifact(str(artifact.artifact_path), "")
+    for mislabeled in {"host", "cuda", "hip"} - {target}:
         with pytest.raises(ValueError, match="artifact target.*active backend"):
-            consumer.load_artifact(calculator.jit_artifact_path, target)
+            consumer.load_artifact(str(artifact.artifact_path), mislabeled)
     assert consumer.diagnostics["transaction_count"] == 0
 
 

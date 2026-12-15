@@ -45,6 +45,17 @@
 struct FactorizedBlasContext {
     std::size_t launch_count = 0;
     std::size_t stream_bind_count = 0;
+    // Controls owns the evaluator-side policy.  The CUDA small-GEMM path is
+    // never selected for the established direct implementation by default.
+    bool direct_foundation_enabled = false;
+    // Counts are explicit: planned descriptors are candidates for a future
+    // backend, custom launches are actual kernel launches, and fallback
+    // descriptors/calls are work executed by cuBLAS.
+    std::size_t cuda_small_gemm_planned_descriptor_count = 0;
+    std::size_t cuda_small_gemm_custom_launch_count = 0;
+    std::size_t cuda_small_gemm_cublas_fallback_descriptor_count = 0;
+    std::size_t cuda_small_gemm_cublas_fallback_call_count = 0;
+    const char* last_cuda_small_gemm_backend = "unselected";
 
     void record_launch() noexcept { launch_count += 1; }
     void record_stream_binding() noexcept { stream_bind_count += 1; }
@@ -74,6 +85,9 @@ struct FactorizedBlasContext {
 
     cublasHandle_t handle = nullptr;
     cudaStream_t stream = nullptr;
+    int cuda_small_gemm_target_device = -1;
+    bool cuda_small_gemm_target_checked = false;
+    bool cuda_small_gemm_target_qualified = false;
     BatchedPointerArrays<float> float_pointer_arrays;
     BatchedPointerArrays<double> double_pointer_arrays;
 
@@ -247,6 +261,171 @@ inline void check_execution_cuda_stream(
             +cudaGetErrorString(status));
 }
 
+inline bool execution_cuda_small_gemm_target_qualified(
+    FactorizedBlasContext& blas)
+{
+    int device = -1;
+    const auto get_device_status = cudaGetDevice(&device);
+    if (get_device_status != cudaSuccess)
+        throw std::runtime_error(
+            "Could not query the CUDA device for the small GEMM backend: "
+            +std::string(cudaGetErrorString(get_device_status)));
+    if (blas.cuda_small_gemm_target_checked
+        && blas.cuda_small_gemm_target_device == device)
+        return blas.cuda_small_gemm_target_qualified;
+
+    int major = 0;
+    int minor = 0;
+    const auto major_status = cudaDeviceGetAttribute(
+        &major, cudaDevAttrComputeCapabilityMajor, device);
+    const auto minor_status = cudaDeviceGetAttribute(
+        &minor, cudaDevAttrComputeCapabilityMinor, device);
+    if (major_status != cudaSuccess || minor_status != cudaSuccess)
+        throw std::runtime_error(
+            "Could not query CUDA compute capability for the small GEMM "
+            "backend.");
+    blas.cuda_small_gemm_target_device = device;
+    blas.cuda_small_gemm_target_checked = true;
+    // This initial admission is intentionally narrower than instruction
+    // compatibility: only the profiled RTX 5090 target is qualified.  Other
+    // CUDA devices retain the cuBLAS fallback until separately benchmarked.
+    blas.cuda_small_gemm_target_qualified = major == 12 && minor == 0;
+    return blas.cuda_small_gemm_target_qualified;
+}
+
+static __global__ void execution_cuda_small_gemm_kernel(
+    const float* __restrict__ a,
+    const float* __restrict__ b,
+    float* __restrict__ c,
+    const int m,
+    const int n,
+    const int k,
+    const int leading_a,
+    const int leading_b,
+    const int leading_c,
+    const long long stride_a,
+    const long long stride_b,
+    const long long stride_c,
+    const int batch_count,
+    const float alpha,
+    const float beta,
+    const bool transpose_a,
+    const bool transpose_b,
+    const int tiles_n)
+{
+    constexpr int tile = 16;
+    __shared__ float tile_a[tile][tile];
+    __shared__ float tile_b[tile][tile];
+
+    const int batch = static_cast<int>(blockIdx.y);
+    if (batch >= batch_count)
+        return;
+    const int tile_id = static_cast<int>(blockIdx.x);
+    const int tile_row = tile_id/tiles_n;
+    const int tile_column = tile_id%tiles_n;
+    const int row = tile_row*tile+static_cast<int>(threadIdx.y);
+    const int column = tile_column*tile+static_cast<int>(threadIdx.x);
+    const long long a_base = static_cast<long long>(batch)*stride_a;
+    const long long b_base = static_cast<long long>(batch)*stride_b;
+    const long long c_base = static_cast<long long>(batch)*stride_c;
+    float accumulator_00 = 0.0f;
+    float accumulator_10 = 0.0f;
+
+    for (int k_begin=0; k_begin<k; k_begin+=tile) {
+        for (int row_offset=0; row_offset<tile; row_offset+=8) {
+            const int a_row = tile_row*tile
+                +static_cast<int>(threadIdx.y)+row_offset;
+            const int a_column = k_begin+static_cast<int>(threadIdx.x);
+            if (a_row<m && a_column<k) {
+                const long long offset = transpose_a
+                    ? static_cast<long long>(a_column)
+                        +static_cast<long long>(leading_a)*a_row
+                    : static_cast<long long>(a_row)
+                        +static_cast<long long>(leading_a)*a_column;
+                tile_a[static_cast<int>(threadIdx.y)+row_offset]
+                    [threadIdx.x] = a[a_base+offset];
+            } else {
+                tile_a[static_cast<int>(threadIdx.y)+row_offset]
+                    [threadIdx.x] = 0.0f;
+            }
+
+            const int b_row = k_begin+static_cast<int>(threadIdx.y)+row_offset;
+            if (b_row<k && column<n) {
+                const long long offset = transpose_b
+                    ? static_cast<long long>(column)
+                        +static_cast<long long>(leading_b)*b_row
+                    : static_cast<long long>(b_row)
+                        +static_cast<long long>(leading_b)*column;
+                tile_b[static_cast<int>(threadIdx.y)+row_offset]
+                    [threadIdx.x] = b[b_base+offset];
+            } else {
+                tile_b[static_cast<int>(threadIdx.y)+row_offset]
+                    [threadIdx.x] = 0.0f;
+            }
+        }
+        __syncthreads();
+
+        const int valid_k = k-k_begin < tile ? k-k_begin : tile;
+        for (int q=0; q<valid_k; ++q)
+        {
+            const float b0 = tile_b[q][threadIdx.x];
+            accumulator_00 += tile_a[threadIdx.y][q]*b0;
+            accumulator_10 += tile_a[static_cast<int>(threadIdx.y)+8][q]*b0;
+        }
+        __syncthreads();
+    }
+
+    const int row_0 = row;
+    const int row_1 = row+8;
+    if (row_0<m && column<n) {
+        const long long offset = c_base
+            +static_cast<long long>(row_0)
+                +static_cast<long long>(leading_c)*column;
+        c[offset] = beta == 0.0f
+            ? alpha*accumulator_00 : alpha*accumulator_00+beta*c[offset];
+    }
+    if (row_1<m && column<n) {
+        const long long offset = c_base
+            +static_cast<long long>(row_1)
+                +static_cast<long long>(leading_c)*column;
+        c[offset] = beta == 0.0f
+            ? alpha*accumulator_10 : alpha*accumulator_10+beta*c[offset];
+    }
+}
+
+inline void launch_execution_cuda_small_gemm(
+    FactorizedBlasContext& blas,
+    const Kokkos::Cuda& execution_space,
+    const FactorizedStridedBatchedGemmDescriptor& descriptor,
+    const float* a,
+    const float* b,
+    float* c,
+    const char* operation)
+{
+    constexpr int tile = 16;
+    const int tiles_m = (descriptor.m+tile-1)/tile;
+    const int tiles_n = (descriptor.n+tile-1)/tile;
+    const auto total_tiles = tiles_m*tiles_n;
+    check_execution_cuda_stream(execution_space.cuda_stream(), operation);
+    execution_cuda_small_gemm_kernel<<<
+        dim3(static_cast<unsigned>(total_tiles),
+             static_cast<unsigned>(descriptor.batch_count), 1),
+        dim3(tile, tile/2, 1), 0, execution_space.cuda_stream()>>>(
+        a, b, c, descriptor.m, descriptor.n, descriptor.k,
+        descriptor.leading_a, descriptor.leading_b, descriptor.leading_c,
+        static_cast<long long>(descriptor.stride_a),
+        static_cast<long long>(descriptor.stride_b),
+        static_cast<long long>(descriptor.stride_c), descriptor.batch_count,
+        static_cast<float>(descriptor.alpha),
+        static_cast<float>(descriptor.beta),
+        descriptor.transpose_a == FactorizedBlasTranspose::transpose,
+        descriptor.transpose_b == FactorizedBlasTranspose::transpose,
+        tiles_n);
+    check_execution_cuda_stream(execution_space.cuda_stream(), operation, false);
+    ++blas.cuda_small_gemm_custom_launch_count;
+    blas.last_cuda_small_gemm_backend = "custom";
+}
+
 template<typename Precision>
 void launch_execution_strided_batched_gemm(
     FactorizedBlasContext& blas,
@@ -259,6 +438,28 @@ void launch_execution_strided_batched_gemm(
 {
     blas.ensure_bound(execution_space.cuda_stream());
     blas.record_launch();
+    const auto regular_admission = admit_cuda_fp32_small_gemm(descriptor);
+    const auto shared_weight_admission =
+        admit_cuda_fp32_shared_weight_small_gemm(descriptor);
+    const auto admission = regular_admission.admitted()
+        ? regular_admission : shared_weight_admission;
+    if constexpr (std::is_same_v<Precision,float>) {
+        if (blas.direct_foundation_enabled && admission.admitted()
+            && execution_cuda_small_gemm_target_qualified(blas)) {
+            blas.cuda_small_gemm_planned_descriptor_count +=
+                static_cast<std::size_t>(descriptor.batch_count);
+            launch_execution_cuda_small_gemm(
+                blas, execution_space, descriptor, a, b, c, operation);
+            return;
+        }
+    }
+    if (blas.direct_foundation_enabled && admission.admitted())
+        blas.cuda_small_gemm_planned_descriptor_count +=
+            static_cast<std::size_t>(descriptor.batch_count);
+    blas.cuda_small_gemm_cublas_fallback_descriptor_count +=
+        static_cast<std::size_t>(std::max(descriptor.batch_count, 0));
+    ++blas.cuda_small_gemm_cublas_fallback_call_count;
+    blas.last_cuda_small_gemm_backend = "cublas-fallback";
     const Precision alpha = static_cast<Precision>(descriptor.alpha);
     const Precision beta = static_cast<Precision>(descriptor.beta);
     const auto operation_a = execution_cublas_operation(descriptor.transpose_a);
@@ -361,8 +562,9 @@ void launch_execution_strided_batched_gemm(
 // product on the BLAS side lets us retain the existing storage without packing
 // each node:
 //   C_row = A_row * B_row  =>  C_col^T = B_row^T * A_row^T.
-// KokkosKernels does not expose a public strided-batched GEMM wrapper, so this
-// uses the backend TPL handle and stream binding rather than a raw stream.
+// The shared launcher consumes column-major descriptors and owns custom-kernel
+// admission plus the cuBLAS fallback, so this helper only performs the layout
+// reversal and preserves the existing row-major storage.
 template<typename Precision>
 void launch_execution_row_major_strided_batched_gemm(
     FactorizedBlasContext& blas,
@@ -381,74 +583,27 @@ void launch_execution_row_major_strided_batched_gemm(
 {
     if (rows <= 0 || inner <= 0 || columns <= 0 || batch_count <= 0)
         return;
-    blas.ensure_bound(execution_space.cuda_stream());
-    blas.record_launch();
-    const Precision alpha = Precision(1);
-    const Precision beta = Precision(0);
     // C^T (columns x rows) = B^T (columns x inner) * A^T (inner x rows).
-    if (batch_count > 1
-        && (stride_a == 0 || stride_b == 0 || stride_c == 0)) {
-        // The row-major operands are reversed in the column-major cuBLAS call.
-        blas.prepare_batched_pointer_arrays(
-            b_row, stride_b, a_row, stride_a, c_row, stride_c, batch_count);
-        auto& pointers = blas.batched_pointer_arrays<Precision>();
-        check_execution_cuda_stream(
-            execution_space.cuda_stream(), operation);
-        const auto a_array = pointers.device_a;
-        const auto b_array = pointers.device_b;
-        auto c_array = pointers.device_c;
-        if constexpr (std::is_same_v<Precision,float>) {
-            KOKKOSBLAS_IMPL_CUBLAS_SAFE_CALL(cublasSgemmBatched(
-                blas.handle, CUBLAS_OP_N, CUBLAS_OP_N,
-                columns, rows, inner, &alpha,
-                a_array, columns, b_array, inner,
-                &beta, c_array, columns, batch_count));
-        } else {
-            KOKKOSBLAS_IMPL_CUBLAS_SAFE_CALL(cublasDgemmBatched(
-                blas.handle, CUBLAS_OP_N, CUBLAS_OP_N,
-                columns, rows, inner, &alpha,
-                a_array, columns, b_array, inner,
-                &beta, c_array, columns, batch_count));
-        }
-        check_execution_cuda_stream(
-            execution_space.cuda_stream(), operation, false);
-        return;
-    }
-    check_execution_cuda_stream(
-        execution_space.cuda_stream(), operation);
-    if constexpr (std::is_same_v<Precision,float>) {
-        if (batch_count == 1)
-            KOKKOSBLAS_IMPL_CUBLAS_SAFE_CALL(cublasSgemm(
-                blas.handle, CUBLAS_OP_N, CUBLAS_OP_N,
-                columns, rows, inner, &alpha,
-                b_row, columns, a_row, inner,
-                &beta, c_row, columns));
-        else
-            KOKKOSBLAS_IMPL_CUBLAS_SAFE_CALL(cublasSgemmStridedBatched(
-                blas.handle, CUBLAS_OP_N, CUBLAS_OP_N,
-                columns, rows, inner, &alpha,
-                b_row, columns, stride_b,
-                a_row, inner, stride_a,
-                &beta, c_row, columns, stride_c,
-                batch_count));
-    } else {
-        if (batch_count == 1)
-            KOKKOSBLAS_IMPL_CUBLAS_SAFE_CALL(cublasDgemm(
-                blas.handle, CUBLAS_OP_N, CUBLAS_OP_N,
-                columns, rows, inner, &alpha,
-                b_row, columns, a_row, inner,
-                &beta, c_row, columns));
-        else
-            KOKKOSBLAS_IMPL_CUBLAS_SAFE_CALL(cublasDgemmStridedBatched(
-                blas.handle, CUBLAS_OP_N, CUBLAS_OP_N,
-                columns, rows, inner, &alpha,
-                b_row, columns, stride_b,
-                a_row, inner, stride_a,
-                &beta, c_row, columns, stride_c,
-                batch_count));
-    }
-    check_execution_cuda_stream(
-        execution_space.cuda_stream(), operation, false);
+    const FactorizedStridedBatchedGemmDescriptor descriptor{
+        FactorizedBlasTranspose::none,
+        FactorizedBlasTranspose::none,
+        factorized_blas_scalar<Precision>,
+        columns,
+        rows,
+        inner,
+        columns,
+        inner,
+        columns,
+        stride_b,
+        stride_a,
+        stride_c,
+        batch_count,
+        1.0,
+        0.0,
+    };
+    launch_execution_strided_batched_gemm(
+        blas, execution_space, descriptor,
+        b_row, a_row, c_row, operation);
 }
 
 template <typename Precision, typename StateView>

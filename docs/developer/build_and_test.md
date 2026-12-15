@@ -1,5 +1,10 @@
 # Build and Test
 
+This guide owns the executable worktree-development and isolated-qualification
+commands. Read the repository root `AGENTS.md` for universal policy and the
+nearest directory-local `AGENTS.md` for subsystem rules; other contributor
+guides link here instead of prescribing competing installation routes.
+
 ## Check CUDA before declaring it unavailable
 
 CUDA checks have two independent parts: the compiler/toolkit and the runtime
@@ -97,14 +102,53 @@ The `source_content_sha256` in `_backend_build_info()` must match the current
 include that content hash, so one task/backend cache root can be reused safely
 across source edits as described in {doc}`/developer/jit_and_artifacts`.
 
+### Environment preflight
+
+`install` copies the frontend and `develop` replaces only the extension, so
+`git merge`, `git checkout`, a rebase, and any edit under a hashed root all
+leave an environment that still imports and still reports plausible numbers.
+Run the binding check before citing a result and before blaming code:
+
+```bash
+python tools/symmetrix_build.py verify         # exit 0 when bound to this tree
+python tools/symmetrix_build.py verify --json  # same check, machine-readable
+```
+
+It reports `ok`, `stale`, or `unbound`, and names the remedy:
+
+| Verdict | Meaning | Action |
+|---|---|---|
+| `ok` | Imported package was built from this tree on the selected backend. | Proceed. |
+| `stale`, source mismatch | Packaged Python, or `tools/_symmetrix_build` (hashed), changed since the install. | Rerun `install`; `develop` cannot fix it. |
+| `stale`, native mismatch only | Native sources changed since the extension was built. | Rerun `develop` against the same build root. |
+| `unbound`, foreign worktree | The interpreter imports another checkout's copy. | Use that checkout's interpreter, or install this tree into it. |
+| `unbound`, no provenance | The install records no source hash, so it cannot be bound. | Reinstall with `install`. |
+| Uninitialized-submodule warning | Nested submodules are absent, so this worktree's fingerprint is not comparable with another's. | `git submodule update --init --recursive`, then recompute. |
+
+Do not reinstall an environment another live session is using; build the
+evidence in a task environment under `$HOME/tmp` instead.
+
+### Editable worktree development
+
 In a Git worktree, a `.venv` directory can contain only the interpreter. Check
 imports rather than directory existence. The default CPU developer loop uses
 the worktree-local `.venv` and editable `symmetrix/build`; pass the current
-source fingerprint as
-`cmake.define.SYMMETRIX_BUILD_SOURCE_CONTENT_SHA256` and force reinstall of
-`symmetrix-xl` on every source iteration. Isolated qualification uses the
-maintained build frontend and its separate task environment instead. Do not
-alternate between these installation routes within one result series.
+source fingerprint as `cmake.define.SYMMETRIX_BUILD_SOURCE_CONTENT_SHA256` and
+force reinstall of `symmetrix-xl` on every source iteration:
+
+```bash
+test -x .venv/bin/python || uv venv --python 3.12 .venv
+source .venv/bin/activate
+uv pip install scikit-build-core pybind11 ninja
+source_fingerprint=$(python -c 'from pathlib import Path; from tools._symmetrix_build.source_provenance import symmetrix_source_fingerprint; print(symmetrix_source_fingerprint(Path.cwd()))')
+uv pip install --no-build-isolation --reinstall-package symmetrix-xl -e './symmetrix[test]' \
+  --config-setting="cmake.define.SYMMETRIX_BUILD_SOURCE_CONTENT_SHA256=$source_fingerprint"
+```
+
+Use `./symmetrix[test,docs]` instead when documentation dependencies are
+needed. Isolated qualification uses the maintained build frontend and its
+separate task environment instead. Do not alternate between these installation
+routes within one result series.
 
 The `develop` result is marked `development_only` and must not be used as final
 qualification. Before reporting release or performance evidence, build with
@@ -113,6 +157,86 @@ the ordinary full `install` workflow in a fresh exact build environment.
 Direct CMake configuration is a diagnostic path. If it is needed, use a fresh
 build directory and pin both `Python_EXECUTABLE` and `PYTHON_EXECUTABLE` during
 the first configure so bundled pybind11 cannot select another interpreter.
+
+### Parallel default test profile
+
+The default profile runs its test files as independent worker processes with
+`pytest-xdist`, which the `test` extra installs. Cap the host thread pools
+first: Kokkos sizes itself from `KOKKOS_NUM_THREADS`/`OMP_NUM_THREADS`, so two
+threads per worker times half the logical cores stays within the machine, and
+`--dist loadscope` keeps module- and session-scoped fixtures on one worker.
+
+```bash
+source .venv/bin/activate
+OMP_NUM_THREADS=2 KOKKOS_NUM_THREADS=2 MKL_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 \
+pytest -m "not extended" -n "$(( $(nproc) / 2 ))" --dist loadscope symmetrix/test
+```
+
+Each worker loads its own native backend and holds roughly 1-3 GB of resident
+memory, so lower `-n` when memory rather than cores is the limit. Workers can
+share one JIT cache root because its writes are `flock`-protected, and test
+model downloads publish atomically into the model cache. On a 32-core host
+the default profile finishes in minutes instead of about half an hour.
+
+Run with `-n 0` for `SYMMETRIX_REQUIRED_TEST_MANIFEST` qualification, whose
+pass accounting is verified only in a single process. Accelerator backends
+additionally bound `-n` by device memory because every worker owns a CUDA
+context; qualify that route on the target GPU before relying on it.
+
+
+## HIP staged-pipeline qualification
+
+Use a fresh task environment and a HIP-only build root for qualification. Build
+one explicit AMD target through the maintained frontend; do not reconfigure a
+CPU or CUDA build root:
+
+```bash
+python tools/symmetrix_build.py install \
+  --backend hip --arch gfx1151 --build-root "$build_root/hip"
+```
+
+Select `SYMMETRIX_BACKEND=rocm7-gfx1151` before importing Symmetrix and use a
+fresh process for every backend. `Pipeline(target="gfx1151")` must match the
+loaded architecture. Development and qualification happen on `gfx1151`, which
+is recorded evidence rather than an admission list; any other HIP architecture
+derives its stage target from the loaded device and surfaces any build or run
+failure. Malformed `gfx<arch>` targets, backend mismatches, and unavailable
+rocBLAS kind-2/3 stages fail by name; no staged request falls back to host,
+whole-module, or another device. The staged HIP routes cover the MH0 foundation
+bundle (`MACE`), the FP32 MACELES monopole bundle, MH1 (`MACE_Nonlinear`), and
+LAMMPS staged pair styles; a MACELES model in a pipeline session refuses by
+name (the calculator route owns LES geometry), and an FP64 staged request
+refuses before any compile.
+
+The HIP executor's kind-2/3 GEMM dispatch follows upstream Symmetrix v0.3.x:
+at or below a tile-count threshold one call's descriptors run as one custom
+batched kernel launch per <= 32 descriptors; above it they run as
+per-descriptor rocBLAS calls. The threshold is measured on gfx1151 and frozen
+per executor at construction. `SYMMETRIX_MH1_GEMM_TILE_THRESHOLD` (a nonnegative integer
+tile count) forces an arm for measurement and forced-arm correctness runs:
+`0` selects the rocBLAS arm, a huge value the batched kernel; an invalid
+value refuses by name. There is no other selector: concurrent batched
+launches require the wave's disjoint per-level slab regions, and a launch
+failure throws rather than degrading to the library.
+
+Set `SYMMETRIX_JIT_CACHE` to a private mode-0700 task cache, then run the HIP
+required manifest sequentially and the real lockstep driver:
+
+```bash
+SYMMETRIX_REQUIRED_TEST_MANIFEST=symmetrix/test/hip_required_tests.json \
+  pytest -n 0 symmetrix/test
+pytest -n 0 benchmarks/tests/test_pipeline_lockstep.py
+```
+
+The manifest covers MH1 forward/reverse/cursor/device execution, node-program
+parity, foundation, MACEField, and MACELES stages (staged/whole-module parity
+including the LES particle-mesh arm, frozen monopole-oracle agreement, both
+affine bases of the staged LES H2 reconstruction (legacy and format-4
+`m0_composite`), and the KokkosFFT provider probe), and reference/reference
+lockstep over every route.
+Assert zero backend fallbacks. Lockstep reports correctness only; use separate
+single-pipeline `us/atom` benchmarks for timing and keep every benchmark
+command within 60 seconds of wall time.
 
 ## Generated-operator release qualification
 

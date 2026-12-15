@@ -1,22 +1,23 @@
 # Contributing
 
-Build the documentation extras and render with warnings as errors:
+Read the repository root `AGENTS.md` and the nearest directory-local
+`AGENTS.md` before editing. Use {doc}`build_and_test` for the canonical
+worktree-development and isolated-qualification routes: editable installation
+with the shared CPU build for ordinary development, and the maintained build
+frontend in a fresh task environment for qualification or release evidence.
+
+For documentation, select `./symmetrix[test,docs]` in the canonical editable
+install command from {doc}`build_and_test`; do not run a second unfingerprinted
+package reinstall. Then render with warnings as errors:
 
 ```bash
-uv pip install -e "./symmetrix[docs]"
 make -C docs html
 ```
 
-Pull requests that change the documentation build it with warnings treated as
-errors. Changes merged to `main` are published to GitHub Pages at
+Changes merged to `main` are published to GitHub Pages at
 <https://bonan-group.github.io/symmetrix-xl/> by the `Documentation` workflow.
-
-For code, install with the maintained build frontend instead of an editable
-install: `python tools/symmetrix_build.py install --backend cpu|cuda|hip` in a
-fresh environment and task-specific build root, keeping CPU, CUDA, HIP, and
-LAMMPS builds separate. Run focused tests first, then the applicable suite
-(`pytest symmetrix/test`), then `uvx pre-commit run --all-files` on the intended
-files.
+Follow `docs/AGENTS.md` for maintained/generated/archival ownership and the
+focused documentation contract tests.
 
 Use MyST Markdown for maintained contracts and guides. Keep reproducible
 qualification drivers under `benchmarks/` and raw results outside tracked
@@ -28,5 +29,7 @@ truth. Changes to an execution or installation contract must update
 implementation and documentation together; adding a model family follows
 {doc}`adding_a_family`.
 
-The repository-wide build, correctness, and review requirements are maintained
-in `AGENTS.md` at the repository root.
+Run focused tests first, then the applicable suite and pre-commit as specified
+by the root and nearest local guidance. Keep README files as human-facing
+prose and directory-local `AGENTS.md` files as enforcement plus links; update
+both sides of a moved workflow rather than leaving competing instructions.

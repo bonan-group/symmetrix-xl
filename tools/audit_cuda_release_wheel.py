@@ -10,8 +10,18 @@ import re
 import zipfile
 from pathlib import Path
 
-from _symmetrix_build.command import BuildError
-from _symmetrix_build.wheel_audit import audit_wheel
+if __package__:
+    from ._symmetrix_build.command import BuildError
+    from ._symmetrix_build.prebuilt_operator_artifacts import (
+        plan_foundation_operator_artifacts,
+    )
+    from ._symmetrix_build.wheel_audit import audit_wheel
+else:
+    from _symmetrix_build.command import BuildError
+    from _symmetrix_build.prebuilt_operator_artifacts import (
+        plan_foundation_operator_artifacts,
+    )
+    from _symmetrix_build.wheel_audit import audit_wheel
 
 
 def audit_cuda_wheel(
@@ -119,10 +129,6 @@ def audit_cuda_wheel(
                 raise BuildError(
                     "CUDA catalog artifacts disagree on source_content_sha256"
                 )
-            from _symmetrix_build.prebuilt_operator_artifacts import (
-                plan_foundation_operator_artifacts,
-            )
-
             plan = plan_foundation_operator_artifacts(
                 manifest_path=foundation_manifest,
                 mode=prebuilt_mode,

@@ -824,19 +824,22 @@ def test_mh1_v4_generation_identity_excludes_all_learned_values(
 
 
 def test_mh1_v4_contract_rejects_stale_node_layout(mh1_node_definition):
-    contract = make_execution_mh1_v4_contract(mh1_node_definition)
+    # ``make_execution_mh1_v4_contract`` memoizes by model identity and returns
+    # one shared contract that consumers must not mutate (74dc7fe6), so each arm
+    # tampers with its own copy rather than with the memoized object.
+    contract = copy.deepcopy(make_execution_mh1_v4_contract(mh1_node_definition))
     contract["node_program"]["layers"][0]["runtime_parameter_packs"]["linear"][
         "parameter_count"
     ] += 1
     with pytest.raises(ValueError, match="parameter count is inconsistent"):
         normalize_execution_mh1_v4_contract(contract)
 
-    contract = make_execution_mh1_v4_contract(mh1_node_definition)
+    contract = copy.deepcopy(make_execution_mh1_v4_contract(mh1_node_definition))
     contract["runtime_layout_fingerprint"] = "sha256:stale"
     with pytest.raises(ValueError, match="runtime layout fingerprint is stale"):
         normalize_execution_mh1_v4_contract(contract)
 
-    contract = make_execution_mh1_v4_contract(mh1_node_definition)
+    contract = copy.deepcopy(make_execution_mh1_v4_contract(mh1_node_definition))
     contract["node_program"]["layers"][0]["persistent_state"]["node_state_policy"][
         "default"
     ] = "recompute-v1"

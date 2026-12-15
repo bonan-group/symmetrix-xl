@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping
+from pathlib import Path
 from typing import Any
 
 from .generated_operator_codegen import (
@@ -264,7 +266,71 @@ def render_jit_r0_device_module(
     schedule: str | None = None,
     floating_point_policy: str | None = None,
     apply_edge_weights: bool = False,
+    prepared_csr: bool = False,
 ) -> tuple[str, dict[str, Any]]:
+    if prepared_csr:
+        if apply_edge_weights:
+            raise ValueError("prepared R0 CSR rendering is unweighted")
+        from . import symmetrix as native
+
+        metadata = _jit_r0_device_metadata(
+            contract,
+            generation_version=JIT_GENERATION_VERSION,
+            source_content_sha256=None,
+            backend="cuda" if str(target).startswith("sm_") else "hip",
+            precision=precision,
+            target=target,
+            schedule=schedule,
+            floating_point_policy=floating_point_policy,
+            apply_edge_weights=False,
+        )
+        metadata["capabilities"] |= 1 << 15
+        metadata["geometry_mode"] = "compact-unit-f32"
+        metadata["density_mode"] = "inverse-density"
+        metadata["prepared_schedule"] = "receiver-csr-ordered-pair-v2"
+        source = native._native_render_r0_device_module(
+            metadata["contract"],
+            precision,
+            target,
+            metadata["artifact_id"],
+            metadata["geometry_mode"],
+            metadata["density_mode"],
+            metadata["prepared_schedule"],
+            32,
+            Path(__file__).with_name("mace_jit_operator_module_abi.h").read_text(),
+        )
+        geometry = metadata["launch_geometry"]
+        density = geometry["density_prepare"]
+        forward = geometry["forward"]
+        reverse = geometry["reverse_prepare"]
+        coordinate = geometry["coordinate_reverse"]
+        source += f"""
+extern "C" __device__ __constant__ int symmetrix_operator_schedule_revision_v1 = {metadata["schedule_revision"]};
+extern "C" __device__ __constant__ int symmetrix_operator_persistent_blocks_per_compute_unit_v1 = {metadata["persistent_profile"]["blocks_per_compute_unit"]};
+extern "C" __device__ __constant__ int symmetrix_operator_r0_channels_v1 = {metadata["contract"]["channels"]};
+extern "C" __device__ __constant__ int symmetrix_operator_r0_l_max_v1 = {metadata["contract"]["edge_harmonics"]["l_max"]};
+extern "C" __device__ __constant__ int symmetrix_operator_r0_harmonic_count_v1 = {metadata["input_components"]};
+extern "C" __device__ __constant__ int symmetrix_operator_r0_edge_weight_mode_v1 = 0;
+extern "C" __device__ __constant__ unsigned int symmetrix_operator_r0_compatibility_version_v1 = {metadata["compatibility_version"]}u;
+extern "C" __device__ __constant__ int symmetrix_operator_r0_density_extent_multiplier_v1 = {density["extent_multiplier"]};
+extern "C" __device__ __constant__ int symmetrix_operator_r0_density_owners_per_block_v1 = {density["owners_per_block"]};
+extern "C" __device__ __constant__ int symmetrix_operator_r0_density_threads_per_block_v1 = {density["threads_per_block"]};
+extern "C" __device__ __constant__ int symmetrix_operator_r0_density_persistent_v1 = {int(density["persistent"])};
+extern "C" __device__ __constant__ int symmetrix_operator_r0_forward_extent_multiplier_v1 = {forward["extent_multiplier"]};
+extern "C" __device__ __constant__ int symmetrix_operator_r0_forward_owners_per_block_v1 = {forward["owners_per_block"]};
+extern "C" __device__ __constant__ int symmetrix_operator_r0_forward_threads_per_block_v1 = {forward["threads_per_block"]};
+extern "C" __device__ __constant__ int symmetrix_operator_r0_forward_persistent_v1 = {int(forward["persistent"])};
+extern "C" __device__ __constant__ int symmetrix_operator_r0_reverse_prepare_extent_multiplier_v1 = {reverse["extent_multiplier"]};
+extern "C" __device__ __constant__ int symmetrix_operator_r0_reverse_prepare_owners_per_block_v1 = {reverse["owners_per_block"]};
+extern "C" __device__ __constant__ int symmetrix_operator_r0_reverse_prepare_threads_per_block_v1 = {reverse["threads_per_block"]};
+extern "C" __device__ __constant__ int symmetrix_operator_r0_reverse_prepare_persistent_v1 = {int(reverse["persistent"])};
+extern "C" __device__ __constant__ int symmetrix_operator_r0_coordinate_reverse_extent_multiplier_v1 = {coordinate["extent_multiplier"]};
+extern "C" __device__ __constant__ int symmetrix_operator_r0_coordinate_reverse_owners_per_block_v1 = {coordinate["owners_per_block"]};
+extern "C" __device__ __constant__ int symmetrix_operator_r0_coordinate_reverse_threads_per_block_v1 = {coordinate["threads_per_block"]};
+extern "C" __device__ __constant__ int symmetrix_operator_r0_coordinate_reverse_persistent_v1 = {int(coordinate["persistent"])};
+extern "C" __device__ __constant__ char symmetrix_operator_r0_schedule_v1[] = {json.dumps(metadata["schedule"])};
+"""
+        return source, metadata
     return _render_jit_r0_device_module(
         contract,
         generation_version=JIT_GENERATION_VERSION,

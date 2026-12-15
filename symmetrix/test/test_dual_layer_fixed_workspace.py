@@ -9,7 +9,11 @@ import pytest
 from ase import Atoms
 from compact_r1_model import foundation_r1_test_model
 from symmetrix import Symmetrix
-from symmetrix.h1_affine import recompose_legacy_payload
+from symmetrix.h1_affine import (
+    H1AffineError,
+    recompose_legacy_payload,
+    validate_payload,
+)
 from symmetrix.mace_execution_contract import (
     make_generated_m1_contract,
     make_standard_m0_contract,
@@ -122,6 +126,45 @@ def format4_dual_layer_model(tmp_path_factory, dual_layer_model):
     output = tmp_path_factory.mktemp("format4-dual-layer-workspace") / "model.json"
     output.write_text(json.dumps(model, separators=(",", ":")))
     return output
+
+
+def _compact_payload(model_path):
+    payload = json.loads(Path(model_path).read_text())
+    payload["symmetrix_format_version"] = 2
+    payload["radial_representation"] = "compact"
+    return payload
+
+
+MESSAGE = (
+    "the standard-MACE pair-spline radial representation (export format v1) is "
+    "no longer supported; re-export the checkpoint with symmetrix_extract_mace"
+)
+
+
+@pytest.mark.parametrize(
+    ("version", "radial"),
+    [(1, "pair-splines"), (1, None), (4, "pair-splines")],
+)
+@pytest.mark.parametrize("entry", [validate_payload, recompose_legacy_payload])
+def test_recompose_refuses_pair_spline_payload(
+    dual_layer_model, version, radial, entry
+):
+    payload = _compact_payload(dual_layer_model)
+    payload["symmetrix_format_version"] = version
+    if radial is None:
+        del payload["radial_representation"]
+    else:
+        payload["radial_representation"] = radial
+    kwargs = {}
+    if entry is recompose_legacy_payload:
+        source = json.dumps(payload).encode()
+        kwargs = {
+            "source_sha256": hashlib.sha256(source).hexdigest(),
+            "source_bytes": len(source),
+        }
+    with pytest.raises(H1AffineError) as exc_info:
+        entry(payload, **kwargs)
+    assert str(exc_info.value) == MESSAGE
 
 
 def _atoms(count):
@@ -257,20 +300,27 @@ def test_retained_plan_rejects_permuted_feature_rows(dual_layer_model):
     with pytest.raises(ValueError, match="Non-identity receiver feature indices"):
         runtime._prepare_factorized_graph(
             count,
-            count,
-            feature_of_atom,
             types,
-            types[permutation],
             degrees,
             feature_of_atom[sources],
             neigh_types,
+            num_receivers=count,
+            receiver_feature_indices=feature_of_atom,
+            feature_types=types[permutation],
         )
 
     with pytest.raises(ValueError, match="graph token is stale"):
         runtime._compute_prepared_factorized(baseline, xyz, distance)
 
     generation = runtime._prepare_factorized_graph(
-        count, count, identity, types, types, degrees, sources, neigh_types
+        count,
+        types,
+        degrees,
+        sources,
+        neigh_types,
+        num_receivers=count,
+        receiver_feature_indices=identity,
+        feature_types=types,
     )
     runtime._compute_prepared_factorized(generation, xyz, distance)
     # The retained force scatter can sum contributions in a different order.
@@ -297,13 +347,13 @@ def test_tiled_permuted_feature_rows_match_identity(dual_layer_model):
     runtime = tiled.evaluator
     generation = runtime._prepare_factorized_graph(
         count,
-        count,
-        feature_of_atom,
         types,
-        types[permutation],
         degrees,
         feature_of_atom[sources],
         neigh_types,
+        num_receivers=count,
+        receiver_feature_indices=feature_of_atom,
+        feature_types=types[permutation],
     )
     runtime._compute_prepared_factorized(generation, np.asarray(xyz).ravel(), distance)
     empty = np.empty(0, dtype=np.int32)
@@ -725,7 +775,7 @@ def test_dual_layer_fixed_workspace_is_selected_automatically_at_memory_boundary
         dtype=dtype,
         streamed_edges="direct",
         execution_profile="capacity",
-        allow_fixed_workspace=True,
+        use_tiled_execution=True,
         neighbor_skin=0.5,
     )
     evaluator = calculator.evaluator
@@ -767,7 +817,7 @@ def test_dual_layer_fixed_workspace_is_selected_automatically_at_memory_boundary
             dtype=dtype,
             streamed_edges="direct",
             execution_profile="capacity",
-            allow_fixed_workspace=True,
+            use_tiled_execution=True,
             neighbor_skin=0.5,
         )
         boundary.evaluator._set_dual_layer_workspace_receiver_limit_for_testing(

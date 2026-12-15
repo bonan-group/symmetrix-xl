@@ -41,7 +41,8 @@ _EVALUATION = textwrap.dedent(
     calculator = Symmetrix(
         sys.argv[1],
         dtype="float64",
-        streamed_edges="reference",
+        streamed_edges="direct",
+        execution_profile="speed",
     )
     atoms.calc = calculator
     report = {

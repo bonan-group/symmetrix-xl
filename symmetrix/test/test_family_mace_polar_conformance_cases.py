@@ -163,7 +163,6 @@ def test_whole_model_lifecycle_is_declared_outside_the_shared_adapter():
     assert whole_model.methods == ("_evaluate_polar_prepared",)
     assert {route.key: route.surface for route in entry.routings} == {
         "direct": "whole_model",
-        "reference": "whole_model",
     }
     assert INSTANCE_SPECS == {}, (
         "the shared conformance Adapter cannot drive the family-owned "

@@ -157,10 +157,10 @@ def polar_jit_cache(tmp_path_factory):
 
 
 def _polar_calculator(model_path, dtype="float64", **kwargs) -> Symmetrix:
-    """The family's calculator on the reference routing it declares."""
+    """The family's calculator on the one routing it declares."""
 
     kwargs.setdefault("polar_electrostatics", "direct_reciprocal")
-    return Symmetrix(str(model_path), dtype=dtype, streamed_edges="reference", **kwargs)
+    return Symmetrix(str(model_path), dtype=dtype, **kwargs)
 
 
 def test_cuda_public_output_launches_keep_the_polar_packer_non_public():
@@ -218,12 +218,10 @@ def test_polar_solver_request_is_runtime_only(polar_model_path):
     automatic = Symmetrix(
         str(polar_model_path),
         dtype="float64",
-        streamed_edges="reference",
     )
     periodic = Symmetrix(
         str(polar_model_path),
         dtype="float64",
-        streamed_edges="reference",
         polar_electrostatics="periodic",
     )
 
@@ -312,7 +310,7 @@ def test_the_family_entry_declares_the_family_it_serves(polar_model_path):
     assert entry.key == "MACE_Polar"
     assert entry.detection.model_types == (POLAR_MODEL_TYPE,)
     assert entry.detection.architectures == ()
-    assert {routing.key for routing in entry.routings} == {"direct", "reference"}
+    assert {routing.key for routing in entry.routings} == {"direct"}
     assert family_registry.surface_of(entry, "polar_graph_inputs").methods == (
         "set_polar_graph_inputs",
     )
@@ -365,8 +363,9 @@ def test_the_declared_capabilities_are_the_ones_the_program_carries(polar_model_
     capabilities = family_registry.capabilities_of(entry, evaluator)
     assert set(capabilities) == set(family_registry.CAPABILITY_KEYS)
 
-    # The reference routing is single-thread execution on the default host
-    # execution space, so it exists exactly where that space is the host one.
+    # The portable reference capability is single-thread execution on the
+    # default host execution space, so it exists exactly where that space is
+    # the host one.
     assert capabilities["reference"] == (capabilities["target"] == "host")
     # The field coupling is a program property: the polar program carries the
     # external-field projection node, and the capability follows the program.
@@ -446,16 +445,16 @@ def test_quadrupole_features_admit_raw_program_but_refuse_composition(tmp_path, 
         if node_id.startswith("mh1.interaction")
     } == {"interaction0", "interaction1", "interaction2"}
     assert set(nodes) & LONG_RANGE_NODES == LONG_RANGE_NODES
-    with pytest.raises(RuntimeError, match="l<=2"):
-        Symmetrix(str(path), dtype=dtype, streamed_edges="reference")
+    with pytest.raises(RuntimeError):
+        Symmetrix(str(path), dtype=dtype)
 
 
 @pytest.mark.parametrize("dtype", ("float64", "float32"))
 @pytest.mark.parametrize("skin_shell", (False, True))
-def test_scalar_single_layer_reference_retains_features_without_generated_artifacts(
+def test_scalar_single_layer_retains_features_without_generated_artifacts(
     tmp_path, dtype, skin_shell
 ):
-    """Admitting Polar-S to generation must keep reference artifact-free."""
+    """Admitting Polar-S to generation must keep the direct route artifact-free."""
 
     data = extract_mace_polar_data(
         _build_polar_shaped_model(num_interactions=1, hidden_irreps="4x0e")
@@ -544,7 +543,7 @@ def test_polar_reference_retained_layout_rejects_odd_scalar_parity(tmp_path):
     for field in ("irreps_in", "irreps_out"):
         product["linear"][field] = "4x0o"
     path = _write_model(tmp_path / "odd-scalar-retained-layout.json", data)
-    with pytest.raises(RuntimeError, match="retained features support"):
+    with pytest.raises(RuntimeError, match="canonical bands through l=2"):
         _native_module().MACEPolarKokkos(str(path))
 
 
@@ -727,7 +726,6 @@ def test_the_polar_surface_is_the_family_s_own():
         Symmetrix(
             compact_mace_model,
             dtype="float64",
-            streamed_edges="reference",
             total_charge=1.0,
             total_spin=1.0,
             fermi_level=-1.0,
@@ -773,148 +771,109 @@ def test_native_polar_apis_belong_only_to_the_polar_evaluator():
             assert hasattr(polar, name), f"{polar_name} is missing {name}"
 
 
-@pytest.mark.parametrize(
-    ("dtype", "value_atol"),
-    [("float64", 2e-4), ("float32", 6e-3)],
-)
-def test_direct_loads_generated_backbone_and_default_resolves_to_reference(
-    polar_model_path, monkeypatch, tmp_path, dtype, value_atol
-):
-    """Direct generates the local backbone; reference stays compiler-free.
+@pytest.mark.parametrize("requested", [None, "auto", "direct"])
+def test_polar_defaults_to_one_direct_route(polar_model_path, requested):
+    """The family serves one artifact-free whole-model direct route."""
 
-    The polar whole-program identity stays distinct from its generated MH-1
-    subprogram. The family still has no streamed-edge handshake, so the unset
-    default and ``auto`` resolve to reference, while an explicit direct request
-    selects the declared generated routing without handing a mode to native.
+    kwargs = {} if requested is None else {"streamed_edges": requested}
+    calculator = Symmetrix(
+        str(polar_model_path),
+        dtype="float64",
+        polar_electrostatics="direct_reciprocal",
+        **kwargs,
+    )
+    assert calculator.streamed_edges == "direct"
+    assert calculator.jit_policy == "not_applicable"
+    assert calculator.evaluator.streamed_edges_mode == "direct"
+
+
+def test_polar_defaults_to_one_direct_route_with_jit_policy_none(
+    polar_model_path, monkeypatch
+):
+    """A whole-model family must never consult the RTC policy.
+
+    The family's one route owns no factorable artifact, so construction is
+    admissible even when the generated-artifact policy is disabled.
     """
 
-    unset = Symmetrix(
+    monkeypatch.setenv("SYMMETRIX_JIT_POLICY", "none")
+    calculator = Symmetrix(
         str(polar_model_path),
-        dtype=dtype,
+        dtype="float64",
         polar_electrostatics="direct_reciprocal",
     )
-    assert unset.streamed_edges == "reference"
+    assert calculator.jit_policy == "not_applicable"
+    assert calculator.jit_status == "not_applicable"
+    assert calculator.evaluator.streamed_edges_mode == "direct"
+
+
+@pytest.mark.parametrize(
+    ("dtype", "atol"),
+    [("float32", 3e-5), ("float64", 2e-11)],
+)
+def test_the_polar_family_serves_one_artifact_free_direct_route(
+    polar_model_path, dtype, atol
+):
+    """Every accepted request resolves to the family's one direct routing.
+
+    The family declares only the whole-model surface, so the generated-artifact
+    pass records ``not_applicable`` instead of preparing an MH-1 subprogram, and
+    no mode is handed to the native evaluator. The one route's results are
+    checked against the independent staged Python transaction.
+    """
+
+    def calculator(**kwargs):
+        return Symmetrix(
+            str(polar_model_path),
+            dtype=dtype,
+            polar_electrostatics="direct_reciprocal",
+            **kwargs,
+        )
+
+    unset = calculator()
+    assert unset.streamed_edges == "direct"
     assert unset.streamed_edges_requested == "direct"
-    assert unset._native_streamed_edges == "materialized"
+    assert unset._native_streamed_edges == "direct"
+    assert unset.jit_policy == "not_applicable"
     assert unset.jit_status == "not_applicable"
-    assert (
-        "the unset default selected reference because the family declares no "
-        "streamed-edge mode handshake"
-    ) == unset.streamed_edges_resolution_reason
-    assert unset.evaluator.uses_mh1_fast_path
+    assert unset.jit_reason == "the whole-model direct route needs no artifact"
+    assert unset.streamed_edges_resolution_reason is None
+    assert unset.evaluator.streamed_edges_mode == "direct"
     assert not unset.evaluator.jit_mh1_host_plugin_ready
 
-    reference = Symmetrix(
-        str(polar_model_path),
-        dtype=dtype,
-        streamed_edges="reference",
-        polar_electrostatics="direct_reciprocal",
-    )
-    assert reference.streamed_edges == "reference"
-    assert reference._native_streamed_edges == "materialized"
-    assert reference.jit_status == "not_applicable"
-    assert reference.evaluator.uses_mh1_fast_path
-    assert not reference.evaluator.jit_mh1_host_plugin_ready
-
-    direct = Symmetrix(
-        str(polar_model_path),
-        dtype=dtype,
-        streamed_edges="direct",
-        polar_electrostatics="direct_reciprocal",
-    )
+    direct = calculator(streamed_edges="direct")
     assert direct.streamed_edges == "direct"
     assert direct._native_streamed_edges == "direct"
-    assert direct.jit_status in ("built", "cached")
-    assert direct.evaluator.uses_mh1_fast_path
-    if _native_module()._kokkos_default_execution_space() in ("Cuda", "HIP"):
-        assert direct.evaluator.jit_mh1_cuda_plugin_v5_ready
-    else:
-        assert direct.evaluator.jit_mh1_host_plugin_v7_ready
+    assert direct.jit_policy == "not_applicable"
+    assert direct.jit_status == "not_applicable"
+    assert direct.jit_reason == "the whole-model direct route needs no artifact"
+    assert direct.streamed_edges_resolution_reason is None
+    assert direct.evaluator.streamed_edges_mode == "direct"
+    assert not direct.evaluator.jit_mh1_host_plugin_ready
+    assert not direct.evaluator.jit_mh1_cuda_plugin_ready
+
+    auto = calculator(streamed_edges="auto")
+    assert auto.streamed_edges == "direct"
+    assert auto._native_streamed_edges == "direct"
+    assert auto.jit_policy == "not_applicable"
+    assert auto.jit_status == "not_applicable"
+    assert auto.streamed_edges_resolution_reason == (
+        "auto selected direct because Symmetrix serves one direct execution route"
+    )
+
     properties = ["energy", "forces", "stress"]
     atoms = _molecule()
-    reference.calculate(atoms.copy(), properties=properties)
+    oracle = _evaluate_staged_polar_oracle(calculator(), atoms.copy(), properties)
     direct.calculate(atoms.copy(), properties=properties)
     for name in properties:
         np.testing.assert_allclose(
             direct.results[name],
-            reference.results[name],
-            rtol=5e-5 if dtype == "float32" else 0.0,
-            atol=value_atol,
-            err_msg=f"generated and portable polar {name} disagree",
+            oracle[name],
+            rtol=0.0,
+            atol=atol,
+            err_msg=f"direct whole-model polar {name} disagrees with the transaction",
         )
-    expected_backend = (
-        "pair_spline_v1_staged_device_v5"
-        if _native_module()._kokkos_default_execution_space() in ("Cuda", "HIP")
-        else "pair_spline_v1_staged_host_v7_shared_products"
-    )
-    assert direct.evaluator.execution_mh1_execution_backend == expected_backend
-    assert all(
-        direct.evaluator._execution_mh1_product_module_forward_launch_count(layer) > 0
-        for layer in range(2)
-    )
-    assert all(
-        direct.evaluator._execution_mh1_product_module_reverse_launch_count(layer) > 0
-        for layer in range(2)
-    )
     assert direct.evaluator.factorized_fallback_evaluation_count == 0
-
-    # Reuse the exact graph/coordinates, then invalidate positions, cell, and
-    # topology on the same pair-spline evaluator. Each request must stay on the
-    # generated path and agree with an independently cached portable route.
-    variants = [atoms.copy()]
-    moved = atoms.copy()
-    moved.positions[0, 2] += 0.04
-    variants.append(moved)
-    strained = atoms.copy()
-    strained.set_cell(
-        np.asarray(atoms.cell) @ np.diag([1.02, 0.99, 1.01]), scale_atoms=True
-    )
-    variants.append(strained)
-    from ase import Atom
-
-    enlarged = atoms.copy()
-    enlarged.append(Atom("H", position=(1.2, 1.0, 0.8)))
-    variants.append(enlarged)
-    product_forward_before = [
-        direct.evaluator._execution_mh1_product_module_forward_launch_count(layer)
-        for layer in range(2)
-    ]
-    product_reverse_before = [
-        direct.evaluator._execution_mh1_product_module_reverse_launch_count(layer)
-        for layer in range(2)
-    ]
-    for changed in variants:
-        reference.calculate(changed.copy(), properties=properties)
-        direct.calculate(changed.copy(), properties=properties)
-        for name in properties:
-            np.testing.assert_allclose(
-                direct.results[name],
-                reference.results[name],
-                rtol=5e-5 if dtype == "float32" else 0.0,
-                atol=value_atol,
-            )
-    assert all(
-        direct.evaluator._execution_mh1_product_module_forward_launch_count(layer)
-        > product_forward_before[layer]
-        for layer in range(2)
-    )
-    assert all(
-        direct.evaluator._execution_mh1_product_module_reverse_launch_count(layer)
-        > product_reverse_before[layer]
-        for layer in range(2)
-    )
-    assert direct.evaluator.factorized_fallback_evaluation_count == 0
-
-    auto = Symmetrix(str(polar_model_path), dtype=dtype, streamed_edges="auto")
-    assert auto.streamed_edges == "reference"
-    assert auto._native_streamed_edges == "materialized"
-    assert auto.jit_status == "not_applicable"
-    assert auto.evaluator.uses_mh1_fast_path
-    assert not auto.evaluator.jit_mh1_host_plugin_ready
-    assert "no streamed-edge mode handshake" in auto.streamed_edges_resolution_reason
-    assert auto.streamed_edges_resolution_reason != (
-        unset.streamed_edges_resolution_reason
-    )
 
 
 def test_the_channel_lanes_are_the_programs_declared_inputs(polar_model_path):
@@ -1260,7 +1219,7 @@ def test_direct_native_packed_outputs_own_their_lifetime(
 ):
     """Direct packed E/F/stress matches granular algebra and owns its arrays.
 
-    Constructing this test through the reference helper, losing a composition
+    Constructing this test through the calculator helper, losing a composition
     term, or returning reusable evaluator storage must make the test fail.
     """
 
@@ -1316,16 +1275,10 @@ def test_direct_native_packed_outputs_own_their_lifetime(
         rtol=0.0,
         atol=atol,
     )
-    assert all(
-        calculator.evaluator._execution_mh1_product_module_forward_launch_count(layer)
-        > 0
-        for layer in range(2)
-    )
-    assert all(
-        calculator.evaluator._execution_mh1_product_module_reverse_launch_count(layer)
-        > 0
-        for layer in range(2)
-    )
+    assert calculator.jit_status == "not_applicable"
+    assert calculator.evaluator.streamed_edges_mode == "direct"
+    assert not calculator.evaluator.jit_mh1_host_plugin_ready
+    assert not calculator.evaluator.jit_mh1_cuda_plugin_ready
     assert calculator.evaluator.factorized_fallback_evaluation_count == 0
 
     snapshot = {name: np.array(value, copy=True) for name, value in packed.items()}
@@ -1358,21 +1311,12 @@ def test_direct_alternation_invalidates_position_cell_and_topology_caches(
         }
 
     base = _molecule()
+    transactions_before = direct.evaluator.polar_whole_model_transaction_count
     evaluate(direct, base, ["energy"])
-    assert all(
-        direct.evaluator._execution_mh1_product_module_forward_launch_count(layer) > 0
-        for layer in range(2)
-    )
-    reverse_after_energy = [
-        direct.evaluator._execution_mh1_product_module_reverse_launch_count(layer)
-        for layer in range(2)
-    ]
+    after_energy = direct.evaluator.polar_whole_model_transaction_count
+    assert after_energy > transactions_before
     baseline = evaluate(direct, base, ["energy", "forces", "stress"])
-    assert all(
-        direct.evaluator._execution_mh1_product_module_reverse_launch_count(layer)
-        > reverse_after_energy[layer]
-        for layer in range(2)
-    )
+    assert direct.evaluator.polar_whole_model_transaction_count > after_energy
     warmed_output_replacements = (
         direct.evaluator.polar_public_outputs_storage_replacement_count
     )
@@ -1383,11 +1327,7 @@ def test_direct_alternation_invalidates_position_cell_and_topology_caches(
         direct.evaluator.polar_public_outputs_storage_replacement_count
         == warmed_output_replacements
     )
-    assert all(
-        direct.evaluator._execution_mh1_product_module_reverse_launch_count(layer)
-        > reverse_after_energy[layer]
-        for layer in range(2)
-    )
+    assert direct.evaluator.polar_whole_model_transaction_count > after_energy
     exact = evaluate(direct, base, ["energy", "forces", "stress"])
     reuse_atol = 3e-5 if dtype == "float32" else 5e-13
     for name in baseline:
@@ -1405,27 +1345,16 @@ def test_direct_alternation_invalidates_position_cell_and_topology_caches(
 
     enlarged = base.copy()
     enlarged.append(Atom("H", position=(1.1, 1.4, 0.7)))
-    route_atol = 5e-3 if dtype == "float32" else 2e-4
-    reference = _polar_calculator(polar_model_path, dtype=dtype)
+    fresh = _polar_calculator(polar_model_path, dtype=dtype)
     for changed in (moved, strained, enlarged):
         actual = evaluate(direct, changed, ["energy", "forces", "stress"])
-        expected = evaluate(reference, changed, ["energy", "forces", "stress"])
+        expected = evaluate(fresh, changed, ["energy", "forces", "stress"])
         for name in actual:
-            comparison_atol = (
-                6.1e-3 if dtype == "float32" and name == "forces" else route_atol
-            )
             np.testing.assert_allclose(
-                actual[name], expected[name], rtol=0.0, atol=comparison_atol
+                actual[name], expected[name], rtol=0.0, atol=3e-5
             )
 
-    assert all(
-        direct.evaluator._execution_mh1_product_module_forward_launch_count(layer) > 0
-        for layer in range(2)
-    )
-    assert all(
-        direct.evaluator._execution_mh1_product_module_reverse_launch_count(layer) > 0
-        for layer in range(2)
-    )
+    assert direct.evaluator.polar_whole_model_transaction_count > after_energy
     assert direct.evaluator.factorized_fallback_evaluation_count == 0
 
 
@@ -2486,13 +2415,11 @@ def test_realspace_calculator_auto_matches_forced_for_e_ef_and_efs(
         automatic = Symmetrix(
             str(polar_model_path),
             dtype=dtype,
-            streamed_edges="reference",
             **channel_kwargs,
         )
         forced = Symmetrix(
             str(polar_model_path),
             dtype=dtype,
-            streamed_edges="reference",
             polar_electrostatics="realspace",
             **channel_kwargs,
         )
@@ -2584,9 +2511,7 @@ def test_one_solver_neutral_json_evaluates_fff_and_periodic_inputs(
     """PBC selects the runtime algorithm without changing exported model data."""
 
     before = polar_model_path.read_bytes()
-    automatic = Symmetrix(
-        str(polar_model_path), dtype="float64", streamed_edges="reference"
-    )
+    automatic = Symmetrix(str(polar_model_path), dtype="float64")
     isolated = _molecule()
     automatic.calculate(isolated, properties=["energy", "forces", "stress"])
     isolated_results = {
@@ -2609,7 +2534,6 @@ def test_one_solver_neutral_json_evaluates_fff_and_periodic_inputs(
     direct = Symmetrix(
         str(polar_model_path),
         dtype="float64",
-        streamed_edges="reference",
         polar_electrostatics="direct_reciprocal",
     )
     direct.calculate(periodic.copy(), properties=["energy", "forces", "stress"])
@@ -2645,9 +2569,7 @@ def test_realspace_accepts_an_isolated_system_without_a_cell(
     from ase import Atoms
 
     atoms = Atoms("Si2H", positions=POSITIONS, pbc=False)
-    calculator = Symmetrix(
-        str(polar_model_path), dtype="float64", streamed_edges="reference"
-    )
+    calculator = Symmetrix(str(polar_model_path), dtype="float64")
 
     calculator.calculate(atoms, properties=list(properties))
 
@@ -3935,7 +3857,6 @@ def test_pytorch_polar_checkpoint_resolves_adapter_after_extraction(
     calculator = Symmetrix(
         checkpoint,
         dtype="float64",
-        streamed_edges="reference",
         polar_electrostatics="realspace",
     )
 
@@ -5151,7 +5072,6 @@ def test_the_released_m_checkpoint_serves_the_realspace_property_matrix(tmp_path
             forced = Symmetrix(
                 str(model_path),
                 dtype=dtype,
-                streamed_edges="reference",
                 polar_electrostatics="realspace",
                 **channel_kwargs,
             )
@@ -5164,7 +5084,6 @@ def test_the_released_m_checkpoint_serves_the_realspace_property_matrix(tmp_path
             automatic = Symmetrix(
                 str(model_path),
                 dtype=dtype,
-                streamed_edges="reference",
                 **channel_kwargs,
             )
             for properties in property_sets:

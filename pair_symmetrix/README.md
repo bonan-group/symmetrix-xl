@@ -4,6 +4,10 @@
 > Symmetrix-XL requires the 10 December 2025 LAMMPS release, or newer, matching
 > the version check enforced by the installer and build helper.
 
+Contributors should read the [repository guidance](../AGENTS.md) and
+[integration guidance](AGENTS.md) before changing the pair styles, build, or
+MPI tests.
+
 ### Generating a model
 
 First, extract your model in `.json` form. See the Symmetrix-XL [Python package documentation](../symmetrix/README.md) for details.
@@ -48,17 +52,254 @@ electric field components, and the Polar pair style's charge, spin, Fermi
 level and electrostatics settings, can change without a new `pair_coeff`.
 
 Compact universal files use Symmetrix-XL format version 2. The original
-Symmetrix pair-spline format (named v1 here) is retired. The Python calculators
-no longer load it at all; the pair styles still admit it, warn about the
-migration, and fall back to `streamed_edges materialized`. Convert an old
-artifact by re-exporting the checkpoint with `radial_format='compact'`, that is,
-without `--radial-format pair-splines`.
+Symmetrix pair-spline format (named v1 here) is retired: the pair styles reject
+a format-1 model with a re-export message instead of warning and falling back.
+Convert an old artifact by re-exporting the checkpoint with
+`symmetrix_extract_mace`; compact is the only radial format.
 
-Ordinary format-version-3 `MACE_Nonlinear` models, including MACE-MH-1, are
-currently supported by the Python ASE calculator and native library only. The
-ordinary `symmetrix/mace/kk` pair style rejects these models explicitly at
-`pair_coeff`. `MACE_Polar` is a separate model family with its own pair style
-and native whole-model evaluator.
+`MACE_Nonlinear` models, including MACE-MH-1, run on
+`pair_style symmetrix/mace/kk` in `no_domain_decomposition` mode (single MPI
+rank). The whole-module monolith is the default execution owner for both
+families; staged execution is an explicit opt-in through
+`execution_stage_pipeline staged`. The pair style derives the stage set
+natively from the model and the high-level target policy and resolves it stage
+by stage, in this order:
+
+1. explicitly requested, source-retaining roots (none are exposed by the pair
+   style yet, so this step is empty);
+2. installed package roots named by `stage_package_root <dir>` (repeatable), or
+   `SYMMETRIX_LAMMPS_STAGE_PACKAGE_ROOTS`, or
+   `SYMMETRIX_STAGE_PACKAGE_ROOTS`.
+   An installed entry is `<root>/<stage-key>/{manifest.json,artifact}` with no
+   generated source; it is admitted from its hash-addressed location, manifest,
+   artifact size/digest, and the evaluator's model identity — never from a path
+   alone;
+3. the user-local stage cache (`SYMMETRIX_JIT_CACHE`, else
+   `$XDG_CACHE_HOME/symmetrix/execution-jit`, else
+   `$HOME/.cache/symmetrix/execution-jit`), whose entries retain their source
+   and are re-identified on every hit;
+4. compile-on-miss.
+
+No bundle manifest and no request-keyed transport participates. The
+source-keyed lookup resolves each stage independently; its key is the SHA-256
+of that stage's semantic generated source, with exactly one delimited
+query-only metadata block excluded. An ordered stage set is just the
+independently resolved source keys. A local cache entry retains its generated
+source and is re-identified on every hit. An installed entry is source-free:
+it is trusted release provenance rather than a locally recomputed identity,
+and package roots are never modified or written.
+
+Cold cache compiles only the missing stages. Warm cache validates and reuses
+the existing entries without a compiler. Compile concurrency defaults to four
+workers, bounded by the number of distinct missing stages; `stage_jobs` in a
+`stage_prepare_request` document (or `stage_jobs=1`) sets it explicitly, and
+the worker count is never an identity input.
+
+Host stage keys are key-bearing on the CPU tier. `automatic` tries native then
+portable (x86-64-v3) candidates; a package built for a declared tier must be
+consumed with `SYMMETRIX_JIT_HOST_TARGET` set to the same tier, or its keys do
+not match. CUDA `sm_120` is fixed and has no portability fallback.
+
+The smallest staged MH1 run:
+
+```text
+pair_style    symmetrix/mace/kk no_domain_decomposition execution_stage_pipeline staged
+pair_coeff    * * mh1-model.json H Si
+```
+
+Foundation (MH0) staged execution additionally needs the FP32 evaluator, an
+explicit `streamed_edges direct`, the generated whole-model direct artifact
+that admits the direct graph, and the state-free M0/R0 modules the capacity
+direct plan executes. On a host build these are the generated host plugins;
+on an SM120 or gfx1151 build they are the device modules. Prepare the
+complete fragment
+in one step (it names R1, M0, the M0 schedule, and R0 from the prepared
+operator records, never from a path heuristic):
+
+```bash
+jit_arguments=$(symmetrix_prepare_jit_host_artifact \
+    --model standard-l1-model.json \
+    --precision float32 \
+    --lammps-arguments)
+```
+
+and use it in the pair-style line:
+
+```text
+pair_style    symmetrix/mace/float32/kk no_domain_decomposition streamed_edges direct execution_stage_pipeline staged ${jit_arguments}
+pair_coeff    * * standard-l1-model.json H O
+```
+
+On a CUDA or HIP build, prepare the same fragment with
+`symmetrix_prepare_jit_device_artifact --precision float32 --lammps-arguments`;
+it emits `jit_device_artifact`, the M0/R0 device artifacts, and their launch
+policies.
+
+On the same staged line, `use_tiled_execution yes` on a CUDA build (`sm_120` qualified) runs the
+staged tiled plan `foundation-pipeline-v3-tiled` instead of the untiled walk:
+the pair style prepares the reduced graph, evaluates the staged walk tile by
+tile at the plan's receiver limit, and returns the same energy, forces, and
+virial. The request is FP32 and CUDA-only. One rank runs the one-call walk
+under `no_domain_decomposition`; two ranks on one GPU run the three-phase walk
+under `mpi_message_passing` with `-k on g 1`. Four ranks on one GPU are not
+qualified. Rank 0 prints the plan once per run command:
+
+```text
+Symmetrix staged tiled plan: plan=foundation-pipeline-v3-tiled \
+workspace_nodes=... workspace_edges=... tile_row_capacity=... \
+tile_edge_capacity=... workspace_estimate_bytes=... \
+measured_workspace_bytes=...
+```
+
+Without the option the staged route prints `...;
+plan=foundation-pipeline-v2-active-csr; fixed workspace=disabled; ...` on its
+rank-0 graph capacity line. A host or HIP build, `execution_deterministic yes`,
+a field-coupled or MACELES model, and a model the walk does not serve refuse
+the request by name. The untiled plan's
+byte estimate can exceed the device while the tiled plan's own bound fits, so
+a large cell is refused by the by-bytes admission without the option and runs
+with it. The capacity log reports the selected plan and its workspace sizes.
+
+The measured route, on one RTX 5090 (CUDA `sm_120`, FP32, driver 610.43.02)
+with the two-layer OMAT-0 medium model on cubic SrTiO3: at 5,000 atoms the
+one-rank tiled plan measured 1.208 `us/atom/step` against the untiled staged
+route's 0.800 (1.51 times, with the whole graph in one tile), and two ranks
+on the one GPU measured 423.7 `us/atom/step`, where the H1 exchange dominates
+the small cell. At 625,000 atoms the tiled plan measured 0.928
+`us/atom/step` at a sampled peak of 13,140 MiB with 32,768-row tiles, while
+the untiled plan was refused at setup, requiring 44.34 GB against 26.18 GB
+available; the tiled arm finished in 17.8 s and the refused arm in 13.5 s,
+inside the 60-second benchmark budget.
+
+A single-interaction (`num_interactions 1`) model takes the same staged flag,
+but its fragment has no `jit_host_artifact`. Such a model has no R1 execution
+contract at all, so there is no whole-model artifact to admit the graph; its
+capacity direct plan still executes state-free M0/R0 operators, so the fragment
+names those two and nothing else:
+
+```bash
+jit_arguments=$(symmetrix_prepare_jit_host_artifact \
+    --model single-layer-model.json \
+    --precision float32 \
+    --lammps-arguments)
+```
+
+```text
+pair_style    symmetrix/mace/float32/kk no_domain_decomposition streamed_edges direct execution_stage_pipeline staged stage_compile_on_miss yes ${jit_arguments}
+pair_coeff    * * single-layer-model.json H O
+```
+
+The set is `r0_forward, m0_forward, readout, m0_reverse, r0_reverse`: there is
+no R1 or M1 interaction stage. `--path-only` refuses a single-layer model by
+name, because it prepares no R1 artifact path. The operator-only route is a
+host route; the device adapter still requires an R1 contract. Single-layer
+staged execution runs under `no_domain_decomposition` on one rank and, on host
+CPU, under `mpi_message_passing` on one rank and on two: a rank evaluates its
+owned atoms as receivers with its local ghosts as feature sources, the ZBL
+stage types a ghost source by feature index, and the pair style publishes the
+ghost force rows for LAMMPS's own reverse communication. The staged
+adjoint-reuse default resolves to `full-retention-v1` on such a graph.
+
+An optional source-free stage package can be generated only after a native
+build produced the prepare executable:
+
+```bash
+python tools/symmetrix_build.py stage-package \
+    --model mh1-model.json --pipeline mh1 --target host \
+    --output-root /path/to/stage-package --stage-jobs 4
+```
+
+Use `--pipeline mh0` for foundation models and `--target sm_120` for a device
+package. `--stage-jobs` defaults to four. Add `--wheel` and `--output-wheel`
+to inject a validated package into a new wheel. The command runs the same
+native resolver, hashing, scheduler, and loader as runtime preparation; there
+is no CMake stage-prebuild target and no configure/build dependency.
+
+Without `execution_stage_pipeline staged` the pair style loads no stage set and
+evaluates the native monolith; the two owners never fall back to each other.
+`mh1_walk auto` (the default on a staged MH1 run) selects the native staged
+walk on host, SM120, and gfx1151 builds; `mh1_walk native|whole-module` makes
+the choice
+explicit. The native walk receives every LAMMPS skin candidate with its raw
+current geometry and compacts on the device, where `0 < r < r_cut` (strict) is
+the only active test; a pair that enters the cutoff between neighbor rebuilds
+is therefore evaluated without a rebuild. The whole-module evaluator keeps the
+strict cutoff prefilter in the pair style.
+
+`stage_prepare_request <path>` supplies high-level policy as data — only
+`target`, `precision`, `profile`, `edge_tile`, `stage_jobs`, and `variants`.
+A document carrying a bundle manifest, a request identity, or an expanded
+stage list is refused by name, and its target/precision must agree with this
+backend's.
+
+Compile-on-miss is ON by default. `stage_compile_on_miss no` (or
+`SYMMETRIX_LAMMPS_STAGE_COMPILE_ON_MISS=0`) and
+`stage_compile_on_miss package-only` probe the roots without a compiler: a miss
+then aborts `pair_coeff` naming the model, the target, the policy, and the
+searched roots, and nothing is compiled. Installed package entries are
+source-free and read-only; compilation never writes into a package root.
+
+Each stage module's embedded identity is verified at `pair_coeff` through the
+kind-5 loader; an identity mismatch, a malformed entry, or a load failure
+aborts setup instead of falling back to another execution path. Host CPU,
+CUDA `sm_120`, and HIP `gfx1151` builds implement staged MH0 and MH1, and the
+maintained suite checks numerical parity over repeated steps in single-rank
+execution. On host CPU, a staged model is also served under
+`mpi_message_passing`: a single-layer model on one and two ranks, and a
+two-layer model on one rank (the serial path) and on two ranks (the staged
+distributed entries), where the two-rank run matches one staged rank and the
+whole-module two-rank route in energy, forces, and virials over repeated steps
+with re-neighboring. Multi-rank staged execution on a device backend is not
+yet qualified. A staged MACEField model is refused by name at `pair_coeff`
+under `mpi_message_passing` at every rank count, and the native distributed
+entries refuse alchemical weights and a non-identity receiver map by name.
+Development and qualification happen on `sm_120`, `sm_80`, and `gfx1151`
+(recorded evidence, not an admission list); any other CUDA or HIP architecture
+derives its stage target from the loaded device and surfaces any build or run
+failure, and no host, whole-module, or other-device fallback is taken.
+`MACE_Polar` is a separate model family with its own pair style and native
+whole-model evaluator.
+
+### D3 dispersion
+
+The Kokkos pair style applies a D3 dispersion correction itself:
+
+```
+pair_style    symmetrix/mace/kk dispersion d3 pbe bj 10.0 10.0
+pair_coeff    * * model.json H O
+```
+
+The four arguments after `d3` are the functional, the damping form
+(`zero|bj|zerom|bjm`), the pair cutoff, and the coordination cutoff, both in
+Angstrom. Damping and functional are resolved by the native D3 evaluator, which
+refuses an unsupported combination by name. Element codes come from the
+`pair_coeff` element symbols, so that line must still name one element per
+LAMMPS type; an atom type without an element is refused instead of skipped.
+
+The correction adds to `eng_vdwl`, to per-atom energies under `eflag_atom`, to
+the force array, and to the global virial with the LAMMPS `r.f` sign. Atomic
+virials stay unsupported, as they are for the model terms. A coefficient map
+this style does not own, a `hybrid` or `hybrid/overlay` wrapper, and
+`MACE_Field` or `MACE_Nonlinear` models are refused by name, as is a cell with
+zero volume, since the native kernels take stress from the cell. Re-issuing the
+`pair_style` line with different dispersion arguments drops the evaluator, so
+the next setup rebuilds it and the correction always follows the current
+parameters.
+`dispersion d3` widens the pair's neighbor cutoff to the D3 range, so
+the model's own terms can reorder at the 1e-11 eV level between a corrected and
+an uncorrected run on the same coordinates: a difference of two such runs
+isolates the correction to that accuracy, not to machine precision.
+
+Graph construction follows the rank count, because the native periodic graph
+wraps whatever nodes it is handed and can only stand in for the whole system
+when one rank owns every atom. A single-rank fully periodic run uses that graph.
+More than one rank, or a box with a fixed or shrink-wrapped axis, instead reads
+the pair's own full neighbor list, contributes only its owned rows to the
+energy, force, and virial sums, and requests ghost rows with a communication
+halo of twice the D3 range so that an owned atom's partner still carries a
+complete coordination number. Both routes reproduce the native evaluator on the
+same coordinates, and the distributed route partitions one system across ranks
+instead of summing partial boxes.
 
 ### MACE Polar
 
@@ -155,15 +396,24 @@ unit system. Per-atom fields, time-dependent fields, field-response
 properties, non-Kokkos MACEField LAMMPS runs, and atomic virials are not
 yet supported.
 
+Staged execution is not available for these models: the field-coupled H1 pass is
+outside the stage sequence, so `execution_stage_pipeline staged` is refused by
+name before any stage is compiled. Under `mpi_message_passing` the refusal is
+`pair_style symmetrix/mace/kk execution_stage_pipeline staged does not support
+MACEField models under mpi_message_passing`. On one rank with
+`no_domain_decomposition`, the generated rank-2 model of the LAMMPS MACEField
+test is refused by the stage resolution (`foundation R1 channels: 4 must be a
+multiple of 32`). A field-coupled evaluator is refused by `Foundation pipeline
+evaluation does not support this MACE model family`. The D3 correction is
+available in the pair style
+itself (`dispersion d3`, see [D3 dispersion](#d3-dispersion)), but it refuses a
+field-coupled model: the package's D2/FourierD3 corrections remain
+ASE-calculator features with no pair-style keyword.
+
 The Kokkos pair style recognizes
-`streamed_edges auto|materialized|non-compiled|direct` for compact
-format-version-2 MACE and MACEField models. `non-compiled` is the public name
-for the compiler-free fallback. The internal `generic` spelling remains a
-temporary compatibility alias, along with `all_interactions -> generic`,
-`factorized -> direct`, and `direct_streamed -> direct`.
-The default `auto` mode selects `direct` only when a `jit_host_artifact` or
-`jit_device_artifact` is provided; otherwise it selects `generic` for compact
-format-version-2 models. Explicit mode selections override `auto`.
+`streamed_edges auto|direct` for compact MACE and MACEField models. Every
+other spelling is refused at parse time. `auto` always selects `direct`; an
+explicit `direct` is equivalent.
 
 `direct` supports both `no_domain_decomposition` and the default
 `mpi_message_passing` domain-decomposition mode. The MPI path computes the
@@ -184,15 +434,15 @@ rejected because their coefficient mapping can install a type-filtered
 neighbor list, which is incompatible with the owned-and-ghost hidden-state
 exchange. Host sub-styles such as `dispersion/d3` retain their own independent
 forward and reverse communication inside the overlay.
-`no_mpi_message_passing` is not supported with prepared direct execution.
 Other hybrid wrappers are rejected while parsing, before any workspace exists.
 A `pair_coeff` line that gives the pairs of some atom types to another
 sub-style (`pair_coeff 1 * zero` under `hybrid`, or `pair_coeff 1 * none` under
 `hybrid/overlay`) removes those atoms from this style's neighbor list.
-`no_domain_decomposition` evaluates the model on the remaining atoms.
-`mpi_message_passing` requires every owned atom in its list and stops with an
-error; on more than one rank use `no_mpi_message_passing` with
-`streamed_edges generic` or `materialized`.
+`no_domain_decomposition` evaluates the model on the remaining atoms, on one
+rank. `mpi_message_passing` requires every owned atom in its list and stops with
+an error; a filtered list on more than one rank therefore needs
+`no_domain_decomposition` on one rank, or `mpi_message_passing` with every type
+pair kept.
 A JIT-generated CPU shared library can be selected with
 `jit_host_artifact /path/to/plugin.so`; CUDA/HIP modules use
 `jit_device_artifact /path/to/module.cubin` (or `.hsaco`). The native loaders
@@ -206,11 +456,13 @@ validated `chunk32` or `table` schedule through `jit_m0_device_schedule`.
 These operator modules are device-only and are loaded after R1 but before
 low-memory admission. Explicit `direct` requires a matching R1 artifact for
 two-interaction models and never falls back. Single-layer models have no R1
-stage and use the built-in direct executor. `generic` rejects artifacts because
-generic execution is compiler-free.
+stage and use the built-in direct executor.
 The removed `receiver_factorized` selector is rejected by every retained
 evaluator, including the LAMMPS pair style.
-The pair style loads artifacts but never invokes a compiler.
+The pair style loads prepared artifacts. Only an explicit staged request may
+compile missing stages during setup on the supported host, `sm_120`, and
+gfx1151 paths;
+`stage_compile_on_miss no` and `package-only` never invoke a compiler.
 
 `profile capacity` is the default and activates the same qualified M1
 recomputation and MH-0 adjoint-reuse bundle as the Python API. Use `profile
@@ -224,7 +476,7 @@ Optional M0/R0 device modules require both a device R1 artifact and `profile
 capacity`. `low_memory yes|no` remains a deprecated alias for `profile
 capacity|speed` and never enables fixed workspace.
 Bounded fixed-workspace plans are disabled by default. Add
-`allow_fixed_workspace yes` alongside `profile capacity` to permit their
+`use_tiled_execution yes` alongside `profile capacity` to permit their
 selection when the planner determines that they reduce the graph memory
 requirement. The option permits selection and does not force a tiled plan.
 Fixed-workspace plans run under `mpi_message_passing`;
@@ -361,6 +613,18 @@ deployment machines. Host artifacts still remain model-, precision-, ABI-, and
 JIT-generation-specific. The deployment CPU must support the selected native or
 x86-64-v3 compiler target.
 
+`--path-only` keeps the legacy R1-only output. For staged MH0 execution,
+`--lammps-arguments` prints the complete pair-style fragment instead: the R1
+host artifact, the state-free M0 and R0 host plugins prepared through the same
+planner and submitted artifact jobs as the device route, and the M0 schedule.
+It requires exactly one precision. The pair style loads those host plugins
+through the historical `jit_m0_device_artifact`/`jit_r0_device_artifact`
+keywords on a host build (and the device modules from the same keywords on a
+device build). The generated R0 plugin's identity includes the host JIT
+policy's effective target, so the LAMMPS process must resolve the same policy:
+export the same `SYMMETRIX_JIT_HOST_TARGET`/`SYMMETRIX_JIT_HOST_FLAGS` used for
+preparation (the default native policy matches when neither is set).
+
 When starting from a PyTorch checkpoint, conversion and device preparation can
 be performed together on the target GPU:
 
@@ -426,7 +690,9 @@ one-GPU CUDA node, request
 the device explicitly with `-k on g 1` in addition to the half-neighbor/Newton
 package policy above.
 The mode can also be a sub-style of `pair_style hybrid/overlay/kk`, including
-an overlay with host-side `dispersion/d3`. Other hybrid wrappers are rejected:
+an overlay with host-side `dispersion/d3`; the pair style's own
+`dispersion d3` correction is refused under any hybrid wrapper because it spans
+every element pair. Other hybrid wrappers are rejected:
 their coefficient mapping can give Symmetrix a type-filtered neighbor list,
 while hidden-state communication requires one receiver for every owned atom.
 When all GPUs are visible to every rank on a multi-GPU node, pass the visible

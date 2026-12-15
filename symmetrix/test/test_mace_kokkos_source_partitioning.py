@@ -17,6 +17,7 @@ OWNERS = (
     "mace_kokkos_factorized_analysis.cpp",
     "mace_kokkos_runtime.cpp",
     "mace_kokkos_evaluate.cpp",
+    "mace_kokkos_foundation_pipeline.cpp",
 )
 
 MACE_BASE_OWNERS = (
@@ -25,6 +26,7 @@ MACE_BASE_OWNERS = (
     "mace_kokkos_evaluate.cpp",
     "mace_kokkos_factorized_lifecycle.cpp",
     "mace_kokkos_runtime.cpp",
+    "mace_kokkos_foundation_pipeline.cpp",
 )
 
 MACELES_OWNERS = (
@@ -40,7 +42,8 @@ def _owner_sources():
 
 def test_cmake_lists_the_semantic_owners_once():
     cmake = (ROOT / "libsymmetrix" / "CMakeLists.txt").read_text()
-    listed = tuple(re.findall(r"source/(mace_kokkos_[a-z0-9_]+\.cpp)", cmake))
+    source_lists = cmake.split("set_source_files_properties(", 1)[0]
+    listed = tuple(re.findall(r"source/(mace_kokkos_[a-z0-9_]+\.cpp)", source_lists))
 
     assert listed == OWNERS
 
@@ -88,6 +91,9 @@ def test_representative_methods_have_one_semantic_owner():
         "mace_kokkos_h1_phi1.cpp": "MACEKokkos<Precision>::reverse_field_H1(",
         "mace_kokkos_second_interaction.cpp": "MACEKokkos<Precision>::compute_readouts(",
         "mace_kokkos_model.cpp": "MACEKokkos<Precision>::load_mace_backbone(",
+        "mace_kokkos_foundation_pipeline.cpp": (
+            "MACEKokkos<Precision>::load_foundation_pipeline_bundle("
+        ),
     }
 
     for expected_owner, method in expected_owners.items():

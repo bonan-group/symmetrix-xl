@@ -2,11 +2,13 @@
 
 #include <memory>
 #include <limits>
+#include <initializer_list>
 #include <map>
 #include <stdexcept>
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 #include <span>
@@ -16,6 +18,7 @@
 #include <tuple>
 
 #include "Kokkos_UnorderedMap.hpp"
+#include "nlohmann/json.hpp"
 
 #include "compact_radial.hpp"
 #include "mace_field_coupling.hpp"
@@ -46,8 +49,33 @@
 struct FactorizedBlasContext;
 
 namespace symmetrix::execution {
+struct FoundationStageModuleRequest;
 struct LaunchProfile;
 }
+
+namespace symmetrix::foundation_pipeline {
+struct FoundationPipelineReadOnlyTables;
+template <typename Precision> class FoundationPipelineCursor;
+struct FoundationPipelineTopology;
+struct FoundationPipelineReducedResult;
+}
+
+// Declared topology of one evaluator's staged MH0 bundle: the qualified C128
+// shape is the default and admission derives it from the loaded model. Every
+// workspace, extent, and stage-loader derivation reads it, so it belongs to
+// the evaluator: two models admitted in one process may declare different
+// topologies, and neither may resize the other.
+struct FoundationStageTopology {
+    int channels = 128;
+    int r0_basis = 64;
+    int edge_harmonics = 16;
+    int source_harmonics = 4;
+    int readout_hidden = 16;
+    int r1_outputs = 1280;
+    // Declared edge angular shells (edge l_max + 1); edge_harmonics is its
+    // square. Admission derives both from the model's declared edge l_max.
+    int edge_orders = 4;
+};
 
 namespace symmetrix::execution::metal {
 class MetalM0Module;
@@ -80,6 +108,12 @@ struct KernelLaunchProfileDiagnostic {
     int default_blocks_per_compute_unit = 0;
     int active_blocks_per_compute_unit = 0;
     int persistent_blocks = 0;
+    // Driver-reported resident blocks per SM for a plugin-backed stage whose
+    // grid is occupancy-derived; 0 when the static grid was used.
+    int resident_blocks_per_compute_unit = 0;
+    // persistent_blocks / (rounds * resident wave); 1.0 means no partial
+    // round was scheduled. 0 when the grid was not residency-derived.
+    double wave_utilization = 0.0;
     std::vector<int> calibration_candidates;
     bool calibration_permitted = false;
 };
@@ -89,6 +123,42 @@ enum class MACEModelCapability {
     distributed_prepared,
     fixed_workspace,
     metal_artifact,
+};
+
+// The one refusal shared by ghost-feature graph admission and a state-policy
+// pin that follows the prepare.
+inline const char* foundation_ghost_feature_adjoint_reuse_message()
+{
+    return "MH-0 state policy 'reuse-adjoints-v1' does not support a graph "
+           "whose receivers are a subset of its feature nodes: its adjoint "
+           "alias cannot hold a feature-sized adjoint; leave the policy "
+           "unpinned or pin 'full-retention-v1'.";
+}
+
+// Resolved tile window and graph extents of one staged launch packet
+// (packet ABI 8), for the packet-view seam. `receiver_offsets` is the host
+// mirror the packet build validated the window against.
+struct FoundationPipelineTileWindow {
+    std::int64_t nodes = 0;
+    std::int64_t active_edges = 0;
+    std::int64_t row_begin = 0;
+    std::int64_t row_count = 0;
+    std::int64_t edge_begin = 0;
+    std::int64_t edge_count = 0;
+    std::vector<std::int32_t> receiver_offsets;
+};
+// One type-grouped row tile of the staged graph (packet ABI 8): a
+// contiguous run of receiver rows in the type-grouped row order, its
+// compact active edge range, and its per-tile views of the inverse row
+// map and the receiver offsets. Both views keep global row and edge
+// indices; a node whose receiver row is outside the tile keeps -1.
+struct FoundationPipelineTile {
+    std::int64_t row_begin = 0;
+    std::int64_t row_count = 0;
+    std::int64_t edge_begin = 0;
+    std::int64_t edge_count = 0;
+    std::vector<std::int32_t> node_to_row;
+    std::vector<std::int32_t> receiver_offsets;
 };
 
 class MACEModelCapabilityError : public std::invalid_argument {
@@ -102,11 +172,28 @@ bool symmetrix_metal_supported();
 // the Metal 3 family and unified memory. Sets reason when it is not.
 bool symmetrix_metal_device_ready(std::string& reason);
 
+// The stress fold's CUDA block width: the stress kernels launch
+// foundation_stress_block_threads-thread blocks with one 32-lane warp per
+// receiver row. Shared by the ordered stress fold's partials sizing and
+// the workspace estimate's deterministic-route accounting.
+constexpr int foundation_stress_block_threads = 128;
+
 template <typename Precision>
 class MACEKokkos {
     KokkosLiveObjectGuard kokkos_live_object_guard;
 
 public:
+
+// One field of the staged execution observer: a foundation-walk field copied
+// into evaluator-owned host storage after the walk. `ready` is false when the
+// walk did not retain the field or the byte budget could not hold it.
+struct FoundationObserverField {
+    std::string name;
+    std::vector<std::size_t> shape;
+    bool ready = false;
+    std::size_t bytes = 0;
+    std::vector<Precision> values;
+};
 
 MACEKokkos(std::string filename, std::string requested_head = {});
 virtual ~MACEKokkos();
@@ -172,7 +259,6 @@ std::string dispatched_implementation_id(
 // execution space, otherwise the accelerator backend name.
 std::string family_execution_target() const;
 
-bool supports_streamed_edges() const;
 bool supports_fused_streamed_reverse() const;
 bool supports_factorized() const;
 // Whether the CUDA strided-batched BLAS implementation serves the MH-0
@@ -254,11 +340,8 @@ void load_jit_host_plugin(std::string path);
 bool jit_host_plugin_ready() const;
 // FP32 Metal execution of the R1 owners; requires a loaded host plugin.
 void load_metal_r1_module(
-    std::string source,
-    int channels,
-    int edge_harmonics,
-    int source_harmonics,
-    int output_components);
+    std::string source, int channels, int edge_harmonics,
+    int source_harmonics, int output_components);
 void clear_metal_r1_module();
 bool metal_r1_module_ready() const;
 // FP32 Metal execution of the standard R0 first interaction.
@@ -302,6 +385,110 @@ std::string jit_host_plugin_artifact_id() const;
 void set_factorized_source_strategy(std::string strategy);
 void set_direct_artifact_diagnostic(std::string code, std::string description);
 void set_standard_r0_executor(std::string executor);
+void set_direct_foundation(bool enabled);
+void set_direct_foundation_pipeline(bool enabled);
+void load_foundation_pipeline_bundle(
+    const std::vector<symmetrix::execution::FoundationStageModuleRequest>& requests);
+// Bundle admission body. `load_foundation_pipeline_bundle` records the
+// refusal it raises in `foundation_pipeline_last_rejection_reason` before
+// rethrowing, so a failed admission stays diagnosable after the rollback.
+void load_foundation_pipeline_bundle_impl(
+    const std::vector<symmetrix::execution::FoundationStageModuleRequest>& requests);
+// Single-stage host-target module loading for stage replay and parity
+// qualification on CPU builds; the production bundle stays CUDA-only.
+void load_foundation_stage_module(
+    const symmetrix::execution::FoundationStageModuleRequest& request);
+bool direct_foundation_pipeline_requested() const;
+// Tile window (packet ABI 8). Sets the window the next staged evaluation
+// carries in its launch packet; negative counts mean "to the graph
+// extent" and (0, -1, 0, -1) restores the full window. Validation
+// happens when the packet is built.
+void set_foundation_pipeline_tile_window(std::int64_t row_begin,
+    std::int64_t row_count, std::int64_t edge_begin,
+    std::int64_t edge_count);
+// Build one launch packet over the captured graph with the requested
+// window and return its resolved fields (the packet build validates and
+// refuses bad windows by name).
+FoundationPipelineTileWindow foundation_pipeline_tile_window(
+    std::int64_t row_begin, std::int64_t row_count,
+    std::int64_t edge_begin, std::int64_t edge_count,
+    const bool attach_receiver_offsets = true);
+// The type-grouped row tiles of the staged graph (packet ABI 8): the
+// receiver rows in type-grouped order carved into consecutive runs of
+// tile_rows rows, each with its compact active edge range (exactly the
+// compact edges of the tile's rows) and its per-tile node_to_row and
+// receiver_offsets views.
+std::vector<FoundationPipelineTile> foundation_pipeline_tiles(
+    std::int64_t tile_rows);
+// The staged tiled walk (packet ABI 8): drive one Foundation cursor over
+// the prepared graph tile by tile — every rendered stage runs once per
+// type-grouped row tile inside that tile's window, and every layer
+// transition (the fused GEMMs) and the finalize run once on the full
+// window — then reduce the completed evaluation once. Single-layer
+// field-free standard MACE only; adjoint reuse is refused by name (the
+// walk requires the full-retention-v1 state policy).
+symmetrix::foundation_pipeline::FoundationPipelineReducedResult
+compute_tiled_foundation_pipeline_evaluation(
+    const std::vector<double>& xyz, const std::vector<double>& radii,
+    std::int64_t tile_rows, double volume);
+// The device-view entry of the same walk: the two coordinate views are
+// consumed as transient producer input with no host staging, and the walk
+// leaves its results in `node_energies`, `atom_forces` and `stress_tensor`
+// on the device (the host-array entry uploads, runs, fences and copies).
+void run_tiled_foundation_pipeline_evaluation(
+    Kokkos::View<const double*> xyz, Kokkos::View<const double*> radii,
+    std::int64_t tile_rows, double volume);
+bool foundation_pipeline_ready() const;
+std::map<std::string, std::string> foundation_pipeline_report() const;
+// Exact candidate device bytes for `num_nodes` receiver rows over
+// `num_feature_nodes` feature nodes and `num_edges` candidate edges, including
+// retained capacity and the packed active stream: foundation-pipeline
+// workspace buffer (two Phi0 slabs, A0/H1/A1/M0/Phi1 slabs and adjoints,
+// scalar readout adjoint, density state, 4N doubles, the receiver row map and
+// the feature-indexed inverse row map). Implemented by the foundation
+// pipeline unit; fixed model tables are accounted separately by
+// foundation_pipeline_fixed_table_bytes.
+std::size_t foundation_pipeline_workspace_estimate(
+    int num_nodes, std::size_t num_edges, int num_feature_nodes) const;
+// Exact candidate device bytes for the tiled staged plan over
+// `num_receivers` receiver rows: every full-size row slab the tiled walk
+// fills, the row-driven stream offsets, every per-edge view of the
+// compact active stream at its allocated whole-graph extent (the walk's
+// cursor ensures the workspace over the full edge count), the cursor's
+// per-edge geometry staging, and the row maps. The plan requires full
+// retention, so the adjoint slabs are always counted as distinct.
+std::size_t foundation_pipeline_workspace_estimate_tiled(
+    int num_receivers) const;
+// The same plan's terms for a candidate graph whose extents the caller
+// names: `num_receivers` and `num_feature_nodes` are the candidate graph's
+// counts, `slab_rows` is the walk's row tile and `tile_edge_bound` bounds
+// any tile's listed edges. Reads no evaluator graph state, so a plan
+// admission sizes a fresh request independently of the graph the evaluator
+// walked last; no alchemical weights are bound before the graph exists.
+std::size_t foundation_pipeline_workspace_estimate_tiled(
+    int num_receivers, int num_feature_nodes,
+    std::size_t slab_rows, std::size_t tile_edge_bound) const;
+// The tiled plan's terms over the extents both estimators name.
+std::size_t foundation_pipeline_workspace_estimate_tiled_terms(
+    std::size_t receivers, std::size_t nodes, std::size_t row_capacity,
+    std::size_t edges, std::size_t row_to_node, std::size_t node_to_row,
+    bool alchemical_weights_bound) const;
+// The candidate graph's own device bytes for the tiled staged plan over
+// `num_receivers` receiver rows and `num_edges` directed edges: the node
+// types, receiver degrees and receiver offsets, the source indices,
+// neighbour types and edge receivers, and, for a device-built graph, the
+// shift codes and the position geometry. The walk's compact-stream index
+// views ride its tile and are counted by the walk's estimate, not here.
+// Reads no evaluator graph state.
+std::size_t foundation_pipeline_tiled_graph_bytes(
+    std::size_t num_receivers, std::size_t num_edges,
+    bool positions_geometry) const;
+// The measured peak of the tiled walk: the allocated extents of the
+// full-size row slabs and of every per-edge view of the compact active
+// stream at the whole-graph edge extent, plus the cursor's per-edge
+// geometry staging, the instrumentation whole-module's tiled plan report
+// uses.
+std::size_t foundation_pipeline_tiled_measured_workspace_bytes() const;
 void set_standard_m0_executor(std::string executor);
 void set_kernel_launch_policy(std::string policy);
 void set_kernel_launch_profile_override(std::string profile_id, int blocks);
@@ -314,6 +501,7 @@ void set_m1_polynomial_policy(std::string policy);
 void set_m1_recompute_tile_channels(int channels);
 void set_m1_recompute_scratch_limit_for_testing(std::size_t bytes);
 void set_mh0_state_policy(std::string policy);
+void set_mh0_state_policy(std::string policy, bool pin);
 void set_readout_policy(std::string policy);
 void set_phi1_policy(std::string policy);
 void set_edge_geometry_policy(std::string policy);
@@ -326,8 +514,8 @@ void set_low_memory_device_memory_info_for_testing(
     std::size_t free_bytes, std::size_t total_bytes);
 void set_single_layer_workspace_receiver_limit_for_testing(int receivers);
 void set_dual_layer_workspace_receiver_limit_for_testing(int receivers);
-void set_allow_fixed_workspace(bool enabled);
-bool allow_fixed_workspace() const;
+void set_use_tiled_execution(bool enabled);
+bool use_tiled_execution() const;
 void set_low_memory(bool enabled);
 void set_factorized_reverse_cache_policy(std::string policy);
 void set_factorized_planner_budget_bytes(std::size_t budget_bytes);
@@ -339,6 +527,7 @@ std::string factorized_selected_direct_forward_executor_name() const;
 std::string factorized_selected_direct_reverse_executor_name() const;
 std::string standard_r0_executor_name() const;
 std::string standard_r0_selected_executor_name() const;
+bool direct_foundation_requested() const;
 std::string standard_m0_executor_name() const;
 std::string standard_m0_selected_executor_name() const;
 std::string r0_implementation_name() const;
@@ -379,8 +568,6 @@ std::size_t mh0_a1_adjoint_allocation_count = 0;
 std::string readout_policy_name() const;
 std::string phi1_policy_name() const;
 std::size_t phi1_workspace_bytes() const;
-std::size_t generic_phi1_source_adjoint_workspace_bytes() const;
-std::size_t generic_phi1_source_adjoint_allocation_count = 0;
 std::size_t readout_workspace_bytes() const;
 bool low_memory_enabled() const;
 bool low_memory_requested() const;
@@ -432,6 +619,8 @@ std::size_t dual_layer_workspace_batch_count() const;
 std::size_t dual_layer_tiled_evaluation_count() const;
 std::string edge_geometry_policy_name() const;
 std::size_t compact_edge_geometry_bytes() const;
+// One extent(0) per prepared graph array, read from the view metadata.
+std::map<std::string, std::size_t> execution_prepared_graph_extents() const;
 std::string harmonic_storage_policy_name() const;
 std::string harmonic_storage_policy_request_name() const;
 std::string harmonic_storage_selection_reason_name() const;
@@ -458,6 +647,8 @@ std::size_t standard_m0_poly_adjoints_active_bytes() const;
 std::size_t standard_m0_poly_adjoints_capacity_bytes() const;
 std::size_t factorized_forward_coupling_workspace_bytes() const;
 std::size_t factorized_reverse_coupling_workspace_bytes() const;
+std::size_t factorized_prepared_r1_metadata_bytes() const;
+std::size_t factorized_prepared_r1_metadata_capacity_bytes() const;
 std::size_t factorized_custom_blas_launch_count() const;
 std::size_t batched_a1_blas_launch_count() const {
     return batched_a1_blas_launches;
@@ -469,26 +660,15 @@ std::size_t device_h2_stage_launch_count() const {
     return device_h2_stage_launches;
 }
 std::size_t factorized_blas_stream_bind_count() const;
-std::uint64_t prepare_all_interactions_graph(
-    int num_nodes,
-    std::span<const int> node_types,
-    std::span<const int> num_neigh,
-    std::span<const int> neigh_indices,
-    std::span<const int> neigh_types);
+std::size_t factorized_cuda_small_gemm_planned_descriptor_count() const;
+std::size_t factorized_cuda_small_gemm_custom_launch_count() const;
+std::size_t factorized_cuda_small_gemm_cublas_fallback_descriptor_count() const;
+std::size_t factorized_cuda_small_gemm_cublas_fallback_call_count() const;
+std::string factorized_cuda_small_gemm_backend() const;
 void validate_graph_cardinality(
     std::size_t num_receivers,
     std::size_t num_feature_nodes,
     std::size_t num_edges) const;
-void prepare_all_interactions_geometry(
-    std::uint64_t graph_generation,
-    std::span<const double> reference_positions,
-    std::span<const double> reference_xyz,
-    std::span<const double> cell,
-    std::span<const double> inverse_cell,
-    std::span<const int> pbc);
-void compute_prepared_all_interactions_positions(
-    std::uint64_t graph_generation,
-    std::span<const double> positions);
 std::uint64_t prepare_factorized_graph(
     int num_nodes,
     std::span<const int> node_types,
@@ -603,10 +783,51 @@ void compute_prepared_factorized_field(
 void update_prepared_factorized_positions_geometry(
     std::uint64_t graph_generation,
     std::span<const double> positions);
+// Geometry-only companion of the positions evaluation entries: refreshes the
+// displacements and publishes the positions-geometry generation for a cursor
+// without evaluating.
+void prepare_prepared_factorized_positions(std::span<const double> positions);
+// Device-view twins of the prepared-geometry entries for callers whose
+// positions and reference vectors already live on the execution space (the
+// LAMMPS pair style). They serve the foundation pipeline's Cartesian
+// non-segmented geometry only: the pipeline rebuilds its compact geometry from
+// the retained reference vectors and the wrapped per-node displacements, so the
+// per-edge mirror kernel the host entries run afterwards has nothing to do.
+void prepare_factorized_geometry_device(
+    std::uint64_t graph_generation,
+    Kokkos::View<const double*> reference_positions,
+    Kokkos::View<const double*> reference_xyz,
+    Kokkos::View<const double*> cell,
+    Kokkos::View<const double*> inverse_cell,
+    Kokkos::View<const int*> pbc);
+void update_prepared_factorized_positions_geometry_device(
+    std::uint64_t graph_generation,
+    Kokkos::View<const double*> positions);
+// Finiteness probes for the prepared-positions entries, defined in the
+// fast-math-exempt foundation-pipeline unit: `-ffast-math` folds
+// `std::isfinite` over plain host values to a constant, so the checks must
+// live where the build keeps IEEE classification intact.
+bool prepared_positions_are_finite(std::span<const double> positions) const;
+int count_non_finite_prepared_positions(
+    Kokkos::View<const double*> positions,
+    int position_count) const;
 void validate_prepared_factorized_positions_geometry() const;
 std::size_t execution_geometry_workspace_bytes() const;
 void set_factorized_observer(bool enabled, std::size_t max_bytes);
+// Copy the staged walk's retained fields into evaluator-owned host storage,
+// bounded by the observer's configured byte limit.
+void capture_foundation_pipeline_observer(
+    std::vector<FoundationObserverField> fields);
+// Host replay over the staged walk's retained slabs after the reverse pass;
+// accumulates the H0 and A0 parameter-gradient groups in evaluator-owned
+// storage, chained through the transpose of the q table fold.
+void compute_foundation_pipeline_parameter_gradients(int num_nodes);
 void set_execution_parameter_gradients(bool enabled, std::size_t max_bytes);
+// Selects where the staged parameter-gradient replay computes the
+// per-edge network folds: "host" is the serial host replay (the
+// reference the parity tests compare against), "kokkos" runs the folds
+// as Kokkos kernels on the evaluator's execution space.
+void set_execution_parameter_gradient_replay(const std::string& mode);
 std::uint64_t prepare_factorized_operator_benchmark(
     std::uint64_t graph_generation,
     std::span<const double> xyz,
@@ -626,7 +847,7 @@ FactorizedOperatorBenchmarkMeasurement measure_factorized_operator_benchmark(
 std::vector<Precision> factorized_operator_benchmark_radial_linear(
     std::uint64_t token) const;
 void validate_factorized_operator_benchmark(std::uint64_t token) const;
-ExecutionMode streamed_edges = ExecutionMode::materialized;
+ExecutionMode streamed_edges = ExecutionMode::direct;
 
 // Basic model information
 int num_elements;
@@ -759,59 +980,7 @@ void compute_readout_1(
 void compute_readout_2(int num_nodes);
 static constexpr int streamed_fused_max_num_LM = 16;
 static constexpr int streamed_fused_max_num_paths = 16;
-// Crossover for the unfused edge-owned CUDA fallback.
-static constexpr int streamed_edge_owned_limit = 100000;
-Kokkos::View<int*> streamed_first_neigh, streamed_edge_receivers;
-Kokkos::View<int*> all_interactions_candidate_node_types;
-Kokkos::View<int*> all_interactions_candidate_num_neigh;
-Kokkos::View<int*> all_interactions_candidate_first_neigh;
-Kokkos::View<int*> all_interactions_candidate_edge_receivers;
-Kokkos::View<int*> all_interactions_candidate_neigh_indices;
-Kokkos::View<int*> all_interactions_candidate_neigh_types;
-// Owning candidate views retain the node and edge capacity below. The six
-// views above are active-prefix subviews consumed by kernels.
-Kokkos::View<int*> all_interactions_candidate_node_types_storage;
-Kokkos::View<int*> all_interactions_candidate_num_neigh_storage;
-Kokkos::View<int*> all_interactions_candidate_first_neigh_storage;
-Kokkos::View<int*> all_interactions_candidate_edge_receivers_storage;
-Kokkos::View<int*> all_interactions_candidate_neigh_indices_storage;
-Kokkos::View<int*> all_interactions_candidate_neigh_types_storage;
-Kokkos::View<int*> all_interactions_candidate_active;
-Kokkos::View<int*> all_interactions_active_num_neigh;
-Kokkos::View<int*> all_interactions_active_edge_receivers;
-Kokkos::View<int*> all_interactions_active_neigh_indices;
-Kokkos::View<int*> all_interactions_active_neigh_types;
-Kokkos::View<double*> all_interactions_candidate_xyz;
-Kokkos::View<double*> all_interactions_candidate_r;
-Kokkos::View<double*> all_interactions_active_xyz;
-Kokkos::View<double*> all_interactions_active_r;
-Kokkos::View<double*> all_interactions_positions;
-Kokkos::View<double*> all_interactions_reference_positions;
-Kokkos::View<double*> all_interactions_reference_xyz;
-Kokkos::View<double*> all_interactions_displacements;
-Kokkos::View<double*> all_interactions_cell;
-Kokkos::View<double*> all_interactions_inverse_cell;
-Kokkos::View<int*> all_interactions_pbc;
-Kokkos::View<int*> all_interactions_geometry_invalid;
-std::vector<int> all_interactions_node_types_host;
-std::vector<int> all_interactions_num_neigh_host;
-std::vector<int> all_interactions_neigh_indices_host;
-std::vector<int> all_interactions_neigh_types_host;
-std::uint64_t all_interactions_graph_generation_counter = 0;
-std::uint64_t all_interactions_prepared_graph_generation = 0;
-std::uint64_t all_interactions_prepared_geometry_graph_generation = 0;
-std::uint64_t all_interactions_completed_graph_generation = 0;
-std::size_t all_interactions_prepared_graph_count = 0;
-std::size_t all_interactions_prepared_evaluation_count = 0;
-std::size_t all_interactions_geometry_update_count = 0;
-std::size_t all_interactions_schedule_build_count = 0;
-int all_interactions_active_edge_count = 0;
-int all_interactions_capacity_nodes = 0;
-int all_interactions_capacity_edges = 0;
-void prepare_streamed_edge_schedule(
-    const int num_nodes,
-    const int num_edges,
-    Kokkos::View<const int*> num_neigh);
+Kokkos::View<int*> streamed_first_neigh;
 void compute_node_energies_forces(const int num_nodes,
                                   Kokkos::View<const int*> node_types,
                                   Kokkos::View<const int*> num_neigh,
@@ -819,8 +988,7 @@ void compute_node_energies_forces(const int num_nodes,
                                   Kokkos::View<const int*> neigh_types,
                                   Kokkos::View<const double*> xyz,
                                   Kokkos::View<const double*> r,
-                                  std::uint64_t execution_graph_generation = 0,
-                                  bool streamed_schedule_prepared = false);
+                                  std::uint64_t execution_graph_generation = 0);
 void compute_node_energies_forces_field(const int num_nodes,
                                         Kokkos::View<const int*> node_types,
                                         Kokkos::View<const int*> num_neigh,
@@ -861,7 +1029,6 @@ void reduce_node_forces(
     Kokkos::View<const int*> edge_receivers,
     Kokkos::View<const int*> edge_sources);
 void reduce_prepared_node_forces(std::uint64_t graph_generation);
-void reduce_prepared_all_interactions_node_forces(std::uint64_t graph_generation);
 void reduce_stress(double volume, Kokkos::View<const double*> xyz);
 void reduce_prepared_stress(double volume, std::uint64_t graph_generation);
 void prepare_factorized_batch(
@@ -870,16 +1037,12 @@ void prepare_factorized_batch(
 void reduce_prepared_batched_stress(
     std::span<const double> volumes,
     std::uint64_t graph_generation);
-void reduce_prepared_all_interactions_stress(
-    double volume,
-    std::uint64_t graph_generation);
 
 // ZBL
 bool has_zbl;
 ZBLKokkos zbl;
 
 // R0
-bool uses_compact_radial = false;
 std::unique_ptr<CompactRadialModel> compact_radial_model;
 std::vector<int> active_types;
 Kokkos::View<int*> type_to_active;
@@ -905,6 +1068,696 @@ enum class StandardR0Executor {
     v2_edge32,
 };
 StandardR0Executor standard_r0_executor = StandardR0Executor::automatic;
+bool direct_foundation_enabled = false;
+bool direct_foundation_pipeline_enabled = false;
+bool foundation_pipeline_module_ready = false;
+FoundationStageTopology foundation_stage_topology{};
+// Advances on bundle load and active-table refresh; cursors validate against
+// it before every launch because fixed-table views may be reallocated.
+std::uint64_t foundation_pipeline_table_generation = 0;
+std::array<std::unique_ptr<symmetrix::execution::OperatorModule>,9>
+    foundation_pipeline_modules;
+// The loaded stage modules' artifact ids (stage:variant, the identity the
+// bundle manifest records) answer the deterministic selection. Slots 8
+// and 6 are the reverse radial stages r0_reverse and r1_reverse; each is
+// named once, here, and the finalize, the ordered stress fold and the
+// staged distributed begin read the selection through these accessors
+// instead of spelling the ids again.
+std::string_view foundation_pipeline_loaded_artifact(const int stage) const {
+    const auto& module = foundation_pipeline_modules[stage];
+    if (module == nullptr || !static_cast<bool>(module))
+        return {};
+    return module->artifact_id();
+}
+bool foundation_pipeline_r1_deterministic_loaded() const {
+    return foundation_pipeline_loaded_artifact(6)
+        == "r1_reverse:deterministic";
+}
+bool foundation_pipeline_deterministic_variant_loaded() const {
+    return foundation_pipeline_loaded_artifact(8)
+            == "r0_reverse:deterministic"
+        || foundation_pipeline_r1_deterministic_loaded();
+}
+std::string foundation_pipeline_bundle_manifest;
+std::string foundation_pipeline_payload_json;
+// Raw SHA-256 of the constructor's model file bytes.
+std::string model_file_sha256;
+std::vector<double> foundation_readout_h2_m1_weights;
+std::vector<double> foundation_readout_mlp_weights_1;
+std::vector<double> foundation_readout_mlp_weights_2;
+double foundation_readout_mlp_scale = 1.0;
+std::string foundation_pipeline_plan_id = "foundation-pipeline-v2-active-csr";
+std::size_t foundation_pipeline_workspace_capacity_nodes = 0;
+std::size_t foundation_pipeline_workspace_capacity_edges = 0;
+std::size_t foundation_pipeline_workspace_bytes = 0;
+std::size_t foundation_pipeline_launch_count = 0;
+std::size_t foundation_pipeline_stage_launch_count = 0;
+std::string foundation_pipeline_last_rejection_reason;
+// The tiled staged plan (foundation-pipeline-v3-tiled) is selected only
+// by an explicit request; the flag is the one source of that selection
+// and both the plan report and the candidate list read it.
+bool foundation_pipeline_tiled_plan_active = false;
+// True for a graph prepared while that plan was selected: it carries only
+// the arrays the staged tiled walk reads, so whole-module entries must not
+// evaluate it.
+bool factorized_prepared_graph_staged_tiled = false;
+bool prepared_graph_staged_tiled() const;
+void require_whole_module_graph() const;
+
+Kokkos::View<int*> foundation_pipeline_row_to_node;
+Kokkos::View<int*> foundation_pipeline_node_to_row;
+// Staged distributed protocol state. A field-free two-layer graph whose
+// feature nodes outnumber its receivers runs only through the three
+// distributed entries, which pause the ordinary cursor after
+// `gemm_h1_forward` and after `r1_reverse`.
+enum class FoundationDistributedPhase { idle, prefix_complete, middle_complete };
+FoundationDistributedPhase foundation_distributed_phase =
+    FoundationDistributedPhase::idle;
+// True from a distributed begin until the protocol finishes or is reset:
+// the three phases are the one place the entries themselves reach the
+// single-cursor refusal, so the window spans every phase of the walk.
+bool foundation_distributed_begin_active = false;
+// The tiled three-phase protocol's own state machine: the two-layer tiled
+// walk split around the H1 exchange. It keeps its own phase and graph token
+// so a graph prepared while the protocol is paused is refused by the
+// entries' stale-graph check -- the graph preparation itself only knows the
+// untiled protocol's phase.
+enum class FoundationTiledDistributedPhase {
+    idle,
+    prefix_complete,
+    middle_complete,
+};
+FoundationTiledDistributedPhase foundation_tiled_distributed_phase =
+    FoundationTiledDistributedPhase::idle;
+// The protocol's carved row tiles, the fold volume it keeps, and the
+// capacities its begin published: a failed or abandoned protocol restores
+// the evaluator exactly as it was.
+std::vector<FoundationPipelineTile> foundation_tiled_distributed_tiles;
+double foundation_tiled_distributed_volume = 0.0;
+std::uint64_t foundation_tiled_distributed_graph_generation = 0;
+std::size_t foundation_tiled_distributed_previous_row_capacity = 0;
+std::size_t foundation_tiled_distributed_previous_edge_capacity = 0;
+// True once the begin published the tile capacities (so reset restores
+// them) and false again when the protocol completes with them published as
+// the walk left them. True while an admitted graph carries no rows: the
+// phases advance without kernels.
+bool foundation_tiled_distributed_published = false;
+bool foundation_tiled_distributed_empty = false;
+Kokkos::View<int*> foundation_pipeline_phi_offsets;
+Kokkos::View<int*> foundation_pipeline_phi_paths;
+Kokkos::View<int*> foundation_pipeline_r1_term_offsets;
+Kokkos::View<int*> foundation_pipeline_r1_term_lm1;
+Kokkos::View<int*> foundation_pipeline_r1_term_lm2;
+Kokkos::View<int*> foundation_pipeline_r1_term_path;
+Kokkos::View<Precision*> foundation_pipeline_r1_term_coefficients;
+Kokkos::View<Precision*> foundation_pipeline_r0_basis_coefficients;
+Kokkos::View<Precision*> foundation_pipeline_r1_coefficients;
+Kokkos::View<Precision*> foundation_pipeline_m0_weights;
+Kokkos::View<Precision*> foundation_pipeline_m1_weights;
+Kokkos::View<Precision*> foundation_pipeline_readout_m0;
+Kokkos::View<Precision*> foundation_pipeline_readout_m1;
+Kokkos::View<Precision*> foundation_pipeline_readout_hidden_m0;
+Kokkos::View<Precision*> foundation_pipeline_q;
+Kokkos::View<Precision*> foundation_pipeline_q_trans;
+Kokkos::View<double*> foundation_pipeline_readout_linear;
+Kokkos::View<double*> foundation_pipeline_readout_bias;
+Kokkos::View<double*> foundation_pipeline_readout_last;
+Kokkos::View<double*> foundation_pipeline_atomic_energies;
+
+Kokkos::View<Precision*> foundation_pipeline_phi0;
+Kokkos::View<Precision*> foundation_pipeline_a0;
+Kokkos::View<Precision*> foundation_pipeline_m0;
+Kokkos::View<Precision*> foundation_pipeline_h1;
+Kokkos::View<Precision*> foundation_pipeline_phi1;
+Kokkos::View<Precision*> foundation_pipeline_a1;
+Kokkos::View<Precision*> foundation_pipeline_m1;
+Kokkos::View<Precision*> foundation_pipeline_phi0_adj;
+Kokkos::View<Precision*> foundation_pipeline_a0_adj;
+Kokkos::View<Precision*> foundation_pipeline_m0_adj;
+Kokkos::View<Precision*> foundation_pipeline_h1_adj;
+Kokkos::View<Precision*> foundation_pipeline_phi1_adj;
+Kokkos::View<Precision*> foundation_pipeline_a1_adj;
+Kokkos::View<Precision*> foundation_pipeline_m1_adj;
+Kokkos::View<Precision*> foundation_pipeline_m0_scalar_adj;
+// The two-layer tiled walk's per-tile carry of the readout's skip seed:
+// the readout (phase B) writes the tile's rows of `m0_scalar_adj`, the
+// first layer's reverse (phase C) reads them, and this graph-sized carry
+// keeps every tile's rows across the phase boundary. Allocated only on
+// the tiled two-layer plan; empty everywhere else.
+Kokkos::View<Precision*> foundation_pipeline_m0_scalar_adj_carry;
+// MACEField staged H1 composition, allocated only when the model couples an
+// electric field. The forward route splits the field-free fused C = P*U leg
+// into S0 = M0*P_l (`h1_pre_field`), S1 = S0 + field
+// (`h1_pre_linear_up`, whose slab 0 is the readout input) and
+// S2 = S1*U_l (`foundation_pipeline_h1`). The reverse route writes the
+// linear-up adjoint S1_adj (`h1_pre_adj`, which also receives the readout
+// scalar adjoint) and then the field adjoint S0_adj
+// (`h1_pre_product_adj`, consumed by the product reverse) into distinct
+// buffers: the field kernels forbid in-place operation.
+Kokkos::View<Precision*> foundation_pipeline_h1_pre_field;
+Kokkos::View<Precision*> foundation_pipeline_h1_pre_linear_up;
+Kokkos::View<Precision*> foundation_pipeline_h1_pre_adj;
+Kokkos::View<Precision*> foundation_pipeline_h1_pre_product_adj;
+// Per-compiled-path channel GEMM temps for the staged field H1 legs: the
+// forward S0 slab product Z_p = S0(l_in) @ M_p (reused as the reverse GEMM
+// product once the field-adjoint reduce has consumed it), the reverse
+// angular-mix temp adj_Z_p, and the per-path field adjoint partials the
+// fixed-range reduce writes before their final sum. Each path owns
+// capacity_nodes*(2*L_max+1)*channels floats at offset path*that stride; the
+// path's own rows are node-major within its region.
+Kokkos::View<Precision*> foundation_pipeline_field_z;
+Kokkos::View<Precision*> foundation_pipeline_field_adj_z;
+Kokkos::View<double*> foundation_pipeline_field_adjoint_partial;
+Kokkos::View<Precision*> foundation_pipeline_density_dot0;
+Kokkos::View<Precision*> foundation_pipeline_density_dot1;
+Kokkos::View<Precision*> foundation_pipeline_inverse_density0;
+Kokkos::View<Precision*> foundation_pipeline_inverse_density1;
+std::size_t foundation_pipeline_phi_components_per_node = 0;
+std::vector<int> foundation_pipeline_row_group_offsets;
+std::vector<int> foundation_pipeline_row_group_types;
+std::uint64_t foundation_pipeline_graph_generation = 0;
+// Tile window (packet ABI 8) for the staged walk: the rows and compact
+// edges the next evaluation covers. Negative counts mean "to the graph
+// extent"; the defaults are the full window, which reproduces the untiled
+// arithmetic and launch order bitwise. The window is one-shot: it is
+// resolved and validated when each launch packet is built, the evaluation
+// that carried it restores the full window at its finalize, and a
+// graph-state rebuild clears it, so no window survives into a later
+// evaluation.
+std::int64_t foundation_pipeline_tile_row_begin = 0;
+std::int64_t foundation_pipeline_tile_row_count = -1;
+std::int64_t foundation_pipeline_tile_edge_begin = 0;
+std::int64_t foundation_pipeline_tile_edge_count = -1;
+// The tiled plan's per-edge stream bound: the largest tile's edge count,
+// computed on the host at the tile carving. The per-edge views of the
+// compact active stream are allocated to it, so the stream's memory is
+// bounded by the tile and not by the graph. Zero means no carving has run
+// (the untiled plan and every pre-evaluation estimate).
+std::size_t foundation_pipeline_tile_edge_capacity = 0;
+// The tiled plan's row-slab bound: the largest tile's row count, published
+// at the same carving. The workspace's row slabs are allocated at it and a
+// caller that asks for the graph's node count (the cursor contract) is
+// clamped to it while it is set, so an observer or a later cursor step of a
+// finished walk keeps the tile allocation. Zero means no carving has run;
+// an untiled full-window stream build clears it beside the edge capacity.
+std::size_t foundation_pipeline_tile_row_capacity = 0;
+// The largest row count the workspace allocation branch has ever sized the
+// row slabs at since this evaluator's construction: the graph's rows on the
+// untiled route, the tile under a tiled plan. It never resets -- a rebuilt
+// graph that fits the tile keeps the earlier graph's figure -- and the
+// report publishes it as workspace_rows_high_water, the evidence that a
+// tiled walk's first allocation was the tile and not the graph.
+std::size_t foundation_pipeline_workspace_rows_high_water = 0;
+// The largest per-edge extent the allocation has ever given the compact
+// stream's views since this evaluator's construction: the graph's edges on
+// the untiled route, the carving's largest tile under a tiled plan (the
+// cursor's first allocation takes none). The report publishes it as
+// workspace_edges_high_water, the evidence that no graph-extent per-edge
+// transient precedes the carving.
+std::size_t foundation_pipeline_workspace_edges_high_water = 0;
+// The host copy of the graph's whole-graph compact edge count, published
+// once when the stream's count/scan kernels run. Every launch packet reads
+// it instead of copying receiver_offsets to the host per call.
+std::int64_t foundation_pipeline_active_compact_edges = 0;
+// The graph generation whose count/scan/receiver-offset kernels have run for
+// the current tiled walk (produced by the carving's empty-window call and
+// reused by each tile's fill within that same evaluation), plus a monotonic
+// counter bumped on every offset build so declared-window host mirrors refresh
+// whenever active edges are re-classified on a reused candidate graph.
+std::uint64_t foundation_pipeline_stream_offsets_generation = 0;
+std::uint64_t foundation_pipeline_stream_offsets_epoch = 0;
+// The tiled walk's own markers: `tile_carving` marks the empty-window call
+// that produces the offsets (so it allocates no per-edge storage before the
+// capacity is known), and `tiled_walk_folds` marks that the walk folded each
+// tile's forces and stress itself (the finalize then keeps only its
+// bookkeeping).
+bool foundation_pipeline_tile_carving = false;
+bool foundation_pipeline_tiled_walk_folds = false;
+// Test-only fault injection: makes the active-stream build throw at its
+// entry, where the carve's marker is set, so a failing carve exercises the
+// capacity guard's restore.
+bool foundation_pipeline_stream_failure_injected = false;
+// The served window's receiver offsets (row_count+1 ints, the tile's own
+// slice of the graph offsets) — the mirror a carved tile window's packet
+// build validates the window against. A declared window on the regular
+// route leaves it empty (the setter clears it) and is served the graph
+// mirror below instead.
+std::vector<std::int32_t> foundation_pipeline_tile_offsets_host;
+// The graph's own receiver offsets on the host, served to a declared
+// window's packet build when no carving published a tile slice (the
+// regular route's seam). Cached per stream-offsets generation so the
+// copy and fence are once per evaluation, not per launch.
+std::vector<std::int32_t> foundation_pipeline_graph_offsets_host;
+std::uint64_t foundation_pipeline_graph_offsets_generation = 0;
+// Per-evaluation foundation-active compact edge stream, produced once per C
+// evaluation by prepare_foundation_pipeline_active_stream and consumed by
+// ZBL, density, the generated stages and the force/stress reducers. Indexed
+// by pipeline row; within a row the stream's edge order is an
+// implementation detail of the fill kernel that no consumer relies on
+// (the source-row index below lists each row's edges ascending by its own
+// insertion sort). Capacity is the retained candidate capacity; the
+// active count stays device-only.
+Kokkos::View<int*> foundation_pipeline_receiver_offsets;
+Kokkos::View<int*> foundation_pipeline_neighbor_offsets;
+Kokkos::View<int*> foundation_pipeline_active_neigh_indices;
+Kokkos::View<int*> foundation_pipeline_source_rows;
+// Source-row index over the compact stream, built — only when a
+// deterministic reverse variant is loaded, the same selection the
+// finalize and the ordered stress fold read — by the same guarded
+// preparation that fills
+// foundation_pipeline_source_rows and valid exactly as long as it is:
+// nodes+1 exclusive prefix of the per-source-row edge counts, and
+// foundation_pipeline_source_row_edges lists, within each row, that row's
+// compact edges in ascending index order — an order that depends only on
+// the graph. The deterministic r1_reverse device variant receives both as
+// kernel arguments after the packet.
+Kokkos::View<int*> foundation_pipeline_source_row_offsets;
+Kokkos::View<int*> foundation_pipeline_source_row_edges;
+// Grow-only scatter cursors over the source-row index: each deterministic
+// build copies the offsets into this member's prefix and consumes it with
+// atomics, so the steady state allocates nothing per call.
+Kokkos::View<int*> foundation_pipeline_source_row_cursors;
+// Scratch for the deterministic stress fold's first launch: one row of
+// nine folded slot sums per 128-thread stress block, written by that
+// block and folded in block order by the second launch. Sized on demand
+// in reduce_foundation_pipeline_stress; the default stress kernel never
+// touches it.
+Kokkos::View<double*> foundation_pipeline_stress_block_partials;
+// Monotonic atom offsets [0..num_nodes] for segmented foundation stress
+// reductions over joined batches; cached per (graph_generation, contents).
+Kokkos::View<std::int64_t*> foundation_pipeline_batch_atom_offsets;
+std::vector<std::int64_t> foundation_pipeline_batch_atom_offsets_host;
+std::uint64_t foundation_pipeline_batch_atom_offsets_generation = 0;
+// Internal packed-edge adapter metadata.  One entry per compact edge, owned
+// by the active-stream workspace and valid exactly while
+// foundation_pipeline_active_stream_valid is true.  The stream's receiver
+// offsets, source rows, and original-edge identities remain authoritative;
+// this view only makes the receiver-contiguous order explicit for the
+// experimental packed-edge reverse consumer.
+Kokkos::View<int*> foundation_pipeline_packed_edge_receivers;
+Kokkos::View<int*> foundation_pipeline_pair_types;
+Kokkos::View<int*> foundation_pipeline_original_edges;
+Kokkos::View<Precision*> foundation_pipeline_geometry;
+Kokkos::View<int*> foundation_pipeline_r0_spline_intervals;
+Kokkos::View<Precision*> foundation_pipeline_r0_spline_coordinates;
+Kokkos::View<int*> foundation_pipeline_r1_spline_intervals;
+Kokkos::View<Precision*> foundation_pipeline_r1_spline_coordinates;
+// Alchemical weights gathered to the compact stream while weights are
+// active: one per compact edge (aligned through original_edges) and one per
+// pipeline row. Empty for an unweighted evaluator, which publishes null
+// packet pointers (unity).
+Kokkos::View<double*> foundation_pipeline_edge_weights;
+Kokkos::View<double*> foundation_pipeline_node_weights;
+Kokkos::View<Precision*> foundation_pipeline_directed_forces;
+// Parameter-gradient replay scratch on the execution space, allocated
+// only while the replay mode is "kokkos": the compact edges grouped by
+// R0 coefficient cell (pair type, interval) with each cell's edges in
+// compact edge order (cell_edges), the per-edge flattened
+// (row, source species) segment that locates the edge's phi0 adjoint
+// block, and the R0 coefficient adjoint table the fold kernel writes
+// once per cell. The edge-sized views keep capacity and grow with the
+// compact edge stream; the host replay leaves all three empty.
+Kokkos::View<int*> foundation_pipeline_r0_gradient_cell_edges;
+Kokkos::View<int*> foundation_pipeline_r0_gradient_edge_segments;
+Kokkos::View<double*> foundation_pipeline_r0_gradient_coefficient_adjoints;
+// The R0 fold's fixed-order chunk reduce over its coefficient cells: the
+// chunk lists of foundation_pipeline_gradient_fold_chunk_edges
+// consecutive cell slots (chunk_begins/chunk_ends, one half-open slot
+// range per chunk item), the cell_count+1 chunk-item offsets per cell,
+// and the chunk partials each item's work item alone writes
+// (chunk_count*4*r0_functions doubles, one per cubic order and basis
+// function). The combine reads the cell's partials in ascending item
+// order and writes the coefficient adjoint table once; no atomicAdd
+// reaches a coefficient table or the partials table. The same growth and
+// admission rules as the R0 views above.
+Kokkos::View<int*> foundation_pipeline_r0_gradient_chunk_begins;
+Kokkos::View<int*> foundation_pipeline_r0_gradient_chunk_ends;
+Kokkos::View<int*> foundation_pipeline_r0_gradient_cell_chunk_offsets;
+Kokkos::View<double*> foundation_pipeline_r0_gradient_chunk_partials;
+// The R1 fold's grouping views: the compact edges grouped by R1
+// coefficient cell (pair type, R1 interval) with each cell's edges in
+// compact edge order (cell_edges), the
+// per-edge receiver row that locates the edge's phi1 adjoint block, the
+// R1 term table the host prepares once per node count and the kernel
+// reads on the execution space as r1_term_stride = 9 doubles per term (lm1,
+// path, coefficient, phi1_slab, phi1_row_stride, phi1_lme_local,
+// h1_slab, h1_row_stride, h1_m), and the R1 coefficient adjoint table
+// the fold kernel writes once per cell. The same growth and admission
+// rules as the R0 views.
+Kokkos::View<int*> foundation_pipeline_r1_gradient_cell_edges;
+Kokkos::View<int*> foundation_pipeline_r1_gradient_edge_rows;
+Kokkos::View<double*> foundation_pipeline_r1_gradient_terms;
+Kokkos::View<double*> foundation_pipeline_r1_gradient_coefficient_adjoints;
+// The R1 fold's fixed-order chunk reduce over its coefficient cells: the
+// chunk lists of foundation_pipeline_gradient_fold_chunk_edges
+// consecutive cell slots (chunk_begins/chunk_ends, one half-open slot
+// range per chunk item), the cell_count+1 chunk-item offsets per cell,
+// and the chunk partials each item's work item alone writes
+// (chunk_count*4*r1_functions doubles, one per cubic order and table
+// function). The combine reads the cell's partials in ascending item
+// order and writes the coefficient adjoint table once; no atomicAdd
+// reaches a coefficient table or the partials table. The same growth and
+// admission rules as the R1 views above.
+Kokkos::View<int*> foundation_pipeline_r1_gradient_chunk_begins;
+Kokkos::View<int*> foundation_pipeline_r1_gradient_chunk_ends;
+Kokkos::View<int*> foundation_pipeline_r1_gradient_cell_chunk_offsets;
+Kokkos::View<double*> foundation_pipeline_r1_gradient_chunk_partials;
+// The gradient replay's retained device scratch: the double copies of the
+// phi0/a0_adj and phi1/a1_adj slabs the dQ/A1 transposed GEMMs contract,
+// and the transposed products those GEMMs write. The host replay leaves
+// them empty; the kokkos replay grows them with their sources like the
+// views above, uses the first extent elements it needs and never reads
+// beyond them. They live on the execution space's memory, outside the
+// host-bytes admission, like the double copies they are.
+Kokkos::View<double*> foundation_pipeline_gradient_phi0_double;
+Kokkos::View<double*> foundation_pipeline_gradient_a0_adj_trans;
+Kokkos::View<double*> foundation_pipeline_gradient_dq_trans;
+Kokkos::View<double*> foundation_pipeline_gradient_phi1_double;
+Kokkos::View<double*> foundation_pipeline_gradient_a1_adj_trans;
+Kokkos::View<double*> foundation_pipeline_gradient_a1_gradient_trans;
+// The Phi1 expansion tables the R1 gradient term build reads: model
+// constants, so their host mirrors are taken once per table load instead
+// of once per replay, and retaken when a load replaces the tables.
+std::vector<int> foundation_pipeline_gradient_phi1_lme_host;
+std::vector<int> foundation_pipeline_gradient_phi1_lelm1lm2_host;
+std::vector<Precision> foundation_pipeline_gradient_phi1_clebsch_gordan_host;
+std::vector<int> foundation_pipeline_gradient_phi1_lm1_host;
+std::vector<int> foundation_pipeline_gradient_phi1_lm2_host;
+std::vector<int> foundation_pipeline_gradient_phi1_lel1l2_host;
+std::vector<int> foundation_pipeline_gradient_phi1_l_host;
+const void* foundation_pipeline_gradient_phi1_tables_identity = nullptr;
+// The chain after the fold and the projection adjoint as products: the
+// dQ adjoint and the model's A0/H0/projection factors the GEMMs contract,
+// the transposed dQ copy and the two product tables they write, and the
+// scaled deltas the elementwise pass produces. Grown and retained like the
+// views above, on the execution space's memory and outside the host-bytes
+// admission; the host replay keeps and uses them too, because the host
+// BLAS arm reads the same products.
+Kokkos::View<double*> foundation_pipeline_gradient_chain_dq;
+Kokkos::View<double*> foundation_pipeline_gradient_chain_dq_transposed;
+Kokkos::View<double*> foundation_pipeline_gradient_chain_a0;
+Kokkos::View<double*> foundation_pipeline_gradient_chain_h0;
+Kokkos::View<double*> foundation_pipeline_gradient_chain_projection;
+Kokkos::View<double*> foundation_pipeline_gradient_chain_products;
+Kokkos::View<double*> foundation_pipeline_gradient_chain_projection_products;
+Kokkos::View<double*> foundation_pipeline_gradient_chain_a0_delta;
+Kokkos::View<double*> foundation_pipeline_gradient_chain_h0_delta;
+Kokkos::View<double*> foundation_pipeline_gradient_chain_projection_delta;
+// The R0 radial tables the chain's projection factor reads: atom-position
+// independent, so one materialization per species pair per model load,
+// owned by the evaluator rather than the model object. Keyed by the pair;
+// the model identity beside it clears the table when a load replaces the
+// compact radial model.
+std::map<std::pair<int,int>, FactorizedRadialData>
+    foundation_pipeline_gradient_factorized_r0;
+const void* foundation_pipeline_gradient_factorized_r0_model = nullptr;
+// The compact networks' forward state at every spline node, per species
+// pair: model constants, so the R0/R1 reverses read the activations once
+// per pair per model load instead of repeating each node's forward pass.
+// Keyed by the network and the pair; the model identity beside it clears
+// the cache when a load replaces the compact radial model.
+std::map<std::pair<std::string,std::pair<int,int>>,
+    CompactRadialNetworkActivations>
+    foundation_pipeline_gradient_network_activations;
+const void* foundation_pipeline_gradient_network_activations_model = nullptr;
+// One R1 gradient fold term: the table lookups and the slab strides the
+// fold reads for one term. The slab offsets scale with the logical node
+// count, so the cached term table is rebuilt when the node count or the
+// active-species path counts change; the rest of each entry is a model
+// constant.
+struct FoundationR1GradientTerm {
+    int lm1;
+    int lm2;
+    std::size_t path;
+    double coefficient;
+    std::size_t phi1_slab;
+    std::size_t phi1_row_stride;
+    std::size_t phi1_lme_local;
+    std::size_t h1_slab;
+    std::size_t h1_row_stride;
+    std::size_t h1_m;
+};
+std::vector<FoundationR1GradientTerm> foundation_pipeline_gradient_r1_terms;
+std::array<std::size_t, 4> foundation_pipeline_gradient_r1_terms_paths{};
+int foundation_pipeline_gradient_r1_terms_nodes = -1;
+bool foundation_pipeline_gradient_r1_terms_valid = false;
+// Transient count/cursor scratch for the producer scan; retained capacity.
+Kokkos::View<int*> foundation_pipeline_active_counts;
+// Host-side epochs: geometry_epoch advances once per producer build,
+// completed_epoch records the epoch consumed by the last completed
+// evaluation, and the reducers reject mismatches as stale geometry.
+std::size_t foundation_pipeline_active_stream_builds = 0;
+std::uint64_t foundation_pipeline_active_epoch = 0;
+std::uint64_t foundation_pipeline_active_completed_epoch = 0;
+std::uint64_t foundation_pipeline_active_stream_generation = 0;
+bool foundation_pipeline_active_stream_valid = false;
+// Set by the prepared-positions evaluation entry after it refreshed the
+// retained reference/displacement geometry for the current graph token and
+// cleared by every evaluation start; tells the producer that this
+// evaluation's coordinates come from the retained double geometry state
+// rather than caller-supplied explicit xyz/r views.
+std::uint64_t foundation_pipeline_positions_geometry_generation = 0;
+// Active species set the fixed pipeline tables (Q and radial pair
+// coefficients) were last built for; compared against active_types to
+// rebuild tables when the active species set changes.
+std::vector<int> foundation_pipeline_active_types_host;
+
+void ensure_foundation_pipeline_workspace(int num_nodes, int num_edges);
+void prepare_foundation_pipeline_graph_state();
+// Device count/scan/fill building the receiver-major foundation-cutoff-active
+// compact edge stream for one C evaluation: strict transient double cutoff
+// classification from the entry-path geometry sources, packed float
+// geometry, spline interval/local metadata computed pre-cast in double, and
+// source row / symmetric pair / original candidate identities. Runs after
+// either prepared-position geometry entry point and before C ZBL. In
+// prepared-positions mode the double geometry is recomputed from the
+// retained reference/displacement state; otherwise the caller's explicit
+// xyz/r views are consumed as transient producer input.
+// The count, scan and receiver-offset kernels are whole-graph and run once
+// per graph generation; the fill runs for the window's rows with tile-local
+// cursors from zero while every stored identity stays global. A zero
+// row_count is an empty window (the counts the carving needs, no fill).
+void prepare_foundation_pipeline_active_stream(
+    int num_nodes,
+    Kokkos::View<const double*> xyz,
+    Kokkos::View<const double*> r,
+    bool positions_geometry,
+    std::int64_t row_begin = 0,
+    std::int64_t row_count = -1);
+// Reallocates the compact stream's per-edge views to the tile capacity and
+// publishes it as the workspace's edge capacity (the tiled walk calls it
+// once, after the carving, before the first tile's fill).
+void shrink_foundation_pipeline_edge_stream(std::size_t capacity);
+// Allocates and zeroes the tiled walk's once-only reduction buffers
+// (atom_forces and the stress tensor) before the first tile; each tile's
+// pass then folds its forces and stress into them.
+void begin_foundation_pipeline_tiled_folds();
+// Which parts of one tile's fold run: the two-layer walk folds each phase
+// separately -- `forces` scatters only what ZBL assigned (phase A), while
+// `density_a1` and `density_a0` run one density-reverse arm each beside
+// the scatter (phases B and C); `all` is the single-layer walk's one fold
+// after the tile's whole pass, both arms the admission enables.
+enum class FoundationPipelineTiledFold {
+    forces,
+    density_a1,
+    density_a0,
+    all,
+};
+// One tile's force and stress fold over its own rows and edges: the density
+// coordinate reverse, the atom-force scatter and the stress virial, exactly
+// the finalize's arithmetic restricted to the window (the buffer was zeroed
+// by begin_foundation_pipeline_tiled_folds).
+void fold_foundation_pipeline_tile(
+    std::int64_t row_begin, std::int64_t row_count,
+    std::int64_t edge_begin, std::int64_t edge_count, double volume,
+    FoundationPipelineTiledFold part);
+// The fold's two windowed reductions: the same arithmetic as the whole-graph
+// reducers, over the window's rows and its tile-local edge indices. The
+// buffers are zeroed once by begin_foundation_pipeline_tiled_folds, so each
+// tile's call accumulates.
+void reduce_foundation_pipeline_atom_forces_window(
+    std::uint64_t graph_generation, int row_begin, int row_count,
+    int edge_base, bool zero);
+void reduce_foundation_pipeline_stress_window(
+    double volume, std::uint64_t graph_generation, int row_begin,
+    int row_count, int edge_base, bool zero);
+// Rejects evaluations whose compact stream is stale for the requested graph
+// token; used by the pipeline itself and by the compact reducers.
+void validate_foundation_pipeline_active_stream(
+    std::uint64_t graph_generation, bool require_completed) const;
+// Rebuilds active-species Q and symmetric radial pair coefficients after
+// active_types changes; no-op when the table set is
+// current. Called from prepare_active_types once the module is ready.
+void refresh_foundation_pipeline_active_tables();
+// Uploads every model-derived fixed pipeline table (M0/M1 weights, folded
+// readout, phi path offsets, R1 term tables, atomic energies) from the
+// foundation pipeline payload and model views. Backend-neutral; shared by
+// the CUDA bundle loader and the single-stage host module loader.
+void materialize_foundation_pipeline_model_tables();
+// Device bytes of every uploaded fixed pipeline table (species/channel
+// weights, Q, radial pair coefficients, tree topology, folded readout).
+// The two row permutation maps are excluded: their extent is stale during
+// planning (allocated later by prepare_foundation_pipeline_graph_state), so
+// the workspace estimate owns their retained capacity instead.
+// foundation_pipeline_atomic_energies aliases the shared model energies
+// allocation and is intentionally excluded.
+std::size_t foundation_pipeline_fixed_table_bytes() const;
+// Rejects active memory/harmonic policies that the candidate plan cannot
+// run under (Y-only harmonics, tiled fixed workspaces).
+void check_foundation_pipeline_plan_conflicts();
+// Fails closed when a legacy node-major feature allocation is attempted
+// while the foundation pipeline policy is active: the candidate owns its
+// angular-slab feature buffers, and a legacy allocation there would be a
+// duplicate full feature graph.
+void reject_legacy_node_major_allocation() const;
+bool foundation_pipeline_admitted(
+    int num_nodes, int num_edges,
+    Kokkos::View<const int*> node_types,
+    Kokkos::View<const int*> num_neigh,
+    Kokkos::View<const int*> neigh_indices,
+    Kokkos::View<const int*> neigh_types,
+    Kokkos::View<const double*> xyz,
+    Kokkos::View<const double*> r) const;
+// True for a distributed graph: some local feature rows own no edge and the
+// prepared graph was expanded to one receiver row per feature. Only the
+// distributed entries run that shape.
+bool foundation_pipeline_requires_distributed_entries() const;
+// Throws by name when a single cursor reaches it outside the entries' own
+// begin.
+void refuse_single_cursor_on_two_layer_ghost_graph() const;
+// The staged distributed three-phase protocol over the ordinary two-layer
+// cursor; the cursor's checkpoint tables are unchanged. begin runs to
+// `gemm_h1_forward`; continue copies the communicated ghost rows of `h1`
+// into the slab and runs to `r1_reverse`; finish runs the rest of the walk
+// and reduces the forces (and the stress for a positive volume). Explicit
+// edge geometry is optional: empty views select the prepared-positions
+// geometry, and a zero token means the graph prepared now.
+void begin_foundation_distributed_evaluation(
+    Kokkos::View<const double*> xyz = {},
+    Kokkos::View<const double*> r = {},
+    std::uint64_t execution_graph_generation = 0);
+void continue_foundation_distributed_evaluation(
+    Kokkos::View<const float***, Kokkos::LayoutRight> communicated_h1);
+void finish_foundation_distributed_evaluation(double volume = 0.0);
+// The tiled three-phase protocol: the same two-layer walk over the tiled
+// plan's carved row tiles, split around the H1 exchange. begin validates as
+// the one-call tiled walk, arms the single-cursor guard, carves the tiles,
+// keeps the fold volume and runs phase A; continue copies the communicated
+// ghost rows of `h1` into the graph-sized slab, zeroes `h1_adj` and runs
+// phase B; finish runs phase C and the finalize, leaves the results in the
+// three result views and clears the protocol. A graph without ghost rows is
+// the full walk of its rank, and a graph with no rows advances without
+// kernels. Each entry refuses by name when called out of order, on a graph
+// the protocol no longer holds, or for a model the walk does not serve.
+void begin_tiled_foundation_pipeline_evaluation(
+    Kokkos::View<const double*> xyz, Kokkos::View<const double*> radii,
+    std::int64_t tile_rows, double volume);
+void continue_tiled_foundation_pipeline_evaluation(
+    Kokkos::View<const float***, Kokkos::LayoutRight> communicated_h1);
+void finish_tiled_foundation_pipeline_evaluation();
+// The node capacity the H1 helpers lay their row gathers out at: the
+// tiled protocol's row slabs are the tile while its h1 and h1_adj stay
+// whole-graph, so the helpers address the graph's slab while it is active.
+std::size_t foundation_h1_layout_capacity() const;
+// Gathered [rows][num_LM][num_channels] row-major copies of the two angular
+// H1 slabs. The slab itself is [l][row][m][channel]; a row is only
+// block-contiguous, so these views own a fresh buffer per call.
+Kokkos::View<Precision***, Kokkos::LayoutRight>
+    foundation_pipeline_h1_view() const;
+Kokkos::View<Precision***, Kokkos::LayoutRight>
+    foundation_pipeline_h1_adj_view() const;
+// One slab row in whole-module's double buffer convention.
+void pack_foundation_h1(int row, double* buffer) const;
+void pack_foundation_h1_adj(int row, double* buffer) const;
+void add_foundation_h1_adj(int row, const double* buffer);
+std::uint64_t foundation_distributed_graph_generation = 0;
+std::shared_ptr<symmetrix::foundation_pipeline::
+    FoundationPipelineCursor<Precision>>
+    foundation_distributed_cursor;
+void require_foundation_distributed_phase(
+    FoundationDistributedPhase phase, const char* name, const char* previous) const;
+void require_foundation_distributed_graph() const;
+void reset_foundation_distributed_evaluation() noexcept;
+void require_tiled_distributed_phase(
+    FoundationTiledDistributedPhase phase, const char* name,
+    const char* previous) const;
+void require_tiled_distributed_graph() const;
+// Clears the tiled protocol's state. `restore_capacities` is the abandon
+// path: the capacities the begin published go back to the values they had
+// before it. The complete path keeps the tile published, exactly as the
+// one-call walk leaves it, so a later cursor step of a finished walk keeps
+// the tile allocation.
+void clear_foundation_tiled_distributed_state(
+    bool restore_capacities) noexcept;
+// The tiled walk's per-tile machinery, shared by the one-call entry and the
+// three-phase protocol: the window and stream prelude, the named
+// transitions, the tile's ZBL, the three phase passes and the two layer
+// boundaries between them.
+void enter_foundation_pipeline_tile(
+    symmetrix::foundation_pipeline::FoundationPipelineCursor<Precision>& cursor,
+    const FoundationPipelineTile& tile);
+void run_foundation_pipeline_tile_transitions(
+    symmetrix::foundation_pipeline::FoundationPipelineCursor<Precision>& cursor,
+    const FoundationPipelineTile& tile,
+    std::initializer_list<std::string_view> transitions);
+void run_foundation_pipeline_zbl_tile(
+    const FoundationPipelineTile& tile);
+void zero_foundation_pipeline_tile_forces(
+    const FoundationPipelineTile& tile);
+void run_foundation_pipeline_prefix_tile(
+    symmetrix::foundation_pipeline::FoundationPipelineCursor<Precision>& cursor,
+    const FoundationPipelineTile& tile,
+    bool& zbl_consumed, double volume);
+void run_foundation_pipeline_middle_tile(
+    symmetrix::foundation_pipeline::FoundationPipelineCursor<Precision>& cursor,
+    const FoundationPipelineTile& tile,
+    double volume);
+void run_foundation_pipeline_suffix_tile(
+    symmetrix::foundation_pipeline::FoundationPipelineCursor<Precision>& cursor,
+    const FoundationPipelineTile& tile,
+    double volume);
+void run_foundation_pipeline_h1_boundary();
+void run_foundation_pipeline_h1_adjoint_boundary();
+// Re-sizes the staged workspace for the tiled plan: the row slabs are the
+// tile while a two-layer plan keeps h1 and h1_adj whole-graph (the design's
+// D2), and the report's workspace bytes follow the graph.
+void publish_tiled_foundation_pipeline_workspace(
+    std::size_t slab_rows, std::size_t graph_rows);
+// Field-free callers leave `electric_field` empty; a field-coupled model
+// must pass a graph-level (3,) field, which the staged route requires.
+void execute_foundation_pipeline(
+    int num_nodes, Kokkos::View<const double*> electric_field = {});
+void execute_foundation_pipeline_impl(
+    int num_nodes, Kokkos::View<const double*> electric_field,
+    symmetrix::foundation_pipeline::FoundationPipelineCursor<Precision>* cursor);
+// Throw the named refusal when the opt-in fused 3xFP16 whole-product GEMM
+// range guard recorded a violation, leaving the status word zeroed for a
+// later call.
+void check_foundation_fused_gemm_status();
+void foundation_pipeline_begin(
+    int num_nodes, Kokkos::View<const double*> xyz,
+    Kokkos::View<const double*> r, bool positions_geometry);
+symmetrix::foundation_pipeline::FoundationPipelineTopology
+foundation_pipeline_cursor_topology() const;
+friend class symmetrix::foundation_pipeline::FoundationPipelineCursor<Precision>;
+// Fixed evaluator tables/scalars for the shared packet builder, referencing
+// the current member views (rebuilt fresh at every launch because active-type
+// refresh may reallocate them).
+symmetrix::foundation_pipeline::FoundationPipelineReadOnlyTables
+foundation_pipeline_read_only_tables() const;
+void reduce_foundation_pipeline_atom_forces(
+    std::uint64_t graph_generation);
+void record_model_file_sha256(const std::string& filename);
+// Raw model-file identity recorded at construction.
+const std::string& foundation_model_file_sha256() const;
+// Build-embedded native source content hash (unknown when unqualified).
+std::string foundation_native_source_sha256() const;
+void reduce_foundation_pipeline_stress(
+    double volume, std::uint64_t graph_generation);
+void reduce_foundation_pipeline_segmented_stress(
+    std::span<const std::int64_t> atom_offsets,
+    std::span<const double> volumes,
+    std::uint64_t graph_generation);
 bool standard_r0_module_ready = false;
 R0Implementation selected_r0_implementation = R0Implementation::generic;
 std::string selected_r0_artifact_origin;
@@ -922,22 +1775,13 @@ std::string standard_r0_model_structure_fingerprint;
 std::size_t standard_r0_module_launch_count = 0;
 // R0 launches through the loaded device module only (a subset of the above).
 std::size_t r0_device_module_launch_count = 0;
+std::size_t standard_r0_prepared_forward_launch_count = 0;
+std::size_t standard_r0_prepared_coordinate_reverse_launch_count = 0;
+bool standard_r0_segmented_forward_active = false;
 bool standard_r0_density_scale_fused = false;
-void compute_R0(const int num_nodes,
-                Kokkos::View<const int*> node_types,
-                Kokkos::View<const int*> num_neigh,
-                Kokkos::View<const int*> neigh_types,
-                Kokkos::View<const double*> r);
-
 // R1
 RadialFunctionSetKokkos<Precision> radial_1;
 Kokkos::View<Precision**,Kokkos::LayoutRight> R1, R1_deriv;
-void compute_R1(const int num_nodes,
-                Kokkos::View<const int*> node_types,
-                Kokkos::View<const int*> num_neigh,
-                Kokkos::View<const int*> neigh_types,
-                Kokkos::View<const double*> r,
-                bool include_derivatives = true);
 
 // Spherical harmonics
 Kokkos::View<Precision*> xyz_shuffled;
@@ -959,10 +1803,6 @@ void compute_Y(
 
 // A0
 Kokkos::View<Precision***,Kokkos::LayoutRight> A0, A0_adj;
-void compute_A0(const int num_nodes,
-                Kokkos::View<const int*> node_types,
-                Kokkos::View<const int*> num_neigh,
-                Kokkos::View<const int*> neigh_types);
 void compute_A0_streamed(
     const int num_nodes,
     Kokkos::View<const int*> node_types,
@@ -970,12 +1810,6 @@ void compute_A0_streamed(
     Kokkos::View<const int*> neigh_types,
     Kokkos::View<const double*> r,
     int edge_begin = 0);
-void reverse_A0(const int num_nodes,
-                Kokkos::View<const int*> node_types,
-                Kokkos::View<const int*> num_neigh,
-                Kokkos::View<const int*> neigh_types,
-                Kokkos::View<const double*> xyz,
-                Kokkos::View<const double*> r);
 void reverse_A0_streamed(
     const int num_nodes,
     Kokkos::View<const int*> node_types,
@@ -1084,11 +1918,13 @@ void launch_M0_module_reverse(
 
 // H1
 Kokkos::View<Precision***,Kokkos::LayoutRight> H1, H1_adj, H1_pre_linear_up;
-// Generic FP32 Phi1 reverse accumulates shared source adjoints in FP64 before
-// one final conversion. The persistent view avoids allocation on repeated runs.
-Kokkos::View<double***,Kokkos::LayoutRight> H1_adj_fp64_accumulator;
 Kokkos::View<Precision***,Kokkos::LayoutRight>
     H1_weights, H1_weights_trans, H1_product_weights, H1_linear_up_weights;
+// Transposes of the split v4 weights, used only by the staged field reverse
+// (S1_adj = h1_adj*U_l^T, m0_adj = S0_adj*P_l^T). Built beside the other H1
+// tables, for field models only.
+Kokkos::View<Precision***,Kokkos::LayoutRight>
+    H1_product_weights_trans, H1_linear_up_weights_trans;
 bool first_interaction_residual = false;
 Kokkos::View<Precision***,Kokkos::LayoutRight> H1_first_residual_weights;
 Kokkos::View<Precision***,Kokkos::LayoutRight> H1_first_residual_fused_weights;
@@ -1128,6 +1964,11 @@ void add_H1_first_residual(
     Kokkos::View<const int*> node_types,
     bool fused);
 
+// The selected document carries an LES section (model_type MACELES). The
+// staged MACELES route refuses adjoint reuse: its charge readout is not
+// reuse-safe, while the whole-module route keeps the explicit opt-in.
+bool has_les_section = false;
+
 // MACEField coupling after H1 product
 bool has_field_coupling;
 int num_field_paths = 0;
@@ -1141,6 +1982,15 @@ Kokkos::View<int*> field_component_entry_offsets;
 Kokkos::View<int*> field_component_entries;
 Kokkos::View<Precision*> field_entry_coefficient;
 Kokkos::View<Precision***,Kokkos::LayoutRight> field_path_matrix;
+// Transpose of each compiled path matrix [num_paths, channels, channels],
+// built beside field_path_matrix for the staged reverse GEMM so every field
+// product is emitted non-transposed (the batched CUDA launcher has no
+// transpose mode). The input/output angular ranks of each compiled path are
+// also retained here: the staged GEMM legs need the slab offsets and widths on
+// the host, and the device entry tables carry global lm indices only.
+Kokkos::View<Precision***,Kokkos::LayoutRight> field_path_matrix_trans;
+std::vector<int> field_path_input_l;
+std::vector<int> field_path_output_l;
 Kokkos::View<Precision***,Kokkos::LayoutRight> field_path_up_matrix;
 Kokkos::View<double*> electric_field_adj;
 Kokkos::View<double*> electric_field_hessian;
@@ -1227,14 +2077,6 @@ Kokkos::View<int*> Phi1_lme, Phi1_lelm1lm2;
 Kokkos::View<Precision*> Phi1_clebsch_gordan;
 Kokkos::View<Precision***,Kokkos::LayoutRight> Phi1r, dPhi1r;
 Kokkos::View<Precision***,Kokkos::LayoutRight> Phi1, dPhi1;
-void compute_Phi1(const int num_nodes, Kokkos::View<const int*> num_neigh, Kokkos::View<const int*> neigh_indices);
-void compute_Phi1_streamed(
-    const int num_nodes,
-    Kokkos::View<const int*> node_types,
-    Kokkos::View<const int*> num_neigh,
-    Kokkos::View<const int*> neigh_indices,
-    Kokkos::View<const int*> neigh_types,
-    Kokkos::View<const double*> r);
 void compute_Phi1_streamed_jit(
     const int num_nodes,
     Kokkos::View<const int*> node_types,
@@ -1242,17 +2084,6 @@ void compute_Phi1_streamed_jit(
     Kokkos::View<const int*> neigh_indices,
     Kokkos::View<const int*> neigh_types,
     Kokkos::View<const double*> r);
-void reverse_Phi1(const int num_nodes, Kokkos::View<const int*> num_neigh, Kokkos::View<const int*> neigh_indices, Kokkos::View<const double*> xyz, Kokkos::View<const double*> r, bool zero_dxyz = true, bool zero_H1_adj = true);
-void reverse_Phi1_streamed(
-    const int num_nodes,
-    Kokkos::View<const int*> node_types,
-    Kokkos::View<const int*> num_neigh,
-    Kokkos::View<const int*> neigh_indices,
-    Kokkos::View<const int*> neigh_types,
-    Kokkos::View<const double*> xyz,
-    Kokkos::View<const double*> r,
-    bool zero_dxyz = true,
-    bool zero_H1_adj = true);
 
 // TODO for testing of Phi1 strategies
 Kokkos::View<int*> Phi1_lm1, Phi1_lm2, Phi1_lel1l2;
@@ -1428,6 +2259,14 @@ Kokkos::View<int*> execution_prepared_feature_types;
 Kokkos::View<int*> execution_prepared_num_neigh;
 Kokkos::View<int*> execution_prepared_neigh_indices;
 Kokkos::View<int*> execution_prepared_neigh_types;
+Kokkos::View<int*> execution_prepared_edge_types;
+Kokkos::View<int*> execution_prepared_r1_pair_types;
+Kokkos::View<int*> execution_prepared_r1_active;
+Kokkos::View<int*> execution_prepared_r1_spline_intervals;
+Kokkos::View<Precision*> execution_prepared_r1_local_coordinates;
+Kokkos::View<int*> execution_prepared_r0_edge_types;
+Kokkos::View<int*> execution_prepared_neighbor_offsets;
+Kokkos::View<int*> execution_prepared_neighbor_edges;
 // Owning graph views retain admitted high-water capacity. The views above and
 // streamed_first_neigh are active-prefix subviews consumed by kernels.
 Kokkos::View<int*> execution_source_chunk_offsets_storage;
@@ -1441,6 +2280,14 @@ Kokkos::View<int*> execution_prepared_feature_types_storage;
 Kokkos::View<int*> execution_prepared_num_neigh_storage;
 Kokkos::View<int*> execution_prepared_neigh_indices_storage;
 Kokkos::View<int*> execution_prepared_neigh_types_storage;
+Kokkos::View<int*> execution_prepared_edge_types_storage;
+Kokkos::View<int*> execution_prepared_r1_pair_types_storage;
+Kokkos::View<int*> execution_prepared_r1_active_storage;
+Kokkos::View<int*> execution_prepared_r1_spline_intervals_storage;
+Kokkos::View<Precision*> execution_prepared_r1_local_coordinates_storage;
+Kokkos::View<int*> execution_prepared_r0_edge_types_storage;
+Kokkos::View<int*> execution_prepared_neighbor_offsets_storage;
+Kokkos::View<int*> execution_prepared_neighbor_edges_storage;
 Kokkos::View<int*> streamed_first_neigh_storage;
 Kokkos::View<double*> execution_prepared_xyz;
 Kokkos::View<Precision*> execution_prepared_unit_direction;
@@ -1517,7 +2364,7 @@ HarmonicStoragePolicy harmonic_storage_policy_request =
     HarmonicStoragePolicy::retained;
 std::string harmonic_storage_selection_reason = "explicit retained policy";
 bool low_memory_request = false;
-bool allow_fixed_workspace_ = false;
+bool use_tiled_execution_ = false;
 LowMemoryPolicy low_memory_policy = LowMemoryPolicy::disabled;
 symmetrix::execution::ExecutionPlanReport execution_plan_;
 std::string execution_plan_debug_id_;
@@ -1548,7 +2395,7 @@ std::string y_only_direct_harmonics_admission_reason() const;
 symmetrix::execution::PlanCandidateSpace plan_candidate_space() const;
 void select_low_memory_policy_for_graph(
     int num_receivers, int num_feature_nodes, std::size_t num_edges,
-    std::span<const int> num_neigh);
+    std::span<const int> num_neigh, bool graph_carries_positions_geometry);
 void refresh_execution_plan_report();
 void apply_low_memory_policy(LowMemoryPolicy policy);
 LowMemoryPolicy preferred_speed_policy(std::size_t num_edges = 0) const;
@@ -1584,6 +2431,9 @@ std::vector<int> execution_chunk_edge_offsets_host;
 int execution_schedule_num_nodes = 0;
 int execution_schedule_num_feature_nodes = 0;
 int execution_prepared_num_feature_nodes = 0;
+// Owned receiver rows of a distributed two-layer graph: the leading local
+// feature ids. Equal to the prepared node count on a single-rank graph.
+int execution_prepared_owned_receivers = 0;
 int execution_schedule_num_chunks = 0;
 enum class FactorizedDistributedPhase {
     idle,
@@ -1628,8 +2478,29 @@ std::size_t factorized_stage_fence_count = 0;
 std::size_t factorized_jit_launch_count = 0;
 std::size_t factorized_jit_forward_launch_count = 0;
 std::size_t factorized_jit_reverse_launch_count = 0;
+std::size_t factorized_jit_prepared_r1_reverse_launch_count = 0;
 double factorized_last_graph_prepare_ms = 0.0;
 double factorized_last_evaluation_ms = 0.0;
+// Pinned staging for the per-evaluation position upload. A pageable source
+// makes the H2D call block until the copy drains behind the already-queued
+// setup kernels; two buffers alternate so a reuse cannot race an in-flight
+// copy from the previous evaluation.
+Kokkos::View<double*, Kokkos::SharedHostPinnedSpace>
+    factorized_positions_staging[2];
+std::uint64_t factorized_positions_staging_index = 0;
+// Pinned staging for the prepared-result readback: node energies, atom forces
+// and the stress tensor leave the device through these buffers under one
+// fence instead of one blocking copy per property.
+Kokkos::View<Precision*, Kokkos::SharedHostPinnedSpace>
+    factorized_results_energy_staging;
+Kokkos::View<double*, Kokkos::SharedHostPinnedSpace>
+    factorized_results_scalar_staging;
+// The opt-in fused 3xFP16 whole-product GEMM range-guard status: one device
+// int owned by this evaluator and its pinned host readback slot, allocated
+// once.
+Kokkos::View<int*> foundation_fused_gemm_status;
+Kokkos::View<int*, Kokkos::SharedHostPinnedSpace>
+    foundation_fused_gemm_status_host;
 bool factorized_operator_benchmark_ready = false;
 std::uint64_t factorized_operator_benchmark_token_counter = 0;
 std::uint64_t factorized_operator_benchmark_token = 0;
@@ -1678,9 +2549,20 @@ std::vector<double> factorized_observer_directed_force_delta;
 std::vector<double> factorized_observer_directed_force_before;
 std::vector<double> standard_r0_observer_directed_force_delta;
 std::vector<double> standard_r0_observer_directed_force_before;
+std::vector<FoundationObserverField> foundation_pipeline_observer_fields;
 bool execution_parameter_gradients_enabled = false;
 bool execution_parameter_gradients_ready = false;
 std::size_t execution_parameter_gradients_max_bytes = 256u*1024u*1024u;
+// The staged gradient replay mode: "host" is the serial host replay (the
+// reference the parity tests compare against) and the default, because the
+// recorded cost shows "kokkos" slower wherever "host" fits (2,086.1
+// against 981.1 us/atom of gradient cost at 1,029 atoms); "kokkos"
+// computes the per-edge network folds as Kokkos kernels and the dQ/A1
+// products as GEMMs in double over double slab copies on the evaluator's
+// execution space, mirroring no per-node or per-edge slab to the host,
+// and is the mode whose admission bounds host bytes, so it serves a cell
+// "host" refuses.
+std::string execution_parameter_gradient_replay = "host";
 std::size_t execution_parameter_gradients_result_bytes = 0;
 std::size_t execution_parameter_gradients_workspace_bytes = 0;
 double execution_parameter_gradients_r1_ms = 0.0;
@@ -1708,6 +2590,16 @@ bool edge_geometry_policy_pinned = false;
 Kokkos::View<double*> mh0_a1_scale_adjoint;
 Kokkos::View<double*> mh0_a0_scale_adjoint;
 bool use_mh0_adjoint_reuse() const;
+bool mh0_adjoint_reuse_admitted() const;
+bool use_foundation_adjoint_reuse() const;
+bool foundation_pipeline_ghost_feature_graph() const;
+void prepare_foundation_state_policy_views();
+template <typename Visitor>
+void visit_foundation_reuse_pairs(Visitor&& visit);
+void validate_foundation_reuse_access() const;
+void validate_foundation_reuse_access(
+    const std::string& stage, const std::string& access,
+    const std::string& alias_class) const;
 bool m0_reverse_captures_a0_scale_adjoint() const;
 bool use_h1_m0_adjoint_ping_pong() const;
 void prepare_mh0_state_policy_views();
@@ -1737,8 +2629,14 @@ void compute_execution_density_parameter_gradients(
     Kokkos::View<const double*> r,
     Kokkos::View<Precision***,Kokkos::LayoutRight> output,
     Kokkos::View<Precision***,Kokkos::LayoutRight> output_adjoint);
+const FactorizedRadialData& foundation_gradient_factorized_r0(
+    int type_i, int type_j);
+const CompactRadialNetworkActivations&
+foundation_gradient_network_activations(
+    const std::string& network, int type_i, int type_j, bool factorized);
 void begin_factorized_observation(int num_nodes, int num_edges);
 void update_factorized_workspace_accounting();
+void update_factorized_schedule_accounting();
 void refresh_factorized_workspace_readiness();
 std::size_t estimate_factorized_state_workspace_bytes(
     int chunk_size,
@@ -1826,6 +2724,18 @@ int resolve_execution_persistent_blocks(
     const Kokkos::DefaultExecutionSpace& execution_space,
     std::size_t work_items,
     std::string_view stage);
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
+// Grid for an R0 device-module stage, derived from the loaded cubin's
+// residency unless the static policy or an admitted calibration override
+// selects otherwise. Records the stage's diagnostic.
+int resolve_r0_device_module_blocks(
+    symmetrix::execution::R0LaunchStage stage,
+    std::int64_t base_items,
+    bool retain_harmonic_gradients,
+    int static_blocks,
+    const Kokkos::DefaultExecutionSpace& execution_space,
+    std::string_view stage_name);
+#endif
 int apply_kernel_launch_profile(
     const symmetrix::execution::LaunchProfile* profile,
     std::string_view implementation_id,
@@ -1842,7 +2752,6 @@ int resolve_jit_device_plugin_persistent_blocks(
     std::size_t work_items,
     std::string_view stage);
 #endif
-void invalidate_all_interactions_prepared_graph();
 void reserve_execution_geometry_workspace(int num_edges);
 void ensure_execution_result_capacity(
     int num_receivers, int num_feature_nodes, int num_edges);
@@ -1976,7 +2885,6 @@ std::size_t macefield_response_phi1_generic_launch_count = 0;
 std::size_t macefield_response_a0_fused_launch_count = 0;
 std::size_t macefield_response_a0_generic_launch_count = 0;
 std::size_t macefield_response_radial_inline_evaluation_count = 0;
-std::size_t macefield_response_radial_materialized_evaluation_count = 0;
 std::size_t macefield_response_phi1r_slab_launch_count = 0;
 std::size_t macefield_response_phi1r_generic_launch_count = 0;
 bool macefield_response_cg_tables_built = false;
@@ -2064,6 +2972,7 @@ virtual void after_model_evaluation_fence();
 virtual void finish_model_evaluation(int num_nodes);
 virtual void compose_model_forces(int num_nodes);
 virtual void compose_model_stress(double volume);
+virtual bool supports_foundation_pipeline() const;
 virtual void validate_model_capability(MACEModelCapability capability) const;
 virtual void validate_model_execution_mode(ExecutionMode mode) const;
 virtual void on_model_execution_mode_change(

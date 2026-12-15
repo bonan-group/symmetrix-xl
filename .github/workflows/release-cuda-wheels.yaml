@@ -42,9 +42,37 @@ jobs:
           publish_pypi: ${{ inputs.publish_pypi }}
           publish_testpypi: ${{ inputs.publish_testpypi }}
 
+  canonical-model-inputs:
+    name: Export verified canonical model JSON
+    needs: release-metadata
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install pinned torch export toolchain
+        run: |
+          python -m pip install --disable-pip-version-check \
+            --index-url https://download.pytorch.org/whl/cpu torch==2.15.0
+          python -m pip install --disable-pip-version-check \
+            mace-torch==0.3.16 e3nn==0.4.4
+      - name: Export canonical model JSON and verify manifest pins
+        env:
+          SYMMETRIX_CANONICAL_CHECKPOINT_ROOT: ${{ runner.temp }}/canonical-checkpoints
+        run: |
+          python tools/export_canonical_model_inputs.py \
+            --output canonical-model-json
+      - name: Upload canonical model input artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: canonical-model-json
+          path: canonical-model-json
+          if-no-files-found: error
+
   build:
     name: Build CUDA ${{ matrix.cuda_major }} ${{ matrix.target }}
-    needs: release-metadata
+    needs: [release-metadata, canonical-model-inputs]
     runs-on: ubuntu-latest
     # Recorded CUDA release builds run 150-240 minutes per ABI/target.
     timeout-minutes: 360
@@ -62,12 +90,30 @@ jobs:
         with:
           submodules: recursive
 
+      - name: Download canonical model JSON
+        uses: actions/download-artifact@v4
+        with:
+          name: canonical-model-json
+          path: canonical-model-json
+
       # ubuntu-latest may not ship a python3.12 binary (the 26.04 image
       # moved past it); provision the exact interpreter the wheel check
       # installs the cp312 wheel with.
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
+
+      - name: Verify canonical model inputs before the build arm
+        run: |
+          python tools/_symmetrix_build/prebuilt_operator_artifacts.py \
+            model-inputs \
+            --manifest symmetrix/source/symmetrix/foundation_operator_manifest.json \
+            --canonical-json-root canonical-model-json \
+            --backend cuda \
+            --target ${{ matrix.target }} \
+            --precision float32 \
+            --precision float64 \
+            --output canonical-model-inputs.json
 
       - name: Build and repair in the manylinux CUDA container
         env:

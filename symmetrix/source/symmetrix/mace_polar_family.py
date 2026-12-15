@@ -5,8 +5,11 @@ suffix.  The family is detected by its own model type -- the stamp the family's
 extractor writes, so an MH-1 file is never admitted here and a polar file is
 never captured by the MH-1 entry -- and it declares the public Polar sibling
 evaluator, the Polar frontend schema and extractor, the
-backbone-delta contract identity its models carry, and the two routings every
-family declares.
+backbone-delta contract identity its models carry, and the one whole-model
+routing every family declares.  Its staged execution surface is the MH-1
+bundle's own declaration mounted unchanged: the backbone's stage set projects
+through the shared MH-1 cursor, so no second stage registry or resolver is
+declared here.
 
 What the family's *evaluator* is: ``MacePolarKokkosT``, a public family
 evaluator that is a sibling of ``MaceNonlinearKokkosT`` over the same
@@ -24,6 +27,7 @@ declared by the program and the implementation registry, not by this entry.
 
 from __future__ import annotations
 
+
 from .family_registry import (
     ArtifactAdapter,
     CapabilityDeclaration,
@@ -36,6 +40,7 @@ from .family_registry import (
     Symbol,
 )
 from .family_registry import COMPACT_MODE_VOCABULARY
+from .mace_nonlinear_family import MH1_STAGED
 
 # The polar family shares the compact frontend, so it declares the compact
 # execution-mode vocabulary the compact model family owns, exactly as the MH-1
@@ -67,19 +72,14 @@ FAMILY_ENTRY = FamilyEntry(
         ),
     ),
     modes=COMPACT_MODE_VOCABULARY,
-    # ``direct`` loads the generated MH-1 backbone subprogram; ``reference``
-    # keeps the artifact-free portable MH-1 backbone through the whole-
-    # evaluator entry point. The native-mode spelling is a frontend JIT control
-    # token for this family and is not handed to the evaluator because the
-    # public family frontend does not expose the generic ``mode_handshake``
-    # surface. The internal backbone still supports prepared streamed-edge
-    # execution. Both routes use the same native public-result collector:
-    # isolated stress is exactly zero, while a periodic result includes the
-    # reciprocal and analytic cell adjoints.
-    routings=(
-        Routing(key="direct", native_mode="direct", surface="whole_model"),
-        Routing(key="reference", native_mode="materialized", surface="whole_model"),
-    ),
+    # ``direct`` is the family's whole-model surface: one native transaction
+    # that needs no generated artifact. The native-mode spelling is a frontend
+    # JIT control token for this family and is not handed to the evaluator
+    # because the public family frontend does not expose the generic
+    # ``mode_handshake`` surface. The route uses the native public-result
+    # collector: isolated stress is exactly zero, while a periodic result
+    # includes the reciprocal and analytic cell adjoints.
+    routings=(Routing(key="direct", native_mode="direct", surface="whole_model"),),
     schema=Symbol("mace_polar_schema"),
     extractor=Symbol("extract_mace_polar", "extract_mace_polar_data"),
     # The family's models carry the backbone-delta identity beside the backbone's
@@ -122,17 +122,16 @@ FAMILY_ENTRY = FamilyEntry(
     ),
     capabilities=CapabilityDeclaration(family="polar-mace"),
     frontend_adapter=Symbol("mace_polar_frontend", "MacePolarFrontendAdapter"),
-    # The surfaces the frontend reads.  Both public routings execute the same
-    # family-owned whole-model lifecycle; ``direct`` additionally prepares a
-    # generated backbone artifact.  The prepared graph/geometry surfaces are
-    # compact inputs to that lifecycle, not a second scientific evaluator.
+    # The surfaces the frontend reads.  The public routing executes the
+    # family-owned whole-model lifecycle without preparing an artifact.  The
+    # prepared graph/geometry surfaces are compact inputs to that lifecycle,
+    # not a second scientific evaluator.
     #
     # The public family frontend declares no generic streamed-edge
     # ``mode_handshake`` surface; its routing set is declared above instead.
     # This does not remove the internal backbone's streamed-edge capability.
     # The frontend resolves the declared route without handing a public mode to
-    # the evaluator: direct loads its generated subprogram, while reference
-    # keeps the native portable path without compiling or loading an artifact.
+    # the evaluator: the native plan stays whole-model direct.
     surfaces=(
         EvaluatorSurface(
             key="prepared",
@@ -176,4 +175,9 @@ FAMILY_ENTRY = FamilyEntry(
             kokkos=True,
         ),
     ),
+    # The polar family mounts the MH-1 bundle's own stage set, so it publishes
+    # the MH-1 staged declaration unchanged: the backbone's stage set projects
+    # through the shared MH-1 cursor, and the staged route admits the targets
+    # the polar evaluator admits.
+    staged=MH1_STAGED,
 )

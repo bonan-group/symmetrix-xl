@@ -33,6 +33,9 @@ public:
         bool first_input_instruction=false,first_output_instruction=false,
             last_output_instruction=false,identity=false;
     };
+    struct RuntimeOutputBlock {
+        int offset, multiplicity, width;
+    };
     struct ScalarDensePlan {
         int input_size=0,output_size=0;
         Precision path_weight=Precision(0);
@@ -57,6 +60,22 @@ public:
         return all_input_blocks_covered_&&active_output_mask_is_identity_;
     }
     std::vector<Precision> runtime_parameters_ir_mul() const;
+    const std::vector<Instruction>& runtime_instruction_list() const {
+        return instructions;
+    }
+    std::size_t runtime_path_value_count() const {
+        std::size_t count = 0;
+        for (const auto& instruction : lane_instructions)
+            count += static_cast<std::size_t>(instruction.width)
+                * static_cast<std::size_t>(instruction.output_multiplicity);
+        return count;
+    }
+    const std::vector<RuntimeOutputBlock>& runtime_input_block_list() const {
+        return runtime_input_blocks;
+    }
+    const std::vector<RuntimeOutputBlock>& runtime_output_block_list() const {
+        return runtime_output_blocks;
+    }
     std::vector<Precision> runtime_effective_weights() const;
     bool has_instruction_width(int width) const;
     bool supports_identity_replacement(int width) const;
@@ -183,9 +202,6 @@ public:
         Kokkos::View<Precision**,Kokkos::LayoutRight> input_adjoint,
         bool initialize_input_adjoint,bool use_scalar_path) const;
 private:
-    struct RuntimeOutputBlock {
-        int offset, multiplicity, width;
-    };
     bool use_scalar_backend(std::size_t samples) const;
 public:
     // Applies (value + bias) * mask to a lane-major output batch, indexing the

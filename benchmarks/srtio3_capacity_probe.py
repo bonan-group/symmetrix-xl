@@ -147,6 +147,144 @@ def selected_plan_id(calculator) -> str | None:
     return None if plan is None else str(plan)
 
 
+STAGED_TILED_PLAN_ID = "foundation-pipeline-v3-tiled"
+WHOLE_MODULE_TILED_PLAN_IDS = {
+    1: "mh0-single-layer-tiled-v1",
+    2: "mh0-dual-layer-tiled-v1",
+}
+
+
+def expected_plan_id(
+    pipeline: str, use_tiled_execution: bool, num_interactions: int
+) -> str | None:
+    """Return the plan id the request asks for, or None when it asks for none.
+
+    ``use_tiled_execution`` is the opt-in for a tiled plan, and ``pipeline``
+    is the calculator's resolved pipeline (an environment default counts, so a
+    tiled request is checked against the route that actually ran). Under the
+    staged pipeline the request is the staged tiled plan; under whole-module it
+    is the model's own fixed-workspace tiled plan, which the layer count names.
+    """
+
+    if not use_tiled_execution:
+        return None
+    if pipeline == "staged":
+        return STAGED_TILED_PLAN_ID
+    return WHOLE_MODULE_TILED_PLAN_IDS.get(num_interactions)
+
+
+def model_interaction_count(path: Path) -> int:
+    """Read the model's interaction count, failing by name when it is absent.
+
+    A silent zero would disable the whole-module tiled plan check, so an
+    unreadable checkpoint or a missing count raises instead of skipping it.
+    """
+
+    try:
+        payload = json.loads(path.read_text())
+    except (OSError, ValueError) as error:
+        raise RuntimeError(
+            f"cannot read the interaction count from the checkpoint {path}: {error}"
+        ) from error
+    count = payload.get("num_interactions") if isinstance(payload, dict) else None
+    if not isinstance(count, int) or isinstance(count, bool):
+        raise RuntimeError(f"the checkpoint {path} carries no integer num_interactions")
+    return count
+
+
+def build_calculator(model: Path, args: argparse.Namespace):
+    """Build the probe's calculator with the request's pipeline flags."""
+
+    from symmetrix import Symmetrix
+
+    request = {
+        "dtype": "float32",
+        "streamed_edges": "direct",
+        "execution_profile": "capacity",
+        "neighbor_skin": args.skin,
+        "use_tiled_execution": args.use_tiled_execution,
+    }
+    if args.execution_pipeline is not None:
+        request["execution_pipeline"] = args.execution_pipeline
+    return Symmetrix(model, **request)
+
+
+_UNSERVED = object()
+RECEIVER_LIMIT_SOURCE = (
+    "evaluator._set_single_layer_workspace_receiver_limit_for_testing"
+)
+
+
+def apply_receiver_limit(calculator, args: argparse.Namespace) -> None:
+    """Set the staged tiled plan's tile size through the evaluator seam.
+
+    The seam is the staged tiled walk's tile size. Whole-module's tiled plans
+    tile at the evaluator's own layer-specific receiver limits, so a request
+    that named a limit for one of them would record a tile size the plan never
+    used; that combination is refused by name.
+    """
+
+    limit = args.receiver_limit
+    if limit is None:
+        return
+    if calculator.execution_pipeline != "staged":
+        raise RuntimeError(
+            "--receiver-limit serves the staged tiled plan only; the calculator "
+            f"runs execution_pipeline={calculator.execution_pipeline!r}, whose "
+            "tiled plans tile at the evaluator's own receiver limit"
+        )
+    evaluator = calculator.evaluator
+    setter = getattr(
+        evaluator, "_set_single_layer_workspace_receiver_limit_for_testing", None
+    )
+    if not callable(setter):
+        raise RuntimeError(
+            "the evaluator serves no fixed-workspace receiver limit to tile at"
+        )
+    setter(limit)
+    served = getattr(evaluator, "single_layer_workspace_receiver_limit", _UNSERVED)
+    if served is _UNSERVED or served is None:
+        raise RuntimeError(
+            "the evaluator accepted the receiver limit but serves no "
+            "single_layer_workspace_receiver_limit"
+        )
+    if int(served) != limit:
+        raise RuntimeError(
+            f"requested receiver limit {limit}, the evaluator serves {served}"
+        )
+
+
+def verify_selected_plan(calculator, args, num_interactions: int) -> str | None:
+    """Fail unless the selected plan is the one the flags ask for.
+
+    An explicit ``--execution-pipeline`` value must be the pipeline the
+    calculator runs, and a tiled request must select the plan its flags name;
+    otherwise the record would name a route no flag asked for. Returns the
+    requested plan id, or None when the flags name none.
+    """
+
+    served_pipeline = calculator.execution_pipeline
+    if (
+        args.execution_pipeline is not None
+        and served_pipeline != args.execution_pipeline
+    ):
+        raise RuntimeError(
+            f"requested execution_pipeline {args.execution_pipeline!r}, "
+            f"the calculator runs {served_pipeline!r}"
+        )
+    requested = expected_plan_id(
+        served_pipeline, args.use_tiled_execution, num_interactions
+    )
+    if requested is None:
+        return None
+    selected = selected_plan_id(calculator)
+    if selected != requested:
+        raise RuntimeError(
+            f"the flags ask for plan {requested}, the calculator selected {selected}"
+        )
+    return selected
+
+
 def failure_class(error: BaseException) -> str:
     message = str(error).lower()
     if any(
@@ -165,12 +303,15 @@ def failure_class(error: BaseException) -> str:
 
 
 def run(args: argparse.Namespace) -> dict[str, Any]:
-    from symmetrix import Symmetrix, backend_loader, selected_backend
+    from symmetrix import backend_loader, selected_backend
 
     atoms = build_structure(args.axes)
     model = args.model.resolve()
     sampler = GpuMemorySampler(args.gpu_device, args.memory_sample_interval)
     sampler.start()
+    memory_stages: dict[str, int] = {
+        "before_construction_mib": int(sampler.latest["memory_used_mib"])
+    }
     calculator = None
     native = None
     cache = None
@@ -190,24 +331,38 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         "model": str(model),
         "model_sha256": sha256_file(model),
         "neighbor_skin_A": args.skin,
+        "request": {
+            "execution_pipeline": args.execution_pipeline,
+            "use_tiled_execution": args.use_tiled_execution,
+            "receiver_limit": args.receiver_limit,
+        },
         "memory": sampler.record(),
+        "memory_stages": memory_stages,
     }
     atomic_json(args.output, record)
     try:
-        calculator = Symmetrix(
-            model,
-            use_kokkos=True,
-            dtype="float32",
-            streamed_edges="direct",
-            execution_profile="capacity",
-            neighbor_skin=args.skin,
+        calculator = build_calculator(model, args)
+        apply_receiver_limit(calculator, args)
+        # The whole-module tiled id depends on the model's layer count; the
+        # staged tiled id does not, so the checkpoint is parsed only when the
+        # resolved pipeline needs it (an environment default counts).
+        plan_layers = (
+            model_interaction_count(model)
+            if args.use_tiled_execution and calculator.execution_pipeline != "staged"
+            else 0
         )
+        sampler.sample()
+        memory_stages["after_construction_mib"] = int(sampler.latest["memory_used_mib"])
         phase = "neighbor_graph_preparation"
         record["phase"] = phase
         calculator._cached_neighbor_geometry(atoms, native_geometry=True)
         cache = calculator._neighbor_cache
         if cache is None:
             raise RuntimeError("evaluation did not retain a neighbor graph")
+        sampler.sample()
+        memory_stages["after_neighbor_graph_mib"] = int(
+            sampler.latest["memory_used_mib"]
+        )
         record.update(
             {
                 "directed_edges": int(cache.num_edges),
@@ -224,6 +379,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         setup_started = time.perf_counter_ns()
         calculator.calculate(atoms, properties=properties)
         setup_ms = (time.perf_counter_ns() - setup_started) / 1.0e6
+        requested_plan = verify_selected_plan(calculator, args, plan_layers)
 
         phase = "warmup"
         record["phase"] = phase
@@ -248,14 +404,28 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
         if native is None:
             raise RuntimeError("native backend was not loaded")
         native_path = Path(native.__file__).resolve()
+        report = None
+        try:
+            report = dict(evaluator.foundation_pipeline_report)
+        except (AttributeError, TypeError):
+            report = None
         median_ms = statistics.median(samples_ms)
         sampler.stop()
+        memory_stages["after_measurement_mib"] = int(sampler.latest["memory_used_mib"])
         record.update(
             {
                 "status": "success",
                 "phase": "complete",
                 "selected_plan": selected_plan_id(calculator),
+                "requested_plan": requested_plan,
+                "execution_pipeline": calculator.execution_pipeline,
+                "use_tiled_execution": bool(calculator.use_tiled_execution),
+                "receiver_limit": args.receiver_limit,
+                "receiver_limit_source": (
+                    RECEIVER_LIMIT_SOURCE if args.receiver_limit is not None else None
+                ),
                 "execution_plan": calculator.execution_plan,
+                "foundation_pipeline_report": report,
                 "fallback_evaluations": fallback_count,
                 "timing": {
                     "boundary": "complete ASE energy+energies+forces+stress evaluation with retained neighbor graph",
@@ -265,6 +435,10 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                     "samples_ms": samples_ms,
                     "median_ms": median_ms,
                     "median_us_per_atom": 1000.0 * median_ms / len(atoms),
+                    "min_ms": min(samples_ms),
+                    "max_ms": max(samples_ms),
+                    "min_us_per_atom": 1000.0 * min(samples_ms) / len(atoms),
+                    "max_us_per_atom": 1000.0 * max(samples_ms) / len(atoms),
                 },
                 "jit": {
                     "policy": os.environ.get("SYMMETRIX_JIT_POLICY"),
@@ -324,7 +498,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             finalize()
 
 
-def main() -> int:
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("model", type=Path)
     parser.add_argument("--axes", type=parse_axes, required=True)
@@ -333,12 +507,45 @@ def main() -> int:
     parser.add_argument("--samples", type=int, default=1)
     parser.add_argument("--gpu-device", default="0")
     parser.add_argument("--memory-sample-interval", type=float, default=0.05)
+    parser.add_argument(
+        "--execution-pipeline",
+        choices=("whole-module", "staged"),
+        default=None,
+        help="evaluation pipeline to request; unset leaves the calculator's default",
+    )
+    parser.add_argument(
+        "--use-tiled-execution",
+        action="store_true",
+        help="request the tiled plan; the probe already sets the option's "
+        "streamed_edges='direct' and execution_profile='capacity'",
+    )
+    parser.add_argument(
+        "--receiver-limit",
+        type=int,
+        default=None,
+        help="the tiled plan's receiver limit (its tile size), set through the "
+        "evaluator's testing seam",
+    )
     parser.add_argument("--output", type=Path, required=True)
-    args = parser.parse_args()
+    return parser
+
+
+def validate_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
     if args.warmups < 0 or args.samples < 1:
         parser.error("warmups must be non-negative and samples must be positive")
     if args.skin < 0.0 or args.memory_sample_interval <= 0.0:
         parser.error("skin must be non-negative and sampling interval positive")
+    if args.receiver_limit is not None:
+        if args.receiver_limit < 1:
+            parser.error("receiver limit must be positive")
+        if not args.use_tiled_execution:
+            parser.error("--receiver-limit requires --use-tiled-execution")
+
+
+def main() -> int:
+    parser = build_parser()
+    args = parser.parse_args()
+    validate_args(parser, args)
     result = run(args)
     print(json.dumps(result, indent=2, sort_keys=True))
     return 0

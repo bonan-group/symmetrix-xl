@@ -26,9 +26,9 @@ def test_cached_model_path_uses_external_cache_and_reuses_download(
     assert first == cache_dir / "example.model"
     assert second == first
     assert first.read_text() == "model"
-    assert calls == [
-        ("https://example.invalid/example.model", cache_dir / "example.model")
-    ]
+    assert [url for url, _ in calls] == ["https://example.invalid/example.model"]
+    # The transfer target lives in the cache directory so publishing is a rename.
+    assert all(target.parent == cache_dir for _, target in calls)
     assert repo_cache not in first.parents
 
 
@@ -75,7 +75,8 @@ def test_cached_model_path_replaces_corrupt_cached_download(monkeypatch, tmp_pat
     )
 
     assert path.read_bytes() == expected
-    assert calls == [("https://example.invalid/example.model", destination)]
+    assert [url for url, _ in calls] == ["https://example.invalid/example.model"]
+    assert all(Path(target).parent == cache_dir for _, target in calls)
 
 
 def test_cached_model_path_fails_closed_when_downloads_are_disabled(
@@ -96,3 +97,33 @@ def test_cached_model_path_fails_closed_when_downloads_are_disabled(
     with pytest.raises(ModelDownloadDisabledError):
         cached_model_path("example.model", "https://example.invalid/example.model")
     assert calls == []
+
+
+def test_cached_model_path_never_exposes_a_partial_download(monkeypatch, tmp_path):
+    """A sibling process reading the cache mid-transfer sees no partial file."""
+    from model_downloads import cached_model_path
+
+    cache_dir = tmp_path / "cache"
+    destination = cache_dir / "example.model"
+    observed = {}
+
+    def fake_urlretrieve(url, path):
+        # Like urllib, the transfer target exists with partial content while
+        # the download is still running.
+        Path(path).write_bytes(b"par")
+        observed["target"] = Path(path)
+        observed["partial_visible_at_destination"] = destination.exists()
+        Path(path).write_bytes(b"model")
+        return str(path), None
+
+    monkeypatch.setenv("SYMMETRIX_TEST_MODEL_CACHE_DIR", str(cache_dir))
+    monkeypatch.delenv("SYMMETRIX_TEST_MODEL_DOWNLOADS", raising=False)
+    monkeypatch.setattr("model_downloads.urlretrieve", fake_urlretrieve)
+
+    path = cached_model_path("example.model", "https://example.invalid/example.model")
+
+    assert path.read_bytes() == b"model"
+    assert observed["partial_visible_at_destination"] is False
+    # The staging file must share the cache directory so publishing is a rename.
+    assert observed["target"].parent == cache_dir
+    assert [entry.name for entry in cache_dir.iterdir()] == ["example.model"]

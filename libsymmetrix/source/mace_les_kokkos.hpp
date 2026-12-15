@@ -50,9 +50,9 @@ protected:
     void finish_model_evaluation(int num_nodes) override;
     void compose_model_forces(int num_nodes) override;
     void compose_model_stress(double volume) override;
+    bool supports_foundation_pipeline() const override { return true; }
     void validate_model_capability(
         MACEModelCapability capability) const override;
-    void validate_model_execution_mode(ExecutionMode mode) const override;
     void on_model_execution_mode_change(
         ExecutionMode previous,
         ExecutionMode next) override;

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "mace_jit_cuda_plugin_abi.h"
+#include "jit_device_plugin_launch_grid.hpp"
 
 #include <cstdint>
 #include <memory>
@@ -65,8 +66,26 @@ public:
         return persistent_blocks_per_compute_unit_;
     }
     std::int32_t r1_reverse_physical_launch_count() const noexcept;
+    // Driver-reported resident blocks per SM for an R1 stage's loaded
+    // kernel(s), cached by (function, threads per block, dynamic shared
+    // memory). Zero means the driver could not answer or the stage is not
+    // loaded; never use it as a divisor. A stage that launches two kernels
+    // with one block count reports the smaller answer.
+    std::int32_t r1_resident_blocks_per_compute_unit(
+        R1LaunchStage stage) const;
+    // Resolve an R1 stage's persistent grid from `work_items` (in the unit the
+    // stage's generated launcher grids over) and the caller's static grid. The
+    // grid is one resident wave of the stage's own kernel; a non-zero
+    // `calibration_override_blocks_per_sm` wins over it, and
+    // `static_policy` keeps `static_blocks`.
+    R0GridPolicyResult resolve_r1_launch_grid(
+        R1LaunchStage stage, std::int64_t work_items,
+        std::int32_t static_blocks, std::int32_t compute_units,
+        std::int32_t calibration_override_blocks_per_sm = 0,
+        bool static_policy = false) const;
     bool supports_tiled_r1() const noexcept;
     bool supports_projected_r1() const noexcept;
+    bool supports_prepared_r1_reverse() const noexcept;
     std::int32_t launch_r1_forward(
         const SymmetrixJitCudaR1ForwardArgsV2* args,
         void* stream,
@@ -88,6 +107,9 @@ public:
         void* stream, std::int32_t persistent_blocks) const;
     std::int32_t launch_r1_projected_reverse(
         const SymmetrixJitCudaR1ProjectedReverseArgsV2* args,
+        void* stream, std::int32_t persistent_blocks) const;
+    std::int32_t launch_r1_prepared_reverse(
+        const SymmetrixJitCudaR1PreparedReverseArgsV3* args,
         void* stream, std::int32_t persistent_blocks) const;
 
 private:

@@ -18,12 +18,10 @@ import traceback
 THREAD_COUNT = os.environ.get("SYMMETRIX_BENCHMARK_THREADS", "1")
 BLAS_THREAD_COUNT = os.environ.get("SYMMETRIX_BENCHMARK_BLAS_THREADS", "1")
 MODE_ALIASES = {
-    "generic": "non-compiled",
-    "all_interactions": "non-compiled",
     "factorized": "direct",
     "direct_streamed": "direct",
 }
-CANONICAL_MODES = frozenset(("materialized", "non-compiled", "direct"))
+CANONICAL_MODES = frozenset(("direct",))
 PREPARED_MODES = frozenset(("direct",))
 for variable in ("KOKKOS_NUM_THREADS", "OMP_NUM_THREADS"):
     os.environ[variable] = THREAD_COUNT
@@ -505,9 +503,7 @@ def _make_calculator(
         calculator.evaluator._set_factorized_source_strategy(factorized_source_strategy)
     if mode in PREPARED_MODES and standard_r0_executor is not None:
         calculator.evaluator._set_standard_r0_executor(standard_r0_executor)
-    if mode in ("generic", "non-compiled", "direct") and (
-        standard_m0_executor is not None
-    ):
+    if mode == "direct" and standard_m0_executor is not None:
         calculator.evaluator._set_standard_m0_executor(standard_m0_executor)
     if mode in PREPARED_MODES and factorized_parameter_gradients:
         calculator.evaluator.set_factorized_parameter_gradients(True)
@@ -526,10 +522,6 @@ def _make_calculator(
             method = getattr(calculator.evaluator, method_name, None)
             if callable(method):
                 method(value)
-    if not calculator.evaluator.supports_streamed_edges:
-        raise RuntimeError(
-            "The model is not a format-v2 compact MACE or MACEField model"
-        )
     return calculator
 
 
@@ -1285,15 +1277,12 @@ def main():
     parser.add_argument("model", type=pathlib.Path)
     parser.add_argument(
         "--backend",
-        choices=("serial", "kokkos"),
+        choices=("kokkos",),
         default="kokkos",
-        help=(
-            "legacy stack selector; the retired 'serial' spelling measures the "
-            "artifact-free reference routing"
-        ),
+        help="Kokkos execution backend",
     )
     parser.add_argument("--dtype", choices=("float32", "float64"), default="float64")
-    parser.add_argument("--modes", default="materialized,direct")
+    parser.add_argument("--modes", default="direct")
     parser.add_argument("--sizes", default="2,3,4")
     parser.add_argument("--warmups", type=int, default=10)
     parser.add_argument("--repeats", type=int, default=10)
@@ -1393,10 +1382,7 @@ def main():
     requested_modes = _parse_csv(args.modes, str, "--modes", parser)
     modes = [MODE_ALIASES.get(mode, mode) for mode in requested_modes]
     if any(mode not in CANONICAL_MODES for mode in modes):
-        parser.error(
-            "--modes must contain only materialized,non-compiled,direct or a "
-            "compatibility alias"
-        )
+        parser.error("--modes must contain only direct or a compatibility alias")
     if len(set(modes)) != len(modes):
         parser.error("--modes contains selectors that resolve to the same algorithm")
     if args.factorized_source_strategy is not None and not PREPARED_MODES.intersection(
@@ -1405,11 +1391,7 @@ def main():
         parser.error("--factorized-r1-source-strategy requires a prepared mode")
     if args.standard_r0_executor is not None and "direct" not in modes:
         parser.error("--standard-r0-executor requires direct")
-    if (
-        args.standard_m0_executor is not None
-        and "non-compiled" not in modes
-        and "direct" not in modes
-    ):
+    if args.standard_m0_executor is not None and "direct" not in modes:
         parser.error("--standard-m0-executor requires a streamed mode")
     if args.factorized_parameter_gradients and "direct" not in modes:
         parser.error("--factorized-parameter-gradients requires direct in --modes")
@@ -1493,13 +1475,6 @@ def main():
             parser.error("--nvtx requires the kokkos backend")
         if len(modes) != 1 or len(sizes) != 1 or args.repeats != 1:
             parser.error("--nvtx requires exactly one mode, one size, and --repeats=1")
-
-    # ``--backend`` selected the removed serial evaluator.  Its artifact-free
-    # single-thread host path is now the family's ``reference`` routing, so the
-    # legacy spelling measures that one routing instead of one row per
-    # requested mode; every other routing is Kokkos-only.
-    if args.backend != "kokkos":
-        modes = ["reference"]
 
     model = args.model.resolve()
     with model.open(encoding="utf-8") as stream:
@@ -1616,7 +1591,7 @@ def main():
             )
             for mode in modes
         }
-        reference_mode = "materialized" if "materialized" in records else modes[0]
+        reference_mode = modes[0]
         reference = records[reference_mode]
         reference_forces = np.asarray(reference["forces_eV_per_A"])
         reference_stress = np.asarray(reference["stress_eV_per_A3"])
@@ -1636,8 +1611,6 @@ def main():
             )
             speedup = reference["timing"]["median_ms"] / record["timing"]["median_ms"]
             record["speedup_vs_reference"] = speedup
-            if reference_mode == "materialized":
-                record["speedup_vs_materialized"] = speedup
             failed |= record["force_max_error_eV_per_A"] > args.max_force_error
             if args.min_speedup is not None and mode != reference_mode:
                 failed |= speedup < args.min_speedup

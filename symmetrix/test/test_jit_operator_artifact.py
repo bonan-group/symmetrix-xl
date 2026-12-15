@@ -11,6 +11,48 @@ from symmetrix import mace_jit_operator_codegen as operator_codegen
 from symmetrix import symmetrix as native_module
 
 
+@pytest.mark.parametrize(
+    ("overrides", "expected"),
+    [
+        ({}, True),
+        ({"precision": "float64"}, False),
+        ({"channels": 64}, False),
+        ({"l_max": 2}, False),
+        ({"apply_edge_weights": True}, False),
+        ({"pipeline": True}, False),
+        ({"backend": "hip"}, False),
+    ],
+)
+def test_r0_prepared_csr_admission_is_shared_and_unweighted(overrides, expected):
+    values = {
+        "precision": "float32",
+        "channels": 128,
+        "l_max": 3,
+        "apply_edge_weights": False,
+        "pipeline": False,
+        "backend": "cuda",
+    }
+    values.update(overrides)
+    evaluator = SimpleNamespace(
+        direct_foundation_requested=True,
+        direct_foundation_pipeline_requested=values["pipeline"],
+    )
+    contract = {
+        "channels": values["channels"],
+        "edge_harmonics": {"l_max": values["l_max"]},
+    }
+    assert (
+        operator_artifact._r0_prepared_csr_admitted(
+            evaluator,
+            contract,
+            backend=values["backend"],
+            precision=values["precision"],
+            apply_edge_weights=values["apply_edge_weights"],
+        )
+        is expected
+    )
+
+
 class _Evaluator:
     def __init__(self, *, m0="generic", m1="generic", r0="generic"):
         self.m0_implementation = m0

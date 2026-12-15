@@ -1,7 +1,6 @@
 import hashlib
 import importlib
 import json
-import logging
 import zipfile
 from types import SimpleNamespace
 
@@ -35,12 +34,12 @@ pytestmark = pytest.mark.skipif(
 
 
 def _reference_evaluator(path, head=None):
-    """Construct the retained MACE evaluator on its artifact-free reference routing.
+    """Construct the retained MACE evaluator on the one surviving routing.
 
     The serial MACE evaluator is retired, so ``MACEKokkos`` is the only MACE
     evaluator left.  It defaults to the prepared ``direct`` routing for a compact
-    model, which needs a loaded RTC artifact, so the artifact-free reference
-    routing is requested explicitly.
+    model; the head-selection assertions read loaded model metadata, so the
+    native mode is recorded explicitly.
     """
 
     from symmetrix import symmetrix as native_symmetrix
@@ -52,7 +51,7 @@ def _reference_evaluator(path, head=None):
         if head is None
         else native_symmetrix.MACEKokkos(str(path), head)
     )
-    evaluator.set_streamed_edges("generic")
+    evaluator.set_streamed_edges("direct")
     return evaluator
 
 
@@ -987,8 +986,6 @@ def test_macefield_extractor_includes_field_schema(macefield_model_path, tmp_pat
 
     assert data["symmetrix_format_version"] == 4
     assert data["radial_representation"] == "compact"
-    assert "radial_spline_values_0" not in data
-    assert "radial_spline_values_1" not in data
     assert "A0_spline_values" not in data
     assert "A1_spline_values" not in data
 
@@ -1067,58 +1064,6 @@ def test_macefield_extractor_includes_field_schema(macefield_model_path, tmp_pat
     extract_mace_data is None,
     reason=f"extract_mace_data is not available: {extract_mace_data_import_error}",
 )
-def test_macefield_extractor_emits_v4_pair_splines(
-    macefield_model_path,
-    caplog,
-):
-    caplog.set_level(logging.WARNING)
-    data = extract_mace_data(
-        macefield_model_path,
-        species=[7, 13],
-        head="mp-dielectric",
-        num_spline_points=8,
-        radial_format="pair-splines",
-    )
-
-    assert data["symmetrix_format_version"] == 4
-    assert data["h1_affine_mode"] == "pre_linear_up"
-    assert data["radial_representation"] == "pair-splines"
-    assert "compact_radial" not in data
-    assert "execution_contracts" not in data
-    assert data["radial_spline_min"] == pytest.approx(1e-12)
-    assert data["A0_spline_min"] == pytest.approx(1e-12)
-    assert data["A1_spline_min"] == pytest.approx(1e-12)
-    assert len(data["radial_spline_values_0"]) == 3
-    assert len(data["radial_spline_values_1"]) == 3
-    assert len(data["A0_spline_values"]) == 3
-    assert len(data["A1_spline_values"]) == 3
-    assert "Generating format-v4 pair-spline radial tables" in caplog.text
-
-
-@pytest.mark.skipif(
-    extract_mace_data is None,
-    reason=f"extract_mace_data is not available: {extract_mace_data_import_error}",
-)
-def test_v4_pair_splines_retain_low_node_count_support(macefield_model_path):
-    for num_spline_points in (2, 3):
-        data = extract_mace_data(
-            macefield_model_path,
-            species=[7],
-            head="mp-dielectric",
-            num_spline_points=num_spline_points,
-            radial_format="pair-splines",
-        )
-
-        assert len(data["radial_spline_values_0"][0][0]) == num_spline_points
-        assert len(data["radial_spline_derivs_0"][0][0]) == num_spline_points
-        assert len(data["A0_spline_values"][0]) == num_spline_points
-        assert len(data["A1_spline_values"][0]) == num_spline_points
-
-
-@pytest.mark.skipif(
-    extract_mace_data is None,
-    reason=f"extract_mace_data is not available: {extract_mace_data_import_error}",
-)
 def test_macefield_extractor_defaults_to_all_checkpoint_elements(macefield_model_path):
     data = extract_mace_data(
         macefield_model_path,
@@ -1130,89 +1075,6 @@ def test_macefield_extractor_defaults_to_all_checkpoint_elements(macefield_model
     assert data["num_elements"] == 79
     assert data["atomic_numbers"] == sorted(data["atomic_numbers"])
     assert len(data["compact_radial"]["distance_transform"]["covalent_radii"]) == 79
-    assert "radial_spline_values_0" not in data
-    assert "radial_spline_values_1" not in data
-
-
-@pytest.mark.skipif(
-    extract_mace_data is None,
-    reason=f"extract_mace_data is not available: {extract_mace_data_import_error}",
-)
-def test_compact_radial_values_match_pair_splines(
-    macefield_model_path,
-    tmp_path,
-):
-    from symmetrix import symmetrix as native_symmetrix
-
-    compact = extract_mace_data(
-        macefield_model_path,
-        species=[7, 13],
-        head="mp-dielectric",
-        num_spline_points=32,
-    )
-    legacy = extract_mace_data(
-        macefield_model_path,
-        species=[7, 13],
-        head="mp-dielectric",
-        num_spline_points=32,
-        radial_format="pair-splines",
-    )
-    compact_path = tmp_path / "compact.json"
-    legacy_path = tmp_path / "legacy.json"
-    compact_path.write_text(json.dumps(compact, separators=(",", ":")))
-    legacy_path.write_text(json.dumps(legacy))
-
-    compact_model = _reference_evaluator(compact_path)
-    # Format-v4 pair-spline data remains on materialized execution because
-    # streamed edges require the compact radial representation.
-    with pytest.warns(UserWarning, match="pair-spline radial representation"):
-        legacy_model = native_symmetrix.MACEKokkos(str(legacy_path))
-    compact_model.prepare_active_types(
-        np.asarray([0, 1, 0, 1], dtype=np.int32)[::2],
-    )
-    assert compact_model.active_atomic_numbers == [7]
-    grid_min = compact["compact_radial"]["spline_grid_min"]
-    h = legacy["radial_spline_h"]
-    rng = np.random.default_rng(17)
-    radii = np.concatenate(
-        (
-            grid_min + h * np.arange(32),
-            rng.uniform(grid_min, compact_model.r_cut - h, size=17),
-        )
-    )
-    node_types = np.asarray([0, 1], dtype=np.int32)
-    num_neigh = np.asarray([len(radii), len(radii)], dtype=np.int32)
-    neigh_types = np.concatenate(
-        (
-            np.full(len(radii), 1, dtype=np.int32),
-            np.full(len(radii), 0, dtype=np.int32),
-        )
-    )
-    pair_radii = np.tile(radii, 2)
-
-    # The retired serial evaluator's R0_deriv/R1_deriv buffers have no retained
-    # equivalent, so only the values are compared: both models materialize the
-    # same spline nodes, and the compact runtime derives its derivatives from
-    # those nodes.
-    for method_name, values_name in (
-        ("compute_R0", "R0"),
-        ("compute_R1", "R1"),
-    ):
-        for model in (compact_model, legacy_model):
-            getattr(model, method_name)(
-                2,
-                node_types,
-                num_neigh,
-                neigh_types,
-                pair_radii,
-            )
-        assert np.allclose(
-            getattr(compact_model, values_name),
-            getattr(legacy_model, values_name),
-            rtol=0.0,
-            atol=1e-11,
-        )
-        assert np.all(np.isfinite(getattr(compact_model, values_name)))
 
 
 def _two_layer_correlation3_mace_model():
@@ -1278,7 +1140,7 @@ def _symmetrix_energy_forces(data, path):
         cell=[14.0, 14.0, 14.0],
         pbc=True,
     )
-    atoms.calc = Symmetrix(str(path), dtype="float64", streamed_edges="non-compiled")
+    atoms.calc = Symmetrix(str(path), dtype="float64", streamed_edges="direct")
     return atoms.get_potential_energy(), atoms.get_forces().copy()
 
 
@@ -1296,16 +1158,12 @@ def test_export_takes_u_column_signs_from_the_checkpoint(
     try:
         torch.set_default_dtype(torch.float64)
         model = _two_layer_correlation3_mace_model()
-        reference = _extract_single_head_data(
-            model, radial_format="compact", num_spline_points=64
-        )
+        reference = _extract_single_head_data(model, num_spline_points=64)
         target = model.products[product].symmetric_contractions.contractions[
             contraction
         ]
         _flip_u_column(target, correlation, column)
-        flipped = _extract_single_head_data(
-            model, radial_format="compact", num_spline_points=64
-        )
+        flipped = _extract_single_head_data(model, num_spline_points=64)
     finally:
         torch.set_default_dtype(previous_dtype)
 
@@ -1342,9 +1200,7 @@ def test_export_refuses_a_u_buffer_in_another_basis():
                 r"not match the checkpoint's U_matrix_3 buffer in column\(s\) \[0, 1\]"
             ),
         ):
-            _extract_single_head_data(
-                model, radial_format="compact", num_spline_points=64
-            )
+            _extract_single_head_data(model, num_spline_points=64)
     finally:
         torch.set_default_dtype(previous_dtype)
 
@@ -1398,6 +1254,137 @@ def _small_mace_model(**options):
     finally:
         torch.set_default_dtype(previous_dtype)
     return model.eval()
+
+
+def test_compact_extraction_preserves_default_grid_without_controls():
+    from symmetrix.extract_mace_data import _extract_single_head_data
+
+    radial = _extract_single_head_data(_small_mace_model(), num_spline_points=64)[
+        "compact_radial"
+    ]
+
+    assert radial["num_spline_points"] == 64
+    assert radial["spline_grid_min"] == pytest.approx(1e-12)
+    assert "num_spline_points_by_interaction" not in radial
+
+
+def test_compact_extraction_emits_r1_grid_controls():
+    from symmetrix.extract_mace_data import _extract_single_head_data
+
+    model = _small_mace_model()
+    default = _extract_single_head_data(model, num_spline_points=64)
+    controlled = _extract_single_head_data(
+        model,
+        num_spline_points=64,
+        r1_num_spline_points=1024,
+        spline_grid_min=0.5,
+    )
+
+    radial = controlled["compact_radial"]
+    assert radial["num_spline_points"] == 64
+    assert radial["spline_grid_min"] == pytest.approx(0.5)
+    assert radial["num_spline_points_by_interaction"] == {"0": 64, "1": 1024}
+    # Only the compact radial block changes; every other exported field is
+    # byte-for-byte the default extraction.
+    assert {
+        key: value for key, value in controlled.items() if key != "compact_radial"
+    } == {key: value for key, value in default.items() if key != "compact_radial"}
+    assert {
+        key: value
+        for key, value in radial.items()
+        if key not in ("spline_grid_min", "num_spline_points_by_interaction")
+    } == {
+        key: value
+        for key, value in default["compact_radial"].items()
+        if key not in ("spline_grid_min", "num_spline_points_by_interaction")
+    }
+
+
+def _nonlinear_stub_model(**attributes):
+    """A minimal nonlinear-backbone stand-in for family-rejection tests."""
+
+    class _NonlinearInteractionBlock(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.zeros(1, dtype=torch.float64))
+
+    class _StubModel(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.blocks = torch.nn.ModuleList([_NonlinearInteractionBlock()])
+            for name, value in attributes.items():
+                setattr(self, name, value)
+
+        @property
+        def interactions(self):
+            return list(self.blocks)
+
+    return _StubModel(), _NonlinearInteractionBlock
+
+
+@pytest.mark.parametrize(
+    ("family", "attributes", "message"),
+    (
+        ("nonlinear", {}, "not supported for MACE_Nonlinear"),
+        (
+            "polar",
+            {
+                "lr_source_maps": None,
+                "layer_feature_mixer": None,
+                "field_dependent_charges_maps": None,
+            },
+            "not supported for PolarMACE",
+        ),
+    ),
+    ids=["mh1-nonlinear", "polar"],
+)
+def test_compact_extraction_rejects_grid_controls_for_non_compact_families(
+    monkeypatch, family, attributes, message
+):
+    from symmetrix.extract_mace_data import _extract_single_head_data
+
+    model, block_class = _nonlinear_stub_model(**attributes)
+    monkeypatch.setattr(
+        "mace.modules.blocks.RealAgnosticResidualNonLinearInteractionBlock",
+        block_class,
+        raising=False,
+    )
+
+    with pytest.raises(ValueError, match=message):
+        _extract_single_head_data(model, r1_num_spline_points=1024)
+    with pytest.raises(ValueError, match=message):
+        _extract_single_head_data(model, spline_grid_min=0.5)
+
+
+def test_extract_cli_forwards_compact_grid_controls(tmp_path):
+    from symmetrix.cli.extract_mace import main as extract_mace_main
+
+    checkpoint = tmp_path / "model.model"
+    torch.save(_small_mace_model(), checkpoint)
+    output = tmp_path / "model.json"
+
+    assert (
+        extract_mace_main(
+            [
+                "--model",
+                str(checkpoint),
+                "--output",
+                str(output),
+                "--num-spline-points",
+                "64",
+                "--r1-spline-points",
+                "1024",
+                "--spline-grid-min",
+                "0.5",
+            ]
+        )
+        == 0
+    )
+
+    radial = json.loads(output.read_text())["compact_radial"]
+    assert radial["num_spline_points"] == 64
+    assert radial["spline_grid_min"] == pytest.approx(0.5)
+    assert radial["num_spline_points_by_interaction"] == {"0": 64, "1": 1024}
 
 
 def _mace_energy_forces_stress(model, atoms):
@@ -1466,7 +1453,17 @@ def test_export_refuses_mace_options_the_json_cannot_represent(options, message)
     with pytest.raises(
         ValueError, match=f"cannot export MACE models with (the )?{message}"
     ):
-        _extract_single_head_data(model, radial_format="compact", num_spline_points=64)
+        _extract_single_head_data(model, num_spline_points=64)
+
+
+def test_single_head_export_includes_valid_foundation_pipeline():
+    from symmetrix.extract_mace_data import _extract_single_head_data
+    from symmetrix.foundation_pipeline_contract import validate_foundation_pipeline
+
+    data = _extract_single_head_data(_small_mace_model())
+
+    payload = validate_foundation_pipeline(data["foundation_pipeline"], model=data)
+    assert payload["channels"] == data["num_channels"]
 
 
 def test_silu_readout_export_matches_mace(tmp_path):
@@ -1475,7 +1472,7 @@ def test_silu_readout_export_matches_mace(tmp_path):
     from symmetrix.extract_mace_data import _extract_single_head_data
 
     model = _small_mace_model()
-    data = _extract_single_head_data(model, radial_format="compact")
+    data = _extract_single_head_data(model)
     path = tmp_path / "model.json"
     path.write_text(json.dumps(data, separators=(",", ":")))
     atoms = Atoms(
@@ -1493,7 +1490,7 @@ def test_silu_readout_export_matches_mace(tmp_path):
     reference_energy, reference_forces, reference_stress = _mace_energy_forces_stress(
         model, atoms
     )
-    atoms.calc = Symmetrix(str(path), dtype="float64", streamed_edges="non-compiled")
+    atoms.calc = Symmetrix(str(path), dtype="float64", streamed_edges="direct")
     assert atoms.get_potential_energy() == pytest.approx(
         reference_energy, rel=0, abs=1e-8 * len(atoms)
     )
@@ -1524,24 +1521,19 @@ def test_export_matches_mace_for_correlation_orders_below_three(tmp_path, correl
     from symmetrix.extract_mace_data import _extract_single_head_data
 
     model = _small_mace_model(correlation=correlation)
-    data = _extract_single_head_data(model, radial_format="compact")
+    data = _extract_single_head_data(model)
     path = tmp_path / "model.json"
     path.write_text(json.dumps(data, separators=(",", ":")))
     atoms = _small_periodic_atoms()
     reference_energy, reference_forces, reference_stress = _mace_energy_forces_stress(
         model, atoms
     )
-    for options in ({"streamed_edges": "non-compiled"}, {}):
-        atoms.calc = Symmetrix(str(path), dtype="float64", **options)
-        assert atoms.get_potential_energy() == pytest.approx(
-            reference_energy, rel=0, abs=1e-8 * len(atoms)
-        )
-        np.testing.assert_allclose(
-            atoms.get_forces(), reference_forces, rtol=0, atol=1e-6
-        )
-        np.testing.assert_allclose(
-            atoms.get_stress(), reference_stress, rtol=0, atol=1e-6
-        )
+    atoms.calc = Symmetrix(str(path), dtype="float64")
+    assert atoms.get_potential_energy() == pytest.approx(
+        reference_energy, rel=0, abs=1e-8 * len(atoms)
+    )
+    np.testing.assert_allclose(atoms.get_forces(), reference_forces, rtol=0, atol=1e-6)
+    np.testing.assert_allclose(atoms.get_stress(), reference_stress, rtol=0, atol=1e-6)
 
 
 def _two_head_model(correlation):
@@ -1564,7 +1556,7 @@ def test_multi_head_export_matches_mace_for_each_head_at_correlation_two(tmp_pat
     checkpoint = tmp_path / "two-head.model"
     torch.save(model, checkpoint)
     path = tmp_path / "two-head.json"
-    path.write_text(json.dumps(extract_mace_data(checkpoint, radial_format="compact")))
+    path.write_text(json.dumps(extract_mace_data(checkpoint)))
     atoms = _small_periodic_atoms()
     for head in ("a", "b"):
         atoms.calc = MACECalculator(
@@ -1572,14 +1564,13 @@ def test_multi_head_export_matches_mace_for_each_head_at_correlation_two(tmp_pat
         )
         reference_energy = atoms.get_potential_energy()
         reference_forces = atoms.get_forces().copy()
-        for options in ({"streamed_edges": "non-compiled"}, {}):
-            atoms.calc = Symmetrix(str(path), dtype="float64", head=head, **options)
-            assert atoms.get_potential_energy() == pytest.approx(
-                reference_energy, rel=0, abs=1e-8 * len(atoms)
-            )
-            np.testing.assert_allclose(
-                atoms.get_forces(), reference_forces, rtol=0, atol=1e-6
-            )
+        atoms.calc = Symmetrix(str(path), dtype="float64", head=head)
+        assert atoms.get_potential_energy() == pytest.approx(
+            reference_energy, rel=0, abs=1e-8 * len(atoms)
+        )
+        np.testing.assert_allclose(
+            atoms.get_forces(), reference_forces, rtol=0, atol=1e-6
+        )
 
 
 @pytest.mark.parametrize("correlation", [[3, 2], [2, 3]], ids=str)
@@ -1589,7 +1580,7 @@ def test_multi_head_export_refuses_per_layer_correlation_orders(tmp_path, correl
     checkpoint = tmp_path / "two-head.model"
     torch.save(_two_head_model(correlation), checkpoint)
     with pytest.raises(ValueError, match="several heads and correlation orders"):
-        extract_mace_data(checkpoint, radial_format="compact")
+        extract_mace_data(checkpoint)
 
 
 @pytest.mark.parametrize("products", [(1,), (0, 1)], ids=["second", "both"])
@@ -1609,71 +1600,49 @@ def test_export_refuses_correlation_orders_above_three(products):
             "correlation orders above 3 are not supported"
         ),
     ):
-        _extract_single_head_data(model, radial_format="compact", num_spline_points=64)
+        _extract_single_head_data(model, num_spline_points=64)
 
 
-def _mace_pair_radial_tables(model, num_spline_points):
-    """The radial weights mace-torch applies per element pair (cutoff included)."""
-    r = torch.linspace(
-        1e-12, model.r_max.item(), num_spline_points, dtype=torch.float64
-    )
-    num_types = len(model.atomic_numbers)
-    tables = {"radial_spline_values_0": [], "radial_spline_values_1": []}
-    density = "Density" in type(model.interactions[0]).__name__
-    if density:
-        tables.update(A0_spline_values=[], A1_spline_values=[])
-    with torch.no_grad():
-        for i in range(num_types):
-            for j in range(i, num_types):
-                bessels = model.radial_embedding(
-                    r.unsqueeze(-1),
-                    torch.eye(num_types, dtype=torch.float64),
-                    torch.tensor([[i], [j]], dtype=torch.int64),
-                    model.atomic_numbers,
-                )
-                bessels, cutoff = (
-                    bessels if isinstance(bessels, tuple) else (bessels, None)
-                )
-                scale = 1.0 if cutoff is None else cutoff
-                for layer in (0, 1):
-                    interaction = model.interactions[layer]
-                    tables[f"radial_spline_values_{layer}"].append(
-                        (interaction.conv_tp_weights(bessels) * scale).T.numpy()
-                    )
-                    if density:
-                        tables[f"A{layer}_spline_values"].append(
-                            (torch.tanh(interaction.density_fn(bessels) ** 2) * scale)[
-                                :, 0
-                            ].numpy()
-                        )
-    return tables
+@pytest.mark.parametrize("max_ell", (1, 2, 3))
+def test_extraction_covers_edge_shells_below_the_qualified_max(max_ell):
+    """Edge shells 1..3 extract with model metadata and contract shapes
+    derived from the checkpoint (max_ell=0 is not constructible by the
+    installed mace SymmetricContraction; see the seat report)."""
 
+    from e3nn import o3
 
-@pytest.mark.parametrize("apply_cutoff", [False, True], ids=["external", "applied"])
-@pytest.mark.parametrize("density", [False, True], ids=["plain", "density"])
-def test_pair_spline_tables_include_the_cutoff(apply_cutoff, density):
-    from mace import modules
     from symmetrix.extract_mace_data import _extract_single_head_data
 
-    options = {"apply_cutoff": apply_cutoff}
-    if density:
-        options.update(
-            interaction_cls_first=modules.interaction_classes[
-                "RealAgnosticDensityInteractionBlock"
-            ],
-            interaction_cls=modules.interaction_classes[
-                "RealAgnosticDensityResidualInteractionBlock"
-            ],
-        )
-    model = _small_mace_model(**options)
-    num_spline_points = 512
-    data = _extract_single_head_data(
-        model, radial_format="pair-splines", num_spline_points=num_spline_points
-    )
-    for key, expected in _mace_pair_radial_tables(model, num_spline_points).items():
-        np.testing.assert_allclose(
-            np.asarray(data[key]), np.asarray(expected), rtol=0, atol=1e-12
-        )
-    # every table vanishes at the cutoff
-    for key in ("radial_spline_values_0", "radial_spline_values_1"):
-        assert np.max(np.abs(np.asarray(data[key])[..., -1])) < 1e-12
+    hidden = o3.Irreps("2x0e + 2x1o" + (" + 2x2e" if max_ell >= 2 else ""))
+    model = _small_mace_model(max_ell=max_ell, hidden_irreps=hidden)
+    data = _extract_single_head_data(model, num_spline_points=64)
+    contracts = data["execution_contracts"]
+    assert data["l_max"] == max_ell
+    assert contracts["R0"]["edge_harmonics"]["l_max"] == max_ell
+    assert contracts["R1"]["edge_harmonics"]["l_max"] == max_ell
+    assert contracts["R1"]["source_harmonics"]["l_max"] == data["L_max"]
+    assert contracts["M0"]["input_l_max"] == max_ell
+    assert contracts["M0"]["input_components"] == (max_ell + 1) ** 2
+
+
+def test_extraction_refuses_an_edge_shell_above_the_qualified_max():
+    """The exporter refuses edge shells above 3 by name before any walk."""
+
+    from symmetrix.extract_mace_data import _extract_single_head_data
+
+    model = _small_mace_model()
+    model.spherical_harmonics._lmax = 4
+    with pytest.raises(RuntimeError, match=r"edge l_max in \(0, 1, 2, 3\)"):
+        _extract_single_head_data(model, num_spline_points=64)
+
+
+@pytest.mark.parametrize("l_max", (True, False))
+def test_extraction_refuses_a_bool_edge_l_max_by_name(l_max):
+    """A bool edge l_max is not an integer and is refused by name."""
+
+    from symmetrix.extract_mace_data import _extract_single_head_data
+
+    model = _small_mace_model()
+    model.spherical_harmonics._lmax = l_max
+    with pytest.raises(RuntimeError, match=r"edge l_max must be an integer"):
+        _extract_single_head_data(model, num_spline_points=64)

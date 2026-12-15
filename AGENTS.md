@@ -1,183 +1,189 @@
 # Repository Guidelines
 
-## Layout
+## Layout and local guidance
 
-- `libsymmetrix/source/`: C++20 core, Kokkos backends, standard M0/R0 modules,
-  factorized execution, and runtime JIT support. Generated R1 sources/binaries
-  are cache artifacts, not source files.
-- `symmetrix/source/symmetrix/`: Python package and ASE calculator;
-  `symmetrix/source/cpp/`: pybind11 bindings; `symmetrix/test/`: Python tests.
-- `pair_symmetrix/`: LAMMPS pair styles and tests.
-- `benchmarks/`: reproducible performance drivers and result notes;
-  `docs/`: streamed-edge and JIT documentation.
-- Third-party code is kept in Git submodules under `libsymmetrix/external/` and
-  `symmetrix/external/`.
+Read this root file and the nearest directory-local `AGENTS.md` before working
+in a subsystem. A deeper file may refine, but never contradict, this root; do
+not rely on a harness auto-loading nested guidance.
+
+| Area | Local guidance | Scope |
+|---|---|---|
+| `libsymmetrix/` | [`libsymmetrix/AGENTS.md`](libsymmetrix/AGENTS.md) | C++20/Kokkos/Metal native library and CMake |
+| `symmetrix/` | [`symmetrix/AGENTS.md`](symmetrix/AGENTS.md) | Distribution metadata and package build |
+| `symmetrix/source/` | [`symmetrix/source/AGENTS.md`](symmetrix/source/AGENTS.md) | Python frontend and pybind11 bindings |
+| `symmetrix/test/` | [`symmetrix/test/AGENTS.md`](symmetrix/test/AGENTS.md) | Python/native tests, fixtures, and manifests |
+| `pair_symmetrix/` | [`pair_symmetrix/AGENTS.md`](pair_symmetrix/AGENTS.md) | LAMMPS pair styles and real MPI tests |
+| `benchmarks/` | [`benchmarks/AGENTS.md`](benchmarks/AGENTS.md) | Reproducible performance drivers and tests |
+| `tools/` | [`tools/AGENTS.md`](tools/AGENTS.md) | Build, release, audit, and generator tooling |
+| `docs/` | [`docs/AGENTS.md`](docs/AGENTS.md) | Maintained, generated, and archival documentation |
+
+Third-party code is kept in Git submodules under `libsymmetrix/external/` and
+`symmetrix/external/`; do not edit it directly.
 
 ## Development and tests
 
-Use Python 3.12 for development, testing, and qualification. Initialize
-submodules, then from the repository root:
+Use Python 3.12 for development, testing, and qualification. Source builds
+require CMake 3.27 or newer, a C++20 compiler, and OpenBLAS or another
+compatible optimized BLAS; CPU builds also require a Fortran compiler.
+Initialize submodules before building.
+
+Use the editable worktree route and shared CPU `symmetrix/build/` for ordinary
+development. Use `python tools/symmetrix_build.py install` in a fresh task
+environment for qualification and release evidence. The executable setup and
+build commands are maintained in `docs/developer/build_and_test.md`; do not
+alternate installation routes within one result series.
+
+The default Python test profile and universal formatting gate are:
 
 ```bash
-test -x .venv/bin/python || uv venv .venv
-source .venv/bin/activate
-uv pip install scikit-build-core pybind11 ninja
-source_fingerprint=$(python -c 'from pathlib import Path; from tools._symmetrix_build.source_provenance import symmetrix_source_fingerprint; print(symmetrix_source_fingerprint(Path.cwd()))')
-uv pip install --no-build-isolation --reinstall-package symmetrix-xl -e './symmetrix[test]' \
-  --config-setting="cmake.define.SYMMETRIX_BUILD_SOURCE_CONTENT_SHA256=$source_fingerprint"
-pytest symmetrix/test
+OMP_NUM_THREADS=2 KOKKOS_NUM_THREADS=2 MKL_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 \
+pytest -m "not extended" -n "$(( $(nproc) / 2 ))" --dist loadscope symmetrix/test
 uvx pre-commit run --all-files
 ```
 
-The published distribution is `symmetrix-xl`; the import namespace remains
-`symmetrix`. Do not assume an existing `.venv` is complete: install the package
-and verify imports. The shared `symmetrix/build/` is the CPU development build;
-do not reconfigure it for another backend. LAMMPS requires
-`./pair_symmetrix/install.sh /path/to/lammps`, followed by
-`pytest pair_symmetrix/test` in the compatible LAMMPS environment.
+`pytest-xdist` ships in the `test` extra; two threads per worker keeps the
+Kokkos/BLAS pools within the machine and `--dist loadscope` keeps module- and
+session-scoped fixtures on one worker. Run sequentially (`-n 0`) for
+`SYMMETRIX_REQUIRED_TEST_MANIFEST` qualification and for accelerator backends
+until that route is qualified on the target device; see
+`docs/developer/build_and_test.md`.
+Run `pytest -m extended symmetrix/test` separately for matrix-expanded coverage.
+Do not assume an existing `.venv` is complete: install the package extension,
+verify imports, and confirm the environment is bound to this tree with
+`python tools/symmetrix_build.py verify` (see *Environment binding* below).
 
 Add focused tests beside changed code and parametrize backend/precision cases.
 Tests requiring unavailable hardware, toolchains, LAMMPS, or checkpoints should
 skip with a clear reason. Run focused tests first, then the applicable full
 suite and pre-commit. In a dirty worktree, run pre-commit only on intended
 files before using `--all-files`; never restore unrelated formatter changes.
+For shared native, cache, or loader changes, focused and `-k` selections are
+smoke tests only: run the full affected test file on CPU and each available
+qualification backend. Once an arm is selected, a preparation or execution
+failure must fail the test, never skip it; skips are only for unavailable
+hardware, toolchains, or external prerequisites. Assert every numerical
+property required by the route, including forces and stress where applicable,
+rather than accepting energy-only parity.
 
 Direct-execution tests that build prepared calculators generate execution JIT
 artifacts on demand into the JIT cache root (`SYMMETRIX_JIT_CACHE` when set,
-otherwise `~/.cache/symmetrix/execution-jit`). That root must not be writable
-by other users, because the cached artifacts are compiled modules loaded into
-the test process; reusing a root owned by another user additionally requires
-`SYMMETRIX_JIT_TRUST_SHARED_CACHE=1`.
+otherwise `$XDG_CACHE_HOME/symmetrix/execution-jit` when `XDG_CACHE_HOME` is
+set, falling back to `~/.cache/symmetrix/execution-jit`). That root must not
+be writable by other users, because the cached artifacts are compiled modules
+loaded into the test process; reusing a root owned by another user additionally
+requires `SYMMETRIX_JIT_TRUST_SHARED_CACHE=1`.
 
-## Builds and qualification
+## Model implementation routes
+
+Which file implements which route. File names mislead; trust this table. The
+per-file native inventory is in [`libsymmetrix/AGENTS.md`](libsymmetrix/AGENTS.md)
+and the Python dispatch chain in
+[`symmetrix/source/AGENTS.md`](symmetrix/source/AGENTS.md).
+
+| Family / surface | Python entry | Native owner | Mode |
+|---|---|---|---|
+| MH0 whole-module `direct` (ASE default) | `Symmetrix` → `MACEKokkos` | `mace_kokkos_{evaluate,first_interaction,h1_phi1,second_interaction,model,runtime,factorized_*}.cpp` | build-time monolithic; optional R1/M0/M1 JIT modules and Metal |
+| MH0 staged foundation | `Symmetrix(execution_pipeline="staged")` or `Pipeline` → `FoundationPipelineCursor` over `MACEKokkos<float>` | `mace_kokkos_foundation_pipeline.cpp` (admission/loaders/transitions, not stage bodies), `foundation_pipeline_*`, `jit_stage_render_{m,r0,r1,readout}.cpp` | rendered stages (host `.so` / `sm_120` NVRTC), always loaded, FP32; a rejected bundle load rolls back to whole-module and names the refusal in `foundation_pipeline_report()["rejection_reason"]` |
+| MH1 whole-module (calculator default) | `execution_pipeline='whole-module'` → `MaceNonlinearKokkosT` | `mace_nonlinear_kokkos_impl.tpp` and `mace_nonlinear_*` split TUs | monolithic plus rendered whole-module plugins (host v7 / CUDA v5 from `mace_nonlinear_jit_codegen.py`) |
+| MH1 staged via `pipeline.py` | route `mh1` → `_Mh1PipelineCursor` over `MaceBackboneKokkosT::execute_mh1_pipeline_forward` | `mh1_pipeline_*`, `jit_stage_render_mh1_{r,h,m,c,readout}.cpp` | 17 rendered stages (host `.so` / `sm_120` NVRTC); lockstep/qualification/benchmark surface |
+| MH1 staged via calculator | `execution_pipeline='staged'` | same native machinery | 17 rendered stages; host and the loaded device's own `sm_<arch>` (`sm_120` is the runtime-qualified reference) |
+| Polar | `extract_mace_polar` → `MacePolarKokkosT`; `execution_pipeline='staged'` → the same class driven by the polar whole-model transaction | `mace_polar_*`; the MH1 stage set for the staged route | whole-module default; staged route on host, CUDA and HIP mounting the MH1 stage set (`polar-mh1-backbone-bundle`) with the target following the loaded device, two-layer contracts only — the released single-layer contract has no MH-1 node program to stage, and a gfx architecture outside the qualified set fails closed |
+| LES | `MACELESKokkos : MACEKokkos` | `mace_les_*` | whole-module default; `execution_pipeline='staged'` installs the MH0 foundation bundle while the LES terms stay native and read the row-sorted staged slabs through `node_to_row` |
+
+Declared direction (2026-12-03): staged execution is the intended production
+path for MH1 and the intended successor to `streamed_edges="direct"` for MH0.
+`whole-module` stays the default until promotion and remains the documented
+escape hatch afterwards. Promotion requires host and `sm_120` parity for every
+supported family against the whole-module route, a performance record showing
+staged no worse than whole-module on the same workload, agreement between the
+`Pipeline`/LAMMPS staged routes and the calculator, and a single reviewed
+policy change for the flip. Target new numerical work at the staged route
+rather than extending the whole-module monolith.
+
+Name traps:
+
+- `MaceBackboneKokkosT` lives in `mace_nonlinear_kokkos.hpp` and `impl.tpp` but is the shared MH1+polar whole-module base; MH0's `MACEKokkos` is standalone and unrelated.
+- `mace_kokkos_foundation_pipeline.cpp` is MH0 staged member code of `MACEKokkos`; it never references the backbone class.
+- C++ `jit_stage_render_mh1_*` render the staged bundle; Python `mace_nonlinear_jit_codegen.py` renders the whole-module plugins. Opposite layers, similar names.
+- `mh1_pipeline_executor.cpp` is a test harness, not production.
+- The generated host spline branch is structurally dead: `generated_spline_r_program` is `false` and never assigned.
+- `pair_spline_v1_staged_device_v5` and siblings are runtime backend labels from `execution_mh1_execution_backend()`, not routes.
+- "Upstream v0.3.0" comparisons use an external task-scoped checkout, not a tag in this repo; this repo's tags stop at `v0.2.0`. Record the checkout path per task.
+
+## Stateful pipeline development
+
+Read `docs/developer/pipeline_lockstep.md` before changing staged pipelines,
+native cursors, source overrides, live swaps, or lockstep comparison. It covers
+supported routes, session lifetimes, transition integrity, numerical policies,
+qualification, and an end-to-end example. Public API contracts are summarized
+in `docs/reference/python_api.md`.
+
+### Custom-kernel development loop
+
+Use lockstep to localize a kernel regression to its first failing checkpoint
+instead of debugging only final energies or forces. Create reference and
+development `Pipeline` instances with the same model, atoms, precision, backend,
+and graph policy; override only the candidate stage, then advance both sessions
+together:
+
+```python
+from symmetrix.pipeline_compare import LockstepComparison
+
+development_pipeline.override_stage("r0_reverse", source_text=candidate_source)
+with (
+    reference_pipeline.prepare(atoms) as reference,
+    development_pipeline.prepare(atoms) as development,
+    LockstepComparison(reference, development) as run,
+):
+    report = run.run()
+print(report.to_dict()["first_failure"])
+```
+
+Run a reference/reference control first, then repeat the candidate comparison
+after each focused kernel edit. The report identifies the checkpoint and output
+that first diverged, shortening the edit–compile–debug loop. The full example
+in `docs/developer/pipeline_lockstep.md` shows how to read the selected stage's
+generated source and construct `candidate_source`.
+
+Lockstep reports are correctness evidence, not performance measurements. Use
+separate single-pipeline benchmarks for timing, and do not reintroduce stage
+capture/replay around the live native comparison path.
+
+## Builds, provenance, and profiling
 
 Keep CPU, CUDA, HIP, and LAMMPS builds in separate task-specific build roots.
-The CPU frontend and architecture-qualified CUDA/HIP add-on distributions may
-coexist in one task virtual environment. Use separate virtual environments for
-comparison packages or conflicting toolchains. Use
-`python tools/symmetrix_build.py install`; use `--generator 'Unix Makefiles'`
-when Ninja or CUDA `nvcc_wrapper` requires it. Use `uv` for dependencies.
-Discard a build root when the compiler, Python, backend, architecture,
-SpheriCart policy, incompatible CMake options, or cache validity changes;
-never repair a mixed cache in place.
+CPU and architecture-qualified accelerator add-ons may coexist in one task
+environment; use separate environments for comparison packages or conflicting
+toolchains. Set `SYMMETRIX_BACKEND` before import and use a fresh Python process
+for each backend; a loaded native backend cannot be switched in that process.
 
-CUDA availability must be checked in two parts: the toolkit/compiler and the
-runtime device. Do not conclude that CUDA is unavailable from a sandboxed
-probe, a missing `PATH` entry, or a failed `nvidia-smi` call alone. GPU probes
-(`nvidia-smi`, `torch.cuda.is_available()`, and device-count checks) require an
-unsandboxed shell. Compiler probes should check the known toolkit roots before
-reporting the toolkit missing:
-
-```bash
-nvidia-smi
-for cuda_root in /usr/local/cuda-13.3 /usr/local/cuda-12.9 /usr/local/cuda; do
-  if test -x "$cuda_root/bin/nvcc"; then
-    echo "CUDA toolkit: $cuda_root"
-    "$cuda_root/bin/nvcc" --version
-  fi
-done
-```
-
-Treat these as separate states in reports: **toolkit available/device
-unavailable**, **device available/toolkit unavailable**, or **both available**.
-Only the second state prevents compilation; only the first prevents runtime
-GPU qualification. The local CUDA 13 toolkit is normally at
-`/usr/local/cuda-13.3` when that path exists.
-
-For release and verification runs, one task virtual environment may contain
-the CPU frontend and architecture-qualified accelerator add-ons. Keep their
-build roots separate, set `SYMMETRIX_BACKEND` before importing Symmetrix, and
-use a fresh Python process for each backend; a native backend cannot be switched
-after it has been loaded in a process.
-
-CPU development example:
-
-```bash
-root=$(mktemp -d /tmp/symmetrix-cpu.XXXXXX)
-uv venv "$root/venv" && source "$root/venv/bin/activate"
-python tools/symmetrix_build.py install --backend cpu --cpu-target native \
-  --build-root "$root/build" --generator 'Unix Makefiles'
-SYMMETRIX_OPENMP_RUNTIME_CHECK=strict symmetrix doctor --json
-```
+CUDA compiler/toolkit and runtime-device availability are independent. GPU
+probes require an unsandboxed shell; do not inherit an empty
+`CUDA_VISIBLE_DEVICES` for runtime qualification. Use the probe and reporting
+procedure in `docs/developer/build_and_test.md` rather than declaring CUDA
+unavailable from `PATH` or a sandboxed `nvidia-smi` failure.
 
 For portable deployment use `--cpu-target x86-64-v3`; do not copy a native
-extension to a heterogeneous host. Verify BLAS/OpenMP dependencies with the
-doctor output, `ldd`, the build manifest, and wheel audit as appropriate.
-OpenMP qualification must use the exact interpreter and module stack, report
-one loaded OpenMP runtime, and finish with `status: ok`; do not statically link
-libgomp.
-
-CUDA example (replace `sm120` with the target compute capability):
-
-```bash
-root=$(mktemp -d /tmp/symmetrix-cuda.XXXXXX)
-uv venv "$root/venv" && source "$root/venv/bin/activate"
-python tools/symmetrix_build.py install --backend cpu --cpu-target native \
-  --build-root "$root/cpu"
-python tools/symmetrix_build.py install --backend cuda --arch sm120 \
-  --cuda-root /path/to/cuda --build-root "$root/cuda" \
-  --generator 'Unix Makefiles'
-symmetrix backend show --probe
-symmetrix doctor --json
-```
-
-Use a fresh backend build for each GPU architecture; NVRTC does not make an
-extension built for another architecture valid. HIP likewise requires a fresh
-build, `hipcc`, Kokkos Serial, and one explicit AMD target. Prefer the
-maintained build frontend over direct CMake; if direct CMake is unavoidable,
-pin both `Python_EXECUTABLE` and `PYTHON_EXECUTABLE` on first configure.
-
-After an architecture-qualified build, run `symmetrix version --probe --json`
-with the task interpreter. Require `probe_status: "ok"`, source commit/dirty
-fields, and non-unknown source and native-content hashes in both the backend
-descriptor and `_backend_build_info()`.
-
-Compiled comparison packages may not support newer Python versions; keep their
-environment separate and record Python, PyTorch, MACE, cuEquivariance, and CUDA
-runtime versions.
-
-## Rebuild and runtime provenance
-
-After edits affecting Python generation, C++, headers, CMake, or packaging:
-
-1. Stop processes that loaded the old extension.
-2. Recompute and record the source fingerprint.
-3. Rerun the same install command and build root; use a fresh root only when
-   the toolchain or cache conditions above require it.
-4. In a fresh process, print `sys.executable`, package and extension paths,
-   extension SHA-256, selected backend, Kokkos execution space, and
-   `_backend_build_info()`. Its content hash must match the fingerprint.
-5. Set one task/backend-specific `SYMMETRIX_JIT_CACHE` before importing or
-   preparing artifacts. Use `SYMMETRIX_JIT_POLICY=required` for direct-mode
-   qualification. Assert the requested algorithm, zero fallback count, and
-   matching source hash in the JIT manifest/artifact name.
-6. For drivers supporting explicit loading, set `SYMMETRIX_SOURCE_ROOT` and
-   `SYMMETRIX_EXTENSION` from the verified build. Warm compilation and module
-   loading before timing.
+extension to a heterogeneous host. OpenMP qualification must use the exact
+interpreter and module stack, report one loaded OpenMP runtime, and finish with
+`status: ok`; do not statically link libgomp. HIP requires a fresh build,
+`hipcc`, Kokkos Serial, and one explicit AMD target. Frontend modes, direct
+CMake constraints, and rebuild checks are owned by `tools/AGENTS.md`.
 
 Do not compare a result from a process that survived a rebuild. Record source
 fingerprint, extension/model hashes, JIT cache and artifact path, and the exact
-benchmark command for every baseline/candidate result. Initialize only one
-Kokkos backend per process and release native owners before finalization; a
-teardown error may be secondary to an earlier exception.
+benchmark command for every baseline/candidate result. Follow the full
+fresh-process rebuild and provenance procedure in `tools/AGENTS.md`.
 
-For CPU timings, apply affinity before importing NumPy/Kokkos/BLAS and set
-Kokkos, OpenMP, BLAS, MKL, BLIS, and NumExpr thread counts to one. Record the
-physical CPU and exclude its SMT sibling. Exclude compilation, graph creation,
-neighbor-list construction, and JIT warmup unless they are the subject of the
-benchmark.
-
-## GPU, profiling, LAMMPS, and MPI
-
-Run `nvidia-smi` first **from an unsandboxed shell** and record GPU model,
-driver, compute capability, memory, and competing processes. A restricted or
-sandboxed shell can report a false negative even when the host has a usable
-GPU. Before diagnosing a comparison failure, probe `torch.cuda.is_available()`
-and device count using the exact benchmark interpreter, also unsandboxed. For a baseline
-using another CUDA major version, verify imports/device execution, inspect
-dependencies with `ldd`, keep matching runtime/NVRTC libraries inside that
-isolated environment, and label the result as cross-major; never prepend those
-libraries to the Symmetrix process.
+Run `nvidia-smi` first from an unsandboxed shell and record GPU model, driver,
+compute capability, memory, and competing processes. Before diagnosing a
+comparison failure, probe `torch.cuda.is_available()` and device count using
+the exact benchmark interpreter. For a baseline using another CUDA major
+version, verify imports/device execution, inspect dependencies with `ldd`, keep
+matching runtime/NVRTC libraries inside that isolated environment, and label
+the result as cross-major; never prepend those libraries to the Symmetrix
+process. Record Python, PyTorch, MACE, cuEquivariance, and CUDA runtime versions
+for compiled comparison packages.
 
 Use Nsight Systems first for timelines and kernel families, then narrowly
 filtered Nsight Compute runs. Nsight Compute replays kernels and must not be
@@ -186,45 +192,103 @@ used for end-to-end timing. Use built-in timers, `/usr/bin/time -v`, or
 for AMD after warming hipRTC. Report missing counter permissions instead of
 substituting unsupported estimates.
 
-Relink LAMMPS after every native-library change and record its hash. Prepare
-matching FP32/FP64 JIT host/device artifacts first. MPI tests need working
-OpenMPI/PMIx sockets and shared memory; use one rank per GPU and state the rank
-grid and whether MPI is host-staged or CUDA-aware. Positive CUDA-aware evidence
-requires the provider capability query and no `Turning off GPU-aware MPI`
-warning. Report `us/atom/step` with Pair and Comm separated, and qualify
-ownership migration plus multi-step graph reuse, not only `run 0`.
+### Memory measurement
+
+Measure allocated bytes, not a proxy. On CUDA profile with
+`nsys profile --trace=cuda --cuda-memory-usage=true`, read
+`nsys stats --report cuda_gpu_mem_size_sum` for the size distribution, and for a
+true peak rebuild live bytes from the exported SQLite's
+`CUDA_GPU_MEMORY_USAGE_EVENTS`: add `bytes` on `ALLOCATION`, subtract on
+`DEALLOCATION`, keyed by `address`. CUPTI records every event, so it also
+catches short high-waters a poller misses.
+
+These are not memory measurements:
+
+- `nvidia-smi --query-compute-apps=pid,used_memory`: it includes the CUDA
+  context and driver overhead (0.5–0.6 GiB observed) and samples at 20–35 ms.
+  Use it for contention, never for allocated bytes.
+- A Python sampler thread: a native walk holds the GIL, so it only samples the
+  gaps between Python statements. Sample from an independent process.
+- An `LD_PRELOAD` allocation interposer: it segfaults when the extension links
+  cudart statically, because `dlsym(RTLD_NEXT, "cudaMalloc")` returns NULL.
+- Native byte counters such as `bytes()` and `carrier_bytes()`: they report
+  reserved capacity and omit arenas they do not size (reverse scratch, proof
+  arenas, stage-local allocations). Cross-check them against allocation events
+  before building a capacity model on them.
+
+Kokkos' `set_allocate_data_callback` gives labelled allocations, but this
+build's Kokkos is static (`libkokkoscore.a`), so a tools plugin must not link
+its own copy.
+
+### Environment binding
+
+An installed environment is bound to the source state it was built from, and a
+stale one is invisible: it imports, runs, and reports plausible numbers. Run
+`python tools/symmetrix_build.py verify` before citing a test or benchmark
+result and before attributing a failure to code; require exit 0. It compares
+the imported package's recorded `source_content_sha256` and
+`native_source_content_sha256` with `symmetrix_source_fingerprint` and
+`symmetrix_native_source_fingerprint` for the worktree, and the recorded
+install URL with that worktree. A source mismatch means reinstall - any edit
+under a hashed root counts, including `tools/_symmetrix_build`; a native-only
+mismatch means `develop`; a foreign worktree means the interpreter is importing
+another checkout's copy. Never re-run a check to explain a mismatch.
+
+A fresh worktree needs `git submodule update --init --recursive` before its
+first build: uninitialized nested submodules are hashed as unavailable, so two
+worktrees at the same commit disagree and cross-worktree comparisons are void.
+Do not reinstall an environment another live session is using; qualification
+evidence comes from a task environment under `$HOME/tmp` built at one commit.
 
 ## Coding and benchmark standards
 
 Use four-space Python, Ruff formatting/linting (`E741` is intentionally
 ignored), `snake_case` functions/modules, `PascalCase` classes, and
-`test_<behavior>` tests. Keep C++20 style and established snake-case APIs.
-Comments should explain only non-obvious numerical, ownership, or backend
-constraints.
+`test_<behavior>` tests. Comments should explain only non-obvious numerical,
+ownership, or backend constraints. Native C++, indexing, SIMD, and Kokkos
+rules are owned by `libsymmetrix/AGENTS.md`.
 
-Use `std::size_t` or an explicitly 64-bit type for flattened indices and large
-execution ranges; widen operands before multiplication. Follow
-`docs/openmp_simd_coding_standard.md`: SIMD writes must be lane-private,
-disjoint, or reduced. Use host-launched KokkosBlas for whole-array operations
-and KokkosBatched/native SIMD inside workers. External CBLAS from OpenMP
-workers is allowed only under the centralized runtime-compatibility policy;
-otherwise use Kokkos contractions. Parallel tests must prove worker
-participation and nontrivial speedup.
+Each benchmark command must complete within 60 seconds of total wall time,
+including setup and teardown. Use a smaller case, fewer timing samples, or a
+separate persistent/preparation step; never launch an unbounded benchmark.
+If the route cannot complete within that limit, stop and report the blocker
+instead of leaving a long-running process.
 
-Benchmark records must use `us/atom` (MPI: `us/atom/step`) as the primary
-metric and include model, precision, backend, atom count, cutoff, skin,
-effective cutoff, directed edges, timing, and memory. After every run, parse
-the result record and verify atoms/repeat, cutoff, skin, precision, properties,
-and edges against the command; filenames are not evidence that the requested
-case ran. Primary CPU optimization results use one physical core; scaling runs
-must state physical cores and Kokkos/BLAS thread counts.
+Benchmark records use `us/atom` (MPI: `us/atom/step`) as the primary metric.
+After every run, parse the record and verify that it describes the requested
+workload; filenames are not evidence. Record schema, timing hygiene, artifact
+retention, and OpenMP qualification are owned by `benchmarks/AGENTS.md`, with
+LAMMPS metric specialization in `pair_symmetrix/AGENTS.md`.
 
-OpenMP deployment qualification additionally requires fresh 1/2/4/8-thread
-MACEField processes for energy, forces, stress, polarization, BEC, and
-polarizability in generic and direct modes, using
-`benchmarks/openmp_full_property_qualification.py`. Prove worker participation,
-tile-width 1/4/8/16 parity, and nontrivial speedup; import success, `ldd`, or an
-energy-only test is insufficient.
+## Release metadata
+
+Keep the release version synchronized across `symmetrix/pyproject.toml`,
+`symmetrix/CMakeLists.txt`, `symmetrix/source/symmetrix/__init__.py`,
+`docs/conf.py`, and `CHANGELOG.md`. Run `python tools/check_release_metadata.py`
+for every version change; local guidance identifies each file's owner.
+
+## Agent turn economy
+
+Measured over 2026-11-09→29 (887 transcripts, 139,994 turns): 83% of assistant
+turns carried exactly one tool call, model round trips were 897 seat-hours, and
+`wait` polling was 78% of all non-model tool time. The following are working
+requirements, not suggestions.
+
+- Batch independent evidence gathering into one turn. Before emitting a turn,
+  enumerate the paths, patterns, and commands the task needs and issue them
+  together: `read`, `grep`, `glob`, and independent `git show`/`wc` calls cost
+  0.1–0.5 s each, so batching them is free. Never spend one turn per file when
+  the paths are already known.
+- Batch only calls that do not depend on each other. A grep that decides which
+  file to read next is sequential; the list of files named in a brief is not.
+- Treat a repeated read as a defect. A second read of a file already read in
+  the same seat is a defect unless an edit landed or a test failed in between.
+- Do not poll an unchanged target. Issue one `wait` per outstanding seat or
+  job, then act on its result or on completion notification. Re-issuing an
+  identical `wait` is a defect; 4,964 such duplicates were measured.
+- Keep the transcript small. Prefer ranged `read` and targeted `grep` over
+  whole-file dumps, and redirect long command output to a file, then read the
+  lines that decide the next action.
 
 ## Commits
 

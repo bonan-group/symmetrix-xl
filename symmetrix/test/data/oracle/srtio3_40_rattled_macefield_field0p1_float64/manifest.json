@@ -1,0 +1,178 @@
+{
+  "atoms": 40,
+  "checkpoint": {
+    "checkpoint_id": "MACEField-MH-0-omat-dielectric",
+    "checkpoint_url": "https://github.com/mdi-group/mace-field/releases/download/1.0.2/MACEField-MH-0-omat-dielectric.model",
+    "head": "mp-dielectric",
+    "model_type": "MACEField",
+    "sha256": "f92e043aaf2cd8879919db8452503553fe7b608cb749d8d169dd96d4aa094aa2"
+  },
+  "checkpoint_id": "MACEField-MH-0-omat-dielectric",
+  "compact_model_sha256": "a529ff816b22d39f97df2def1306a60f844bcf8135a065cc3f966510f0aa33d7",
+  "cutoff": 6.0,
+  "decomposition_residual": 0.0,
+  "directed_edges": 2960,
+  "dtype": "float64",
+  "family": "MACEField",
+  "generation": {
+    "command": "python3.12 tools/generate_additional_oracles.py --work-root ./oracle-work/additional --output-dir ./oracle-work/additional/corpus",
+    "generation_date": "2026-11-29T10:53:51.643156+00:00",
+    "generation_id": "2026-11-29T10:53:51.643156+00:00",
+    "generator": "tools/generate_additional_oracles.py",
+    "generator_sha256": "b3668e066b327d449dd38b4efe04f253b5785ce459cf3170f2eb91b04f414f95",
+    "isolated_environment": "mace-field",
+    "isolated_python": "./oracle-work/additional/mace-field/venv/bin/python",
+    "support_sha256": {
+      "symmetrix/test/data/oracle/srtio3_40_rattled.extxyz": "edb69f6e5bbb12a256c522d47d4ee04f949a561f66cf1aed7c4b0a07b8e0c981",
+      "tools/foundation_oracle.py": "43fe80b039e639477fafd215e0cc884134c0cc3bc9065b80a6f7178700dca0d3",
+      "tools/generate_oracle_corpus.py": "1098a6dd88bb63ea7857929c78c3515507237349df43e0e3b41cc336af032e60"
+    },
+    "upstream_source": "./oracle-work/additional/mace-field/source"
+  },
+  "head": "mp-dielectric",
+  "model_sha256": "f92e043aaf2cd8879919db8452503553fe7b608cb749d8d169dd96d4aa094aa2",
+  "name": "srtio3_40_rattled_macefield_field0p1_float64",
+  "properties": {
+    "becs": {
+      "array_key": "becs",
+      "atol": 0.05,
+      "shape": [
+        40,
+        9
+      ],
+      "units": "e"
+    },
+    "energies": {
+      "array_key": "energies",
+      "atol": 0.0002,
+      "shape": [
+        40
+      ],
+      "units": "eV"
+    },
+    "energy": {
+      "array_key": "energy",
+      "atol": 0.0002,
+      "shape": [],
+      "units": "eV"
+    },
+    "forces": {
+      "array_key": "forces",
+      "atol": 0.0002,
+      "shape": [
+        40,
+        3
+      ],
+      "units": "eV/A"
+    },
+    "node_energies": {
+      "array_key": "node_energies",
+      "atol": 0.0002,
+      "shape": [
+        40
+      ],
+      "units": "eV"
+    },
+    "polarizability": {
+      "array_key": "polarizability",
+      "atol": 0.005,
+      "shape": [
+        9
+      ],
+      "units": "dimensionless (vacuum-permittivity units)"
+    },
+    "polarization": {
+      "array_key": "polarization",
+      "atol": 1e-05,
+      "shape": [
+        3
+      ],
+      "units": "e/A^2"
+    },
+    "stress": {
+      "array_key": "stress",
+      "atol": 0.0002,
+      "shape": [
+        3,
+        3
+      ],
+      "units": "eV/A^3"
+    }
+  },
+  "schema": "symmetrix.external-oracle-case-v1",
+  "stages": {
+    "atomic_reference": {
+      "array_key": "stage__atomic_reference",
+      "atol": 0.0002,
+      "dtype": "float64",
+      "sha256": "113eedf7dd28d275a51cb4ba4873501ac12de049b19815d98eec6c513c251283",
+      "shape": [
+        40
+      ],
+      "storage": "array",
+      "summary": {
+        "l2_norm": 10.876569214012614,
+        "max": -0.08814956247806549,
+        "mean": -1.528942921757698,
+        "min": -2.504129409790039
+      }
+    },
+    "readout_output": {
+      "array_key": "stage__readout_output",
+      "atol": 0.0002,
+      "dtype": "float64",
+      "sha256": "e8cfac4b01f0049b02950e65f715dc1924e499abce1bc8cb8043c34c217dd628",
+      "shape": [
+        40
+      ],
+      "storage": "array",
+      "summary": {
+        "l2_norm": 41.940868495423096,
+        "max": -3.665237991815398,
+        "mean": -6.454093964102019,
+        "min": -7.795648153363189
+      }
+    }
+  },
+  "structure": {
+    "cell": [
+      3,
+      3
+    ],
+    "composition": "srtio3",
+    "fixed_prerattled": true,
+    "geometry": "bulk",
+    "geometry_file": "srtio3_40_rattled.extxyz",
+    "geometry_sha256": "edb69f6e5bbb12a256c522d47d4ee04f949a561f66cf1aed7c4b0a07b8e0c981",
+    "input_cell": [
+      3,
+      3
+    ],
+    "lattice_A": 3.905,
+    "numbers": [
+      40
+    ],
+    "pbc": [
+      3
+    ],
+    "positions": [
+      40,
+      3
+    ],
+    "repeat": [
+      2,
+      2,
+      2
+    ]
+  },
+  "upstream": {
+    "ase_version": "3.30.0",
+    "mace_field_commit": "136e4ef040d7c51a5b051a7a609ffb1f29307478",
+    "mace_field_version": "0.3.15",
+    "mace_module": "./oracle-work/additional/mace-field/venv/lib/python3.12/site-packages/mace/__init__.py",
+    "numpy_version": "2.5.5",
+    "python_version": "3.12.13",
+    "torch_version": "2.8.0+cpu"
+  },
+  "values_sha256": "898e4e71ccc7c5271f1a025a3625107a7271ad7fdbe48db3ebaae6410d7bd6d0"
+}

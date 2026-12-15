@@ -20,6 +20,29 @@ def test_render_table_requires_the_canonical_atom_count():
     assert "800,000" in table
 
 
+def test_render_table_pairs_current_and_previous_timings_by_label():
+    current = {
+        "backend": "cuda",
+        "model": "MACE-OMAT-0 medium",
+        "hardware": "RTX 5090",
+        "atoms": 5000,
+        "execution_pipeline": "staged",
+        "median_us_per_atom": 0.8,
+    }
+    previous = {**current, "median_us_per_atom": 1.6}
+    table = render_table(
+        [("gpu", current)],
+        atoms=5000,
+        previous={"gpu": previous},
+        previous_release="Symmetrix v0.2.0",
+    )
+    assert "Symmetrix v0.2.0 (µs/atom) | Current µs/atom | Speedup" in table
+    assert (
+        "| cuda | MACE-OMAT-0 medium | RTX 5090 | staged | 1.600 | 0.800 | 2.00× |"
+        in table
+    )
+
+
 def test_update_readme_replaces_only_marked_block(tmp_path: Path):
     readme = tmp_path / "README.md"
     readme.write_text(

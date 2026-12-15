@@ -50,7 +50,7 @@ def test_full_benchmark_help_exposes_nvtx_and_storage_policies(monkeypatch, caps
             "standard",
             SCRIPT,
             "--modes",
-            ("materialized", "non-compiled", "direct"),
+            ("direct",),
         ),
     ],
 )
@@ -91,26 +91,6 @@ def test_full_benchmark_help_exposes_neighbor_skin(monkeypatch, capsys):
     assert "--neighbor-skin" in capsys.readouterr().out
 
 
-def test_full_benchmark_per_atom_gate_requires_one_mode(monkeypatch, capsys):
-    benchmark = _load_benchmark(monkeypatch)
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            str(SCRIPT),
-            "missing.json",
-            "--modes",
-            "materialized,factorized",
-            "--max-us-per-atom",
-            "50",
-        ],
-    )
-    with pytest.raises(SystemExit) as exc:
-        benchmark.main()
-    assert exc.value.code == 2
-    assert "--max-us-per-atom requires exactly one mode" in capsys.readouterr().err
-
-
 def test_per_atom_summary_reports_microseconds(monkeypatch):
     benchmark = _load_benchmark(monkeypatch)
     summary = benchmark._per_atom_summary([12.8, 13.2], 256)
@@ -144,7 +124,7 @@ def test_full_benchmark_accepts_mh1_evaluator_without_mh0_policy_setters(
     monkeypatch,
 ):
     benchmark = _load_benchmark(monkeypatch)
-    evaluator = types.SimpleNamespace(supports_streamed_edges=True)
+    evaluator = types.SimpleNamespace()
     captured = {}
 
     def make_calculator(*args, **kwargs):
@@ -168,7 +148,6 @@ def test_m1_tile_defaults_to_runtime_selection_and_allows_explicit_pin(monkeypat
     benchmark = _load_benchmark(monkeypatch)
     selected_tiles = []
     evaluator = types.SimpleNamespace(
-        supports_streamed_edges=True,
         _set_m1_recompute_tile_channels=selected_tiles.append,
     )
     monkeypatch.setattr(
@@ -424,51 +403,6 @@ def test_y_only_harmonics_accept_float64_cartesian_geometry(monkeypatch):
         benchmark.main()
 
 
-def test_full_benchmark_m0_executor_requires_fully_streamed_mode(monkeypatch, capsys):
-    benchmark = _load_benchmark(monkeypatch)
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            str(SCRIPT),
-            "missing.json",
-            "--modes",
-            "materialized",
-            "--standard-m0-executor",
-            "standard",
-        ],
-    )
-    with pytest.raises(SystemExit) as exc:
-        benchmark.main()
-    assert exc.value.code == 2
-    assert "--standard-m0-executor requires a streamed mode" in capsys.readouterr().err
-
-
-def test_full_benchmark_rejects_jit_controls_for_non_compiled(monkeypatch, capsys):
-    benchmark = _load_benchmark(monkeypatch)
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [
-            str(SCRIPT),
-            "missing.json",
-            "--modes",
-            "non-compiled",
-            "--factorized-r1-source-strategy",
-            "jit_plugin",
-        ],
-    )
-
-    with pytest.raises(SystemExit) as exc:
-        benchmark.main()
-
-    assert exc.value.code == 2
-    assert (
-        "--factorized-r1-source-strategy requires a prepared mode"
-        in capsys.readouterr().err
-    )
-
-
 def test_standard_m0_report_tracks_provenance_launches_and_workspace(monkeypatch):
     benchmark = _load_benchmark(monkeypatch)
     evaluator = types.SimpleNamespace(
@@ -545,23 +479,9 @@ def test_m1_polynomial_report_tracks_storage_and_launches(monkeypatch):
     }
 
 
-def test_full_benchmark_nvtx_requires_kokkos(monkeypatch, capsys):
-    benchmark = _load_benchmark(monkeypatch)
-    monkeypatch.setattr(
-        sys,
-        "argv",
-        [str(SCRIPT), "missing.json", "--backend", "serial", "--nvtx"],
-    )
-    with pytest.raises(SystemExit) as exc:
-        benchmark.main()
-    assert exc.value.code == 2
-    assert "--nvtx requires the kokkos backend" in capsys.readouterr().err
-
-
 @pytest.mark.parametrize(
     ("modes", "sizes", "repeats"),
     [
-        ("factorized,all_interactions", "6", "1"),
         ("factorized", "5,6", "1"),
         ("factorized", "6", "2"),
     ],

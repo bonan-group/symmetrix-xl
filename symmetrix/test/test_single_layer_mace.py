@@ -39,7 +39,6 @@ def single_layer_artifacts(tmp_path_factory):
         CHECKPOINT,
         species=[1, 8],
         num_spline_points=64,
-        radial_format="compact",
     )
     model_json = output / "single-layer.json"
     model_json.write_text(json.dumps(data, separators=(",", ":")) + "\n")
@@ -58,7 +57,6 @@ def single_v2_artifacts(tmp_path_factory):
         SINGLE_V2_MODEL,
         species=[1, 8],
         num_spline_points=256,
-        radial_format="compact",
     )
     model = torch.load(SINGLE_V2_MODEL, map_location="cpu", weights_only=False)
     model_json = tmp_path_factory.mktemp("single-v2-mace") / "single-v2.json"
@@ -480,8 +478,8 @@ def test_single_v2_capacity_fixed_workspace_requires_opt_in_at_memory_boundary(
     )
     default_evaluator._prepare_factorized_graph(*default_inputs[:5])
 
-    assert default_calculator.allow_fixed_workspace is False
-    assert default_evaluator.allow_fixed_workspace is False
+    assert default_calculator.use_tiled_execution is False
+    assert default_evaluator.use_tiled_execution is False
     assert (
         default_calculator.execution_plan["selected_id"] == "mh0-direct-capacity-y-only"
     )
@@ -500,7 +498,7 @@ def test_single_v2_capacity_fixed_workspace_requires_opt_in_at_memory_boundary(
         dtype=dtype,
         streamed_edges="direct",
         execution_profile="capacity",
-        allow_fixed_workspace=True,
+        use_tiled_execution=True,
         neighbor_skin=0.5,
     )
     evaluator = calculator.evaluator
@@ -510,8 +508,8 @@ def test_single_v2_capacity_fixed_workspace_requires_opt_in_at_memory_boundary(
     )
     token = evaluator._prepare_factorized_graph(*inputs[:5])
 
-    assert calculator.allow_fixed_workspace is True
-    assert evaluator.allow_fixed_workspace is True
+    assert calculator.use_tiled_execution is True
+    assert evaluator.use_tiled_execution is True
     assert calculator.execution_plan["selected_id"] == "mh0-single-layer-tiled-v1"
     assert calculator.execution_plan["boundary_attempt"] is False
     assert evaluator.low_memory_policy == "capacity-y-only"
@@ -538,7 +536,7 @@ def test_single_v2_capacity_fixed_workspace_requires_opt_in_at_memory_boundary(
             dtype=dtype,
             streamed_edges="direct",
             execution_profile="capacity",
-            allow_fixed_workspace=True,
+            use_tiled_execution=True,
             neighbor_skin=0.5,
         )
         boundary_inputs = boundary._mace_inputs(atoms)
@@ -738,7 +736,7 @@ def test_extracted_readout_polynomial_matches_e3nn(single_layer_artifacts):
 
 
 def test_prepared_direct_matches_cpu_without_r1_plugin(single_layer_artifacts):
-    _, _, _, model_json = single_layer_artifacts
+    model, _, _, model_json = single_layer_artifacts
     atoms = Atoms(
         "OH2",
         positions=[[0.0, 0.0, 0.0], [0.95, 0.0, 0.0], [-0.24, 0.93, 0.0]],
@@ -747,17 +745,19 @@ def test_prepared_direct_matches_cpu_without_r1_plugin(single_layer_artifacts):
     )
 
     reference_atoms = atoms.copy()
-    reference_atoms.calc = Symmetrix(
-        model_json, dtype="float64", streamed_edges="generic"
+    from mace.calculators import MACECalculator
+
+    reference_atoms.calc = MACECalculator(
+        models=[model], device="cpu", default_dtype="float64"
     )
     direct_atoms = atoms.copy()
     direct_atoms.calc = Symmetrix(model_json, dtype="float64", streamed_edges="direct")
 
     assert direct_atoms.get_potential_energy() == pytest.approx(
-        reference_atoms.get_potential_energy(), abs=1.0e-11
+        reference_atoms.get_potential_energy(), abs=1.0e-6
     )
     np.testing.assert_allclose(
-        direct_atoms.get_forces(), reference_atoms.get_forces(), atol=1.0e-11
+        direct_atoms.get_forces(), reference_atoms.get_forces(), atol=1.0e-6
     )
     assert direct_atoms.calc.jit_status == "not_applicable"
     assert direct_atoms.calc.evaluator.factorized_prepared_evaluation_count == 1
@@ -784,7 +784,7 @@ def test_low_memory_fp32_matches_float64(single_layer_artifacts):
     reference = Symmetrix(
         model_json,
         dtype="float64",
-        streamed_edges="generic",
+        streamed_edges="direct",
     )
     reference.calculate(atoms, properties=["energy", "forces", "stress"])
 

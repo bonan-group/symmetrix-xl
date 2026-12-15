@@ -1,3 +1,5 @@
+import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import conftest as qualification
@@ -24,6 +26,7 @@ def _report(*, when, passed=False, skipped=False, wasxfail=False):
         passed=passed,
         skipped=skipped,
         wasxfail=wasxfail,
+        longrepr=None,
     )
 
 
@@ -61,3 +64,25 @@ def test_required_manifest_rejects_skip_or_xfail(required_manifest, report):
     session = _session()
     qualification.pytest_sessionfinish(session, pytest.ExitCode.OK)
     assert session.exitstatus == pytest.ExitCode.TESTS_FAILED
+
+
+@pytest.mark.parametrize(
+    "node",
+    (
+        "test/test_foundation_pipeline_width_matrix.py::"
+        "test_width_grid_two_layer_matches_whole_module",
+        "test/test_foundation_pipeline_width_matrix.py::"
+        "test_width_grid_single_layer_matches_whole_module",
+    ),
+)
+def test_cuda_compiler_manifest_requires_the_tiled_r0_widths(node):
+    """The width grid compiles each tiled R0 width (48, 128, 256) on the device.
+
+    Those compiles run only when the width file runs on a CUDA backend, so a
+    ``cuda_environment`` qualification that omits the grid never compiles them.
+    """
+
+    manifest = json.loads(
+        Path(__file__).with_name("cuda_compiler_required_tests.json").read_text()
+    )
+    assert node in manifest["required_nodes"]

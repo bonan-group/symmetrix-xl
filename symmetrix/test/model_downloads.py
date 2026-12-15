@@ -5,10 +5,7 @@ from urllib.error import URLError
 from urllib.request import urlretrieve
 
 
-MODEL_URLS = {
-    "MACE-OFF23_small-1-8.json": "https://www.dropbox.com/scl/fi/7rz3vh5mhacofp5w2u8cu/MACE-OFF23_small-1-8.json?rlkey=rubpqlut6uhjf4w9pej54alu7&st=w23fcknx&dl=1",
-    "MACEField-MH-0-omat-dielectric.model": "https://github.com/mdi-group/mace-field/releases/download/1.0.2/MACEField-MH-0-omat-dielectric.model",
-}
+MACEFIELD_MODEL_URL = "https://github.com/mdi-group/mace-field/releases/download/1.0.2/MACEField-MH-0-omat-dielectric.model"
 MACEFIELD_MODEL_SHA256 = (
     "f92e043aaf2cd8879919db8452503553fe7b608cb749d8d169dd96d4aa094aa2"
 )
@@ -57,23 +54,27 @@ def cached_model_path(filename, url, env_var=None, sha256=None):
             return destination
         destination.unlink()
 
+    # Stage beside the destination so a concurrent reader (for example a
+    # parallel test worker) never sees partial bytes and publishing is an
+    # atomic rename within the cache directory.
+    staging = destination.with_name(f".{filename}.{os.getpid()}.part")
     try:
         if os.environ.get("SYMMETRIX_TEST_MODEL_DOWNLOADS") == "0":
             raise ModelDownloadDisabledError(
                 f"model download disabled for routine CI: {filename}"
             )
-        urlretrieve(url, destination)
+        urlretrieve(url, staging)
     except (OSError, URLError) as exc:
-        if destination.exists():
-            destination.unlink()
+        staging.unlink(missing_ok=True)
         raise RuntimeError(
             f"Could not download test model {filename} from {url}"
         ) from exc
-    if sha256 is not None and file_sha256(destination) != sha256:
-        destination.unlink()
+    if sha256 is not None and file_sha256(staging) != sha256:
+        staging.unlink(missing_ok=True)
         raise RuntimeError(
             f"Downloaded test model {filename} failed SHA-256 verification"
         )
+    os.replace(staging, destination)
     return destination
 
 
@@ -81,7 +82,7 @@ def macefield_model_path():
     filename = "MACEField-MH-0-omat-dielectric.model"
     return cached_model_path(
         filename,
-        MODEL_URLS[filename],
+        MACEFIELD_MODEL_URL,
         env_var="SYMMETRIX_MACEFIELD_MODEL",
         sha256=MACEFIELD_MODEL_SHA256,
     )

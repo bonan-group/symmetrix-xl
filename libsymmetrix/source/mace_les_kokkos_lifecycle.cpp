@@ -31,16 +31,6 @@ void MACELESKokkos<Precision>::validate_model_capability(
 }
 
 template <typename Precision>
-void MACELESKokkos<Precision>::validate_model_execution_mode(
-    const ExecutionMode mode) const
-{
-    if (mode != ExecutionMode::generic && !uses_prepared_execution(mode))
-        throw std::invalid_argument(
-            "MACELES streamed_edges='"+execution_mode_name(mode)
-            +"' is unavailable; select reference or direct execution.");
-}
-
-template <typename Precision>
 void MACELESKokkos<Precision>::on_model_execution_mode_change(
     const ExecutionMode previous,
     const ExecutionMode next)
@@ -60,10 +50,6 @@ template void MACELESKokkos<float>::validate_model_capability(
     MACEModelCapability) const;
 template void MACELESKokkos<double>::validate_model_capability(
     MACEModelCapability) const;
-template void MACELESKokkos<float>::validate_model_execution_mode(
-    ExecutionMode) const;
-template void MACELESKokkos<double>::validate_model_execution_mode(
-    ExecutionMode) const;
 template void MACELESKokkos<float>::on_model_execution_mode_change(
     ExecutionMode, ExecutionMode);
 template void MACELESKokkos<double>::on_model_execution_mode_change(

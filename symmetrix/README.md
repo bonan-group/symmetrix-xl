@@ -6,6 +6,10 @@ Symmetrix-XL provides native CPU and GPU inference for MACE and
 MACEField models. The published distribution is named `symmetrix-xl`; the
 Python import namespace and command-line interface remain `symmetrix`.
 
+Contributors should read the [repository guidance](../AGENTS.md) and
+[package-local guidance](AGENTS.md) before changing the distribution, sources,
+or tests.
+
 The methods and benchmark protocol are described in
 [Train for Accuracy, Execute at Scale: Architecture-Preserving Inference for Equivariant Atomistic Foundation Models](https://arxiv.org/abs/2610.01036).
 
@@ -161,9 +165,10 @@ python tools/symmetrix_build.py install \
 ```
 
 Source builds require Python 3.10 or newer, CMake 3.27 or newer, a C++20
-compiler, a Fortran compiler, OpenBLAS or another compatible optimized BLAS,
-and a recursive checkout. CUDA builds additionally require a matching CUDA
-toolkit and `nvcc`; HIP builds require a matching ROCm toolkit and `hipcc`.
+compiler, OpenBLAS or another compatible optimized BLAS, and a recursive
+checkout. CPU builds also require a Fortran compiler. CUDA builds additionally
+require a matching CUDA toolkit and `nvcc`; HIP builds require a matching ROCm
+toolkit and `hipcc`.
 Do not reuse a build directory across CPU, CUDA, and HIP backends.
 
 The maintained build and cluster instructions are in the
@@ -188,13 +193,13 @@ symmetrix_extract_mace \
 
 Universal compact exports are preferred. By omitting `--chemical-symbols` and
 `--atomic-numbers`, the compact export retains the checkpoint's complete
-element domain without generating per-element-pair spline tables
-(`--radial-format pair-splines`). Nonlinear MACE exports likewise retain the
-complete domain and do not support element subsets. Universal files still
-contain the checkpoint's element-indexed learned parameters. Use a subset only
-for an intentionally restricted deployment or a pair-spline file. Exports use
-format version 4 (no inverse of `linear_up`); format-1/2 JSON still loads, with
-a warning, and is converted with
+element domain without generating per-element-pair spline tables. Nonlinear
+MACE exports likewise retain the complete domain and do not support element
+subsets. Universal files still contain the checkpoint's element-indexed
+learned parameters. Use a subset only for an intentionally restricted
+deployment. Exports use format version 4 (no inverse of `linear_up`);
+format-1 JSON is rejected and must be re-exported with
+`symmetrix_extract_mace`; format-2 compact JSON is converted with
 `symmetrix_recompose_mace_json --input old.json --output new.json`.
 
 The converter retains all compatible prediction heads. Use `--head` to select
@@ -263,9 +268,9 @@ Direct execution is the default for supported compact models. Two-interaction
 models compile or reuse a precision- and backend-specific artifact and fail
 clearly when it cannot be produced or loaded. Admitted single-layer models use
 built-in direct execution without an R1 artifact; capacity planning may still
-compile or load specialized M0/R0 operator modules. Use
-`streamed_edges="non-compiled"` only as a compiler-free compatibility or
-diagnostic mode.
+compile or load specialized M0/R0 operator modules. Symmetrix serves one
+execution route, prepared direct execution; use mace-torch when a reference
+implementation is needed.
 
 A cold CPU specialization requires a C++20 compiler at runtime. CUDA
 specialization uses NVRTC from the backend package's declared NVIDIA
@@ -368,16 +373,11 @@ Detailed diagnostic guidance is available in the
 
 ## Development
 
-From a recursive source checkout:
+Use the fingerprinted Python 3.12 editable route in the
+[developer build guide](../docs/developer/build_and_test.md), then run the
+desired test profile:
 
 ```bash
-test -x .venv/bin/python || uv venv .venv
-source .venv/bin/activate
-uv pip install scikit-build-core pybind11 ninja
-source_fingerprint=$(python -c 'from pathlib import Path; from tools._symmetrix_build.source_provenance import symmetrix_source_fingerprint; print(symmetrix_source_fingerprint(Path.cwd()))')
-uv pip install --no-build-isolation --reinstall-package symmetrix-xl \
-  -e "./symmetrix[test]" \
-  --config-setting="cmake.define.SYMMETRIX_BUILD_SOURCE_CONTENT_SHA256=$source_fingerprint"
 # Default internal verification profile (~2,000 cases, including explicit ASE end-to-end checks).
 pytest -m "not extended" symmetrix/test
 # Matrix-expanded coverage only, when needed.

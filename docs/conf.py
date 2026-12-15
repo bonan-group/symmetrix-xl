@@ -5,7 +5,7 @@ from datetime import date
 project = "Symmetrix-XL"
 copyright = f"{date.today().year}, Symmetrix-XL contributors"
 author = "Symmetrix-XL contributors"
-release = "0.2.0"
+release = "0.3.0"
 
 extensions = ["myst_parser", "sphinx.ext.mathjax"]
 source_suffix = {".rst": "restructuredtext", ".md": "markdown"}

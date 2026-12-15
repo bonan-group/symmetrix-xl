@@ -30,6 +30,7 @@
 
 #include "tools_kokkos.hpp"
 #include "mace_kokkos.hpp"
+#include "mace_kokkos_kernel_launch_detail.hpp"
 #ifdef SYMMETRIX_ENABLE_METAL
 #include "metal_m0_module.hpp"
 #include "metal_r0_module.hpp"
@@ -91,118 +92,53 @@ int resolve_r0_coordinate_reverse_blocks(
 #endif
 }
 
+template <typename Precision>
+SymmetrixJitR0PreparedArgsV2 lower_r0_prepared_arguments(
+    const symmetrix::execution::R0LogicalArguments<Precision>& logical,
+    const bool reverse)
+{
+    const auto radial = SymmetrixJitR0SplineV1{
+        sizeof(SymmetrixJitR0SplineV1), logical.radial.edge_types,
+        logical.radial.intervals, logical.radial.functions, logical.radial.h,
+        logical.radial.x0, logical.radial.coefficients};
+    const auto density = SymmetrixJitR0SplineV1{
+        sizeof(SymmetrixJitR0SplineV1), logical.density.edge_types,
+        logical.density.intervals, logical.density.functions, logical.density.h,
+        logical.density.x0, logical.density.coefficients};
+    return {
+        .struct_size = sizeof(SymmetrixJitR0PreparedArgsV2),
+        .receiver_base = logical.receiver_base,
+        .num_nodes = logical.num_nodes,
+        .num_edges = logical.num_edges,
+        .active_type_count = logical.active_type_count,
+        .channels = logical.channels,
+        .l_max = logical.l_max,
+        .coordinates_are_unit = logical.coordinates_are_unit ? 1 : 0,
+        .apply_density_scale = logical.apply_density_scale ? 1 : 0,
+        .use_precomputed_scale_adjoint =
+            logical.use_precomputed_scale_adjoint ? 1 : 0,
+        .node_types = logical.node_types,
+        .num_neigh = logical.num_neigh,
+        .first_neigh = logical.first_neigh,
+        .neigh_types = logical.neigh_types,
+        .edge_receivers = logical.edge_receivers,
+        .type_to_active = logical.type_to_active,
+        .coordinates = reverse ? logical.coordinates : nullptr,
+        .radius = logical.radius,
+        .radial = radial,
+        .density = density,
+        .harmonics = logical.harmonics,
+        .harmonic_gradients = reverse ? logical.harmonic_gradients : nullptr,
+        .output = logical.output,
+        .output_adjoint = reverse ? logical.output_adjoint : nullptr,
+        .density_state = logical.density_state,
+        .precomputed_scale_adjoint = logical.precomputed_scale_adjoint,
+        .directed_forces = reverse ? logical.directed_forces : nullptr,
+        .cutoff = logical.cutoff,
+        .edge_weights = logical.edge_weights};
+}
+
 } // namespace
-
-template <typename Precision>
-void MACEKokkos<Precision>::compute_R0(
-    const int num_nodes,
-    Kokkos::View<const int*> node_types,
-    Kokkos::View<const int*> num_neigh,
-    Kokkos::View<const int*> neigh_types,
-    Kokkos::View<const double*> r)
-{
-    if (num_active_types == 0)
-        throw std::runtime_error("MACEKokkos radial cache has not been prepared.");
-    if (r.size() > R0.extent(0)) {
-        Kokkos::realloc(R0, r.size(), (l_max+1)*num_channels);
-        Kokkos::realloc(R0_deriv, r.size(), (l_max+1)*num_channels);
-    }
-
-    // TODO: shouldn't need all this
-    // Build i_list
-    Kokkos::View<int*> first_neigh("first_neigh", num_nodes);
-    Kokkos::parallel_scan("first_neigh",
-        num_nodes,
-        KOKKOS_LAMBDA (const int i, int& update, const bool final) {
-            const int num_neigh_i = num_neigh(i);
-            if (final)
-                first_neigh(i) = update;
-            update += num_neigh_i;
-        });
-    Kokkos::fence();
-    Kokkos::View<int*> i_list("i_list", r.size());
-    Kokkos::parallel_for("ij lists",
-        num_nodes,
-        KOKKOS_LAMBDA (const int i) {
-            int ij = first_neigh(i);
-            for (int j=0; j<num_neigh(i); ++j) {
-                i_list(ij) = i;
-                ij += 1;
-            }
-        });
-    Kokkos::fence();
-
-    const int l_max = this->l_max;
-    const int num_channels = this->num_channels;
-    const auto num_types = num_active_types;
-    const auto type_to_active = this->type_to_active;
-    const auto h = R0_spline_h;
-    const auto x0 = R0_spline_min;
-    const auto c = R0_spline_coefficients;
-    const auto num_intervals = c.extent(1);
-    auto R0 = this->R0;
-    auto R0_deriv = this->R0_deriv;
-
-    Kokkos::parallel_for(
-        "Compute R0",
-        Kokkos::TeamPolicy<>(r.size(), Kokkos::AUTO, 32),
-        KOKKOS_LAMBDA (Kokkos::TeamPolicy<>::member_type team_member) {
-            const int ij = team_member.league_rank();
-            const int type_i = type_to_active(node_types(i_list(ij)));
-            const int type_j = type_to_active(neigh_types(ij));
-            const int type_ij = type_i*num_types+type_j;
-            // compute x, x^2, x^3
-            int n = static_cast<int>(Kokkos::floor((r(ij)-x0)/h));
-            double x = r(ij)-x0-h*n;
-            if (n < 0) {
-                n = 0;
-                x = 0.0;
-            } else if (n >= num_intervals) {
-                n = num_intervals-1;
-                x = h;
-            }
-            const double xx = x*x;
-            const double xxx = xx*x;
-            const double two_x = 2*x;
-            const double three_xx = 3*xx;
-            // compute function values
-            Kokkos::parallel_for(
-                Kokkos::TeamVectorRange(team_member, (l_max+1)*num_channels),
-                [&] (const int lk) {
-                    const double c0 = c(type_ij,n,0,lk);
-                    const double c1 = c(type_ij,n,1,lk);
-                    const double c2 = c(type_ij,n,2,lk);
-                    const double c3 = c(type_ij,n,3,lk);
-                    R0(ij,lk) = c0 + c1*x + c2*xx + c3*xxx;
-                    R0_deriv(ij,lk) = c1 + c2*two_x + c3*three_xx;
-                });
-        });
-    Kokkos::fence();
-}
-
-template <typename Precision>
-void MACEKokkos<Precision>::compute_R1(
-    const int num_nodes,
-    Kokkos::View<const int*> node_types,
-    Kokkos::View<const int*> num_neigh,
-    Kokkos::View<const int*> neigh_types,
-    Kokkos::View<const double*> r,
-    const bool include_derivatives)
-{
-    if (r.size() > R1.extent(0)) {
-        Kokkos::realloc(R1, r.size(), Phi1_l.size()*num_channels);
-    }
-    if (include_derivatives && r.size() > R1_deriv.extent(0)) {
-        Kokkos::realloc(R1_deriv, r.size(), Phi1_l.size()*num_channels);
-    } else if (!include_derivatives) {
-        R1_deriv = decltype(R1_deriv)();
-    }
-    radial_1.evaluate(
-        num_nodes, node_types, num_neigh, neigh_types,
-        type_to_active, num_active_types, r, R1, R1_deriv,
-        include_derivatives);
-    Kokkos::fence();
-}
 
 template <typename Precision>
 void MACEKokkos<Precision>::compute_Y(
@@ -494,126 +430,6 @@ void MACEKokkos<Precision>::compute_Y(
 #endif
 }
 
-template <typename Precision>
-void MACEKokkos<Precision>::compute_A0(
-    const int num_nodes,
-    View<const int*> node_types,
-    View<const int*> num_neigh,
-    View<const int*> neigh_types)
-{
-    ensure_mh0_a0_forward_capacity(num_nodes);
-    Kokkos::deep_copy(A0, 0.0);
-
-    Kokkos::View<int*> first_neigh("first_neigh", num_nodes);
-    Kokkos::parallel_scan("Compute first_neigh",
-        num_nodes,
-        KOKKOS_LAMBDA (const int i, int& update, const bool final) {
-            if (final)
-                first_neigh(i) = update;
-            update += num_neigh(i);
-        });
-    Kokkos::fence();
-
-    const int num_lm = this->num_lm;
-    const int num_channels = this->num_channels;
-    const auto R0 = this->R0;
-    const auto Y = this->Y;
-    auto A0 = this->A0;
-
-    const auto a0_scratch_bytes = admitted_team_scratch_bytes<>(
-        "MACEKokkos::compute_A0",
-        {static_cast<std::size_t>(num_channels), sizeof(double)});
-    parallel_for("Compute A0",
-        TeamPolicy<>(num_nodes*num_lm, Kokkos::AUTO, 32)
-             .set_scratch_size(0, PerTeam(a0_scratch_bytes)),
-        KOKKOS_LAMBDA (TeamPolicy<>::member_type team_member) {
-            const int work = team_member.league_rank();
-            const std::size_t node = static_cast<std::size_t>(work/num_lm);
-            const int lm = work%num_lm;
-            const int l = Kokkos::sqrt(lm);
-            for (int j=0; j<num_neigh(node); ++j) {
-                const int ij = first_neigh(node) + j;
-                const std::size_t edge = static_cast<std::size_t>(ij);
-                const double Y_ij_lm = Y(edge*num_lm+lm);
-                parallel_for(
-                    TeamVectorRange(team_member, num_channels),
-                    [=] (const int k) {
-                        A0(node,lm,k) += R0(ij,l*num_channels+k) * Y_ij_lm;
-                    });
-            }
-        });
-
-    Kokkos::fence();
-}
-
-template <typename Precision>
-void MACEKokkos<Precision>::reverse_A0(
-    const int num_nodes,
-    Kokkos::View<const int*> node_types,
-    Kokkos::View<const int*> num_neigh,
-    Kokkos::View<const int*> neigh_types,
-    Kokkos::View<const double*> xyz,
-    Kokkos::View<const double*> r)
-{
-    auto A0_adj = this->A0_adj;
-    auto num_lm = this->num_lm;
-    auto num_channels = this->num_channels;
-    auto R0 = this->R0;
-    auto R0_deriv = this->R0_deriv;
-    auto Y = this->Y;
-    auto Y_grad = this->Y_grad;
-    auto node_forces = this->node_forces;
-    Kokkos::View<int*> first_neigh("first_neigh", num_nodes);
-    Kokkos::parallel_scan("first_neigh",
-        num_nodes,
-        KOKKOS_LAMBDA (const int i, int& update, const bool final) {
-            const int num_neigh_i = num_neigh(i);
-            if (final)
-                first_neigh(i) = update;
-            update += num_neigh_i;
-        });
-    Kokkos::fence();
-
-    Kokkos::parallel_for("Reverse A0",
-        Kokkos::TeamPolicy<>(num_nodes, Kokkos::AUTO, 32),
-        KOKKOS_LAMBDA (Kokkos::TeamPolicy<>::member_type team_member) {
-            const std::size_t node = static_cast<std::size_t>(
-                team_member.league_rank());
-            const int i0 = first_neigh(node);
-            for (int j=0; j<num_neigh(node); ++j) {
-                const int ij = i0 + j;
-                const std::size_t edge = static_cast<std::size_t>(ij);
-                const double r_ij = r(ij);
-                const double x_ij = xyz(3*edge) / r_ij;
-                const double y_ij = xyz(3*edge+1) / r_ij;
-                const double z_ij = xyz(3*edge+2) / r_ij;
-                const Precision* Y_ij = &Y(edge*num_lm);
-                const Precision* Y_grad_ij = &Y_grad(3*edge*num_lm);
-                double f_x, f_y, f_z;
-                Kokkos::parallel_reduce(
-                    Kokkos::TeamThreadRange(team_member, num_lm),
-                    [&] (const int lm, double& f_x, double& f_y, double& f_z) {
-                        const int l = Kokkos::sqrt(lm);
-                        double t1, t2;
-                        Kokkos::parallel_reduce(
-                            Kokkos::ThreadVectorRange(team_member, num_channels),
-                            [&] (const int k, double& t1, double& t2) {
-                                t1 += R0_deriv(ij,l*num_channels+k) * A0_adj(node,lm,k);
-                                t2 += R0(ij,l*num_channels+k) * A0_adj(node,lm,k);
-                            }, t1, t2);
-                        f_x += t1*x_ij*Y_ij[lm] + t2*Y_grad_ij[lm];
-                        f_y += t1*y_ij*Y_ij[lm] + t2*Y_grad_ij[num_lm+lm];
-                        f_z += t1*z_ij*Y_ij[lm] + t2*Y_grad_ij[2*num_lm+lm];
-                    }, f_x, f_y, f_z);
-                    Kokkos::single(Kokkos::PerTeam(team_member), [&]() {
-                        node_forces(3*edge)   -= f_x;
-                        node_forces(3*edge+1) -= f_y;
-                        node_forces(3*edge+2) -= f_z;
-                    });
-            }
-        });
-    Kokkos::fence();
-}
 
 template <typename Precision>
 void MACEKokkos<Precision>::compute_A0_streamed(
@@ -700,8 +516,27 @@ void MACEKokkos<Precision>::compute_A0_streamed(
                 standard_r0_module_launch_count += 1;
                 r0_device_module_launch_count += 1;
             }
-            r0_device_module->launch_r0_forward(
-                args, stream, persistent_blocks);
+            if ((r0_device_module->capabilities()
+                    &SYMMETRIX_JIT_OPERATOR_R0_PREPARED_CSR_V2)!=0
+                && execution_prepared_neighbor_offsets.data()!=nullptr
+                && (r0_arguments.num_edges==0
+                    || (execution_prepared_neighbor_edges.data()!=nullptr
+                        && execution_prepared_r0_edge_types.data()!=nullptr))) {
+                auto prepared_args =
+                    lower_r0_prepared_arguments(r0_arguments, false);
+                prepared_args.receiver_type_offsets =
+                    execution_prepared_neighbor_offsets.data();
+                prepared_args.ordered_edges =
+                    execution_prepared_neighbor_edges.data();
+                prepared_args.ordered_pair_ids =
+                    execution_prepared_r0_edge_types.data();
+                r0_device_module->launch_r0_prepared_forward(
+                    prepared_args, stream, persistent_blocks);
+                standard_r0_prepared_forward_launch_count += 1;
+            } else {
+                r0_device_module->launch_r0_forward(
+                    args, stream, persistent_blocks);
+            }
             standard_r0_module_launch_count += 1;
             r0_device_module_launch_count += 1;
             standard_r0_density_scale_fused = A0_scaled;
@@ -1055,8 +890,7 @@ void MACEKokkos<Precision>::reverse_A0_streamed(
                     std::size_t(0),
                     static_cast<std::size_t>(active_edge_count)));
         } else {
-            edge_receivers = streamed_edges == ExecutionMode::generic
-                ? streamed_edge_receivers : execution_edge_receivers;
+            edge_receivers = execution_edge_receivers;
         }
         const bool compact = use_compact_edge_geometry();
         symmetrix::execution::R0LogicalArguments<Precision> r0_arguments{
@@ -1115,20 +949,51 @@ void MACEKokkos<Precision>::reverse_A0_streamed(
             const int base_persistent_blocks = std::max(
                 1, r0_device_persistent_blocks_per_compute_unit
                     *environment.compute_unit_count);
-            const int persistent_blocks = resolve_r0_coordinate_reverse_blocks(
-                static_cast<std::size_t>(active_edge_count),
-                base_persistent_blocks,
-                r0_device_module->threads_per_block(),
-                environment.compute_unit_count);
+            // The profile's grid-stride rule is the static fallback.
+            const int static_persistent_blocks =
+                resolve_r0_coordinate_reverse_blocks(
+                    static_cast<std::size_t>(active_edge_count),
+                    base_persistent_blocks,
+                    r0_device_module->threads_per_block(),
+                    environment.compute_unit_count);
             const auto args =
                 symmetrix::execution::lower_r0_device_arguments(r0_arguments);
+            const bool prepared_launch =
+                (r0_device_module->capabilities()
+                    & SYMMETRIX_JIT_OPERATOR_R0_PREPARED_CSR_V2)!=0
+                && execution_prepared_neighbor_offsets.data()!=nullptr
+                && (r0_arguments.num_edges==0
+                    || (execution_prepared_neighbor_edges.data()!=nullptr
+                        && execution_prepared_r0_edge_types.data()!=nullptr));
+            const int persistent_blocks = resolve_r0_device_module_blocks(
+                prepared_launch
+                    ? symmetrix::execution::R0LaunchStage::
+                        prepared_coordinate_reverse
+                    : symmetrix::execution::R0LaunchStage::coordinate_reverse,
+                static_cast<std::int64_t>(args.num_edges),
+                args.harmonic_gradients != nullptr,
+                static_persistent_blocks, execution_space,
+                "r0_coordinate_reverse");
             ExecutionDeviceBackend::DeviceGuard device_guard(
                 ExecutionDeviceBackend::device_ordinal(execution_space));
-            r0_device_module->launch_r0_coordinate_reverse(
-                args,
-                reinterpret_cast<void*>(
-                    ExecutionDeviceBackend::native_stream(execution_space)),
-                persistent_blocks);
+            void* stream = reinterpret_cast<void*>(
+                ExecutionDeviceBackend::native_stream(execution_space));
+            if (prepared_launch) {
+                auto prepared_args =
+                    lower_r0_prepared_arguments(r0_arguments, true);
+                prepared_args.receiver_type_offsets =
+                    execution_prepared_neighbor_offsets.data();
+                prepared_args.ordered_edges =
+                    execution_prepared_neighbor_edges.data();
+                prepared_args.ordered_pair_ids =
+                    execution_prepared_r0_edge_types.data();
+                r0_device_module->launch_r0_prepared_coordinate_reverse(
+                    prepared_args, stream, persistent_blocks);
+                standard_r0_prepared_coordinate_reverse_launch_count += 1;
+            } else {
+                r0_device_module->launch_r0_coordinate_reverse(
+                    args, stream, persistent_blocks);
+            }
             standard_r0_module_launch_count += 1;
             r0_device_module_launch_count += 1;
             return;
@@ -1493,11 +1358,17 @@ void MACEKokkos<Precision>::reverse_A0_scaled(
             && !dual_layer_tiled_plan_active) {
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
             const auto environment = execution_device_execution_environment();
-            const int persistent_blocks = std::max(
+            const int static_persistent_blocks = std::max(
                 1, r0_device_persistent_blocks_per_compute_unit
                     *environment.compute_unit_count);
             const auto args =
                 symmetrix::execution::lower_r0_device_arguments(r0_arguments);
+            const int persistent_blocks = resolve_r0_device_module_blocks(
+                symmetrix::execution::R0LaunchStage::reverse_prepare,
+                static_cast<std::int64_t>(args.num_nodes),
+                args.harmonic_gradients != nullptr,
+                static_persistent_blocks, factorized_execution_space,
+                "r0_reverse_prepare");
             ExecutionDeviceBackend::DeviceGuard device_guard(
                 ExecutionDeviceBackend::device_ordinal(
                     factorized_execution_space));
@@ -2087,5 +1958,83 @@ void MACEKokkos<Precision>::reverse_M0(int num_nodes, Kokkos::View<const int*> n
         });
     complete_device_stage("MACEKokkos::reverse_M0");
 }
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
+template <typename Precision>
+int MACEKokkos<Precision>::resolve_r0_device_module_blocks(
+    const symmetrix::execution::R0LaunchStage stage,
+    const std::int64_t base_items,
+    const bool retain_harmonic_gradients,
+    const int static_blocks,
+    const Kokkos::DefaultExecutionSpace& execution_space,
+    const std::string_view stage_name)
+{
+    const auto environment = kernel_launch_environment(execution_space);
+    const auto* profile = kernel_launch_profile<Precision>(
+        symmetrix::standard_r0::module_id, environment);
+    KernelLaunchProfileDiagnostic diagnostic;
+    diagnostic.stage = std::string(stage_name);
+    // The launch calibrator keys module groups by profile id and applies them
+    // through the profile override, which is the setter this path honours. Any
+    // other kind is rejected by symmetrix.kernel_launch_calibrate.
+    diagnostic.implementation_kind = "module";
+    if (r0_device_module)
+        diagnostic.implementation_id =
+            std::string(r0_device_module->artifact_id());
+    int override_blocks = 0;
+    if (profile != nullptr) {
+        diagnostic.profile_id = std::string(profile->profile_id);
+        diagnostic.default_blocks_per_compute_unit =
+            profile->persistent_blocks_per_sm;
+        diagnostic.calibration_permitted = profile->calibration_permitted;
+        for (int index=0; index<profile->calibration_candidate_count; ++index)
+            diagnostic.calibration_candidates.push_back(
+                profile->calibration_candidates[
+                    static_cast<std::size_t>(index)]);
+        const auto override = kernel_launch_profile_overrides.find(
+            std::string(profile->profile_id));
+        if (override != kernel_launch_profile_overrides.end()) {
+            if (kernel_launch_policy == KernelLaunchPolicy::automatic) {
+                if (!profile->calibration_permitted
+                    || !symmetrix::execution::is_calibration_candidate(
+                        *profile, override->second))
+                    throw std::invalid_argument(
+                        "Execution launch override is incompatible with the "
+                        "selected profile.");
+                override_blocks = override->second;
+            } else {
+                diagnostic.rejection_reason =
+                    "static policy ignores calibration override";
+            }
+        }
+    }
+    int blocks = static_blocks;
+    if (kernel_launch_policy == KernelLaunchPolicy::static_profile) {
+        diagnostic.selection_source = "static";
+        diagnostic.active_blocks_per_compute_unit =
+            profile == nullptr ? 0 : profile->persistent_blocks_per_sm;
+    } else {
+        const auto resolution = r0_device_module->resolve_r0_launch_grid(
+            stage, base_items, retain_harmonic_gradients, static_blocks,
+            environment.multiprocessor_count, override_blocks);
+        blocks = resolution.blocks;
+        diagnostic.selection_source = resolution.selection_source;
+        diagnostic.resident_blocks_per_compute_unit =
+            resolution.resident_blocks_per_compute_unit;
+        diagnostic.wave_utilization = resolution.wave_utilization;
+        diagnostic.active_blocks_per_compute_unit = override_blocks;
+        if (resolution.selection_source == "not_persistent") {
+            // The launch ignores any persistent cap for this stage, so offering
+            // it to the calibrator would tune a knob with no effect.
+            diagnostic.calibration_permitted = false;
+            diagnostic.active_blocks_per_compute_unit = 0;
+        }
+        if (!resolution.rejection_reason.empty())
+            diagnostic.rejection_reason = resolution.rejection_reason;
+    }
+    diagnostic.persistent_blocks = blocks;
+    kernel_launch_profile_diagnostic_records[diagnostic.stage] = diagnostic;
+    return blocks;
+}
+#endif
 template class MACEKokkos<float>;
 template class MACEKokkos<double>;

@@ -4,9 +4,9 @@
 //
 // The first readout and the H1->H2 skip act on the input of interactions[1],
 // i.e. on the features *before* interactions[1].linear_up (U).  Format
-// versions 1 and 2 stored them after U, which needs inv(U) at export time
-// (still loaded, with a warning; see below).  Format 4 stores them in one of
-// two inverse-free bases:
+// version 2 stored them after U, which needs inv(U) at export time (compact
+// format-2 files are still loaded, with a warning; see below).  Format 4
+// stores them in one of two inverse-free bases:
 //
 // m0_composite   readout_1_weights_for_M0 (q = P0 r0 * scale, K values) and
 //                H2_weights_for_M0 (T_z = P0 S0_z, row-major [input][output])
@@ -23,10 +23,10 @@
 // H1_weights (C = P U) still feeds the second message interaction.  In format
 // 4 the readout_1_weights / H2_weights_for_H1 keys of the old basis are absent.
 //
-// Format 1/2 files (old basis, Mode::legacy) are still evaluated with the old
-// arithmetic; validate() prints one warning per load with a cancellation
-// estimate computed from the file (legacy_cancellation) and recommends
-// re-export or symmetrix_recompose_mace_json.
+// Compact format-2 files (old basis, Mode::legacy) are still evaluated with
+// the old arithmetic; validate() prints one warning per load with a
+// cancellation estimate computed from the file (legacy_cancellation) and
+// recommends re-export or symmetrix_recompose_mace_json.
 
 #include <algorithm>
 #include <cmath>
@@ -173,9 +173,9 @@ inline std::string legacy_format_message(int version, const LegacyCancellation& 
 }
 
 // Validates the H1 affine contract of a head-selected MACE JSON and returns its
-// basis.  Format 1/2 returns Mode::legacy after printing the warning above;
-// throws std::invalid_argument for any mixed, partial, out-of-scope or
-// malformed format-4 payload.
+// basis.  Compact format version 2 returns Mode::legacy after printing the
+// warning above; throws std::invalid_argument for any mixed, partial,
+// out-of-scope or malformed format-4 payload.
 inline Mode validate(const nlohmann::json& file, int num_elements, int num_channels)
 {
     const int version = file.value("symmetrix_format_version", 1);
@@ -222,9 +222,9 @@ inline Mode validate(const nlohmann::json& file, int num_elements, int num_chann
         throw std::invalid_argument(
             "Format version 4 is the standard MACE / MACEField format.");
     const std::string radial = file.value("radial_representation", std::string());
-    if (radial != "compact" && radial != "pair-splines")
+    if (radial != "compact")
         throw std::invalid_argument(
-            "Format version 4 requires radial_representation 'compact' or 'pair-splines'.");
+            "Format version 4 requires radial_representation 'compact'.");
     const bool single_layer = file.value("single_layer_readout", false);
     const bool field = file.value("has_field_coupling", false);
     const bool residual = file.value("first_interaction_residual", false);

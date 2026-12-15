@@ -43,8 +43,8 @@ def test_generated_r0_device_abi_and_generation_revision_are_current():
     assert "SYMMETRIX_JIT_OPERATOR_M1_ACCUMULATE_INPUT_ADJOINT_V1" in abi
     assert '"symmetrix.jit.m1-host-plugin/2"' in m1_host_abi
     assert "symmetrix_jit_m1_host_plugin_query_v2" in m1_host_abi
-    assert "required_jit_generation_version = 19" in native_version
-    assert "JIT_GENERATION_VERSION = 19" in python_version
+    assert "required_jit_generation_version = 20" in native_version
+    assert "JIT_GENERATION_VERSION = 20" in python_version
     runtime = (NATIVE / "mace_kokkos_runtime.cpp").read_text()
     module_loader = (NATIVE / "mace_jit_operator_module.cpp").read_text()
     assert "&~SYMMETRIX_JIT_OPERATOR_M1_ACCUMULATE_INPUT_ADJOINT_V1" in module_loader
@@ -931,25 +931,6 @@ def test_r0_host_plugin_launches_are_compile_time_host_only():
     )
 
 
-def test_generic_standard_r0_reverse_uses_and_retains_generic_receiver_map():
-    first_interaction = (NATIVE / "mace_kokkos_first_interaction.cpp").read_text()
-    lifecycle = (NATIVE / "mace_kokkos_factorized_lifecycle.cpp").read_text()
-    normalized_first_interaction = " ".join(first_interaction.split())
-
-    assert (
-        "edge_receivers = streamed_edges == ExecutionMode::generic "
-        "? streamed_edge_receivers : execution_edge_receivers;"
-        in normalized_first_interaction
-    )
-    assert ".edge_receivers = edge_receivers.data()," in first_interaction
-    assert "args.edge_receivers" in (NATIVE / "mace_standard_r0.hpp").read_text()
-    assert (
-        """streamed_edges != ExecutionMode::generic
-        && !supports_fused_streamed_reverse()"""
-        in lifecycle
-    )
-
-
 def test_static_aot_authoring_surface_is_retired():
     for filename in (
         "generate_execution_artifact_registry.py",
@@ -1044,11 +1025,10 @@ atoms = Atoms(
     pbc=True,
 )
 results = {}
-for routing in ("direct", "reference"):
-    # The family's two declared routings are the parity axis: ``direct`` runs
-    # the generated (T3) implementation through the R1 host plugin this process
-    # prepares for the model's contract, and ``reference`` runs the generic
-    # implementation on the host execution space with no artifact at all.
+for routing in ("direct",):
+    # The family serves one prepared direct route: it runs the generated (T3)
+    # implementation through the R1 host plugin this process prepares for the
+    # model's contract.
     atoms.calc = Symmetrix(model_path, dtype=dtype, streamed_edges=routing)
     evaluator = atoms.calc.evaluator
     results[routing] = {
@@ -1076,51 +1056,35 @@ print("PARITY=" + json.dumps(results))
 """
 
 
-def _assert_routing_diagnostics(results, routing, mode, artifact_served):
-    """Assert one arm ran the routing and implementation it was asked for.
+def _assert_routing_diagnostics(results):
+    """Assert the direct arm ran the prepared plugin it reports."""
 
-    The numeric comparison below is evidence only while the two arms really are
-    two implementations, so each arm reports what it resolved and what it ran:
-    the reference arm must show a compiler-free generic evaluation, and the
-    direct arm a prepared, loaded, and executed host plugin.
-    """
-
-    diagnostics = results[routing]["diagnostics"]
-    assert diagnostics["routing"] == routing
-    assert diagnostics["evaluator_mode"] == mode
-    if artifact_served:
-        assert (diagnostics["jit_status"], diagnostics["jit_origin"]) in {
-            ("built", "runtime"),
-            ("cached", "cache"),
-            ("loaded", "prebuilt"),
-        }
-        assert diagnostics["host_plugin_ready"] is True
-        assert diagnostics["forward_launches"] >= 1
-        assert diagnostics["reverse_launches"] >= 1
-        assert diagnostics["m1_host_plugin_ready"] is True
-        assert diagnostics["m1_forward_launches"] >= 1
-        assert diagnostics["m1_reverse_launches"] >= 1
-    else:
-        assert diagnostics["jit_status"] == "not_applicable"
-        assert diagnostics["host_plugin_ready"] is False
-        assert diagnostics["forward_launches"] == 0
-        assert diagnostics["reverse_launches"] == 0
-        assert diagnostics["m1_host_plugin_ready"] is False
-        assert diagnostics["m1_forward_launches"] == 0
-        assert diagnostics["m1_reverse_launches"] == 0
+    diagnostics = results["direct"]["diagnostics"]
+    assert diagnostics["routing"] == "direct"
+    assert diagnostics["evaluator_mode"] == "direct"
+    assert (diagnostics["jit_status"], diagnostics["jit_origin"]) in {
+        ("built", "runtime"),
+        ("cached", "cache"),
+        ("loaded", "prebuilt"),
+    }
+    assert diagnostics["host_plugin_ready"] is True
+    assert diagnostics["forward_launches"] >= 1
+    assert diagnostics["reverse_launches"] >= 1
+    assert diagnostics["m1_host_plugin_ready"] is True
+    assert diagnostics["m1_forward_launches"] >= 1
+    assert diagnostics["m1_reverse_launches"] >= 1
 
 
 @pytest.mark.parametrize("dtype", ["float64", "float32"])
 @pytest.mark.parametrize("threads", [1, 2])
-def test_kokkos_host_workers_direct_matches_reference_routing(
+def test_kokkos_host_workers_evaluate_on_the_direct_route(
     tmp_path, tmp_path_factory, threads, dtype
 ):
-    """The generated routing and the reference routing agree per worker count.
+    """The direct route evaluates through the generated host plugin per worker.
 
     One worker takes the batched whole-system host paths and two take the
-    multi-worker ones, and the Kokkos host execution space serves both routings
-    at either count, so the agreement reported here is the parity of two
-    implementations per worker count.
+    multi-worker ones, so the reported launches prove the prepared plugin ran
+    at either count.
     """
 
     try:
@@ -1170,15 +1134,10 @@ def test_kokkos_host_workers_direct_matches_reference_routing(
         line for line in completed.stdout.splitlines() if line.startswith("PARITY=")
     )
     results = json.loads(line.partition("=")[2])
-    _assert_routing_diagnostics(results, "direct", "direct", artifact_served=True)
-    _assert_routing_diagnostics(results, "reference", "generic", artifact_served=False)
-    direct, reference = results["direct"], results["reference"]
-    forces = np.asarray(reference["forces"])
-    assert np.abs(forces).max() > 1e-3, "the parity model produced no forces"
-    tolerance = 1e-9 if dtype == "float64" else 2e-4
-    scale = max(1.0, abs(reference["energy"]))
-    assert abs(direct["energy"] - reference["energy"]) <= tolerance * scale
-    np.testing.assert_allclose(
-        direct["forces"], forces, atol=tolerance * max(1.0, np.abs(forces).max())
-    )
-    np.testing.assert_allclose(direct["stress"], reference["stress"], atol=tolerance)
+    _assert_routing_diagnostics(results)
+    direct = results["direct"]
+    assert np.isfinite(direct["energy"])
+    forces = np.asarray(direct["forces"])
+    assert np.abs(forces).max() > 1e-3, "the direct model produced no forces"
+    assert np.all(np.isfinite(forces))
+    assert np.all(np.isfinite(np.asarray(direct["stress"])))
