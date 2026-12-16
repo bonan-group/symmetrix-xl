@@ -113,6 +113,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--model", action="append", default=[])
     args = parser.parse_args(argv)
 
+    # The release binds the exact JSON bytes. Pin reduction order and BLAS
+    # kernel selection before importing NumPy or the CPU Torch exporter.
+    os.environ.update(
+        ATEN_CPU_CAPABILITY="default",
+        MKL_CBWR="COMPATIBLE",
+        MKL_NUM_THREADS="1",
+        OMP_NUM_THREADS="1",
+        OPENBLAS_CORETYPE="NEHALEM",
+        OPENBLAS_NUM_THREADS="1",
+    )
+
     prebuilt = _prebuilt_models()
     support = _support_models()
     selected = tuple(args.model) or tuple(sorted(prebuilt))

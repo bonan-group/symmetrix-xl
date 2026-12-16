@@ -19,7 +19,7 @@
         "pipeline": "mh0",
         "artifact_mode": "stage-bundle",
         "model_json": "mace-mpa-0-medium.json",
-        "model_json_sha256": "sha256:e400c3dc3fbbe2c7e7472e8b9556bccbd341094e407114accd1de8120310ec2e",
+        "model_json_sha256": "sha256:67d8144950f6b0fd8e3345d983c776a68c1e362c088d0f1d2a822c3639f19416",
         "atomic_numbers": [
           1,
           2,

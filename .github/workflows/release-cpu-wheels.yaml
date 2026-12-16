@@ -65,9 +65,9 @@ jobs:
       - name: Install pinned torch export toolchain
         run: |
           python -m pip install --disable-pip-version-check \
-            --index-url https://download.pytorch.org/whl/cpu torch==2.15.0
+            --index-url https://download.pytorch.org/whl/cpu torch==2.15.0+cpu
           python -m pip install --disable-pip-version-check \
-            mace-torch==0.3.16 e3nn==0.4.4
+            mace-torch==0.3.16 e3nn==0.4.4 numpy==2.5.5 scipy==1.18.1
       - name: Export canonical model JSON and verify manifest pins
         env:
           SYMMETRIX_CANONICAL_CHECKPOINT_ROOT: ${{ runner.temp }}/canonical-checkpoints
