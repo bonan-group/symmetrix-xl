@@ -2549,8 +2549,8 @@ def test_tiled_device_graph_leaves_out_the_r1_tables_on_cuda(
 
 
 @pytest.mark.cuda
-def test_fp64_staged_calculator_loads_the_sm120_stage_set(tmp_path):
-    """The staged FP64 bundle's stages are `sm_120` double-scalar stages.
+def test_fp64_staged_calculator_loads_the_cuda_stage_set(tmp_path):
+    """The staged FP64 bundle targets the loaded CUDA device in double precision.
 
     A load that silently fell back to a host or float32 stage set would
     qualify nothing: the calculator selects the loaded backend's stage
@@ -2559,7 +2559,11 @@ def test_fp64_staged_calculator_loads_the_sm120_stage_set(tmp_path):
     three are asserted. Parity against whole-module ``dtype="float64"`` on
     the device is recorded in ``test_staged_fp64_parity.py``.
     """
-    model_path = tmp_path / "fp64-sm120-stage-set.json"
+    target = str(
+        native_symmetrix._execution_device_execution_environment()["architecture"]
+    )
+    assert target.startswith("sm_")
+    model_path = tmp_path / "fp64-cuda-stage-set.json"
     model_path.write_text(json.dumps(_pipeline_capture_model(), separators=(",", ":")))
     atoms = Atoms(
         "H2O",
@@ -2577,7 +2581,7 @@ def test_fp64_staged_calculator_loads_the_sm120_stage_set(tmp_path):
         assert prepared.scalar == (2, 8)
         assert set(prepared.records) == set(STAGE_ORDER)
         calculator.calculate(atoms, properties=["energy", "forces"])
-        assert calculator.staged_target == "sm_120"
+        assert calculator.staged_target == target
         report = dict(calculator.evaluator.foundation_pipeline_report)
         assert int(calculator.evaluator.factorized_fallback_evaluation_count) == 0
     finally:
@@ -2587,9 +2591,9 @@ def test_fp64_staged_calculator_loads_the_sm120_stage_set(tmp_path):
     assert report["ready"] == "true"
     assert int(report["stage_launch_count"]) == len(STAGE_ORDER)
     manifest = json.loads(report["bundle_manifest"])
-    assert manifest["target"] == "sm_120"
+    assert manifest["target"] == target
     assert set(manifest["stages"]) == set(STAGE_ORDER)
-    assert {stage["target"] for stage in manifest["stages"].values()} == {"sm_120"}
+    assert {stage["target"] for stage in manifest["stages"].values()} == {target}
     # The precision-aware device default: the FP64 bundle loads the
     # baseline r1_reverse body, whose 64-edge tile fits the 48 KiB CUDA
     # static shared window at double scalars.
@@ -2612,7 +2616,7 @@ def test_r1_reverse_device_default_is_precision_aware(tmp_path, monkeypatch):
     resolved map is captured at the stage-set resolver seam, so the
     admission itself is pinned without compiling stage bodies; the loaded
     manifest's variant on the device is pinned by
-    ``test_fp64_staged_calculator_loads_the_sm120_stage_set``.
+    ``test_fp64_staged_calculator_loads_the_cuda_stage_set``.
     """
 
     import symmetrix.foundation_pipeline_artifact as artifact
