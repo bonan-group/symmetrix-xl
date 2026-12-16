@@ -74,6 +74,7 @@ for python_abi in $PYTHON_ABIS; do
     --env "PYTHON_ABI=$python_abi" \
     --env "CUDA_MAJOR=$CUDA_MAJOR" \
     --env "CUDA_TARGET=$CUDA_TARGET" \
+    --env "MH0_AOT_MODEL=${MH0_AOT_MODEL:-}" \
     --env "SYMMETRIX_RELEASE_SOURCE_COMMIT=$source_commit" \
     --env "OUTPUT_DIR=/io/$WHEEL_DIR/$python_abi" \
     --env "JOBS=${JOBS:-4}" \

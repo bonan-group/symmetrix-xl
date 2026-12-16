@@ -122,6 +122,7 @@ jobs:
           PYTHON_ABIS: cp310-cp310 cp311-cp311 cp312-cp312 cp313-cp313 cp314-cp314
           WHEEL_DIR: wheelhouse/cuda${{ matrix.cuda_major }}-${{ matrix.target }}
           JOBS: "4"
+          MH0_AOT_MODEL: ${{ matrix.cuda_major == '13' && matrix.target == 'sm120' && 'canonical-model-json/mace-mpa-0-medium.json' || '' }}
         run: tools/build_cuda_manylinux_wheels.sh
 
       - name: Collect and verify the CPython wheel matrix
@@ -142,11 +143,22 @@ jobs:
         run: |
           set -euo pipefail
           python -m pip install --disable-pip-version-check auditwheel
+          audit_args=()
+          if [[ "$CUDA_MAJOR:$CUDA_TARGET" == 13:sm120 ]]; then
+            audit_args=(--prebuilt-mode full --require-mh0-aot)
+          fi
+          mkdir -p release-manifest
           for wheel in wheelhouse/release/*.whl; do
             python tools/audit_cuda_release_wheel.py "$wheel" \
               --cuda-major "$CUDA_MAJOR" --target "$CUDA_TARGET" \
-              --foundation-manifest \
-              "$GITHUB_WORKSPACE/symmetrix/source/symmetrix/foundation_operator_manifest.json"
+              "${audit_args[@]}" --foundation-manifest \
+              "$GITHUB_WORKSPACE/symmetrix/source/symmetrix/foundation_operator_manifest.json" \
+              | tee "$RUNNER_TEMP/cuda-audit.json"
+            if [[ "$CUDA_MAJOR:$CUDA_TARGET" == 13:sm120 ]]; then
+              abi=$(basename "$wheel" | cut -d- -f3,4)
+              cmp "$RUNNER_TEMP/cuda-audit.json" "wheelhouse/cuda13-sm120/$abi/mh0-inventory.json"
+              cp "$RUNNER_TEMP/cuda-audit.json" "release-manifest/$abi-mh0-inventory.json"
+            fi
             auditwheel show "$wheel" | tee "${wheel%.whl}.auditwheel.txt"
             grep -q 'manylinux_2_28' "${wheel%.whl}.auditwheel.txt"
           done
