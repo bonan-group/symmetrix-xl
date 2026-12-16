@@ -1,4 +1,4 @@
-"""Optional fixed-order NVE adapter for torch-sim-atomistic 0.7.0."""
+"""Optional fixed-cell adapter for torch-sim-atomistic 0.7.0."""
 
 from time import perf_counter
 
@@ -18,9 +18,16 @@ class JoinedModel(ModelInterface):
         self._device = device
         self._dtype = torch.float64
         self._compute_forces = self._compute_stress = True
-        self.cells = cells
         self.batch = batch
         self.samples = []
+        self.bind(cells, range(len(cells)))
+
+    def bind(self, cells, ids):
+        """Rebind after slicing whole systems, preserving surviving ASE objects."""
+        self.cells = cells
+        self.ids = list(ids)
+        if len(self.ids) != len(cells) or len(set(self.ids)) != len(cells):
+            raise ValueError("one distinct trajectory ID per cell required")
         self.bounds = np.cumsum([len(c) for c in cells])[:-1]
 
     def sync(self):
@@ -33,7 +40,7 @@ class JoinedModel(ModelInterface):
         positions = state.positions.cpu().numpy()
         ids = state.system_extras["trajectory"].cpu().tolist()
         received = perf_counter()
-        if ids != list(range(len(self.cells))):
+        if ids != self.ids:
             raise ValueError("TorchSim repacking unsupported")
         for c, p in zip(self.cells, np.split(positions, self.bounds), strict=True):
             c.positions[:] = p
@@ -56,6 +63,7 @@ class JoinedModel(ModelInterface):
         self.samples.append(
             np.diff([start, received, ready, returned, packed, perf_counter()]) * 1e6
         )
+        self.last_results = results
         self.last_stress = out["stress"]
         return out
 
