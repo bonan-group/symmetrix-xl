@@ -81,6 +81,19 @@ jobs:
           path: canonical-model-json
           if-no-files-found: error
 
+      - name: Train independent MH0 qualification fixtures
+        env:
+          TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD: "1"
+          OMP_NUM_THREADS: "1"
+          OPENBLAS_NUM_THREADS: "1"
+        run: python tools/mh0_aot_fixtures.py --output mh0-fixtures
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mh0-fixtures
+          path: mh0-fixtures/*.json
+          if-no-files-found: error
+
   build-sdist:
     name: Build source distribution
     needs: release-metadata
@@ -154,6 +167,7 @@ jobs:
         env:
           PYTHON_ABIS: ${{ matrix.python }}
           CPU_TARGET: x86-64-v3
+          MH0_AOT_MODEL: canonical-model-json/mace-mpa-0-medium.json
           WHEEL_DIR: wheelhouse/cpu
           JOBS: "4"
         run: tools/build_cpu_manylinux_wheels.sh
@@ -163,6 +177,14 @@ jobs:
         with:
           name: wheel-${{ matrix.python }}
           path: wheelhouse/cpu/${{ matrix.python }}/*.whl
+          if-no-files-found: error
+
+      - name: Retain the CPython 3.12 release wheel digest
+        if: matrix.python == 'cp312-cp312'
+        uses: actions/upload-artifact@v4
+        with:
+          name: cpu-mh0-digest
+          path: wheelhouse/cpu/cp312-cp312/SHA256SUMS
           if-no-files-found: error
 
   test:
@@ -285,6 +307,33 @@ jobs:
         with:
           name: wheel-cp312-cp312
           path: wheelhouse
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: cpu-mh0-digest
+          path: wheelhouse
+      - uses: actions/download-artifact@v4
+        with:
+          name: mh0-fixtures
+          path: mh0-fixtures
+
+      - name: Check the repaired wheel and install the cold-launch prerequisites
+        run: |
+          (cd wheelhouse && sha256sum --check SHA256SUMS)
+          sudo apt-get update
+          sudo apt-get install -y strace libseccomp2
+          python -m pip install wheelhouse/*.whl ase
+
+      - name: Require compiler-free MH0 reuse and a named incompatible-grid refusal
+        run: |
+          python -I tools/check_mh0_aot.py --wheel wheelhouse/*.whl \
+            --fixtures mh0-fixtures --output mh0-cold-results
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cpu-mh0-cold-results
+          path: mh0-cold-results
+          if-no-files-found: error
 
       - name: Install wheel and release test dependencies
         run: pip install wheelhouse/*.whl pytest numpy scipy ase matscipy

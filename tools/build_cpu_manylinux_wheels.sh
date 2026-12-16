@@ -52,6 +52,7 @@ for python_abi in $PYTHON_ABIS; do
     --env "HOME=/tmp" \
     --env "PYTHON_ABI=$python_abi" \
     --env "CPU_TARGET=$CPU_TARGET" \
+    --env "MH0_AOT_MODEL=${MH0_AOT_MODEL:-}" \
     --env "SYMMETRIX_RELEASE_SOURCE_COMMIT=$source_commit" \
     --env "OUTPUT_DIR=/io/$WHEEL_DIR/$python_abi" \
     --env "JOBS=${JOBS:-4}" \
