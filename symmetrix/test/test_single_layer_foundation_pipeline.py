@@ -377,16 +377,17 @@ def test_two_layer_native_stage_keys_match_the_recorded_literals():
     # offset in host r0_forward, value-only cubic in host r1_forward/eb_tiled
     # on the transposed cc layout, vectorized baseline m0_forward/m0_reverse/
     # m1_reverse channel loops); the other four keys stand unchanged.
+    # The numeric ABI now matches the /8 tag, which updates all nine keys.
     expected = {
-        "r0_forward": "a3ac34899cf284168da6f68d90fea07a89b0f24889e174b2f8775baf9af0742c",
-        "m0_forward": "1088adc5ac45810cc0e395193af88d2b09bb8da73f942c976339ad82d14c1482",
-        "r1_forward": "ee9e2e015cbb6ca9d11b299176820943924a9e7df3f574ed34529a77b57509fa",
-        "m1_forward": "5f83ce66a601ad6f276a385ccd516a845028a1b3983ff365e5e670be0b3ffb3f",
-        "readout": "ed9364dce09f19a7a73448e495fb881a87c635daf132da403d8ca1fe41e463ad",
-        "m1_reverse": "360b8a30f82915ace5868fd80ae8798dbad68f1d64736ef39425098dba0e71d7",
-        "r1_reverse": "cc2561d8f8a47f669f0d9921cfca7589aadeef615a5150ddc6dc001107a69bc1",
-        "m0_reverse": "0a325e0cfe16aa8f2bedf08f0694434d41524911e3b7be106acf020817a83083",
-        "r0_reverse": "dbdbf0f26d109cd70bb2d1af6e92ab2aeee9b16c7095b45476a8495ad40e8a68",
+        "r0_forward": "b5a73ef4aa21520d260796b50c739e1800a499efd14fab97c2926fb09fe0fbec",
+        "m0_forward": "c14ec3509bc4d6cdb9880d019eb14b8f8ca1db8320c9e822ce6cb8139adbcec6",
+        "r1_forward": "e3ee1b4e4ce81159290e5a703c496db80f467f5991f79ebbf7d2e8567f724060",
+        "m1_forward": "4522e012d99f48b6f99728f860672757684194d8ad52efc76089446b6e2310d6",
+        "readout": "9e0191685d34a3800370dd12d4a7ad891c43f821b3d8294d50ad657bb36c2ebe",
+        "m1_reverse": "a84ddeb410d6a4e6325532a9814076cb1432861412cc4265be8f814e1f683745",
+        "r1_reverse": "0edfb487f3a84a8e05956eb22574f4aa15b8b44aaa941dddf1c317833dee984e",
+        "m0_reverse": "31ba70487e3a4c3127b9f0ccc0b3b9a3f4d1b870bac5f578ed3b90c5346ac028",
+        "r0_reverse": "95dd19463144658b061caff621ed298fb2233fb8602973aadc45fa092c09e9b5",
     }
     model = _compact_model()
     registry = load_foundation_stage_registry(None)

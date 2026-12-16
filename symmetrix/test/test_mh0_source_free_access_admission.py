@@ -37,17 +37,18 @@ from test_foundation_pipeline_stages import _compact_model  # noqa: E402
 from test_mh0_stage_registry import MPA_INPUT, _policy  # noqa: E402
 
 # Host keys use the same explicit portable policy for both model fixtures.
-# The stage fingerprints were pinned at 19a612ef.
+# The numeric packet ABI is 8, matching its tag. This updates the stage keys
+# while retaining the stage fingerprints pinned at 19a612ef.
 COMPACT_STAGE_KEYS = {
-    "r0_forward": "b48dd56b8232b937ea51023e1b61dace80aff3267d33874a46476caf2c89a6fc",
-    "m0_forward": "c5aa4c82bcb8785a567a9f743eb0c67b2fb693be92ae8fea0614f457819168c3",
-    "r1_forward": "bd36b4356b3bfb26fe27c10322bc153d8ccaae95fde9caa4e51fcf31097e8980",
-    "m1_forward": "e09760c1593a1caeb8b43835c25d166fbd12e7c38a964499dd25a4e993aa69a8",
-    "readout": "87bcaab5ac7e3274dc06bcd5e73bf53dee9f7f4f8e7a8dad2cf3844199d7ab1a",
-    "m1_reverse": "b2265e3f924cbb8eb29f19f54431b0a1b708d0fc03279bccaa180c34a43b6c11",
-    "r1_reverse": "068d360fe97f39e7743c12d85eb7995360d80000d9aeb1e3070ebde27eb8de03",
-    "m0_reverse": "1c0e3a95531d7309a35683b0da4f674c333a73c224ffaa4260c76a939a152372",
-    "r0_reverse": "09e1be7b0a54e2cb8e857b48b7694d7289671753187c5e31f3466ba44744f17c",
+    "r0_forward": "150478c6d7215047c369c1808537265e4563be462b57e07ee5a9bd9120707fef",
+    "m0_forward": "d7cb0ca3492858a533cc71735ca5599632c75c2e64a93ba95edacb68de278628",
+    "r1_forward": "21c57aa6c592b5c5b44bb8a2affed2c79004aa6ee3baeaa894678523fad19f33",
+    "m1_forward": "0ebbe3e85dd6d39390fcc121bda651aacc03d8adcdf776e49385051a21713f1c",
+    "readout": "d822a5a965928e4c028c1b571da9b744591c2652211d20fd2fee900cb9a2bb73",
+    "m1_reverse": "773e27094a25abf758f65445199a992976a69e28a31672b1f2da2ca2f857710d",
+    "r1_reverse": "37db49be4418fe90d3505c68efbab6a1a31277b321b8886a93da13c25aaf4094",
+    "m0_reverse": "0c29a4e580304efee41a5ff0e3745547b2ae8940e38cdb4dc9e7c534e97aa964",
+    "r0_reverse": "1e34c69912633499e9c56e664f65028392189e3f2a9b21748c68d2b1fa18f967",
 }
 COMPACT_FINGERPRINTS = {
     "r0_forward": "1d9355c27861b2115fc90bf7fef2f3eae4bcbe7a9659a019f2aa9ba443078bdc",
@@ -62,13 +63,13 @@ COMPACT_FINGERPRINTS = {
 }
 MPA_STAGE_KEYS = {
     "r0_forward": COMPACT_STAGE_KEYS["r0_forward"],
-    "m0_forward": "25dfe12019efb85e0d5efbf999c7c78861a74aeb01cc363bca7a9e42b872e451",
-    "r1_forward": "8cecfc0463a8d14bc530ebe7245e4a4739ad9d8236b24daf50d25ff30422df8d",
-    "m1_forward": "adf415e7d94fc253cdc44e46c5ddfab78c9b232ad03d694335aea7fd8874a8da",
+    "m0_forward": "be2dfde78f63bcf1dd872624c6c2101f820db0d0b86908ffb3cf4e8dc13d6880",
+    "r1_forward": "d5e5a1fbb60dbb2537b42edea4e98dca7fb808b3e8e0be69b524d2a4284698aa",
+    "m1_forward": "371245dde761cbb291c773e2906fccf0e8b799cdf7b031c79d58ade76b049903",
     "readout": COMPACT_STAGE_KEYS["readout"],
-    "m1_reverse": "59f0783bcaa67e02b75519cf014b54a744a3aa85a7be0f356e6af4c29c4fd53c",
-    "r1_reverse": "ed1915b2fd28e7cf8c388086909e14e239991cbbb95ffb1835230e77368e0114",
-    "m0_reverse": "cadc88e17519e53d5b32e8dc2735433c500ffd3c080f090859795462eb3d9aac",
+    "m1_reverse": "bed179964259cdf3a1ede89f327bc5b89bffff687a144eeaacf785b5202c04bf",
+    "r1_reverse": "15089176709401c532868c67910b2239d3af254587fd28575a04347ca4a32e76",
+    "m0_reverse": "2dbe5a1a2d8570715c9c6113b1014dc7bc1115ff6ca0657c2c3cb829353ea92c",
     "r0_reverse": COMPACT_STAGE_KEYS["r0_reverse"],
 }
 MPA_FINGERPRINTS = {
