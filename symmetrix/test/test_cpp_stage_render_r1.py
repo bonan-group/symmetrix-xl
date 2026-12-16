@@ -178,6 +178,8 @@ CASES = [
 # free whole-graph fast path plus runtime split fallback), and deferred device
 # r1_reverse caps its parallel staging tile to 64 (16 KiB) with unguarded
 # coalesced atomics; every host cell and deterministic device cell stands.
+# The 128-channel FP32 warp schedule changes only baseline forward at
+# tile 64 and packed reverse. The sm_90 render retains the prior bytes.
 ORACLE_SHA256 = {
     (
         "r1_forward",
@@ -196,7 +198,7 @@ ORACLE_SHA256 = {
         "baseline",
         "sm_120",
         "c128",
-    ): "25d92dcb6d47a851073f762ba77654070a3bedc30f44cc8446a96fd33e9c91d5",
+    ): "686ba9cf333a64947d58b9b29621037d69de6bc58ef69a5171208811115715f5",
     (
         "r1_forward",
         "baseline",
@@ -304,7 +306,7 @@ ORACLE_SHA256 = {
         "packed_edge",
         "sm_120",
         "c128",
-    ): "3ba0bff01bb984f33cd13684e8def17725af6be2963eb5c26ead91d159f6834c",
+    ): "a45e31d481c0d02e20316909410bf998df47a427220d2e674f18353b2972356e",
     (
         "r1_reverse",
         "packed_edge",
@@ -600,6 +602,46 @@ def test_cg_key_fallback_matches_coefficient_form(qualified_models):
         assert sha256(rendered.encode()).hexdigest() == PAYLOAD_ORACLE_SHA256[key]
         qualified = _render("r1_reverse", "baseline", qualified_models[shape])
         assert rendered == qualified
+
+
+@pytest.mark.parametrize(
+    ("stage", "variant", "tile", "slots", "fallback_digest"),
+    [
+        (
+            "r1_forward",
+            "baseline",
+            64,
+            4,
+            "25d92dcb6d47a851073f762ba77654070a3bedc30f44cc8446a96fd33e9c91d5",
+        ),
+        (
+            "r1_reverse",
+            "packed_edge",
+            128,
+            3,
+            "3ba0bff01bb984f33cd13684e8def17725af6be2963eb5c26ead91d159f6834c",
+        ),
+    ],
+)
+def test_r1_warp_rows_are_shape_precision_and_target_specific(
+    qualified_models, stage, variant, tile, slots, fallback_digest
+):
+    model = qualified_models["c128"]
+    fallback = _render(stage, variant, model, "sm_90", tile)
+    assert sha256(fallback.encode()).hexdigest() == fallback_digest
+    source = _render(stage, variant, model, "sm_120", tile)
+    assert f"pipeline_r1_warp_tile = {slots};" in source
+    assert "storage[threadIdx.x / 32]" in source
+    assert source.count("__syncwarp();") == 2
+    assert "__syncthreads();" not in source
+    assert _render(stage, variant, model, "sm_80", tile) == (
+        source if stage == "r1_forward" else fallback
+    )
+    narrow = _render(stage, variant, qualified_models["c96"], "sm_120", tile)
+    double = symmetrix._render_stage_source(stage, variant, model, "sm_120", tile, 2, 8)
+    for other in (narrow, double):
+        assert "__syncwarp();" not in other
+        assert "__syncthreads();" in other
 
 
 def test_cpp_render_topology_follows_the_build_request(models):

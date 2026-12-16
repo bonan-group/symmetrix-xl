@@ -1750,7 +1750,7 @@ PINNED_R1_RENDER_SHA256 = {
         "r1_forward",
         "baseline",
         64,
-    ): "25d92dcb6d47a851073f762ba77654070a3bedc30f44cc8446a96fd33e9c91d5",
+    ): "686ba9cf333a64947d58b9b29621037d69de6bc58ef69a5171208811115715f5",
     (
         "r1_forward",
         "baseline",
@@ -1820,12 +1820,12 @@ PINNED_R1_RENDER_SHA256 = {
         "r1_reverse",
         "packed_edge",
         64,
-    ): "50d15d1bce88bfefacdc2441fae77ef43f61af2424fcc8bb04125b9f10aeb955",
+    ): "45c90cbb52441dee2187831d9558f946efc35476438ad4ab287ebd5b11b3763b",
     (
         "r1_reverse",
         "packed_edge",
         128,
-    ): "3ba0bff01bb984f33cd13684e8def17725af6be2963eb5c26ead91d159f6834c",
+    ): "a45e31d481c0d02e20316909410bf998df47a427220d2e674f18353b2972356e",
     (
         "r1_reverse",
         "upstream_v03",

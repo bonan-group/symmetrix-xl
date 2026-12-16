@@ -1683,9 +1683,7 @@ struct @@STAGE_STRUCT_ALIGN@@PipelineR1Stage {
 template<bool AllGroups> __device__ __forceinline__
 void pipeline_r1_forward_group(SymmetrixFoundationPipelineArgsV1 packet, PipelineR1Stage& staged)
 {
-    const long long receiver = packet.row_begin
-        + static_cast<long long>(blockIdx.x);
-    const int channel = static_cast<int>(threadIdx.x);
+    @@ROW_CHANNEL@@
     if (receiver >= packet.row_begin + packet.row_count
         || channel >= pipeline_r1_channels)
         return;
@@ -1695,19 +1693,19 @@ void pipeline_r1_forward_group(SymmetrixFoundationPipelineArgsV1 packet, Pipelin
     const int first = packet.receiver_offsets[receiver];
     const int last = packet.receiver_offsets[receiver + 1];
     for (int tile_begin = first; tile_begin < last;
-         tile_begin += pipeline_r1_edge_tile) {
+         tile_begin += @@STAGE_TILE@@) {
         int* staged_source_row = staged.source_row;
         int* staged_pair = staged.pair;
         int* staged_interval = staged.interval;
         float* staged_x = staged.x;
         float* staged_harmonics = staged.harmonics;
         const int tile_count = min(
-            pipeline_r1_edge_tile, last - tile_begin);
-        if (threadIdx.x < tile_count) {
-            const int slot = static_cast<int>(threadIdx.x);
+            @@STAGE_TILE@@, last - tile_begin);
+        if (@@STAGER@@ < tile_count) {
+            const int slot = static_cast<int>(@@STAGER@@);
             @@FORWARD_STAGE_COMMON@@
         }
-        __syncthreads();
+        @@BARRIER@@
         // Rotating one-slot prefetch: the next edge's sender row (its h1
         // source values) and its spline location (pair, interval, x) resolve
         // a slot ahead so their loads overlap the current contraction.  The
@@ -1743,7 +1741,7 @@ void pipeline_r1_forward_group(SymmetrixFoundationPipelineArgsV1 packet, Pipelin
                 @@FORWARD_PREFETCH_NEXT@@
             }
         }
-        __syncthreads();
+        @@BARRIER@@
     }
     @@OUTPUT_WRITES@@
 }
@@ -1751,9 +1749,7 @@ void pipeline_r1_forward_group(SymmetrixFoundationPipelineArgsV1 packet, Pipelin
 template<bool AllGroups> __device__ __forceinline__
 void pipeline_r1_reverse_group(SymmetrixFoundationPipelineArgsV1 packet, PipelineR1Stage& staged)
 {
-    const long long receiver = packet.row_begin
-        + static_cast<long long>(blockIdx.x);
-    const int channel = static_cast<int>(threadIdx.x);
+    @@ROW_CHANNEL@@
     if (receiver >= packet.row_begin + packet.row_count
         || channel >= pipeline_r1_channels)
         return;
@@ -1766,7 +1762,7 @@ void pipeline_r1_reverse_group(SymmetrixFoundationPipelineArgsV1 packet, Pipelin
     const int last = packet.receiver_offsets[receiver + 1];
     @@REVERSE_SLICE_PRELUDE@@
     @@REVERSE_LOOP@@
-         tile_begin += @@REVERSE_STAGE_TILE@@) {
+         tile_begin += @@STAGE_TILE@@) {
         int* staged_edge = staged.edge;
         int* staged_source_row = staged.source_row;
         int* staged_pair = staged.pair;
@@ -1778,9 +1774,9 @@ void pipeline_r1_reverse_group(SymmetrixFoundationPipelineArgsV1 packet, Pipelin
         float* staged_harmonics = staged.harmonics;
 @@REVERSE_STAGE_LOCALS@@
         const int tile_count = min(
-            @@REVERSE_STAGE_TILE@@, @@REVERSE_TILE_COUNT@@);
-        if (threadIdx.x < tile_count) {
-            const int slot = static_cast<int>(threadIdx.x);
+            @@STAGE_TILE@@, @@REVERSE_TILE_COUNT@@);
+        if (@@STAGER@@ < tile_count) {
+            const int slot = static_cast<int>(@@STAGER@@);
             pipeline_r1_stage_reverse(packet, @@REVERSE_EDGE_INDEX@@,
                 &staged_edge[slot], &staged_source_row[slot],
                 &staged_pair[slot], &staged_interval[slot],
@@ -1789,7 +1785,7 @@ void pipeline_r1_reverse_group(SymmetrixFoundationPipelineArgsV1 packet, Pipelin
                 staged_harmonics + slot * @@HARMONICS_SLOT_STRIDE@@,
                 @@REVERSE_STAGE_SLOT_POINTER@@);
         }
-        __syncthreads();
+        @@BARRIER@@
         for (int slot = 0; slot < tile_count; ++slot) {
             const int edge = staged_edge[slot];
             const int source_row = staged_source_row[slot];
@@ -1804,14 +1800,14 @@ void pipeline_r1_reverse_group(SymmetrixFoundationPipelineArgsV1 packet, Pipelin
             @@SOURCE_GRAD_STORES@@
 @@FORCE_TAIL@@
         }
-        __syncthreads();
+        @@BARRIER@@
     }
 }
 
 extern "C" __global__ __launch_bounds__(128)
 void symmetrix_foundation_r1_forward(SymmetrixFoundationPipelineArgsV1 packet)
 {
-    __shared__ PipelineR1Stage staged;
+    @@STORAGE@@
     if (gridDim.y == 1) { pipeline_r1_forward_group<true>(packet, staged); return; }
     pipeline_r1_forward_group<false>(packet, staged);
 }
@@ -1819,7 +1815,7 @@ void symmetrix_foundation_r1_forward(SymmetrixFoundationPipelineArgsV1 packet)
 extern "C" __global__ __launch_bounds__(@@REVERSE_LAUNCH_BOUNDS@@)
 void symmetrix_foundation_r1_reverse(SymmetrixFoundationPipelineArgsV1 packet)
 {
-    __shared__ PipelineR1Stage staged;
+    @@STORAGE@@
     if (gridDim.y == 1) { pipeline_r1_reverse_group<true>(packet, staged); return; }
     pipeline_r1_reverse_group<false>(packet, staged);
 }
@@ -2147,7 +2143,7 @@ std::string v4_gradient_pointer_text(int edge_harmonics)
 std::string render_r1_source_impl(
     const nlohmann::json& model, long long edge_tile,
     const std::string& reverse_variant, const std::string& forward_variant,
-    bool is_forward)
+    bool is_forward, bool allow_warp_rows)
 {
     if (!model.is_object())
         reject("foundation R1 model data must be a mapping");
@@ -2249,7 +2245,17 @@ std::string render_r1_source_impl(
         ? "pipeline_r1_harmonics_slot_stride"
         : "pipeline_r1_edge_harmonics";
     const bool cap_deferred_stage_tile = !is_forward && deferred;
-    const std::string stage_tile_expr = cap_deferred_stage_tile
+    // A warp owns a 32-channel slice of one receiver. Walk all receivers
+    // for each slice so nearby warps reuse the same spline coefficients.
+    // Keep the launch descriptor and its logical edge tile unchanged, as
+    // with the smaller physical staging tile in the deferred reverse.
+    const bool warp_rows = allow_warp_rows && program.channels == 128
+        && edge_harmonics == 16 && program.source_harmonics == 4
+        && path_count == 10 && output_count == 40
+        && (is_forward ? (!packed_forward && edge_tile == 64) : packed_reverse);
+    const std::string stage_tile_expr = warp_rows
+        ? "pipeline_r1_warp_tile"
+        : cap_deferred_stage_tile
         ? "pipeline_r1_reverse_stage_tile"
         : "pipeline_r1_edge_tile";
     const std::string harmonics_array_extent =
@@ -2790,6 +2796,10 @@ std::string render_r1_source_impl(
     // references the field.
     if (is_forward)
         stage_struct_fields = "";
+    if (warp_rows)
+        gradient_term_count_line =
+            is_forward ? "\nconstexpr int pipeline_r1_warp_tile = 4;"
+                       : "\nconstexpr int pipeline_r1_warp_tile = 3;";
     const std::string namespace_text = r1_namespace_head(
         path_count, output_count, edge_tile, gradient_term_count_line,
         sn_norm_table(), sn_norm_c_table(), render_gradient_terms(),
@@ -2815,7 +2825,23 @@ std::string render_r1_source_impl(
     source = replace_all(
         source, "@@HARMONICS_PAD_ZERO@@", harmonics_pad_zero);
     source = replace_all(source, "@@STAGE_TILE@@", stage_tile_expr);
-    source = replace_all(source, "@@REVERSE_STAGE_TILE@@", stage_tile_expr);
+    // Linearize in 64 bits before transposing the row and warp axes.
+    // Even a final block spanning two channel slices has four full warps.
+    source = replace_all(source, "@@ROW_CHANNEL@@", warp_rows
+        ? R"SRC(const long long warp = 4LL * blockIdx.x + threadIdx.x / 32;
+    const long long receiver = packet.row_begin + warp % gridDim.x;
+    const int channel = 32 * (warp / gridDim.x) + threadIdx.x % 32;)SRC"
+        : R"SRC(const long long receiver = packet.row_begin
+        + static_cast<long long>(blockIdx.x);
+    const int channel = static_cast<int>(threadIdx.x);)SRC");
+    source = replace_all(source, "@@STAGER@@",
+        warp_rows ? "threadIdx.x % 32" : "threadIdx.x");
+    source = replace_all(source, "@@BARRIER@@",
+        warp_rows ? "__syncwarp();" : "__syncthreads();");
+    source = replace_all(source, "@@STORAGE@@", warp_rows
+        ? R"SRC(__shared__ PipelineR1Stage storage[4];
+    PipelineR1Stage& staged = storage[threadIdx.x / 32];)SRC"
+        : "__shared__ PipelineR1Stage staged;");
     source = replace_all(
         source, "@@HARMONICS_ARRAY_EXTENT@@", harmonics_array_extent);
     source = replace_all(
@@ -2889,13 +2915,14 @@ constexpr const char* kR1ReverseEntryMarker =
 
 std::string render_r1_stage_kernels_impl(
     const nlohmann::json& model, const std::string& stage, long long edge_tile,
-    std::string reverse_variant, const std::string& forward_variant)
+    std::string reverse_variant, const std::string& forward_variant,
+    bool allow_warp_rows)
 {
     if (stage == "r1_forward")
         reverse_variant = "baseline";
     const std::string source = render_r1_source_impl(
         model, edge_tile, reverse_variant, forward_variant,
-        stage == "r1_forward");
+        stage == "r1_forward", allow_warp_rows);
     const std::string namespace_close = "} // namespace\n";
     const std::size_t namespace_end =
         source.find(namespace_close) + namespace_close.size();
@@ -4891,7 +4918,7 @@ std::string render_r1_reverse_eb_host_impl(
 // upstream_v03 bakes 128 internally regardless).
 std::string render_r1_stage_source(
     const nlohmann::json& model, const std::string& stage,
-    const std::string& variant, const long long edge_tile)
+    const std::string& variant, const long long edge_tile, bool allow_warp_rows)
 {
     if (stage == "r1_reverse" && variant == "deterministic")
         // The deterministic device reverse is its own emission (the
@@ -4903,7 +4930,7 @@ std::string render_r1_stage_source(
     const std::string forward_variant =
         stage == "r1_forward" ? variant : "baseline";
     return render_r1_stage_kernels_impl(
-        model, stage, edge_tile, reverse_variant, forward_variant);
+        model, stage, edge_tile, reverse_variant, forward_variant, allow_warp_rows);
 }
 
 std::string render_r1_forward_host(const nlohmann::json& model)

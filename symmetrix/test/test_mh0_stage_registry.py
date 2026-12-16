@@ -211,8 +211,7 @@ def test_native_resolution_admits_the_device_derived_cuda_target(
 
     The stage target follows the loaded device's compute capability, so the
     resolution records the requested spelling, keeps the production variant
-    table, and renders the same bodies: only the per-stage identity symbols
-    (the target constant and the compile identity) name the architecture.
+    table, and specializes packed reverse staging only on sm_120.
     """
 
     registry = load_foundation_stage_registry(None)
@@ -243,9 +242,11 @@ def test_native_resolution_admits_the_device_derived_cuda_target(
     for stage, row in by_stage.items():
         reference_row = reference_by_stage[stage]
         assert row["variant"] == DEFAULT_STAGE_VARIANTS[stage]
-        # The rendered body is target-independent; the semantic key and the
-        # identity symbols name the architecture the stage is keyed to.
-        assert row["render_body"] == reference_row["render_body"]
+        if stage == "r1_reverse":
+            assert "pipeline_r1_reverse_stage_tile" in row["render_body"]
+            assert "pipeline_r1_warp_tile" in reference_row["render_body"]
+        else:
+            assert row["render_body"] == reference_row["render_body"]
         assert row["stage_key"] != reference_row["stage_key"]
         assert 'symmetrix_operator_target_v1[] = "sm_80"' in row["source"]
         assert '\\"compute_capability\\":\\"8.0\\"' in row["source"]

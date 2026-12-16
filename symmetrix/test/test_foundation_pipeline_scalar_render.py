@@ -290,7 +290,7 @@ FP32_SOURCE_DIGESTS = {
         "baseline",
         "sm_120",
         None,
-    ): "25d92dcb6d47a851073f762ba77654070a3bedc30f44cc8446a96fd33e9c91d5",
+    ): "686ba9cf333a64947d58b9b29621037d69de6bc58ef69a5171208811115715f5",
     (
         "r1_forward",
         "eb_tiled",
@@ -332,7 +332,7 @@ FP32_SOURCE_DIGESTS = {
         "packed_edge",
         "sm_120",
         None,
-    ): "50d15d1bce88bfefacdc2441fae77ef43f61af2424fcc8bb04125b9f10aeb955",
+    ): "45c90cbb52441dee2187831d9558f946efc35476438ad4ab287ebd5b11b3763b",
     (
         "r1_reverse",
         "sparse_hoist",

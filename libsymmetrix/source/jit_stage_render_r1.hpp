@@ -22,7 +22,7 @@ namespace symmetrix::render {
 // the Python entry does.
 std::string render_r1_stage_source(
     const nlohmann::json& model, const std::string& stage,
-    const std::string& variant, long long edge_tile);
+    const std::string& variant, long long edge_tile, bool allow_warp_rows);
 
 // The deterministic r1_reverse device body (task 3 of the staged device
 // determinism plan): the packed_edge arithmetic with whole-module's

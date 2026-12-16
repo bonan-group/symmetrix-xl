@@ -1955,7 +1955,11 @@ std::string render_stage_source(
                     + " variant 'eb_tiled' is host-only; "
                       "request it on the host target");
             return spell(device_source(
-                render_r1_stage_source(model, kind, variant, edge_tile)));
+                render_r1_stage_source(
+                    model, kind, variant, edge_tile,
+                    scalar_kind == 1u && scalar_size == 4u
+                        && (target == "sm_120"
+                            || (target == "sm_80" && kind == "r1_forward")))));
         }
         if (variant == "baseline")
             return spell(kind == "r1_forward"
