@@ -89,10 +89,19 @@ efficiency.
 
 ## Demonstrated Speed
 
-The Symmetrix-XL paper reports the matched performance study, including the
-model, graph policy, hardware, warmup, and measurement protocol. Release
-documentation does not reproduce timings from comparison packages; consult the
-paper when evaluating performance claims.
+![Symmetrix-XL release throughput in million atom-steps per second on RTX 5090 and A100](../figures/symmetrix-xl-release-performance.png)
+
+The release series uses MACE-OMAT-0 medium in FP32 on 40,000 cubic SrTiO₃
+atoms. Points show median throughput over ten complete ASE calls for energy,
+forces, and stress after warm-up. Symmetrix-XL uses a 6.0 Å model cutoff and a
+0.5 Å neighbor skin. On the RTX 5090, v0.2.0 reached 0.591 million
+atom-steps/s, and the staged v0.3.0 release candidate reached 1.360. The A100
+series covers released wheels through v0.2.0.
+
+The published `mace-torch` + cuEquivariance reference is 0.0390 million
+atom-steps/s for a separate 5,000-atom RTX 5090 benchmark. That baseline
+builds the exact 6.0 Å graph as part of the complete ASE call.
+[Fu et al., Fig. 2a](https://arxiv.org/html/2610.01036v1#S7.F2)
 
 ## How Execution Is Chosen
 
