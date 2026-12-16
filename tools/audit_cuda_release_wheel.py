@@ -89,6 +89,13 @@ def _mh0_inventory(archive, package, descriptor, manifest, raw_wheel):
             raise BuildError(f"unexpected or duplicate MH0 stage {stage}")
         if any(provenance.get(k) != v for k, v in expected.items()):
             raise BuildError(f"CUDA MH0 provenance mismatch for {stage}")
+        compiler = entry["compiler_command"]
+        if (
+            len(compiler) != 1
+            or not re.fullmatch(r"NVRTC-13\.\d+", compiler[0])
+            or entry["compiler_options"] != ["--std=c++20", "--gpu-architecture=sm_120"]
+        ):
+            raise BuildError(f"unexpected CUDA MH0 compiler provenance for {stage}")
         variant = _MH0_VARIANTS[stage]
         binary = entry["artifact"]["name"]
         if provenance.get("variant") != variant or not binary.endswith(".cubin"):

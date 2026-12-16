@@ -125,7 +125,7 @@ Select the MACE bundle with `--prebuilt-operator-artifacts`:
 
 - `off` installs no generated operator catalog;
 - `r0` installs six deduplicated verified R0 artifacts for the exact backend
-  target and is the source, development, and publication default;
+  target and remains the default for source and development builds.
 - `full` installs the 32-artifact verified R1/R0/M0/M1 foundation bundle.
 
 The mode is part of the build-manifest fingerprint. Do not reuse a build root
@@ -140,11 +140,55 @@ python tools/symmetrix_build.py wheel \
     --build-root "$HOME/tmp/symmetrix-cpu-r0" --wheel-dir dist
 ```
 
-Full mode is an opt-in deployment experiment, not the publication default. Its
-measured cold-setup benefit comes with 26 additional binaries and mixed
-per-case first-call results. No explicit package-size, build-time, and
-first-call release budgets have been accepted. The manylinux publication
-scripts therefore pin `r0` explicitly; promotion to `full` requires a reviewed
-policy change and fresh CPU, CUDA, and HIP qualification evidence. See
-{doc}`/developer/jit_and_artifacts` for the measured comparison and security
-model.
+The portable CPU and CUDA 13 `sm120` release jobs set
+`MH0_AOT_MODEL=canonical-model-json/mace-mpa-0-medium.json`. This selects
+`full` and runs `stage-package` after the native build. The publisher is
+the manifest-pinned MPA-0 medium export. Only nine FP32 MH0 stage binaries
+and their manifests enter the stage directory. The CPU job injects portable
+stages after runtime repair. Other CUDA release targets keep `r0`.
+See {doc}`/developer/jit_and_artifacts` for operator identity and cache policy.
+
+### CUDA 13 sm120 offline build and device check
+
+From a checkout with initialized submodules and the verified release input,
+build one representative wheel with
+
+```bash
+CUDA_MAJOR=13 CUDA_TARGET=sm120 PYTHON_ABIS=cp312-cp312 JOBS=2 \
+MH0_AOT_MODEL=canonical-model-json/mace-mpa-0-medium.json \
+tools/build_cuda_manylinux_wheels.sh
+```
+
+The standalone helper targets `sm_120` explicitly and compiles with NVRTC.
+It links against the CUDA driver SONAME even on a builder with no device.
+The container requires the toolkit's `lib64/stubs/libcuda.so`, creates a
+private `libcuda.so.1` link, and adds that directory to the loader path only
+for stage production. Missing stubs or failed preparation stop the build.
+Keep the stub out of the wheel and runtime library path. The release job
+compares the repaired payload with the original operator files and stage
+directory, then independently checks the per-ABI inventory against the
+checkout. This build step requires no GPU.
+
+Qualify separately on Linux x86-64 with a real compute capability 12.0
+device, its driver, `nvidia-smi`, `strace` and `libseccomp.so.2`. Install
+the matching portable frontend and CUDA add-on wheels plus ASE in a fresh
+environment. Use the independent A/B and incompatible-grid inputs from
+`tools/mh0_aot_fixtures.py`. Build the glibc audit library before running
+the cold processes. For example, set `CUDA_WHEEL` to the repaired add-on
+wheel path and run
+
+```bash
+work=$(mktemp -d)
+cc -shared -fPIC tools/nvrtc_compile_guard.c -o "$work/guard.so"
+python -I tools/check_mh0_aot.py --wheel "$CUDA_WHEEL" --fixtures mh0-fixtures \
+    --cuda-guard "$work/guard.so" --output "$work/automatic"
+python -I tools/check_mh0_aot.py --wheel "$CUDA_WHEEL" --fixtures mh0-fixtures \
+    --cuda-guard "$work/guard.so" --package-only --output "$work/package-only"
+```
+
+These checks explicitly select staged execution. The guard blocks NVRTC
+compilation while leaving the real CUDA runtime available. The compiler-free
+result covers models whose stage keys and required operator identities match.
+A different R1 spline grid can miss both R1 stages. Normal preparation may
+compile missing entries, and package-only lookup reports the missing names
+when the private cache is empty.
