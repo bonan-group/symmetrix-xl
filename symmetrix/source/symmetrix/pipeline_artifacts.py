@@ -136,6 +136,14 @@ class PreparedArtifacts:
     scalar: tuple[int, int] | None = None
 
 
+@dataclass(frozen=True)
+class _Mh1LayerTables:
+    preparation: Any
+    generation: int
+    vocabulary: tuple[int, ...]
+    tables: list[dict[str, Any]]
+
+
 @dataclass
 class EvaluatorHandle:
     """An evaluator plus the Python owner that must outlive a session."""
@@ -147,6 +155,9 @@ class EvaluatorHandle:
     # evaluation on the same cell, so the vectorised gather would otherwise
     # rerun for an unchanged atom list.
     node_type_cache: tuple[tuple[bytes, tuple[int, ...]], np.ndarray] | None = None
+    # Only the last vocabulary is retained across cursors. The tables own
+    # their host arrays and carry no references to a graph or workspace.
+    mh1_layer_tables: _Mh1LayerTables | None = field(default=None, repr=False)
 
 
 @dataclass
@@ -1748,6 +1759,18 @@ def make_mh1_cursor(
         l0_store=l0_store,
     )
     payload = graph.payload
+    vocabulary = carrier._spline_vocabulary(payload)
+    generation = evaluator.mh1_pipeline_table_generation
+    retained = handle.mh1_layer_tables
+    if (
+        retained is not None
+        and retained.preparation is preparation
+        and retained.generation == generation
+        and retained.vocabulary == vocabulary
+    ):
+        carrier._spline_cache[vocabulary] = retained.tables
+    else:
+        handle.mh1_layer_tables = None
     carrier.prepare(
         payload, num_nodes=int(payload["nodes"]), num_edges=int(payload["edges"])
     )
@@ -1797,6 +1820,10 @@ def make_mh1_cursor(
         float(graph.volume),
         False,
     )
+    if handle.mh1_layer_tables is None:
+        handle.mh1_layer_tables = _Mh1LayerTables(
+            preparation, generation, vocabulary, tables
+        )
     return cursor, carrier
 
 

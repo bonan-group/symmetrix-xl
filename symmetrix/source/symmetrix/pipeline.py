@@ -921,6 +921,7 @@ class PipelineSession:
         self._closed = True
         self._cursor = None
         self._carrier = None
+        self._handle.mh1_layer_tables = None
         if self._owns_handle:
             _release_handle(self._handle)
 

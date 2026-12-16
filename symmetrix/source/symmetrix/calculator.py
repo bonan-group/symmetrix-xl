@@ -6103,7 +6103,7 @@ class Symmetrix(Calculator):
             # thread is recorded, so a same-thread caller never reaches this.
             pass
 
-    def _build_mh1_session(self, atoms, identity):
+    def _build_mh1_session(self, atoms, identity, spline_tables):
         """One session over this calculator's evaluator and admitted bundle."""
 
         from . import pipeline_artifacts as artifacts
@@ -6140,7 +6140,9 @@ class Symmetrix(Calculator):
         )
         session = pipeline.prepare(
             atoms,
-            handle=artifacts.EvaluatorHandle(evaluator=self.evaluator),
+            handle=artifacts.EvaluatorHandle(
+                evaluator=self.evaluator, mh1_layer_tables=spline_tables
+            ),
             prepared=prepared,
             packet_extents=packet_extents,
             volume=_mace_stress_volume(atoms, self.cutoff),
@@ -6156,29 +6158,33 @@ class Symmetrix(Calculator):
         self._mh1_l0_store = session.l0_store()
         return session
 
-    def _mh1_session_for(self, atoms):
+    def _mh1_session_for(self, atoms, *, rebuild=False):
         """The session for this geometry, advanced in place when the skin covers it."""
 
         from .pipeline import NeighborGraphStaleError
 
         identity = self._mh1_session_geometry_identity(atoms)
         session = self._mh1_session
+        spline_tables = None
         if (
             session is not None
             and self._mh1_session_thread == threading.get_ident()
-            and identity == self._mh1_session_identity
+            and session._carrier is not None
+            and session._handle.evaluator is self.evaluator
         ):
-            try:
-                session.update_geometry(
-                    np.ascontiguousarray(atoms.positions, dtype=np.float64),
-                    np.ascontiguousarray(atoms.cell.array, dtype=np.float64),
-                    volume=_mace_stress_volume(atoms, self.cutoff),
-                )
-                return session
-            except NeighborGraphStaleError:
-                pass
+            if not rebuild and identity == self._mh1_session_identity:
+                try:
+                    session.update_geometry(
+                        np.ascontiguousarray(atoms.positions, dtype=np.float64),
+                        np.ascontiguousarray(atoms.cell.array, dtype=np.float64),
+                        volume=_mace_stress_volume(atoms, self.cutoff),
+                    )
+                    return session
+                except NeighborGraphStaleError:
+                    pass
+            spline_tables = session._handle.mh1_layer_tables
         self._retire_mh1_session()
-        return self._build_mh1_session(atoms, identity)
+        return self._build_mh1_session(atoms, identity, spline_tables)
 
     @staticmethod
     def _mh1_session_extents(session):
@@ -8246,8 +8252,7 @@ class Symmetrix(Calculator):
                 # A launch-policy change invalidates the native prepared
                 # schedules the session's cursor already holds; rebuild it once
                 # under the policy this call selected.
-                self._retire_mh1_session()
-                mh1_session = self._mh1_session_for(self.atoms)
+                mh1_session = self._mh1_session_for(self.atoms, rebuild=True)
             mace_inputs = None
         elif self._mh1_pipeline_active:
             mace_inputs = self._mh1_graph_inputs(self.atoms)

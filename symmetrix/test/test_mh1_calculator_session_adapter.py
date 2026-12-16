@@ -53,10 +53,10 @@ def _cell_atoms():
     )
 
 
-def _staged(model_path, **kwargs):
+def _staged(model_path, *, dtype="float32", **kwargs):
     return Symmetrix(
         str(model_path),
-        dtype="float32",
+        dtype=dtype,
         streamed_edges="direct",
         execution_pipeline="staged",
         neighbor_skin=SKIN,
@@ -392,4 +392,73 @@ def test_a_rebuild_reuses_the_prepared_layer_zero_entry(model_path, monkeypatch)
         assert rebuilt._carrier._model_json is carried._model_json
         assert rebuilt._carrier._model_json == carried._model_json
     finally:
+        calculator.evaluator = None
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+def test_a_rebuild_reuses_converted_splines_for_the_same_vocabulary(
+    model_path, monkeypatch, dtype
+):
+    if dtype == "float64" and _loaded_pipeline_target().startswith("gfx"):
+        pytest.skip("HIP staged MH1 does not admit FP64")
+    calculator = _staged(model_path, dtype=dtype)
+    evaluator = calculator.evaluator
+    evaluator_type = type(evaluator)
+    fit = evaluator_type._prepare_mh1_pair_splines
+    project = evaluator_type.mh1_pair_spline_tables
+    fits = []
+    projections = []
+
+    def count_fit(owner, node_types, neigh_types):
+        if owner is evaluator:
+            fits.append(tuple(np.unique(node_types)))
+        return fit(owner, node_types, neigh_types)
+
+    def count_projection(owner):
+        if owner is evaluator:
+            projections.append(len(fits))
+        return project(owner)
+
+    monkeypatch.setattr(evaluator_type, "_prepare_mh1_pair_splines", count_fit)
+    monkeypatch.setattr(evaluator_type, "mh1_pair_spline_tables", count_projection)
+
+    atoms = _cell_atoms()
+    try:
+        calculator.calculate(atoms, properties=PROPERTIES)
+        original = calculator._mh1_session
+        entry = original._handle.mh1_layer_tables
+        assert entry is not None
+        assert projections == [1]
+
+        moved = atoms.copy()
+        moved.positions[0] += [0.6, 0.0, 0.0]
+        calculator.calculate(moved, properties=PROPERTIES)
+        rebuilt = calculator._mh1_session
+        assert rebuilt is not original
+        assert original._handle.mh1_layer_tables is None
+        assert rebuilt._handle.mh1_layer_tables.tables is entry.tables
+        assert len(fits) == 1 and projections == [1]
+
+        different_species = moved.copy()
+        different_species.numbers[1:] = 14
+        calculator.calculate(different_species, properties=PROPERTIES)
+        assert len(fits[-1]) == 1 and projections == [1, 2]
+
+        calculator.calculate(atoms, properties=PROPERTIES)
+        assert len(fits[-1]) == 2 and projections == [1, 2, 3]
+
+        fresh = _staged(model_path, dtype=dtype)
+        try:
+            fresh.calculate(atoms, properties=PROPERTIES)
+            _assert_same_calculator(fresh, calculator, "changed vocabulary and back")
+            calculator.calculate(moved, properties=PROPERTIES)
+            fresh.close()
+            fresh.calculate(moved, properties=PROPERTIES)
+            _assert_same_calculator(fresh, calculator, "same-vocabulary rebuild")
+            assert projections == [1, 2, 3]
+        finally:
+            fresh.close()
+            fresh.evaluator = None
+    finally:
+        calculator.close()
         calculator.evaluator = None
