@@ -38,8 +38,9 @@ execution. Staged execution is opt-in.
 ### Staged execution
 
 - Added opt-in staged execution in ASE (`execution_pipeline="staged"`) and the
-  Python `Pipeline` API. The mode runs the 5,000-atom SrTiO3 benchmark faster
-  than whole-module execution on one CPU core and an RTX 5090. Staged execution
+  Python `Pipeline` API. On the 5,000-atom FP32 SrTiO₃ benchmark, staged
+  execution is **4.03× as fast on an RTX 5090** and **2.03× as fast on one
+  Ryzen 9 9950X3D2 core** as v0.3.0 whole-module execution. Staged execution
   supports a subset of whole-module features. For example, staged MACEField
   and MACELES are limited to FP32. Whole-module execution is the default. See
   model, precision, property, and backend coverage in the
