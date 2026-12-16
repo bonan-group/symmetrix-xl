@@ -8,6 +8,21 @@ function(symmetrix_add_prebuilt_operator_artifacts)
     endif()
     string(TOLOWER "${SYMMETRIX_PREBUILT_OPERATOR_ARTIFACTS}"
         _symmetrix_prebuilt_mode)
+    # Legacy spellings map by name with an explicit deprecation message; every
+    # other value is rejected rather than silently reinterpreted.
+    if(_symmetrix_prebuilt_mode STREQUAL "none")
+        message(DEPRECATION
+            "SYMMETRIX_PREBUILT_OPERATOR_ARTIFACTS=none is deprecated; use off")
+        set(_symmetrix_prebuilt_mode off)
+    elseif(_symmetrix_prebuilt_mode STREQUAL "operators")
+        message(DEPRECATION
+            "SYMMETRIX_PREBUILT_OPERATOR_ARTIFACTS=operators is deprecated; use r0")
+        set(_symmetrix_prebuilt_mode r0)
+    elseif(_symmetrix_prebuilt_mode STREQUAL "all")
+        message(DEPRECATION
+            "SYMMETRIX_PREBUILT_OPERATOR_ARTIFACTS=all is deprecated; use full")
+        set(_symmetrix_prebuilt_mode full)
+    endif()
     if(NOT _symmetrix_prebuilt_mode MATCHES "^(off|r0|full)$")
         message(FATAL_ERROR
             "SYMMETRIX_PREBUILT_OPERATOR_ARTIFACTS must be off, r0, or full; "
@@ -369,21 +384,41 @@ function(symmetrix_add_prebuilt_operator_artifacts)
             "Could not plan prebuilt operator artifacts: ${_symmetrix_plan_error}")
     endif()
     file(READ "${_symmetrix_plan}" _symmetrix_plan_json)
+    file(READ "${SYMMETRIX_PREBUILT_OPERATOR_MANIFEST}"
+        _symmetrix_manifest_json)
     string(JSON _symmetrix_artifact_count LENGTH
         "${_symmetrix_plan_json}" artifacts)
-    if(_symmetrix_prebuilt_mode STREQUAL "full")
-        set(_symmetrix_expected_artifact_count 32)
-    elseif(_symmetrix_prebuilt_mode STREQUAL "r0")
-        set(_symmetrix_expected_artifact_count 6)
-    else()
-        set(_symmetrix_expected_artifact_count 0)
+    # Counts come from the manifest's R0 inputs, never from a fixed admission
+    # set: each R0 input contributes one generated artifact per precision.
+    string(JSON _symmetrix_r0_input_count LENGTH
+        "${_symmetrix_manifest_json}" r0_artifact_inputs)
+    math(EXPR _symmetrix_expected_r0_artifact_count
+        "${_symmetrix_r0_input_count}*2")
+    set(_symmetrix_planned_r0_artifact_count 0)
+    if(_symmetrix_artifact_count GREATER 0)
+        math(EXPR _symmetrix_artifact_last "${_symmetrix_artifact_count}-1")
+        foreach(_symmetrix_artifact_index RANGE 0 ${_symmetrix_artifact_last})
+            string(JSON _symmetrix_artifact_operator GET
+                "${_symmetrix_plan_json}" artifacts
+                ${_symmetrix_artifact_index} operator)
+            if(_symmetrix_artifact_operator STREQUAL "R0")
+                math(EXPR _symmetrix_planned_r0_artifact_count
+                    "${_symmetrix_planned_r0_artifact_count}+1")
+            endif()
+        endforeach()
     endif()
-    if(NOT _symmetrix_artifact_count EQUAL _symmetrix_expected_artifact_count)
+    if(NOT _symmetrix_planned_r0_artifact_count EQUAL
+            _symmetrix_expected_r0_artifact_count)
         message(FATAL_ERROR
-            "Verified ${_symmetrix_prebuilt_mode} "
-            "mode must plan exactly "
-            "${_symmetrix_expected_artifact_count} "
-            "artifacts for one backend target; planned ${_symmetrix_artifact_count}")
+            "Verified ${_symmetrix_prebuilt_mode} mode must plan every R0 "
+            "generated artifact (${_symmetrix_expected_r0_artifact_count}); "
+            "planned ${_symmetrix_planned_r0_artifact_count}")
+    endif()
+    if(_symmetrix_prebuilt_mode STREQUAL "off"
+            AND NOT _symmetrix_artifact_count EQUAL 0)
+        message(FATAL_ERROR
+            "Verified off mode must plan no artifacts; "
+            "planned ${_symmetrix_artifact_count}")
     endif()
 
     add_custom_target(symmetrix_prebuilt_operator_artifacts ALL)
@@ -478,7 +513,12 @@ function(symmetrix_add_prebuilt_operator_artifacts)
                 target_compile_options(${_symmetrix_binary_target} PRIVATE
                     "-march=${SYMMETRIX_HOST_ARCH}")
             endif()
-            if(SYMMETRIX_FAST_MATH)
+            # Host R0 has only a strict identity in the installed catalog.
+            # Keep the extension's fast-math setting out of those modules.
+            if(_symmetrix_operator STREQUAL "R0")
+                target_compile_options(${_symmetrix_binary_target} PRIVATE
+                    "$<$<COMPILE_LANG_AND_ID:CXX,GNU,Clang,AppleClang>:-fno-fast-math;-ffp-contract=off>")
+            elseif(SYMMETRIX_FAST_MATH)
                 target_compile_options(${_symmetrix_binary_target} PRIVATE
                     "$<$<COMPILE_LANGUAGE:CXX>:-ffast-math>")
             endif()

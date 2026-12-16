@@ -255,6 +255,28 @@ def default_build_directory(repo_root: Path, manifest: TargetManifest) -> Path:
     return repo_root / "symmetrix" / f"build-{manifest.fingerprint}"
 
 
+STAGE_PREPARE_EXECUTABLE_NAME = "symmetrix-stage-bundle-prepare"
+
+
+def stage_prepare_executable(build_directory: str | Path) -> Path | None:
+    """The standalone stage prebuild tool produced by one native build.
+
+    The tool is a build-tree artifact and is never a CMake configure/build
+    dependency. Release packaging may run it only after that build completed.
+    """
+
+    root = Path(build_directory)
+    direct = root / "libsymmetrix" / STAGE_PREPARE_EXECUTABLE_NAME
+    if direct.is_file() and os.access(direct, os.X_OK):
+        return direct
+    matches = sorted(
+        path
+        for path in root.rglob(STAGE_PREPARE_EXECUTABLE_NAME)
+        if path.is_file() and os.access(path, os.X_OK)
+    )
+    return matches[0] if matches else None
+
+
 def prepare_build_directory(build_directory: Path, manifest: TargetManifest) -> Path:
     build_directory = build_directory.resolve()
     manifest_path = build_directory / "symmetrix-target.json"
@@ -429,6 +451,7 @@ def python_build_invocation(
         build_directory, source_project, manifest, source_provenance
     )
     definitions = cmake_definitions(manifest, source_provenance=source_provenance)
+    definitions["SYMMETRIX_FRONTEND_VERSION"] = _frontend_version(source_project)
     if operation == "wheel":
         definitions["SYMMETRIX_REDACT_BUILD_PATHS"] = "ON"
 

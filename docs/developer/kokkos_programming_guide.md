@@ -892,16 +892,11 @@ CUDA, and HIP. The exact commands and cache invalidation rules are in
 rebuild and a fresh Python process; do not compare results from a process that
 loaded the old extension.
 
-For a focused CPU development cycle:
+For a focused CPU development cycle, use the canonical fingerprinted editable
+command in {doc}`build_and_test`, then run the focused test with the worktree
+interpreter:
 
 ```bash
-source_fingerprint=$(
-  .venv/bin/python -c \
-  'from pathlib import Path; from tools._symmetrix_build.source_provenance import symmetrix_source_fingerprint; print(symmetrix_source_fingerprint(Path.cwd()))'
-)
-uv pip install --no-build-isolation --reinstall-package symmetrix-xl \
-  -e './symmetrix[test]' \
-  --config-setting="cmake.define.SYMMETRIX_BUILD_SOURCE_CONTENT_SHA256=$source_fingerprint"
 .venv/bin/pytest path/to/focused_test.py
 ```
 

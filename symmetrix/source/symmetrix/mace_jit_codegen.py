@@ -1857,9 +1857,50 @@ def jit_r1_cuda_plugin_metadata(
     edge_threads_per_block: int = 32,
     persistent_blocks_per_compute_unit: int = 8,
     apply_edge_weights: bool = False,
+    reverse_edge_tile: int = 0,
 ) -> dict:
     """Return exact ABI and model metadata for one CUDA R1 plugin."""
 
+    if reverse_edge_tile:
+        if apply_edge_weights:
+            raise ValueError("prepared CUDA reverse staging is unweighted")
+        from . import symmetrix as native
+
+        metadata = native._native_r1_cuda_metadata(
+            normalize_jit_r1_contract(contract),
+            compute_capability,
+            artifact_id,
+            precision,
+            edge_strategy,
+            edge_logical_subgroup_width,
+            edge_threads_per_block,
+            persistent_blocks_per_compute_unit,
+            reverse_edge_tile,
+        )
+        metadata["edge_weight_mode"] = "unit"
+        metadata["generated_identity"] = generated_r1_identity(
+            generation_revision=JIT_GENERATION_VERSION,
+            contract_fingerprint=metadata["contract_fingerprint"],
+            semantic_fingerprint=metadata["semantic_fingerprint"],
+            structure_fingerprint=metadata["structure_fingerprint"],
+            precision=precision,
+            backend="cuda",
+            target=f"sm_{compute_capability}",
+            channels=metadata["channels"],
+            embedding=metadata["embedding"],
+            edge_l_max=metadata["edge_l_max"],
+            source_l_max=metadata["source_l_max"],
+            output_components=metadata["output_components"],
+            edge_weight_mode=metadata["edge_weight_mode"],
+            schedule=(
+                f"{metadata['edge_strategy']}-w{metadata['edge_logical_subgroup_width']}"
+                f"-t{metadata['edge_threads_per_block']}"
+                f"-b{metadata['persistent_blocks_per_compute_unit']}"
+            ),
+            schedule_revision=1,
+        )
+        metadata["capabilities"] = 0xB
+        return metadata
     if (
         isinstance(compute_capability, bool)
         or not isinstance(compute_capability, int)
@@ -3472,9 +3513,25 @@ def render_jit_r1_cuda_plugin(
     edge_threads_per_block: int = 32,
     persistent_blocks_per_compute_unit: int = 8,
     apply_edge_weights: bool = False,
+    reverse_edge_tile: int = 0,
 ) -> str:
     """Render a standalone raw-CUDA plugin for one normalized R1 contract."""
 
+    if reverse_edge_tile:
+        from . import symmetrix as native
+
+        return native._native_render_r1_cuda_plugin(
+            normalize_jit_r1_contract(contract),
+            compute_capability,
+            artifact_id,
+            precision,
+            edge_strategy,
+            edge_logical_subgroup_width,
+            edge_threads_per_block,
+            persistent_blocks_per_compute_unit,
+            reverse_edge_tile,
+            Path(__file__).with_name("mace_jit_cuda_plugin_abi.h").read_text(),
+        )
     metadata = jit_r1_cuda_plugin_metadata(
         contract,
         compute_capability,
@@ -3516,9 +3573,25 @@ def render_jit_r1_cuda_module(
     edge_threads_per_block: int = 32,
     persistent_blocks_per_compute_unit: int = 8,
     apply_edge_weights: bool = False,
+    reverse_edge_tile: int = 0,
 ) -> str:
     """Render device-only R1 source for NVRTC cubin compilation."""
 
+    if reverse_edge_tile:
+        from . import symmetrix as native
+
+        return native._native_render_r1_cuda_module(
+            normalize_jit_r1_contract(contract),
+            compute_capability,
+            artifact_id,
+            precision,
+            edge_strategy,
+            edge_logical_subgroup_width,
+            edge_threads_per_block,
+            persistent_blocks_per_compute_unit,
+            reverse_edge_tile,
+            Path(__file__).with_name("mace_jit_cuda_plugin_abi.h").read_text(),
+        )
     metadata = jit_r1_cuda_plugin_metadata(
         contract,
         compute_capability,

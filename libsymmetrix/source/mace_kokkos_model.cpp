@@ -29,6 +29,7 @@
 
 #include "tools_kokkos.hpp"
 #include "mace_kokkos.hpp"
+#include "foundation_fp16x3_gemm.hpp"
 #include "device_backend.hpp"
 #include "jit_device_plugin_common.hpp"
 #include "kernel_launch_profile.hpp"
@@ -158,8 +159,21 @@ void MACEKokkos<Precision>::load_mace_backbone(
         phase_start = now;
     };
     const auto& file = selected.data;
+
+    // Defensive check for already-selected model inputs that bypass
+    // read_selected_mace_model, which applies the same guard before head
+    // selection.
+    require_compact_radial(file);
+    const int format_version = file.value("symmetrix_format_version", 1);
+    const std::string radial_representation = file.value(
+        "radial_representation",
+        std::string(format_version == 1 ? "pair-splines" : ""));
+
     selected_head = selected.selected_head;
     available_heads = selected.available_heads;
+    foundation_pipeline_payload_json = file.contains("foundation_pipeline")
+        ? file.at("foundation_pipeline").dump() : std::string();
+    record_phase("foundation_pipeline_payload");
 
     // Basic model information
     num_elements = file["num_elements"];
@@ -200,19 +214,15 @@ void MACEKokkos<Precision>::load_mace_backbone(
 
     A0_scaled = file["A0_scaled"].get<bool>();
     // Format v4 stores the first readout and H1->H2 skip in an inverse-free
-    // affine basis.  Legacy v1/v2 files remain loadable through the old path.
+    // affine basis.  Legacy v1 / non-compact input is refused by the check
+    // above; compact format-2 files keep the warning path.
     h1_affine_mode = symmetrix::h1_affine::validate(
         file, num_elements, num_channels);
-    const int format_version = file.value("symmetrix_format_version", 1);
-    const std::string radial_representation = file.value(
-        "radial_representation",
-        std::string(format_version == 1 ? "pair-splines" : ""));
     std::string standard_m0_contract_diagnostic;
     nlohmann::json m0_contract_metadata;
     std::string m1_contract_diagnostic;
     nlohmann::json m1_contract_metadata;
-    uses_compact_radial = radial_representation == "compact";
-    if (uses_compact_radial) {
+    if (radial_representation == "compact") {
         compact_radial_model = std::make_unique<CompactRadialModel>(
             file.at("compact_radial").dump(), atomic_numbers_host, r_cut);
         if (A0_scaled != compact_radial_model->has_A0())
@@ -220,7 +230,7 @@ void MACEKokkos<Precision>::load_mace_backbone(
         if (compact_radial_model->has_R1() == single_layer_readout)
             throw std::invalid_argument(
                 "Compact radial R1 network does not match the MACE interaction count.");
-        R0_spline_h = compact_radial_model->spline_h();
+        R0_spline_h = compact_radial_model->spline_h("R0");
         R0_spline_min = compact_radial_model->spline_min();
         type_to_active = Kokkos::View<int*>("compact type_to_active", atomic_numbers.size());
         Kokkos::deep_copy(type_to_active, -1);
@@ -398,82 +408,6 @@ void MACEKokkos<Precision>::load_mace_backbone(
                     +error.what();
             }
         }
-    } else if (radial_representation == "pair-splines") {
-        const double spl_h = file["radial_spline_h"];
-        const double spl_min = file.value("radial_spline_min", 0.0);
-        auto spl_values_0 = file["radial_spline_values_0"].get<std::vector<std::vector<std::vector<double>>>>();
-        auto spl_derivs_0 = file["radial_spline_derivs_0"].get<std::vector<std::vector<std::vector<double>>>>();
-        auto c = Kokkos::View<Precision****,Kokkos::LayoutRight>(
-            "c", atomic_numbers.size()*atomic_numbers.size(), spl_values_0[0][0].size()-1, 4, (l_max+1)*num_channels);
-        auto h_c = Kokkos::create_mirror_view(c);
-        for (int a=0; a<atomic_numbers.size(); ++a) {
-            for (int b=0; b<atomic_numbers.size(); ++b) {
-                const int ab = a*atomic_numbers.size()+b;
-                const int ab_unordered = (a <= b)
-                    ? a*(2*atomic_numbers.size()-a-1)/2+b
-                    : b*(2*atomic_numbers.size()-b-1)/2+a;
-                const auto& spl_values = spl_values_0[ab_unordered];
-                const auto& spl_derivs = spl_derivs_0[ab_unordered];
-                for (int i=0; i<spl_values_0[0][0].size()-1; ++i) {
-                    for (int lk=0; lk<(l_max+1)*num_channels; ++lk) {
-                        h_c(ab,i,0,lk) = spl_values[lk][i];
-                        h_c(ab,i,1,lk) = spl_derivs[lk][i];
-                        h_c(ab,i,2,lk) = (-3*spl_values[lk][i]-2*spl_h*spl_derivs[lk][i]
-                            +3*spl_values[lk][i+1]-spl_h*spl_derivs[lk][i+1])/(spl_h*spl_h);
-                        h_c(ab,i,3,lk) = (2*spl_values[lk][i]+spl_h*spl_derivs[lk][i]
-                            -2*spl_values[lk][i+1]+spl_h*spl_derivs[lk][i+1])/(spl_h*spl_h*spl_h);
-                    }
-                    for (int lk=0; lk<(l_max+1)*num_channels; ++lk) {
-                        const int k = lk%num_channels;
-                        for (int coefficient=0; coefficient<4; ++coefficient)
-                            h_c(ab,i,coefficient,lk) *= H0_weights_host[b*num_channels+k];
-                    }
-                    for (int l=0; l<=l_max; ++l) {
-                        auto original = std::vector<double>(4*num_channels);
-                        for (int coefficient=0; coefficient<4; ++coefficient)
-                            for (int k=0; k<num_channels; ++k)
-                                original[coefficient*num_channels+k] = h_c(ab,i,coefficient,l*num_channels+k);
-                        for (int coefficient=0; coefficient<4; ++coefficient) {
-                            for (int k=0; k<num_channels; ++k) {
-                                h_c(ab,i,coefficient,l*num_channels+k) = 0.0;
-                                for (int kp=0; kp<num_channels; ++kp)
-                                    h_c(ab,i,coefficient,l*num_channels+k) +=
-                                        A0_weights_host[a][l][kp*num_channels+k]
-                                        * original[coefficient*num_channels+kp];
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        Kokkos::deep_copy(c, h_c);
-        R0_spline_h = spl_h;
-        R0_spline_min = spl_min;
-        R0_spline_coefficients = c;
-
-        auto spl_values_1 = file["radial_spline_values_1"].get<std::vector<std::vector<std::vector<double>>>>();
-        auto spl_derivs_1 = file["radial_spline_derivs_1"].get<std::vector<std::vector<std::vector<double>>>>();
-        radial_1 =
-            RadialFunctionSetKokkos<Precision>(spl_h, spl_values_1, spl_derivs_1, spl_min);
-
-        if (A0_scaled) {
-            const double A0_spline_h = file["A0_spline_h"];
-            auto A0_spline_values = std::vector<std::vector<std::vector<double>>>();
-            for (auto& values : file["A0_spline_values"].get<std::vector<std::vector<double>>>())
-                A0_spline_values.push_back({values});
-            auto A0_spline_derivs = std::vector<std::vector<std::vector<double>>>();
-            for (auto& derivs : file["A0_spline_derivs"].get<std::vector<std::vector<double>>>())
-                A0_spline_derivs.push_back({derivs});
-            const double A0_spline_min = file.value("A0_spline_min", 0.0);
-            A0_splines = RadialFunctionSetKokkos<double>(
-                A0_spline_h, A0_spline_values, A0_spline_derivs, A0_spline_min);
-        }
-
-        active_types.resize(atomic_numbers.size());
-        std::iota(active_types.begin(), active_types.end(), 0);
-        active_atomic_numbers = atomic_numbers_host;
-        num_active_types = active_types.size();
-        type_to_active = toKokkosView("type_to_active", active_types);
     } else {
         throw std::invalid_argument("Unsupported Symmetrix model format version.");
     }
@@ -765,6 +699,7 @@ void MACEKokkos<Precision>::load_mace_backbone(
     // H1 weights
     const auto H1_weights_vec =
         file["H1_weights"].get<std::vector<Precision>>();
+    symmetrix::foundation_fp16x3::check_weight_values(H1_weights_vec, "H1_weights");
     set_kokkos_view(
         H1_weights,
         H1_weights_vec,
@@ -780,6 +715,8 @@ void MACEKokkos<Precision>::load_mace_backbone(
                     (l*num_channels+output)*num_channels+input]
                     = H1_weights_vec[
                         (l*num_channels+input)*num_channels+output];
+    symmetrix::foundation_fp16x3::check_weight_values(
+        H1_weights_trans_vec, "H1_weights_trans");
     set_kokkos_view(
         H1_weights_trans,
         H1_weights_trans_vec,
@@ -795,6 +732,10 @@ void MACEKokkos<Precision>::load_mace_backbone(
         file.value("H1_product_weights", std::vector<Precision>{});
     const auto H1_linear_up_weights_vec =
         file.value("H1_linear_up_weights", std::vector<Precision>{});
+    symmetrix::foundation_fp16x3::check_weight_values(
+        H1_product_weights_vec, "H1_product_weights");
+    symmetrix::foundation_fp16x3::check_weight_values(
+        H1_linear_up_weights_vec, "H1_linear_up_weights");
     if (first_interaction_residual) {
         if (H1_first_residual_weights_vec.size() != expected_residual_size)
             throw std::invalid_argument(
@@ -862,6 +803,9 @@ void MACEKokkos<Precision>::load_mace_backbone(
     has_field_coupling = file.value("has_field_coupling", false);
     num_field_paths = 0;
     num_field_angular_entries = 0;
+    field_path_input_l.clear();
+    field_path_output_l.clear();
+    field_path_matrix_trans = {};
     if (has_field_coupling) {
         auto field_couplings = file["field_couplings"];
         if (field_couplings.size() != 1)
@@ -880,6 +824,32 @@ void MACEKokkos<Precision>::load_mace_backbone(
         set_kokkos_view(
             H1_linear_up_weights,
             H1_linear_up_weights_vec,
+            L_max+1,
+            num_channels,
+            num_channels);
+        // The staged field reverse multiplies by U_l^T and P_l^T; both
+        // operands are transposed exactly like H1_weights_trans above.
+        const auto transpose_h1_weights = [&] (
+                const std::vector<Precision>& weights) {
+            std::vector<Precision> transposed(weights.size());
+            for (int l=0; l<=L_max; ++l)
+                for (int input=0; input<num_channels; ++input)
+                    for (int output=0; output<num_channels; ++output)
+                        transposed[
+                            (l*num_channels+output)*num_channels+input]
+                            = weights[
+                                (l*num_channels+input)*num_channels+output];
+            return transposed;
+        };
+        set_kokkos_view(
+            H1_product_weights_trans,
+            transpose_h1_weights(H1_product_weights_vec),
+            L_max+1,
+            num_channels,
+            num_channels);
+        set_kokkos_view(
+            H1_linear_up_weights_trans,
+            transpose_h1_weights(H1_linear_up_weights_vec),
             L_max+1,
             num_channels,
             num_channels);
@@ -911,6 +881,8 @@ void MACEKokkos<Precision>::load_mace_backbone(
                 path_up_matrix.end(),
                 path.channel_up_matrix.begin(),
                 path.channel_up_matrix.end());
+            field_path_input_l.push_back(path.input_l);
+            field_path_output_l.push_back(path.output_l);
         }
         num_field_angular_entries = static_cast<int>(entry_input_lm.size());
         std::vector<int> component_entry_offsets(4, 0);
@@ -934,9 +906,30 @@ void MACEKokkos<Precision>::load_mace_backbone(
             "field_component_entries", component_entries);
         field_entry_coefficient = toKokkosView(
             "field_entry_coefficient", entry_coefficient);
+        symmetrix::foundation_fp16x3::check_weight_values(
+            path_matrix, "field_path_matrix");
+        symmetrix::foundation_fp16x3::check_weight_values(
+            path_up_matrix, "field_path_up_matrix");
         set_kokkos_view(
             field_path_matrix,
             path_matrix,
+            num_field_paths,
+            num_channels,
+            num_channels);
+        // The staged reverse GEMM multiplies adj_Z_p by M_p^T; the batched
+        // CUDA launcher has no transpose mode, so retain the transpose beside
+        // the row-major table exactly like H1_product_weights_trans.
+        std::vector<Precision> path_matrix_trans(path_matrix.size());
+        for (int path=0; path<num_field_paths; ++path)
+            for (int input=0; input<num_channels; ++input)
+                for (int output=0; output<num_channels; ++output)
+                    path_matrix_trans[
+                        (path*num_channels+output)*num_channels+input]
+                        = path_matrix[
+                            (path*num_channels+input)*num_channels+output];
+        set_kokkos_view(
+            field_path_matrix_trans,
+            path_matrix_trans,
             num_field_paths,
             num_channels,
             num_channels);
@@ -1068,6 +1061,9 @@ void MACEKokkos<Precision>::load_mace_backbone(
                 "A1_channel_tile_weights_trans", Kokkos::SequentialHostInit),
             a1_tile_phases*(l_max+1));
     for (int l=0; l<=l_max; ++l) {
+        const std::string a1_table = "A1_weights.l" + std::to_string(l);
+        symmetrix::foundation_fp16x3::check_weight_values(
+            file_A1_weights[l], a1_table.c_str());
         int num_eta = 0;
         auto h_Phi1_l = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), Phi1_l);
         for (int i=0; i<h_Phi1_l.size(); ++i)
@@ -1153,19 +1149,7 @@ void MACEKokkos<Precision>::load_mace_backbone(
 
     // A1 scaling
     A1_scaled = file.value("A1_scaled", false);
-    if (A1_scaled && !uses_compact_radial) {
-        const double A1_spline_h = file["A1_spline_h"];
-        auto A1_spline_values = std::vector<std::vector<std::vector<double>>>();
-        for (auto& values : file["A1_spline_values"].get<std::vector<std::vector<double>>>())
-            A1_spline_values.push_back({values});  // adds dimension to reach 3d
-        auto A1_spline_derivs = std::vector<std::vector<std::vector<double>>>();
-        for (auto& derivs : file["A1_spline_derivs"].get<std::vector<std::vector<double>>>())
-            A1_spline_derivs.push_back({derivs});  // adds dimension to reach 3d
-        const double A1_spline_min = file.value("A1_spline_min", 0.0);
-        A1_splines = RadialFunctionSetKokkos<double>(
-            A1_spline_h, A1_spline_values, A1_spline_derivs, A1_spline_min);
-    }
-    if (uses_compact_radial && A1_scaled != compact_radial_model->has_A1())
+    if (A1_scaled != compact_radial_model->has_A1())
         throw std::invalid_argument("Compact radial A1 network does not match A1_scaled.");
 
     record_phase("a1_weights");
@@ -1460,6 +1444,9 @@ void MACEKokkos<Precision>::load_mace_backbone(
     }
     auto readout_2_weights_1 = file["readout_2_weights_1"].get<std::vector<double>>();
     auto readout_2_weights_2 = file["readout_2_weights_2"].get<std::vector<double>>();
+    foundation_readout_h2_m1_weights = H2_weights_for_M1_vec;
+    foundation_readout_mlp_weights_1 = readout_2_weights_1;
+    foundation_readout_mlp_weights_2 = readout_2_weights_2;
     const int readout_2_hidden_size = file.value("readout_2_hidden_size", 16);
     if (readout_2_hidden_size <= 0
             || readout_2_weights_1.size()
@@ -1473,6 +1460,7 @@ void MACEKokkos<Precision>::load_mace_backbone(
         std::vector<int>{num_channels, readout_2_hidden_size, 1},
         std::vector<std::vector<double>>{readout_2_weights_1, readout_2_weights_2},
         file["readout_2_scale_factor"]);
+    foundation_readout_mlp_scale = file["readout_2_scale_factor"].get<double>();
     record_phase("readouts");
 }
 

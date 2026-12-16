@@ -71,9 +71,23 @@ def test_generated_matrix_describes_complete_maceles_models(matrix):
     assert "Kokkos (float32, float64; `model_type` `MACE`/`MACEField`)" in generated
     assert "Kokkos (float32, float64; `model_type` `MACELES`)" in generated
     assert "MACELESKokkos" not in generated
-    assert "MACELES evaluates its LES term in both routings" in generated
+    assert "MACELES evaluates its LES term in the direct routing" in generated
     assert "MACELES does not support fixed-workspace plans" in generated
     assert "MACELES is not supported in LAMMPS" in generated
+
+
+def test_staged_mh1_batch_admission(matrix):
+    batch = matrix.render_matrix().split("## Multi-structure batch evaluation")[1]
+    batch = batch.split("\n## ")[0]
+    assert "`mh1-bundle`" in batch
+    assert 'mh1_pipeline_walk="native"' in batch
+    assert "untiled" in batch
+    assert "host-built neighbor lists" in batch
+    assert "`float32` or `float64` where admitted" in batch
+    refused = batch.split("Refused by name")[1]
+    assert "SYMMETRIX_NEIGHBOR_BACKEND=kokkos" in refused
+    assert "use_tiled_execution=True" in refused
+    assert "MH-1 staged," not in refused
 
 
 def test_check_mode_reports_a_drifted_document(matrix, tmp_path, monkeypatch):
@@ -112,6 +126,35 @@ def test_each_family_documents_every_capability_once(matrix):
         keys = [row.key for row in rows]
 
         assert len(keys) == len(set(keys)), family
+
+
+def test_device_artifact_limits_state_the_cuda_and_hip_boundary(matrix):
+    """The device-artifact rows must state the real accelerator boundary.
+
+    The MH-1 plugin, the MH-0 R1/operator artifacts, and the Polar generated
+    backbone subprogram all prepare and execute device plugin artifacts on
+    qualified HIP gfx1151 builds, so no family may declare CUDA-only device
+    artifacts, and every row keeps the unqualified-architecture boundary.
+    """
+
+    for family, rows in matrix.FAMILY_CAPABILITIES.items():
+        row = next(r for r in rows if r.key == "device_artifact")
+
+        assert "CUDA" in row.limits, family
+        assert "HIP" in row.limits, family
+        assert "gfx1151" in row.limits, family
+        assert "remain unqualified" in row.limits, family
+        assert "a CUDA-capable build is required" not in row.limits, family
+
+    polar = next(
+        r
+        for r in matrix.FAMILY_CAPABILITIES["MACE_Polar"]
+        if r.key == "device_artifact"
+    )
+    assert "runtime-qualified from source builds only" in polar.limits
+
+    generated = matrix.render_matrix()
+    assert "a CUDA-capable build is required" not in generated
 
 
 def test_a_declared_mode_without_a_request_row_is_rejected(matrix):
@@ -197,18 +240,15 @@ def test_a_rejected_request_without_a_reason_is_rejected(matrix):
 def test_the_document_keeps_the_recorded_public_requests(matrix):
     document = DOCUMENT.read_text()
 
-    for spelling in (
-        "`direct`",
+    request_table = document.split("## Declared evaluator capabilities", 1)[0]
+    for spelling in ("`direct`", "`auto`", "`factorized`", "`direct_streamed`"):
+        assert spelling in request_table
+    for removed in (
         "`non-compiled`",
         "`materialized`",
-        "`auto`",
-        "`generic`",
         "`all_interactions`",
     ):
-        assert spelling in document
-    # The hand-maintained table's compatibility row survives as declared data.
-    assert "Format-aware compatibility default" in document
-    assert "Format-v4 pair-spline radial data is materialized-only" in document
+        assert removed not in request_table
 
 
 def test_polar_lammps_rows_state_the_qualified_one_rank_boundary(matrix):
@@ -221,9 +261,7 @@ def test_polar_lammps_rows_state_the_qualified_one_rank_boundary(matrix):
         assert "one MPI rank" in row.lammps
         assert "complete system" in row.lammps
         assert "domain decomposition" in row.lammps
-    assert "portable `pair_spline_v1`" in rows["auto"].lammps
-    assert "matching generated/direct artifact" in rows["direct"].lammps
-    assert "artifact-free portable `pair_spline_v1`" in rows["reference"].lammps
+    assert "artifact-free portable `pair_spline_v1`" in rows["direct"].lammps
 
     capabilities = {row.key: row for row in matrix.FAMILY_CAPABILITIES["MACE_Polar"]}
     assert (
@@ -232,6 +270,231 @@ def test_polar_lammps_rows_state_the_qualified_one_rank_boundary(matrix):
     )
     assert capabilities["stress"].status == "qualified"
     assert "exact-zero isolated stress" in capabilities["stress"].scope
+
+
+def test_generated_matrix_documents_runtime_jit_and_standalone_prebuild(matrix):
+    generated = matrix.render_matrix()
+
+    assert "## Preparation routes" in generated
+    assert "Runtime JIT (primary)" in generated
+    assert "Cold preparation" in generated
+    assert "Warm preparation" in generated
+    assert "At most four workers compile distinct missing stages" in generated
+    assert "`stage_jobs=1` compiles sequentially" in generated
+    assert "Standalone native prebuild" in generated
+    assert "`python tools/symmetrix_build.py stage-package" in generated
+    assert "`symmetrix-stage-bundle-prepare`" in generated
+    assert "Runs only after a native build produced the prepare executable" in (
+        generated
+    )
+    assert "no configure-time or build-time dependency" in generated
+    assert "--target host|sm_120|gfx<arch>" in generated
+
+
+def test_generated_matrix_documents_semantic_stage_identity_and_trust(matrix):
+    generated = matrix.render_matrix()
+
+    assert "## Stage identity and package/cache behavior" in generated
+    assert "SHA-256 of the semantic generated source" in generated
+    assert "query-only metadata block" in generated
+    assert "No bundle key, request key, model-file key, or path participates" in (
+        generated
+    )
+    assert (
+        "Installed package entries contain only the artifact and its per-stage "
+        "manifest" in generated
+    )
+    assert "trusted release provenance" in generated
+    assert "Installed package roots are read-only and are never a write target" in (
+        generated
+    )
+    assert "cache root equal to or inside a package root is refused" in generated
+
+
+def test_generated_matrix_documents_lammps_staged_execution_space(matrix):
+    generated = matrix.render_matrix()
+
+    assert "## LAMMPS staged execution" in generated
+    assert (
+        "`execution_stage_pipeline staged` is admitted on host CPU, HIP, "
+        "and CUDA builds for MH0 and MH1, with the device stage target "
+        "derived from the loaded device's architecture" in generated
+    )
+    assert (
+        "Development and qualification happen on `sm_120`, `sm_80`, and "
+        "`gfx1151`; those are the architectures with recorded evidence, not "
+        "an admission list" in generated
+    )
+    assert "there is no host, whole-module, or other-device fallback" in generated
+    assert "MH1 executes the whole-module plugin" in generated
+    assert "MH0 executes the native monolith direct route" in generated
+    for keyword in (
+        "`execution_stage_pipeline staged|whole-module`",
+        "`stage_prepare_request <path>`",
+        "`stage_package_root <dir>`",
+        "`stage_compile_on_miss yes|no|package-only`",
+        "`mh1_walk auto|native|whole-module`",
+    ):
+        assert keyword in generated
+
+
+def test_generated_matrix_records_the_removed_stage_transport(matrix):
+    generated = matrix.render_matrix()
+
+    assert "## Removed stage interfaces" in generated
+    assert (
+        "LAMMPS pair keywords `execution_mh1_pipeline`, `mh1_bundle`, "
+        "`mh1_prepare_request`, `mh1_package_bundles`, and "
+        "`mh1_compile_on_miss`" in generated
+    )
+    assert "Removed without aliases" in generated
+    assert "CMake stage-prebuild" in generated
+    assert "Bundle manifest" in generated
+
+
+def test_generated_matrix_names_the_retained_python_staged_opt_in(matrix):
+    generated = matrix.render_matrix()
+
+    assert "`Symmetrix(..., execution_pipeline='staged')`" in generated
+    assert "`prepare_model(..., stages=True)`" in generated
+
+
+def test_the_preparation_routes_cover_every_policy_pipeline(matrix):
+    from symmetrix.policy import load_policy_tables
+
+    pipelines = {
+        recipe.pipeline for recipe in load_policy_tables().artifact_recipes.values()
+    }
+    documented = {route.pipeline for route in matrix.PREPARATION_ROUTES}
+
+    assert documented == pipelines
+    matrix.validate(_entries())
+
+    original = matrix.PREPARATION_ROUTES
+    matrix.PREPARATION_ROUTES = tuple(
+        route for route in original if route.pipeline != "whole-module"
+    )
+    try:
+        with pytest.raises(ValueError, match="preparation routes"):
+            matrix.validate(_entries())
+    finally:
+        matrix.PREPARATION_ROUTES = original
+
+
+def test_the_lammps_staged_cells_cover_every_bundle_recipe(matrix):
+    from symmetrix.policy import load_policy_tables
+
+    bundle_model_types = {
+        recipe.model_type
+        for recipe in load_policy_tables().artifact_recipes.values()
+        if recipe.pipeline == "bundle"
+    }
+    documented = {
+        model_type
+        for cell in matrix.LAMMPS_STAGED_CELLS
+        for model_type in cell.model_types
+    }
+
+    assert bundle_model_types <= documented
+    declared = {entry.key for entry in _entries()}
+    assert {cell.family for cell in matrix.LAMMPS_STAGED_CELLS} <= declared
+
+
+def test_the_explicit_stage_cells_match_the_policy_admission(matrix):
+    """The generated cells state exactly the policy's explicit admission."""
+
+    from symmetrix.policy import load_policy_tables
+
+    admitted = dict(load_policy_tables().explicit_stage_recipes)
+    documented = {cell.model_type for cell in matrix.EXPLICIT_STAGE_CELLS}
+    assert documented == {model_type for model_type, _ in admitted}
+
+    for cell in matrix.EXPLICIT_STAGE_CELLS:
+        assert cell.recipe == admitted[(cell.model_type, "host")]
+        for backend, column in (
+            ("host", cell.host),
+            ("cuda", cell.sm120),
+            ("hip", cell.hip),
+        ):
+            is_admitted = (cell.model_type, backend) in admitted
+            assert column.startswith("supported") is is_admitted
+
+
+def test_the_generated_matrix_documents_explicit_stage_admission(matrix):
+    generated = matrix.render_matrix()
+
+    assert "## Explicit staged preparation" in generated
+    assert "`mh0-les-foundation-bundle`" in generated
+    assert (
+        "supported: the stage target derives from the loaded device (gfx1151 qualified)"
+        in generated
+    )
+    assert "an FP64 request refuses before any compile, on every backend" in generated
+    assert "the pipeline-session route refuses MACELES by name" in generated
+
+
+def test_a_drifted_explicit_stage_cell_is_rejected(matrix):
+    original = matrix.EXPLICIT_STAGE_CELLS
+
+    index = next(
+        position
+        for position, cell in enumerate(original)
+        if cell.model_type == "MACELES"
+    )
+    tampered = list(original)
+    cell = tampered[index]
+    tampered[index] = type(cell)(
+        model_type="MACELES",
+        recipe="mh0-foundation-bundle",
+        host=cell.host,
+        sm120=cell.sm120,
+        hip=cell.hip,
+        other_cuda=cell.other_cuda,
+        notes=cell.notes,
+    )
+    matrix.EXPLICIT_STAGE_CELLS = tuple(tampered)
+    try:
+        with pytest.raises(ValueError, match="host recipe the policy selects"):
+            matrix.validate(_entries())
+    finally:
+        matrix.EXPLICIT_STAGE_CELLS = original
+
+    flipped = list(original)
+    cell = flipped[index]
+    flipped[index] = type(cell)(
+        model_type="MACELES",
+        recipe=cell.recipe,
+        host="unsupported: explicit staged request fails by name",
+        sm120=cell.sm120,
+        hip=cell.hip,
+        other_cuda=cell.other_cuda,
+        notes=cell.notes,
+    )
+    matrix.EXPLICIT_STAGE_CELLS = tuple(flipped)
+    try:
+        with pytest.raises(ValueError, match="admits that cell"):
+            matrix.validate(_entries())
+    finally:
+        matrix.EXPLICIT_STAGE_CELLS = original
+
+
+def test_the_matrix_preserves_the_qualified_family_boundaries(matrix):
+    generated = matrix.render_matrix()
+
+    # Polar keeps its measured source-build/CPU/CUDA qualification.
+    assert "HIP gfx1151 is runtime-qualified from source builds only" in generated
+    assert "exact-zero isolated stress" in generated
+    # MACELES and MACEField keep their current boundaries.
+    assert "MACELES is not supported in LAMMPS" in generated
+    assert "MACELES does not support fixed-workspace plans" in generated
+    assert "MACEField models" in generated
+    # Response properties remain qualified on the prepared factorized path.
+    assert "the prepared factorized path" in generated
+    # Dispersion qualifications stay outside the stage lifecycle.
+    document = DOCUMENT.read_text()
+    assert "| two-body DFT-D3 |" in document
+    assert "| reciprocal FourierD3 |" in document
+    assert "D3-ATM, D4, and MBD limitations" in document
 
 
 def test_polar_user_docs_describe_native_json_evaluation_and_lammps_boundary():

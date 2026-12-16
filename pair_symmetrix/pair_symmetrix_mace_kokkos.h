@@ -41,6 +41,11 @@ PairStyle(symmetrix/mace/float32/kk/host,PairSymmetrixMACEKokkosHostFloat);
 
 #include "mace_kokkos.hpp"
 
+#include "jit_stage_set_native.hpp"
+
+#include "mace_nonlinear_kokkos.hpp"
+#include "d3_kokkos.hpp"
+
 namespace LAMMPS_NS {
 
 template<class DeviceType, typename Precision = double>
@@ -51,6 +56,7 @@ class PairSymmetrixMACEKokkos : public Pair, public KokkosBase {
   ~PairSymmetrixMACEKokkos() override;
 
   void compute(int, int) override;
+  void finish() override;
   void settings(int, char **) override;
   void coeff(int, char **) override;
   double init_one(int, int) override;
@@ -66,7 +72,31 @@ class PairSymmetrixMACEKokkos : public Pair, public KokkosBase {
   void unpack_reverse_comm_kokkos(int, DAT::tdual_int_1d, DAT::tdual_double_1d&) override;
   void compute_no_domain_decomposition(int, int);
   void compute_mpi_message_passing(int, int);
- void compute_no_mpi_message_passing(int, int);
+  // True on the staged two-layer `mpi_message_passing` arm: the angular H1
+  // slabs are exchanged through LAMMPS's forward/reverse communication using
+  // the native row helpers, not the legacy per-atom buffers.
+  bool staged_distributed_h1_exchange() const;
+  // The once-per-run staged tiled plan line, printed on rank 0 after the
+  // first tiled evaluation; the serial and multi-rank arms share it.
+  void log_staged_tiled_plan();
+  // Additive two-body D3 dispersion, evaluated from the same local+ghost
+  // neighbour list the model uses and summed over owned atoms only.
+  void compute_dispersion_d3(int, int);
+  // Build the D3 evaluator, or rebuild it when a re-issued pair_style line
+  // changed its parameters. Called at setup and per evaluation.
+  void ensure_dispersion_evaluator();
+  // MACE_Nonlinear (MH1) branch: staged loading and the
+  // no-domain-decomposition compute the MH1 evaluator serves.
+  void coeff_mh1(int, char **);
+  // Staged execution (MH0 and MH1): native model resolution plus the ordered
+  // per-stage lookup (requested roots -> installed package roots -> user cache
+  // -> compile-on-miss). No bundle manifest or request key participates.
+  symmetrix::stagebundle::NativeStageSet prepare_staged_set(
+    const std::string &model_path);
+  void load_foundation_stage_set(
+    symmetrix::stagebundle::NativeStageSet &staged);
+  void load_mh1_stage_set(symmetrix::stagebundle::NativeStageSet &staged);
+  void compute_mh1_no_domain_decomposition(int, int);
 
  protected:
   std::string mode;
@@ -76,8 +106,14 @@ class PairSymmetrixMACEKokkos : public Pair, public KokkosBase {
   bool execution_profile_set = false;
   bool low_memory_alias_set = false;
   bool low_memory_alias_value = false;
-  bool allow_fixed_workspace = false;
+  bool use_tiled_execution = false;
   std::string debug_execution_plan;
+  // Whether this run command already printed the staged tiled plan line; the
+  // first tiled evaluation prints it once on rank 0.
+  bool staged_tiled_plan_logged = false;
+  // Escape hatch: rebuild every candidate edge vector each step instead of
+  // refreshing the native prepared-positions geometry.
+  bool debug_explicit_edge_geometry = false;
   int debug_single_layer_workspace_receivers = 0;
   int debug_dual_layer_workspace_receivers = 0;
   std::string jit_host_artifact;
@@ -101,6 +137,9 @@ class PairSymmetrixMACEKokkos : public Pair, public KokkosBase {
   int execution_num_nodes = 0;
   int execution_num_feature_nodes = 0;
   int execution_num_edges = 0;
+  // Whether the current MH1 topology holds every skin candidate (native walk)
+  // or only strict-cutoff edges (whole-module evaluator).
+  bool execution_mh1_retains_candidates = false;
   std::uint64_t execution_topology_fingerprint = 0;
   double execution_pair_evaluation_count = 0.0;
   double execution_pair_seconds = 0.0;
@@ -112,6 +151,38 @@ class PairSymmetrixMACEKokkos : public Pair, public KokkosBase {
   double execution_mpi_hidden_state_reverse_calls = 0.0;
   double execution_graph_rebuild_count = 0.0;
   double execution_geometry_refresh_count = 0.0;
+  // Staged owner selection, for MH0 (foundation stages) and MH1 alike. The
+  // whole-module monolith is this release's default; staged execution is an
+  // explicit opt-in through `execution_stage_pipeline staged`.
+  std::string execution_stage_pipeline = "whole-module";
+  bool execution_stage_pipeline_set = false;
+  // The staged route's deterministic selection modifier: `yes` asks the
+  // native stage-set resolver to overlay the `deterministic` variant of
+  // every reverse radial stage the model's stage order declares. `no` (the
+  // default) changes no variant, number, pin, or message.
+  bool execution_deterministic = false;
+  // The MH1 walk: `auto` resolves to the native staged walk (host and SM120);
+  // `whole-module` keeps the loaded stage set for inspection but evaluates
+  // through the monolith. Nothing falls back silently.
+  std::string mh1_walk = "auto";
+  bool mh1_walk_set = false;
+  // Optional high-level policy document consumed by the native resolver:
+  // target/precision/profile/edge_tile/variants only. A bundle manifest,
+  // prepare request, or stage list is refused.
+  std::string stage_prepare_request;
+  // Explicit-keyword presence, tracked separately from environment-seeded
+  // lookup configuration: a global package-root or compile-policy variable
+  // must not turn an unrelated route into a staged request.
+  bool stage_prepare_request_set = false;
+  bool stage_compile_on_miss_set = false;
+  bool stage_package_roots_set = false;
+  // The staged compile policy: prepare-on-miss is ON by default; package-only
+  // never compiles on this node (a miss is a loud failure naming the model and
+  // target); none switches compile-on-miss off explicitly.
+  std::string stage_compile_policy = "prepare-on-miss";
+  // Read-only installed stage package roots, probed before the user cache.
+  std::vector<std::string> stage_package_roots;
+  bool mh1_model = false;
   double execution_geometry_only_update_count = 0.0;
   double execution_h1_allocation_count = 0.0;
   double execution_mpi_staged_packet_d2h_bytes = 0.0;
@@ -122,11 +193,29 @@ class PairSymmetrixMACEKokkos : public Pair, public KokkosBase {
   Kokkos::View<int*> mace_types;
   Kokkos::View<double*> electric_field;
   Kokkos::View<Precision***,Kokkos::LayoutRight> H1, H1_adj;
+  std::unique_ptr<MaceNonlinearKokkosT<float>> mace_nonlinear;
+  // Two-body DFT-D3 dispersion: an additive correction evaluated after the
+  // model. Standard D3 only; FourierD3 has no pair-style route.
+  bool dispersion_d3 = false;
+  std::string dispersion_functional = "pbe";
+  std::string dispersion_damping = "bj";
+  double dispersion_pair_cutoff = 0.0;
+  double dispersion_coordination_cutoff = 0.0;
+  // LAMMPS type (1-based index) -> atomic number, for the D3 element pair.
+  std::vector<int> type_atomic_number;
+  std::unique_ptr<symmetrix::dispersion::D3Kokkos<Precision>> dispersion;
+  int dispersion_num_nodes = -1;
 
   // neighbor list variables
   Kokkos::View<int*> node_indices;
   Kokkos::View<int*> node_of_atom;
   Kokkos::View<int*> node_types;
+  // Host copies of the rebuild-time node table, read by the per-step
+  // species-change scan: a species-changing command writes the host atom
+  // types, which the device mirror need not have synced.
+  std::vector<int> scan_node_indices;
+  std::vector<int> scan_node_types;
+  std::vector<int> scan_mace_types;
   Kokkos::View<int*> feature_types;
   Kokkos::View<int*> num_neigh;
   Kokkos::View<int*> first_neigh;
@@ -135,6 +224,14 @@ class PairSymmetrixMACEKokkos : public Pair, public KokkosBase {
   Kokkos::View<int*> neigh_ii_indices;
   Kokkos::View<double*> xyz;
   Kokkos::View<double*> r;
+  // Node-ordered positions and the cell the native prepared-positions
+  // geometry refreshes from; retained across steps that keep the topology.
+  Kokkos::View<double*> node_positions;
+  Kokkos::View<double*> prepared_cell;
+  Kokkos::View<double*> prepared_inverse_cell;
+  Kokkos::View<int*> prepared_pbc;
+  // Box lengths the retained reference vectors were captured for.
+  std::array<double, 3> prepared_box{0.0, 0.0, 0.0};
   Kokkos::View<double*> feature_positions;
   Kokkos::View<int*> legacy_comm_indices;
   Kokkos::View<double*> legacy_comm_packet;

@@ -1,0 +1,144 @@
+{
+  "atoms": 48,
+  "checkpoint": {
+    "checkpoint_id": "MACE-OFF23_small",
+    "checkpoint_url": "https://raw.githubusercontent.com/ACEsuit/mace-off/91a78c5a9c300d1104700d9352c8bfe449227737/mace_off23/MACE-OFF23_small.model",
+    "head": null,
+    "model_type": "MACE",
+    "sha256": "165cce4cfec5a34b9c64d4ebf95de15d71106bb584b7291c8470f0749977c46f"
+  },
+  "checkpoint_id": "MACE-OFF23_small",
+  "compact_model_sha256": "e02637788f696af30af3dc47120b49d9395d63b495f484081c3443d9fd323611",
+  "cutoff": 4.5,
+  "decomposition_residual": -2.1827872842550278e-11,
+  "directed_edges": 1960,
+  "dtype": "float64",
+  "family": "MACE",
+  "generation": {
+    "command": "python3.12 tools/generate_additional_oracles.py --work-root ./oracle-work/additional --output-dir ./oracle-work/additional/corpus",
+    "generation_date": "2026-11-29T10:53:51.643156+00:00",
+    "generation_id": "2026-11-29T10:53:51.643156+00:00",
+    "generator": "tools/generate_additional_oracles.py",
+    "generator_sha256": "b3668e066b327d449dd38b4efe04f253b5785ce459cf3170f2eb91b04f414f95",
+    "isolated_environment": "mace",
+    "isolated_python": "./oracle-work/additional/mace/venv/bin/python",
+    "support_sha256": {
+      "symmetrix/test/data/oracle/srtio3_40_rattled.extxyz": "edb69f6e5bbb12a256c522d47d4ee04f949a561f66cf1aed7c4b0a07b8e0c981",
+      "tools/foundation_oracle.py": "43fe80b039e639477fafd215e0cc884134c0cc3bc9065b80a6f7178700dca0d3",
+      "tools/generate_oracle_corpus.py": "1098a6dd88bb63ea7857929c78c3515507237349df43e0e3b41cc336af032e60"
+    },
+    "upstream_source": "./oracle-work/additional/mace/source"
+  },
+  "head": null,
+  "model_sha256": "165cce4cfec5a34b9c64d4ebf95de15d71106bb584b7291c8470f0749977c46f",
+  "name": "water48_bulk_mace_off_float64",
+  "properties": {
+    "energies": {
+      "array_key": "energies",
+      "atol": 0.0002,
+      "shape": [
+        48
+      ],
+      "units": "eV"
+    },
+    "energy": {
+      "array_key": "energy",
+      "atol": 0.0002,
+      "shape": [],
+      "units": "eV"
+    },
+    "forces": {
+      "array_key": "forces",
+      "atol": 0.0002,
+      "shape": [
+        48,
+        3
+      ],
+      "units": "eV/A"
+    },
+    "node_energies": {
+      "array_key": "node_energies",
+      "atol": 0.0002,
+      "shape": [
+        48
+      ],
+      "units": "eV"
+    },
+    "stress": {
+      "array_key": "stress",
+      "atol": 0.0002,
+      "shape": [
+        3,
+        3
+      ],
+      "units": "eV/A^3"
+    }
+  },
+  "schema": "symmetrix.external-oracle-case-v1",
+  "stages": {
+    "atomic_reference": {
+      "array_key": "stage__atomic_reference",
+      "atol": 0.0002,
+      "dtype": "float64",
+      "sha256": "bad640bdeec01aa0a99430bafaedf8a188365d986b1ea4f5c99e0be3e3067941",
+      "shape": [
+        48
+      ],
+      "storage": "array",
+      "summary": {
+        "l2_norm": 8176.095242231049,
+        "max": -13.571964772646918,
+        "mean": -690.3592075388166,
+        "min": -2043.933693071156
+      }
+    },
+    "readout_output": {
+      "array_key": "stage__readout_output",
+      "atol": 0.0002,
+      "dtype": "float64",
+      "sha256": "b559d6228285110ea734f64219717612f5b278a55a8ae1809c4576b256ae4f44",
+      "shape": [
+        48
+      ],
+      "storage": "array",
+      "summary": {
+        "l2_norm": 24.213017415779234,
+        "max": -2.5716978049913237,
+        "mean": -3.3893242284703624,
+        "min": -4.661948682943148
+      }
+    }
+  },
+  "structure": {
+    "cell": [
+      3,
+      3
+    ],
+    "composition": "mace_off_water",
+    "geometry": "bulk",
+    "input_cell": [
+      3,
+      3
+    ],
+    "numbers": [
+      48
+    ],
+    "pbc": [
+      3
+    ],
+    "positions": [
+      48,
+      3
+    ]
+  },
+  "upstream": {
+    "ase_version": "3.30.0",
+    "mace_commit": "22f0809735bd4dd1deba80cf8e16f89913a35ff4",
+    "mace_module": "./oracle-work/additional/mace/venv/lib/python3.12/site-packages/mace/__init__.py",
+    "mace_version": "0.3.16",
+    "numpy_version": "2.5.5",
+    "python_version": "3.12.13",
+    "torch_version": "2.8.0+cpu"
+  },
+  "values_sha256": "c107fd5661356a368950df31b9bb254afd4ac1971cdffda9acac388b58578228"
+}

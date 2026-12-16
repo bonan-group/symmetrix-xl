@@ -10,7 +10,7 @@ from ..kernel_launch_calibrate import (
     calibration_result_dict,
 )
 
-_STREAMED_EDGE_CHOICES = ("generic", "direct", "all_interactions", "factorized")
+_STREAMED_EDGE_CHOICES = ("direct", "direct_streamed", "factorized")
 
 
 def main():

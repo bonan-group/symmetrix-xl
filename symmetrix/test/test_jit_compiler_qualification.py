@@ -129,3 +129,35 @@ def test_hip_forced_compiler_produces_expected_artifact(
         )
         _assert_artifact(result, "hipcc", "hip", ".so")
     assert "-O3" in result.manifest["compiler_options"]
+
+
+@pytest.mark.hip
+@pytest.mark.device_compile
+@pytest.mark.jit
+def test_hip_native_stage_prepare_uses_hiprtc_identity(
+    accelerator_capabilities, tmp_path
+):
+    from symmetrix import jit, jit_prepare_native
+
+    result = jit_prepare_native.prepare_artifact(
+        cache_root=tmp_path / "native-stage-hiprtc",
+        source='extern "C" __global__ void symmetrix_stage_probe() {}\n',
+        abi={"tag": "native-stage-hiprtc", "version": 1},
+        build={"generator": "qualification.native-stage-hiprtc"},
+        artifact_name="native_stage_hiprtc",
+        compile_kind="hiprtc",
+        jit_generation_version=jit.JIT_GENERATION_VERSION,
+        runtime_target=accelerator_capabilities,
+        hiprtc_options=[],
+    )
+
+    assert result["status"] in ("built", "cached"), result["diagnostics"]
+    assert Path(result["artifact_path"]).suffix == ".hsaco"
+    inputs = result["manifest"]["key_inputs"]
+    assert result["manifest"]["source"] == "module.hip"
+    assert inputs["compiler"]["kind"] == "hiprtc"
+    assert inputs["build"]["schema"] == "symmetrix.jit.hip-module-build"
+    assert inputs["build"]["backend"] == "hiprtc"
+    assert inputs["build"]["translation_unit"] == "module.hip"
+    assert inputs["build"]["architecture"] == "gfx1151"
+    assert "--gpu-architecture=gfx1151" in inputs["cxx_flags"]

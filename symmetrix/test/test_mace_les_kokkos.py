@@ -9,7 +9,6 @@ from pathlib import Path
 import numpy as np
 import pytest
 from ase import Atoms
-from ase.neighborlist import neighbor_list
 from compact_r1_model import add_standard_base_contracts, foundation_r1_test_model
 from symmetrix import Symmetrix
 from symmetrix import symmetrix as native_symmetrix
@@ -397,6 +396,20 @@ def mace_les_model(tmp_path_factory):
     return path
 
 
+def test_maceles_foundation_pipeline_requires_payload_before_policy_early_returns(
+    mace_les_model,
+):
+    if not native_symmetrix._kokkos_is_initialized():
+        native_symmetrix._init_kokkos()
+    evaluator = native_symmetrix.MACELESKokkosFloat(str(mace_les_model))
+    evaluator._set_direct_foundation(True)
+    with pytest.raises(ValueError, match="requires a foundation_pipeline payload"):
+        evaluator._set_direct_foundation_pipeline(True)
+    assert not evaluator.direct_foundation_pipeline_requested
+    with pytest.raises(RuntimeError, match="direct pipeline policy"):
+        evaluator._load_foundation_pipeline_bundle([])
+
+
 @pytest.fixture(scope="module")
 def official_mace_les_model(tmp_path_factory):
     torch = pytest.importorskip("torch", reason="official MACELES parity needs torch")
@@ -469,7 +482,6 @@ def official_mace_les_model(tmp_path_factory):
         checkpoint,
         species=[7, 13],
         num_spline_points=128,
-        radial_format="compact",
     )
     checkpoint_data.write_text(json.dumps(extracted, separators=(",", ":")))
     assert extracted["les"]["output_scale"] == pytest.approx(0.25)
@@ -485,41 +497,11 @@ def _atoms(*, periodic=False):
     )
 
 
-class _NativeMACEInputBuilder:
-    def __init__(self, model_path):
-        model = json.loads(Path(model_path).read_text())
-        self.cutoff = model["r_cut"]
-        self.type_by_atomic_number = {
-            atomic_number: index
-            for index, atomic_number in enumerate(model["atomic_numbers"])
-        }
-
-    def _mace_inputs(self, atoms):
-        receivers, sources, radii, xyz = neighbor_list("ijdD", atoms, self.cutoff)
-        atomic_numbers = atoms.get_atomic_numbers()
-        node_types = np.asarray(
-            [self.type_by_atomic_number[value] for value in atomic_numbers],
-            dtype=np.int32,
-        )
-        num_neigh = np.bincount(receivers, minlength=len(atoms)).astype(np.int32)
-        neigh_types = node_types[sources]
-        return (
-            len(atoms),
-            node_types,
-            num_neigh,
-            sources,
-            neigh_types,
-            xyz,
-            radii,
-            receivers,
-        )
-
-
 def _new_evaluator(model_path, class_name="MACELESKokkos"):
     if not native_symmetrix._kokkos_is_initialized():
         native_symmetrix._init_kokkos()
     evaluator = getattr(native_symmetrix, class_name)(str(model_path))
-    evaluator.set_streamed_edges("generic")
+    evaluator.set_streamed_edges("direct")
     return evaluator
 
 
@@ -702,7 +684,6 @@ def test_native_periodic_les_rejects_extreme_finite_reciprocal_bound(
     calculator = Symmetrix(
         path,
         dtype="float64",
-        streamed_edges="reference",
         neighbor_skin=0.0,
     )
 
@@ -721,17 +702,15 @@ def _evaluate(evaluator, calculator, atoms, *, collect_stress=False):
         inputs
     )
     evaluator._set_les_geometry(atoms.positions, atoms.cell.array, atoms.pbc)
-    evaluator.compute_node_energies_forces(
-        num_nodes,
-        node_types,
-        num_neigh,
-        sources,
-        neigh_types,
-        np.asarray(xyz).reshape(-1),
-        radii,
+    graph_generation = evaluator._prepare_factorized_graph(
+        num_nodes, node_types, num_neigh, sources, neigh_types
+    )
+    evaluator._compute_prepared_factorized(
+        graph_generation, np.asarray(xyz).reshape(-1), radii
     )
     forces = np.asarray(
-        evaluator._reduce_atom_forces(num_nodes, receivers, sources), dtype=float
+        evaluator._reduce_atom_forces(num_nodes, receivers, sources, graph_generation),
+        dtype=float,
     )
     result = {
         "energy": np.asarray(evaluator.node_energies, dtype=float).sum(),
@@ -742,7 +721,8 @@ def _evaluate(evaluator, calculator, atoms, *, collect_stress=False):
     }
     if collect_stress:
         result["stress"] = np.asarray(
-            evaluator._reduce_stress(atoms.get_volume(), xyz), dtype=float
+            evaluator._reduce_stress(atoms.get_volume(), np.empty(0), graph_generation),
+            dtype=float,
         )
     return result
 
@@ -921,41 +901,7 @@ def _compose_particle_mesh_test_state(evaluator, atoms, h1_scalars, h2_scalars):
     return evaluator._compose_prepared_les_for_testing(nodes)
 
 
-def test_maceles_term_is_automatic_and_matches_reference_and_direct(
-    mace_les_model,
-):
-    atoms = _atoms()
-    h1 = np.array(
-        [[0.7, -0.1, 0.3, 0.5], [-0.4, 0.8, 0.2, -0.6], [0.1, 0.9, -0.7, 0.4]],
-        dtype=np.float64,
-    )
-    h2 = np.array(
-        [[0.2, -0.5, 0.9, 0.1], [0.6, 0.3, -0.8, 0.7], [-0.2, 0.4, 0.5, -0.9]],
-        dtype=np.float64,
-    )
-    reference = _new_evaluator(mace_les_model)
-    direct = native_symmetrix.MACELESKokkos(str(mace_les_model))
-    direct.set_streamed_edges("direct")
-
-    expected = _compose_particle_mesh_test_state(reference, atoms, h1, h2)
-    actual = _compose_particle_mesh_test_state(direct, atoms, h1, h2)
-
-    assert np.any(np.asarray(expected["latent_charges"]) != 0.0)
-    assert expected["les_energy"] != 0.0
-    np.testing.assert_allclose(
-        actual["latent_charges"], expected["latent_charges"], rtol=0.0, atol=1.0e-14
-    )
-    assert actual["les_energy"] == pytest.approx(
-        expected["les_energy"], rel=0.0, abs=1.0e-14
-    )
-    np.testing.assert_allclose(
-        actual["node_energies"], expected["node_energies"], rtol=0.0, atol=1.0e-14
-    )
-    del reference, direct
-    gc.collect()
-
-
-def test_mace_particle_mesh_workspace_lifecycle_tracks_geometry_mesh_and_mode(
+def test_mace_particle_mesh_workspace_lifecycle_tracks_geometry_and_mesh(
     mace_les_model,
     particle_mesh_available,
 ):
@@ -1059,15 +1005,10 @@ def test_mace_particle_mesh_workspace_lifecycle_tracks_geometry_mesh_and_mode(
     explicit = evaluator._les_particle_mesh_diagnostics_for_testing
     assert explicit["periodic_algorithm"] == "explicit_sum"
     evaluator._configure_les_particle_mesh_for_testing(24, 24, 24, 4)
-    evaluator.set_streamed_edges("generic")
     _compose_particle_mesh_test_state(evaluator, atoms, h1, h2)
-    generic = evaluator._les_particle_mesh_diagnostics_for_testing
-    evaluator.set_streamed_edges("direct")
-    _compose_particle_mesh_test_state(evaluator, atoms, h1, h2)
-    direct_again = evaluator._les_particle_mesh_diagnostics_for_testing
-    assert generic["owner_generation"] > explicit["owner_generation"]
-    assert direct_again["owner_generation"] == generic["owner_generation"] + 1
-    assert direct_again["execution_instance_id"] == initial["execution_instance_id"]
+    rebuilt = evaluator._les_particle_mesh_diagnostics_for_testing
+    assert rebuilt["owner_generation"] == explicit["owner_generation"] + 1
+    assert rebuilt["execution_instance_id"] == initial["execution_instance_id"]
     del evaluator
     gc.collect()
 
@@ -1096,12 +1037,10 @@ def test_direct_mace_particle_mesh_fences_owner_before_immediate_transitions(
     evaluator._set_les_geometry(atoms.positions, atoms.cell.array, atoms.pbc)
     evaluator._use_explicit_les_periodic_for_testing()
     evaluator._configure_les_particle_mesh_for_testing(24, 24, 24, 4)
-    evaluator._set_les_geometry(atoms.positions, atoms.cell.array, atoms.pbc)
-    evaluator.set_streamed_edges("generic")
 
     _compose_particle_mesh_test_state(evaluator, atoms, h1, h2)
     diagnostics = evaluator._les_particle_mesh_diagnostics_for_testing
-    assert diagnostics["owner_fences"] == 4
+    assert diagnostics["owner_fences"] == 3
     assert diagnostics["periodic_algorithm"] == "particle_mesh"
     del evaluator
     gc.collect()
@@ -1354,8 +1293,13 @@ def _official_mace_result(model, atoms):
 
 
 def test_les_geometry_is_validated_and_consumed(mace_les_model):
-    evaluator = _new_evaluator(mace_les_model)
     atoms = _atoms()
+    calculator = Symmetrix(
+        mace_les_model,
+        dtype="float64",
+        neighbor_skin=0.0,
+    )
+    evaluator = calculator.evaluator
     with pytest.raises(ValueError, match="all false or all true"):
         evaluator._set_les_geometry(
             atoms.positions, atoms.cell.array, [True, False, True]
@@ -1363,17 +1307,14 @@ def test_les_geometry_is_validated_and_consumed(mace_les_model):
     with pytest.raises(ValueError, match="boolean values"):
         evaluator._set_les_geometry(atoms.positions, atoms.cell.array, [2, 2, 2])
 
-    calculator = Symmetrix(
-        mace_les_model,
-        dtype="float64",
-        streamed_edges="reference",
-        neighbor_skin=0.0,
-    )
     _evaluate(evaluator, calculator, atoms)
     inputs = calculator._mace_inputs(atoms)
+    graph_generation = evaluator._prepare_factorized_graph(*inputs[:5])
     with pytest.raises(ValueError, match="fresh LES geometry"):
-        evaluator.compute_node_energies_forces(
-            *inputs[:5], np.asarray(inputs[5]).reshape(-1), inputs[6]
+        evaluator._compute_prepared_factorized(
+            graph_generation,
+            np.asarray(inputs[5]).reshape(-1),
+            inputs[6],
         )
 
 
@@ -1492,12 +1433,9 @@ def test_les_position_count_is_checked_before_int_narrowing(mace_les_model):
         evaluator._validate_les_position_count_for_testing(3 * (max_nodes + 1))
 
 
-@pytest.mark.parametrize(
-    ("class_name", "dtype"),
-    [("MACELESKokkosFloat", "float32"), ("MACELESKokkos", "float64")],
-)
-def test_official_maceles_generic_matches_upstream_end_to_end(
-    official_mace_les_model, class_name, dtype
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+def test_official_maceles_direct_matches_upstream_end_to_end(
+    official_mace_les_model, dtype
 ):
     model, model_path = official_mace_les_model
     atoms = _atoms(periodic=True)
@@ -1505,11 +1443,10 @@ def test_official_maceles_generic_matches_upstream_end_to_end(
     calculator = Symmetrix(
         model_path,
         dtype=dtype,
-        streamed_edges="reference",
         neighbor_skin=0.0,
     )
     result = _evaluate(
-        _new_evaluator(model_path, class_name),
+        calculator.evaluator,
         calculator,
         atoms,
         collect_stress=True,
@@ -1534,18 +1471,23 @@ def test_official_maceles_generic_matches_upstream_end_to_end(
 
 
 @pytest.mark.parametrize(
-    ("class_name", "dtype", "rtol", "atol"),
+    ("dtype", "rtol", "atol"),
     [
-        ("MACELESKokkosFloat", np.float32, 3.0e-4, 3.0e-5),
-        ("MACELESKokkos", np.float64, 2.0e-6, 2.0e-7),
+        ("float32", 3.0e-4, 3.0e-5),
+        ("float64", 2.0e-6, 2.0e-7),
     ],
 )
 def test_nonperiodic_les_composes_energy_partition_and_total_forces(
-    mace_les_model, class_name, dtype, rtol, atol
+    mace_les_model, dtype, rtol, atol
 ):
     atoms = _atoms()
-    calculator = _NativeMACEInputBuilder(mace_les_model)
-    evaluator = _new_evaluator(mace_les_model, class_name)
+    precision = np.float32 if dtype == "float32" else np.float64
+    calculator = Symmetrix(
+        mace_les_model,
+        dtype=dtype,
+        neighbor_skin=0.0,
+    )
+    evaluator = calculator.evaluator
     result = _evaluate(evaluator, calculator, atoms)
 
     assert np.any(result["charges"] != 0.0)
@@ -1553,10 +1495,10 @@ def test_nonperiodic_les_composes_energy_partition_and_total_forces(
 
     operator = getattr(
         native_symmetrix,
-        "_LESMonopoleKokkosFloat" if dtype is np.float32 else "_LESMonopoleKokkos",
+        "_LESMonopoleKokkosFloat" if precision is np.float32 else "_LESMonopoleKokkos",
     )(1.0, 2.0, True)
     fixed_charge = operator.compute_nonperiodic(
-        result["charges"].astype(dtype), atoms.positions
+        result["charges"].astype(precision), atoms.positions
     )
     assert result["les_energy"] == pytest.approx(
         fixed_charge["energy"], rel=rtol, abs=atol
@@ -1598,23 +1540,22 @@ def test_nonperiodic_les_composes_energy_partition_and_total_forces(
 
 
 @pytest.mark.parametrize(
-    ("class_name", "dtype", "rtol", "atol", "step"),
+    ("dtype", "rtol", "atol", "step"),
     [
-        ("MACELESKokkosFloat", "float32", 2.0e-3, 2.0e-6, 3.0e-4),
-        ("MACELESKokkos", "float64", 3.0e-5, 3.0e-8, 2.0e-5),
+        ("float32", 2.0e-3, 2.0e-6, 3.0e-4),
+        ("float64", 3.0e-5, 3.0e-8, 2.0e-5),
     ],
 )
 def test_periodic_les_total_stress_matches_symmetric_strain_finite_difference(
-    mace_les_model, class_name, dtype, rtol, atol, step
+    mace_les_model, dtype, rtol, atol, step
 ):
     atoms = _atoms(periodic=True)
     calculator = Symmetrix(
         mace_les_model,
         dtype=dtype,
-        streamed_edges="reference",
         neighbor_skin=0.0,
     )
-    evaluator = _new_evaluator(mace_les_model, class_name)
+    evaluator = calculator.evaluator
     result = _evaluate(evaluator, calculator, atoms, collect_stress=True)
     volume = atoms.get_volume()
 
@@ -1648,6 +1589,12 @@ def test_maceles_direct_execution_is_available_from_model_identity(mace_les_mode
         del evaluator
 
 
+def test_les_requires_a_prepared_graph(mace_les_model):
+    calculator = Symmetrix(mace_les_model, dtype="float64")
+    with pytest.raises(ValueError, match="mace-torch"):
+        calculator.evaluator.set_streamed_edges("generic")
+
+
 def test_native_les_rejects_distributed_prepared_evaluation(mace_les_model):
     evaluator = _new_evaluator(mace_les_model)
     try:
@@ -1667,10 +1614,9 @@ def test_charge_adjoint_control_detects_missing_dq_dr(mace_les_model):
     calculator = Symmetrix(
         mace_les_model,
         dtype="float64",
-        streamed_edges="reference",
         neighbor_skin=0.0,
     )
-    evaluator = _new_evaluator(mace_les_model)
+    evaluator = calculator.evaluator
     step = 2.0e-5
     energies = []
     for sign in (1.0, -1.0):
@@ -1687,83 +1633,3 @@ def test_charge_adjoint_control_detects_missing_dq_dr(mace_les_model):
     evaluator._set_les_charge_adjoint_accumulation_for_testing(True)
     restored_force = _evaluate(evaluator, calculator, atoms)["forces"][0, 0]
     assert restored_force == pytest.approx(numeric_force, **force_tolerance)
-
-
-def test_prepared_generic_les_reuses_state_across_positions_and_cell(
-    mace_les_model,
-):
-    atoms = _atoms(periodic=True)
-    calculator = Symmetrix(
-        mace_les_model,
-        dtype="float64",
-        streamed_edges="reference",
-        neighbor_skin=0.0,
-    )
-    inputs = calculator._mace_inputs(atoms)
-    evaluator = _new_evaluator(mace_les_model)
-    num_nodes, node_types, num_neigh, sources, neigh_types, xyz, _, receivers = inputs
-    token = evaluator._prepare_all_interactions_graph(
-        num_nodes, node_types, num_neigh, sources, neigh_types
-    )
-    evaluator._prepare_all_interactions_geometry(
-        token,
-        np.asarray(atoms.positions).reshape(-1),
-        np.asarray(xyz).reshape(-1),
-        np.asarray(atoms.cell).reshape(-1),
-        np.linalg.inv(atoms.cell.array).reshape(-1),
-        np.asarray(atoms.pbc, dtype=np.int32),
-    )
-    moved_once = atoms.copy()
-    moved_once.positions += [[0.01, -0.02, 0.0], [0.0, 0.01, -0.01], [-0.01, 0.0, 0.02]]
-    moved_twice = moved_once.copy()
-    moved_twice.positions += [
-        [-0.005, 0.0, 0.01],
-        [0.01, -0.005, 0.0],
-        [0.0, 0.01, -0.005],
-    ]
-    changed_cell = moved_twice.copy()
-    changed_cell.set_cell(
-        atoms.cell.array @ np.diag([1.01, 0.99, 1.02]), scale_atoms=True
-    )
-
-    for index, candidate in enumerate((atoms, moved_once, moved_twice, changed_cell)):
-        candidate_inputs = calculator._mace_inputs(candidate)
-        for prepared_graph, candidate_graph in zip(inputs[:5], candidate_inputs[:5]):
-            np.testing.assert_array_equal(prepared_graph, candidate_graph)
-        if index == 3:
-            candidate_xyz = candidate_inputs[5]
-            evaluator._prepare_all_interactions_geometry(
-                token,
-                np.asarray(candidate.positions).reshape(-1),
-                np.asarray(candidate_xyz).reshape(-1),
-                np.asarray(candidate.cell).reshape(-1),
-                np.linalg.inv(candidate.cell.array).reshape(-1),
-                np.asarray(candidate.pbc, dtype=np.int32),
-            )
-        evaluator._set_les_geometry(
-            candidate.positions, candidate.cell.array, candidate.pbc
-        )
-        evaluator._compute_prepared_all_interactions_positions(
-            token, np.asarray(candidate.positions).reshape(-1)
-        )
-        prepared = {
-            "energy": np.asarray(evaluator.node_energies, dtype=float).sum(),
-            "les_energy": evaluator.les_energy,
-            "forces": np.asarray(
-                evaluator._reduce_atom_forces(num_nodes, receivers, sources, token)
-            ),
-            "stress": np.asarray(
-                evaluator._reduce_stress(candidate.get_volume(), np.empty(0), token)
-            ),
-            "charges": np.asarray(evaluator.latent_charges),
-        }
-        reference = _evaluate(
-            _new_evaluator(mace_les_model),
-            calculator,
-            candidate,
-            collect_stress=True,
-        )
-        for key, value in prepared.items():
-            np.testing.assert_allclose(
-                value, reference[key], rtol=2.0e-12, atol=2.0e-13
-            )

@@ -105,26 +105,6 @@ class ProfiledSymmetrix(Symmetrix):
                 "geometry_copy_count": int(
                     self.evaluator.execution_geometry_copy_count
                 ),
-                "all_interactions_graph_generation": int(
-                    getattr(self.evaluator, "all_interactions_graph_generation", 0)
-                ),
-                "all_interactions_prepared_graph_count": int(
-                    getattr(self.evaluator, "all_interactions_prepared_graph_count", 0)
-                ),
-                "all_interactions_prepared_evaluation_count": int(
-                    getattr(
-                        self.evaluator, "all_interactions_prepared_evaluation_count", 0
-                    )
-                ),
-                "all_interactions_geometry_update_count": int(
-                    getattr(self.evaluator, "all_interactions_geometry_update_count", 0)
-                ),
-                "all_interactions_schedule_build_count": int(
-                    getattr(self.evaluator, "all_interactions_schedule_build_count", 0)
-                ),
-                "all_interactions_active_edge_count": int(
-                    getattr(self.evaluator, "all_interactions_active_edge_count", 0)
-                ),
             }
         )
         return result
@@ -149,7 +129,7 @@ def main():
     parser.add_argument("--steps", type=int, default=20)
     parser.add_argument(
         "--streamed-edges",
-        choices=("all_interactions", "factorized"),
+        choices=("factorized",),
         default="factorized",
     )
     parser.add_argument(
@@ -176,7 +156,7 @@ def main():
         args.model,
         dtype="float32",
         streamed_edges=args.streamed_edges,
-        jit="required" if args.streamed_edges == "factorized" else "off",
+        jit="required",
         synchronize_phases=not args.production_boundaries,
         fingerprint_graphs=not args.production_boundaries,
     )

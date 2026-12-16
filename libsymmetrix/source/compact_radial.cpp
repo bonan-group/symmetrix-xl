@@ -123,6 +123,40 @@ CompactRadialModel::CompactRadialModel(
     h = (r_cut-grid_min)/(spline_points-1);
     if (!(h > 0.0))
         throw std::invalid_argument("Compact radial model has an invalid spline grid.");
+    r0_spline_points = spline_points;
+    r0_h = h;
+    r1_spline_points = spline_points;
+    r1_h = h;
+    const auto overrides = definition.find(
+        "num_spline_points_by_interaction");
+    if (overrides != definition.end() && !overrides->is_object())
+        throw std::invalid_argument(
+            "Compact radial interaction spline overrides must be an object.");
+    if (overrides != definition.end()) {
+        for (auto item = overrides->begin(); item != overrides->end(); ++item) {
+            const int interaction = item.key() == "0" ? 0
+                : item.key() == "1" ? 1 : -1;
+            if (interaction < 0 || !item.value().is_number_integer())
+                throw std::invalid_argument(
+                    "Compact radial model has an invalid interaction spline override.");
+            const int points = item.value().get<int>();
+            if (points < 4)
+                throw std::invalid_argument(
+                    "Compact radial interaction spline overrides require at least "
+                    "four points.");
+            const double spacing = (r_cut-grid_min)/(points-1);
+            if (!(spacing > 0.0))
+                throw std::invalid_argument(
+                    "Compact radial model has an invalid interaction spline grid.");
+            if (interaction == 0) {
+                r0_spline_points = points;
+                r0_h = spacing;
+            } else {
+                r1_spline_points = points;
+                r1_h = spacing;
+            }
+        }
+    }
 
     const auto& basis = definition.at("basis");
     if (basis.at("type").get<std::string>() != "bessel")
@@ -178,6 +212,9 @@ CompactRadialModel::CompactRadialModel(
         throw std::invalid_argument("Compact radial network input does not match the Bessel basis.");
     if (R0_network.tanh_square || (R1_network && R1_network->tanh_square))
         throw std::invalid_argument("Compact radial R0/R1 networks cannot use postprocessing.");
+    if (r1_spline_points != spline_points && !R1_network)
+        throw std::invalid_argument(
+            "An R1 spline-grid override requires an R1 network.");
     if (networks.contains("A0")) {
         A0_network = std::make_unique<Network>(parse_network(networks.at("A0"), "A0"));
         if (A0_network->shape.front() != bessel_weights.size()
@@ -199,6 +236,11 @@ double CompactRadialModel::spline_h() const
     return h;
 }
 
+double CompactRadialModel::spline_h(const std::string& network_name) const
+{
+    return network_spline_h(network_name);
+}
+
 double CompactRadialModel::spline_min() const
 {
     return grid_min;
@@ -207,6 +249,12 @@ double CompactRadialModel::spline_min() const
 int CompactRadialModel::num_spline_points() const
 {
     return spline_points;
+}
+
+int CompactRadialModel::num_spline_points(
+    const std::string& network_name) const
+{
+    return network_spline_points(network_name);
 }
 
 bool CompactRadialModel::has_A0() const
@@ -224,19 +272,49 @@ bool CompactRadialModel::has_R1() const
     return static_cast<bool>(R1_network);
 }
 
-std::vector<double> CompactRadialModel::radial_features(int type_i, int type_j) const
+int CompactRadialModel::interaction_index(const std::string& network_name)
+{
+    if (network_name == "R0" || network_name == "A0")
+        return 0;
+    if (network_name == "R1" || network_name == "A1")
+        return 1;
+    throw std::invalid_argument(
+        "Compact radial network must be R0, R1, A0, or A1.");
+}
+
+int CompactRadialModel::network_spline_points(
+    const std::string& network_name) const
+{
+    return interaction_index(network_name) == 0
+        ? r0_spline_points : r1_spline_points;
+}
+
+double CompactRadialModel::network_spline_h(
+    const std::string& network_name) const
+{
+    return interaction_index(network_name) == 0 ? r0_h : r1_h;
+}
+
+std::vector<double> CompactRadialModel::radial_features(
+    int type_i,
+    int type_j,
+    int points,
+    double spacing) const
 {
     if (type_i < 0 || type_i >= atomic_numbers.size()
         || type_j < 0 || type_j >= atomic_numbers.size())
         throw std::out_of_range("Compact radial model type index is out of range.");
+    if (points < 4 || !(spacing > 0.0))
+        throw std::invalid_argument("Compact radial spline grid is invalid.");
 
     double r0 = 1.0;
     if (use_agnesi)
         r0 = 0.5*(covalent_radii[type_i]+covalent_radii[type_j]);
 
-    auto features = std::vector<double>(spline_points*bessel_weights.size());
-    for (int node=0; node<spline_points; ++node) {
-        const double r = grid_min+node*h;
+    auto features = std::vector<double>(
+        static_cast<std::size_t>(points)*bessel_weights.size());
+    for (int node=0; node<points; ++node) {
+        const double r = grid_min+node*spacing;
         double transformed_r = r;
         if (use_agnesi) {
             const double scaled_r = r/r0;
@@ -268,9 +346,11 @@ std::vector<double> CompactRadialModel::radial_features(int type_i, int type_j) 
 
 RadialSplineData CompactRadialModel::evaluate_network(
     Network& network,
-    const std::vector<double>& features)
+    const std::vector<double>& features,
+    int points,
+    double spacing)
 {
-    auto batch_values = network.mlp->evaluate_batch(features, spline_points);
+    auto batch_values = network.mlp->evaluate_batch(features, points);
     const int num_functions = network.shape.back();
     if (network.tanh_square) {
         for (auto& value : batch_values)
@@ -278,19 +358,22 @@ RadialSplineData CompactRadialModel::evaluate_network(
     }
 
     RadialSplineData result;
-    result.values.resize(num_functions, std::vector<double>(spline_points));
-    result.derivatives.resize(num_functions, std::vector<double>(spline_points));
+    result.values.resize(num_functions, std::vector<double>(points));
+    result.derivatives.resize(num_functions, std::vector<double>(points));
     for (int function=0; function<num_functions; ++function) {
-        for (int node=0; node<spline_points; ++node)
+        for (int node=0; node<points; ++node)
             result.values[function][node] = batch_values[node*num_functions+function];
-        result.derivatives[function] = spline_derivatives(result.values[function]);
+        result.derivatives[function] =
+            spline_derivatives(result.values[function], spacing);
     }
     return result;
 }
 
 FactorizedRadialData CompactRadialModel::evaluate_factorized_network(
     Network& network,
-    const std::vector<double>& features)
+    const std::vector<double>& features,
+    int points,
+    double spacing)
 {
     if (network.shape.size() < 2)
         throw std::invalid_argument("Compact radial network cannot be factorized.");
@@ -302,33 +385,25 @@ FactorizedRadialData CompactRadialModel::evaluate_factorized_network(
         CompactRadialProjectionLayout::row_major_output_by_embedding;
 
     const auto batch_values =
-        network.mlp->evaluate_penultimate_batch(features, spline_points);
-    const auto expected = static_cast<std::size_t>(spline_points)*result.embedding_width;
+        network.mlp->evaluate_penultimate_batch(features, points);
+    const auto expected = static_cast<std::size_t>(points)*result.embedding_width;
     if (batch_values.size() != expected)
         throw std::runtime_error(
             "Compact radial penultimate network output has an invalid size.");
     result.penultimate.values.assign(
-        result.embedding_width, std::vector<double>(spline_points));
+        result.embedding_width, std::vector<double>(points));
     result.penultimate.derivatives.assign(
-        result.embedding_width, std::vector<double>(spline_points));
+        result.embedding_width, std::vector<double>(points));
     for (int embedding=0; embedding<result.embedding_width; ++embedding) {
-        for (int node=0; node<spline_points; ++node)
+        for (int node=0; node<points; ++node)
             result.penultimate.values[embedding][node] =
                 batch_values[node*result.embedding_width+embedding];
         result.penultimate.derivatives[embedding] =
-            spline_derivatives(result.penultimate.values[embedding]);
+            spline_derivatives(result.penultimate.values[embedding], spacing);
     }
     // Validate the complete contract before it can reach device planning.
     static_cast<void>(result.reconstruct_projected());
     return result;
-}
-
-std::vector<double> CompactRadialModel::spline_derivatives(
-    const std::vector<double>& values) const
-{
-    if (values.size() != static_cast<std::size_t>(spline_points))
-        throw std::invalid_argument("Compact radial spline values have an invalid size.");
-    return spline_derivatives(values, h);
 }
 
 std::vector<double> CompactRadialModel::spline_derivatives(
@@ -383,29 +458,52 @@ CompactRadialPairTables CompactRadialModel::materialize_projected_pair(
     int type_i,
     int type_j)
 {
-    const auto features = radial_features(type_i, type_j);
+    const auto features0 = radial_features(
+        type_i, type_j, r0_spline_points, r0_h);
+    const auto features1 = radial_features(
+        type_i, type_j, r1_spline_points, r1_h);
     CompactRadialPairTables result;
-    result.R0 = evaluate_network(R0_network, features);
+    result.R0 = evaluate_network(
+        R0_network, features0, r0_spline_points, r0_h);
     if (R1_network)
-        result.R1 = evaluate_network(*R1_network, features);
+        result.R1 = evaluate_network(
+            *R1_network, features1, r1_spline_points, r1_h);
     if (A0_network)
-        result.A0 = evaluate_network(*A0_network, features);
+        result.A0 = evaluate_network(
+            *A0_network, features0, r0_spline_points, r0_h);
     if (A1_network)
-        result.A1 = evaluate_network(*A1_network, features);
+        result.A1 = evaluate_network(
+            *A1_network, features1, r1_spline_points, r1_h);
     return result;
+}
+
+FactorizedRadialData CompactRadialModel::materialize_factorized_r0(
+    int type_i,
+    int type_j)
+{
+    return evaluate_factorized_network(
+        R0_network,
+        radial_features(type_i, type_j, r0_spline_points, r0_h),
+        r0_spline_points,
+        r0_h);
 }
 
 CompactRadialFactorizedPairTables CompactRadialModel::materialize_factorized_pair(
     int type_i,
     int type_j)
 {
-    const auto features = radial_features(type_i, type_j);
-    CompactRadialFactorizedPairTables result;
-    result.R0 = evaluate_factorized_network(R0_network, features);
     if (!R1_network)
         throw std::invalid_argument(
             "Compact radial factorization requires an R1 network.");
-    result.R1 = evaluate_factorized_network(*R1_network, features);
+    const auto features0 = radial_features(
+        type_i, type_j, r0_spline_points, r0_h);
+    const auto features1 = radial_features(
+        type_i, type_j, r1_spline_points, r1_h);
+    CompactRadialFactorizedPairTables result;
+    result.R0 = evaluate_factorized_network(
+        R0_network, features0, r0_spline_points, r0_h);
+    result.R1 = evaluate_factorized_network(
+        *R1_network, features1, r1_spline_points, r1_h);
     return result;
 }
 
@@ -435,43 +533,57 @@ std::vector<std::pair<int,int>> CompactRadialModel::network_weight_shapes(
     return result;
 }
 
+const std::vector<double>& CompactRadialModel::spline_derivative_operator(
+    int interaction)
+{
+    const int points = interaction == 0 ? r0_spline_points : r1_spline_points;
+    const double spacing = interaction == 0 ? r0_h : r1_h;
+    auto& operator_matrix = spline_derivative_operators[
+        static_cast<std::size_t>(interaction)];
+    if (operator_matrix.empty()) {
+        operator_matrix.resize(static_cast<std::size_t>(points)*points);
+        for (int input_node=0; input_node<points; ++input_node) {
+            auto basis = std::vector<double>(points, 0.0);
+            basis[input_node] = 1.0;
+            const auto derivatives = spline_derivatives(basis, spacing);
+            for (int output_node=0; output_node<points; ++output_node)
+                operator_matrix[
+                    static_cast<std::size_t>(output_node)*points+input_node] =
+                        derivatives[output_node];
+        }
+    }
+    return operator_matrix;
+}
+
 std::vector<double> CompactRadialModel::transpose_spline_coefficients(
+    const std::string& network_name,
     const std::vector<double>& coefficient_adjoints,
     int pair_count,
     int function_count)
 {
     if (pair_count < 0 || function_count <= 0)
         throw std::invalid_argument("Compact radial spline adjoint extents are invalid.");
-    const int interval_count = spline_points-1;
+    const int points = network_spline_points(network_name);
+    const double spacing = network_spline_h(network_name);
+    const int interval_count = points-1;
     const auto expected = static_cast<std::size_t>(pair_count)
         *interval_count*4*function_count;
     if (coefficient_adjoints.size() != expected)
         throw std::invalid_argument("Compact radial spline coefficient adjoints have an invalid size.");
 
-    if (spline_derivative_operator.empty()) {
-        spline_derivative_operator.resize(
-            static_cast<std::size_t>(spline_points)*spline_points);
-        for (int input_node=0; input_node<spline_points; ++input_node) {
-            auto basis = std::vector<double>(spline_points, 0.0);
-            basis[input_node] = 1.0;
-            const auto derivatives = spline_derivatives(basis);
-            for (int output_node=0; output_node<spline_points; ++output_node)
-                spline_derivative_operator[
-                    output_node*spline_points+input_node] =
-                        derivatives[output_node];
-        }
-    }
+    const auto& derivative_operator = spline_derivative_operator(
+        interaction_index(network_name));
 
     auto nodal_adjoints = std::vector<double>(
-        static_cast<std::size_t>(pair_count)*spline_points*function_count,
+        static_cast<std::size_t>(pair_count)*points*function_count,
         0.0);
-    auto derivative_adjoints = std::vector<double>(spline_points, 0.0);
+    auto derivative_adjoints = std::vector<double>(points, 0.0);
     for (int pair=0; pair<pair_count; ++pair) {
         for (int function=0; function<function_count; ++function) {
             std::fill(derivative_adjoints.begin(), derivative_adjoints.end(), 0.0);
             auto nodal = [&] (int node) -> double& {
                 return nodal_adjoints[
-                    (static_cast<std::size_t>(pair)*spline_points+node)
+                    (static_cast<std::size_t>(pair)*points+node)
                         *function_count+function];
             };
             auto coefficient = [&] (int interval, int order) {
@@ -484,19 +596,78 @@ std::vector<double> CompactRadialModel::transpose_spline_coefficients(
                 const double c1 = coefficient(interval, 1);
                 const double c2 = coefficient(interval, 2);
                 const double c3 = coefficient(interval, 3);
-                nodal(interval) += c0-3.0*c2/(h*h)+2.0*c3/(h*h*h);
-                nodal(interval+1) += 3.0*c2/(h*h)-2.0*c3/(h*h*h);
-                derivative_adjoints[interval] += c1-2.0*c2/h+c3/(h*h);
-                derivative_adjoints[interval+1] += -c2/h+c3/(h*h);
+                nodal(interval) += c0-3.0*c2/(spacing*spacing)
+                    +2.0*c3/(spacing*spacing*spacing);
+                nodal(interval+1) += 3.0*c2/(spacing*spacing)
+                    -2.0*c3/(spacing*spacing*spacing);
+                derivative_adjoints[interval] +=
+                    c1-2.0*c2/spacing+c3/(spacing*spacing);
+                derivative_adjoints[interval+1] +=
+                    -c2/spacing+c3/(spacing*spacing);
             }
-            for (int input_node=0; input_node<spline_points; ++input_node)
-                for (int output_node=0; output_node<spline_points; ++output_node)
-                    nodal(input_node) += spline_derivative_operator[
-                        output_node*spline_points+input_node]
+            for (int input_node=0; input_node<points; ++input_node)
+                for (int output_node=0; output_node<points; ++output_node)
+                    nodal(input_node) += derivative_operator[
+                        static_cast<std::size_t>(output_node)*points+input_node]
                         *derivative_adjoints[output_node];
         }
     }
     return nodal_adjoints;
+}
+
+CompactRadialNetworkActivations
+CompactRadialModel::materialize_network_activations(
+    const std::string& network_name,
+    int type_i,
+    int type_j,
+    bool factorized)
+{
+    auto& network = radial_network(network_name);
+    const int points = network_spline_points(network_name);
+    const double spacing = network_spline_h(network_name);
+    const int reverse_layer_count = factorized
+        ? static_cast<int>(network.weights.size())-1
+        : static_cast<int>(network.weights.size());
+    CompactRadialNetworkActivations activations;
+    activations.factorized = factorized;
+    activations.values.resize(
+        static_cast<std::size_t>(reverse_layer_count)+1);
+    activations.preactivations.resize(
+        static_cast<std::size_t>(reverse_layer_count)+1);
+    activations.values[0] = radial_features(
+        type_i, type_j, points, spacing);
+    activations.preactivations[0].assign(
+        static_cast<std::size_t>(points)*network.shape[0], 0.0);
+    for (int layer=0; layer<reverse_layer_count; ++layer) {
+        const int input_width = network.shape[layer];
+        const int layer_output_width = network.shape[layer+1];
+        auto& values = activations.values[layer+1];
+        auto& preactivations = activations.preactivations[layer+1];
+        values.assign(
+            static_cast<std::size_t>(points)*layer_output_width, 0.0);
+        preactivations.assign(
+            static_cast<std::size_t>(points)*layer_output_width, 0.0);
+        const bool activation = layer+1 < network.shape.size()-1;
+        for (int node=0; node<points; ++node) {
+            const auto* input_values = activations.values[layer].data()
+                +static_cast<std::size_t>(node)*input_width;
+            auto* preactivation = preactivations.data()
+                +static_cast<std::size_t>(node)*layer_output_width;
+            auto* activated = values.data()
+                +static_cast<std::size_t>(node)*layer_output_width;
+            for (int output=0; output<layer_output_width; ++output)
+                for (int input=0; input<input_width; ++input)
+                    preactivation[output] +=
+                        network.weights[layer][output*input_width+input]
+                        *input_values[input];
+            for (int output=0; output<layer_output_width; ++output) {
+                const double z = preactivation[output];
+                activated[output] = activation
+                    ? network.activation_scale*z/(1.0+std::exp(-z)) : z;
+            }
+        }
+    }
+    return activations;
 }
 
 CompactRadialNetworkGradients
@@ -504,16 +675,21 @@ CompactRadialModel::backpropagate_network_nodal_values(
     const std::string& network_name,
     const std::vector<std::pair<int,int>>& pair_types,
     const std::vector<double>& nodal_value_adjoints,
+    const std::vector<const CompactRadialNetworkActivations*>& activations,
     bool factorized,
     const std::vector<double>& final_projection_adjoints)
 {
     auto& network = radial_network(network_name);
+    const int points = network_spline_points(network_name);
     const int output_width = factorized
         ? network.shape.end()[-2] : network.shape.back();
     const auto expected = pair_types.size()
-        *static_cast<std::size_t>(spline_points)*output_width;
+        *static_cast<std::size_t>(points)*output_width;
     if (nodal_value_adjoints.size() != expected)
         throw std::invalid_argument("Compact radial nodal adjoints have an invalid size.");
+    if (activations.size() != pair_types.size())
+        throw std::invalid_argument(
+            "Compact radial nodal activations have an invalid pair count.");
     if (factorized) {
         if (network.tanh_square)
             throw std::invalid_argument(
@@ -526,6 +702,30 @@ CompactRadialModel::backpropagate_network_nodal_values(
             "Full compact radial reverse does not accept separate projection adjoints.");
     }
 
+    const int reverse_layer_count = factorized
+        ? static_cast<int>(network.weights.size())-1
+        : static_cast<int>(network.weights.size());
+    for (std::size_t pair=0; pair<activations.size(); ++pair) {
+        const auto* forward = activations[pair];
+        if (forward == nullptr
+                || forward->factorized != factorized
+                || forward->values.size()
+                    != static_cast<std::size_t>(reverse_layer_count)+1
+                || forward->preactivations.size() != forward->values.size())
+            throw std::invalid_argument(
+                "Compact radial nodal activations do not match the reverse extent.");
+        for (std::size_t layer=0; layer<forward->values.size(); ++layer) {
+            const auto layer_width =
+                static_cast<std::size_t>(network.shape[layer]);
+            if (forward->values[layer].size()
+                    != static_cast<std::size_t>(points)*layer_width
+                || forward->preactivations[layer].size()
+                    != forward->values[layer].size())
+                throw std::invalid_argument(
+                    "Compact radial nodal activations have an invalid size.");
+        }
+    }
+
     CompactRadialNetworkGradients result;
     result.weights.resize(network.weights.size());
     for (std::size_t layer=0; layer<network.weights.size(); ++layer)
@@ -533,75 +733,117 @@ CompactRadialModel::backpropagate_network_nodal_values(
     if (factorized)
         result.weights.back() = final_projection_adjoints;
 
-    const int reverse_layer_count = factorized
-        ? static_cast<int>(network.weights.size())-1
-        : static_cast<int>(network.weights.size());
-    for (std::size_t pair=0; pair<pair_types.size(); ++pair) {
-        const auto features = radial_features(
-            pair_types[pair].first, pair_types[pair].second);
-        for (int node=0; node<spline_points; ++node) {
-            auto values = std::vector<std::vector<double>>(network.shape.size());
-            auto preactivations = std::vector<std::vector<double>>(
-                network.shape.size());
-            values[0].assign(
-                features.begin()+static_cast<std::size_t>(node)*network.shape[0],
-                features.begin()+static_cast<std::size_t>(node+1)*network.shape[0]);
-            for (int layer=0; layer<reverse_layer_count; ++layer) {
-                const int input_width = network.shape[layer];
-                const int layer_output_width = network.shape[layer+1];
-                values[layer+1].assign(layer_output_width, 0.0);
-                preactivations[layer+1].assign(layer_output_width, 0.0);
-                for (int output=0; output<layer_output_width; ++output)
-                    for (int input=0; input<input_width; ++input)
-                        preactivations[layer+1][output] +=
-                            network.weights[layer][output*input_width+input]
-                            *values[layer][input];
-                const bool activation = layer+1 < network.shape.size()-1;
-                for (int output=0; output<layer_output_width; ++output) {
-                    const double z = preactivations[layer+1][output];
-                    values[layer+1][output] = activation
-                        ? network.activation_scale*z/(1.0+std::exp(-z)) : z;
-                }
-            }
-
-            auto adjoint = std::vector<double>(output_width);
+    // One adjoint per (pair, spline node); the row stride spans the widest
+    // layer so the walk reuses two buffers instead of allocating per node.
+    const std::size_t node_count = pair_types.size()
+        *static_cast<std::size_t>(points);
+    const std::size_t stride = static_cast<std::size_t>(*std::max_element(
+        network.shape.begin(),
+        network.shape.begin()+reverse_layer_count+1));
+    auto adjoint = std::vector<double>(node_count*stride);
+    for (std::size_t pair=0; pair<pair_types.size(); ++pair)
+        for (int node=0; node<points; ++node) {
+            const auto offset = (pair*points+node)*stride;
+            const auto source = (pair*points+node)*static_cast<std::size_t>(
+                output_width);
             for (int output=0; output<output_width; ++output)
-                adjoint[output] = nodal_value_adjoints[
-                    (pair*spline_points+node)*output_width+output];
-            if (!factorized && network.tanh_square) {
+                adjoint[offset+output] = nodal_value_adjoints[source+output];
+        }
+    if (!factorized && network.tanh_square) {
+        for (std::size_t pair=0; pair<activations.size(); ++pair) {
+            const auto& values = activations[pair]->values.back();
+            for (int node=0; node<points; ++node) {
+                auto* node_adjoint = adjoint.data()
+                    +(pair*points+node)*stride;
+                const auto* node_values = values.data()
+                    +static_cast<std::size_t>(node)*output_width;
                 for (int output=0; output<output_width; ++output) {
-                    const double z = values.back()[output];
+                    const double z = node_values[output];
                     const double t = std::tanh(z*z);
-                    adjoint[output] *= 2.0*z*(1.0-t*t);
+                    node_adjoint[output] *= 2.0*z*(1.0-t*t);
                 }
-            }
-
-            for (int layer=reverse_layer_count-1; layer>=0; --layer) {
-                const int input_width = network.shape[layer];
-                const int layer_output_width = network.shape[layer+1];
-                if (layer+1 < network.shape.size()-1) {
-                    for (int output=0; output<layer_output_width; ++output) {
-                        const double z = preactivations[layer+1][output];
-                        const double sigmoid = 1.0/(1.0+std::exp(-z));
-                        adjoint[output] *= network.activation_scale*sigmoid
-                            *(1.0+z*(1.0-sigmoid));
-                    }
-                }
-                auto input_adjoint = std::vector<double>(input_width, 0.0);
-                for (int output=0; output<layer_output_width; ++output) {
-                    for (int input=0; input<input_width; ++input) {
-                        const int index = output*input_width+input;
-                        result.weights[layer][index] +=
-                            adjoint[output]*values[layer][input];
-                        input_adjoint[input] +=
-                            adjoint[output]*network.weights[layer][index];
-                    }
-                }
-                adjoint = std::move(input_adjoint);
             }
         }
     }
+
+    auto input_adjoint = std::vector<double>(adjoint.size(), 0.0);
+    for (int layer=reverse_layer_count-1; layer>=0; --layer) {
+        const int input_width = network.shape[layer];
+        const int layer_output_width = network.shape[layer+1];
+        if (layer+1 < static_cast<int>(network.shape.size())-1) {
+            for (std::size_t pair=0; pair<activations.size(); ++pair) {
+                const auto& preactivations = activations[pair]->preactivations[
+                    static_cast<std::size_t>(layer)+1];
+                for (int node=0; node<points; ++node) {
+                    auto* node_adjoint = adjoint.data()
+                        +(pair*points+node)*stride;
+                    const auto* node_preactivation = preactivations.data()
+                        +static_cast<std::size_t>(node)*layer_output_width;
+                    for (int output=0; output<layer_output_width; ++output) {
+                        const double z = node_preactivation[output];
+                        const double sigmoid = 1.0/(1.0+std::exp(-z));
+                        node_adjoint[output] *=
+                            network.activation_scale*sigmoid
+                            *(1.0+z*(1.0-sigmoid));
+                    }
+                }
+            }
+        }
+        // One product over the spline-node batch, in node order: the
+        // weight gradient accumulates the layer's adjoints against the
+        // layer's activations and the input adjoint contracts them with
+        // the weights.
+        std::fill(input_adjoint.begin(), input_adjoint.end(), 0.0);
+        for (std::size_t pair=0; pair<activations.size(); ++pair) {
+            const auto& values = activations[pair]->values[
+                static_cast<std::size_t>(layer)];
+            for (int node=0; node<points; ++node) {
+                const auto* node_adjoint = adjoint.data()
+                    +(pair*points+node)*stride;
+                const auto* node_values = values.data()
+                    +static_cast<std::size_t>(node)*input_width;
+                auto* node_input_adjoint = input_adjoint.data()
+                    +(pair*points+node)*stride;
+                for (int output=0; output<layer_output_width; ++output) {
+                    const double weight = node_adjoint[output];
+                    for (int input=0; input<input_width; ++input) {
+                        const int index = output*input_width+input;
+                        result.weights[layer][index] +=
+                            weight*node_values[input];
+                        node_input_adjoint[input] +=
+                            weight*network.weights[layer][index];
+                    }
+                }
+            }
+        }
+        std::swap(adjoint, input_adjoint);
+    }
     return result;
+}
+
+CompactRadialNetworkGradients
+CompactRadialModel::backpropagate_network_nodal_values(
+    const std::string& network_name,
+    const std::vector<std::pair<int,int>>& pair_types,
+    const std::vector<double>& nodal_value_adjoints,
+    bool factorized,
+    const std::vector<double>& final_projection_adjoints)
+{
+    // The caller's signature stays: materialize the forward state the
+    // batched reverse reads, then take the same entry point the evaluator
+    // uses when it owns the activations.
+    auto forward = std::vector<CompactRadialNetworkActivations>();
+    forward.reserve(pair_types.size());
+    for (const auto& pair : pair_types)
+        forward.push_back(materialize_network_activations(
+            network_name, pair.first, pair.second, factorized));
+    auto views = std::vector<const CompactRadialNetworkActivations*>();
+    views.reserve(forward.size());
+    for (const auto& activations : forward)
+        views.push_back(&activations);
+    return backpropagate_network_nodal_values(
+        network_name, pair_types, nodal_value_adjoints, views,
+        factorized, final_projection_adjoints);
 }
 
 CompactRadialFactorizationReport CompactRadialModel::factorization_report(
@@ -609,10 +851,14 @@ CompactRadialFactorizationReport CompactRadialModel::factorization_report(
     int type_i,
     int type_j)
 {
-    const auto features = radial_features(type_i, type_j);
+    const int points = network_spline_points(network_name);
+    const double spacing = network_spline_h(network_name);
+    const auto features = radial_features(type_i, type_j, points, spacing);
     auto& network = radial_network(network_name);
-    const auto projected = evaluate_network(network, features);
-    const auto factorized = evaluate_factorized_network(network, features);
+    const auto projected = evaluate_network(
+        network, features, points, spacing);
+    const auto factorized = evaluate_factorized_network(
+        network, features, points, spacing);
     const auto reconstructed = factorized.reconstruct_projected();
     if (projected.values.size() != reconstructed.values.size()
         || projected.derivatives.size() != reconstructed.derivatives.size())

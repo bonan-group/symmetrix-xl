@@ -92,14 +92,14 @@ def test_comparison_fails_any_exceeded_tolerance():
 
 def test_requested_standard_policy_must_be_selected():
     benchmark = _load_benchmark()
-    profile = benchmark.PROFILES["cuda_all_standard_m0_f32"]
+    profile = benchmark.PROFILES["cuda_direct_standard_m0_f32"]
 
     class Evaluator:
         standard_m0_selected_executor = "runtime"
         m1_polynomial_policy = "retained"
 
     class Calculator:
-        streamed_edges = "all_interactions"
+        streamed_edges = "direct"
         jit_status = "disabled"
         jit_artifact_id = None
         evaluator = Evaluator()

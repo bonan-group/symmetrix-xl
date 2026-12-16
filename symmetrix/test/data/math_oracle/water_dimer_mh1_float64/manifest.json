@@ -1,0 +1,1293 @@
+{
+  "agreement": {
+    "energy": 0.0,
+    "forces": 0.0,
+    "node_energy": 0.0,
+    "node_feats": 0.0,
+    "stress": 0.0
+  },
+  "architecture": "nonlinear",
+  "atoms": 6,
+  "checkpoint": {
+    "architecture": "nonlinear",
+    "checkpoint_id": "mace-mh-1",
+    "checkpoint_url": "https://github.com/ACEsuit/mace-foundations/releases/download/mace_mh_1/mace-mh-1.model",
+    "head": "omat_pbe",
+    "sha256": "a522eb7f59c7879963d41586528f4980baf33e086c94aa92e3eafdeccad3be47"
+  },
+  "checkpoint_id": "mace-mh-1",
+  "cutoff": 6.0,
+  "directed_edges": 30,
+  "dtype": "float64",
+  "generation": {
+    "command": "./oracle-work/math/venv/bin/python tools/generate_math_oracle.py --model mh1 --checkpoint ./oracle-work/checkpoints/mace-mh-1.model --structure water_dimer --case-name water_dimer_mh1_float64 --output-dir symmetrix/test/data/math_oracle --mace-field ./oracle-work/mace-field-1.1.0 --head omat_pbe",
+    "generation_date": "2026-12-07T06:05:09.013185+00:00",
+    "generator": "tools/generate_math_oracle.py",
+    "generator_sha256": "f5231d2d20f32b06f9d50fd044bfde116e72332257722458017fc2543a290f21",
+    "harness_sha256": "574a8390bdbdfc0a0c931a76a7f7a5511f75dd73da596710e5ebbfc984f05bc7",
+    "upstream": {
+      "ase_version": "3.30.0",
+      "mace_field_commit": "2c4270697483e21bb5ba745bf3302a64e3ecca07",
+      "mace_field_direct_url": "file:///path/to/oracle-work/mace-field-1.1.0",
+      "mace_field_version": "1.1.0",
+      "numpy_version": "2.5.5",
+      "python_version": "3.12.13",
+      "torch_version": "2.15.0+cpu"
+    }
+  },
+  "head": "omat_pbe",
+  "model_sha256": "a522eb7f59c7879963d41586528f4980baf33e086c94aa92e3eafdeccad3be47",
+  "name": "water_dimer_mh1_float64",
+  "properties": {
+    "energies": {
+      "array_key": "energies",
+      "atol": 0.0002,
+      "shape": [
+        6
+      ],
+      "units": "eV"
+    },
+    "energy": {
+      "array_key": "energy",
+      "atol": 0.0002,
+      "shape": [],
+      "units": "eV"
+    },
+    "forces": {
+      "array_key": "forces",
+      "atol": 0.0002,
+      "shape": [
+        6,
+        3
+      ],
+      "units": "eV/A"
+    },
+    "node_energies": {
+      "array_key": "node_energies",
+      "atol": 0.0002,
+      "shape": [
+        6
+      ],
+      "units": "eV"
+    },
+    "stress": {
+      "array_key": "stress",
+      "atol": 0.0002,
+      "shape": [
+        3,
+        3
+      ],
+      "units": "eV/A^3"
+    }
+  },
+  "schema": "symmetrix.math-oracle-case-v1",
+  "taps": {
+    "alpha_0": {
+      "array_key": "tap__alpha_0",
+      "atol": 0.0002,
+      "axes": [
+        "index"
+      ],
+      "dtype": "float64",
+      "sha256": "c9c6a78451d446267ba4b95146871248148816bcd7df3dfb5f16bc1a837306c4",
+      "shape": [
+        1
+      ],
+      "storage": "array",
+      "summary": {
+        "l2_norm": 19.735912322998047,
+        "max": 19.735912322998047,
+        "mean": 19.735912322998047,
+        "min": 19.735912322998047
+      }
+    },
+    "alpha_1": {
+      "array_key": "tap__alpha_1",
+      "atol": 0.0002,
+      "axes": [
+        "index"
+      ],
+      "dtype": "float64",
+      "sha256": "70b46732d6018d3492082cc99575ebe9b26320a40739584ab3048c6762ae6cfd",
+      "shape": [
+        1
+      ],
+      "storage": "array",
+      "summary": {
+        "l2_norm": 19.068004608154297,
+        "max": 19.068004608154297,
+        "mean": 19.068004608154297,
+        "min": 19.068004608154297
+      }
+    },
+    "beta_0": {
+      "array_key": "tap__beta_0",
+      "atol": 0.0002,
+      "axes": [
+        "index"
+      ],
+      "dtype": "float64",
+      "sha256": "a15a79155b69c7501f0db13d15b8008d466ae7e5aed6c3b1142b4fd00c3909fc",
+      "shape": [
+        1
+      ],
+      "storage": "array",
+      "summary": {
+        "l2_norm": 0.07879264652729034,
+        "max": 0.07879264652729034,
+        "mean": 0.07879264652729034,
+        "min": 0.07879264652729034
+      }
+    },
+    "beta_1": {
+      "array_key": "tap__beta_1",
+      "atol": 0.0002,
+      "axes": [
+        "index"
+      ],
+      "dtype": "float64",
+      "sha256": "73369562e5bbca4ec59a49b72df4871eb85c989d23c043d7594dcffc24d5dc01",
+      "shape": [
+        1
+      ],
+      "storage": "array",
+      "summary": {
+        "l2_norm": 0.06240411102771759,
+        "max": 0.06240411102771759,
+        "mean": 0.06240411102771759,
+        "min": 0.06240411102771759
+      }
+    },
+    "block_edge_feats_0": {
+      "array_key": "tap__block_edge_feats_0",
+      "atol": 0.0002,
+      "axes": [
+        "edge",
+        "channel"
+      ],
+      "dtype": "float64",
+      "sha256": "9a24ce4e7bd633f3dc654edb18889bed2c60908ac7ce41160d8e0c4743c7a45b",
+      "shape": [
+        30,
+        1034
+      ],
+      "storage": "array",
+      "summary": {
+        "l2_norm": 28.842615922353,
+        "max": 2.938634628579474,
+        "mean": 0.015271325641727984,
+        "min": -0.22437037607353938
+      }
+    },
+    "block_edge_feats_1": {
+      "array_key": "tap__block_edge_feats_1",
+      "atol": 0.0002,
+      "axes": [
+        "edge",
+        "channel"
+      ],
+      "dtype": "float64",
+      "sha256": "c2294e48fa43c05dcea700cad625dbf88914d0c58d4db08baba3a873071486cc",
+      "shape": [
+        30,
+        1034
+      ],
+      "storage": "array",
+      "summary": {
+        "l2_norm": 28.622365089357448,
+        "max": 2.938634628579474,
+        "mean": 0.014762299533019337,
+        "min": -0.17806015332333255
+      }
+    },
+    "contraction_0": {
+      "array_key": "tap__contraction_0",
+      "atol": 0.0002,
+      "axes": [
+        "atom",
+        "channel"
+      ],
+      "dtype": "float64",
+      "sha256": "10291a33ff27ee5cd3a4ae05b7ac8076892155e65833868a314d5a1124b3feab",
+      "shape": [
+        6,
+        2048
+      ],
+      "storage": "array",
+      "summary": {
+        "l2_norm": 51.70523560612481,
+        "max": 6.423884780568888,
+        "mean": 0.0038751006224295053,
+        "min": -7.233095797176084
+      }
+    },
+    "contraction_1": {
+      "array_key": "tap__contraction_1",
+      "atol": 0.0002,
+      "axes": [
+        "atom",
+        "channel"
+      ],
+      "dtype": "float64",
+      "sha256": "c22d90e9924531a020065e63c77387bf8173eebf9a64d6739fa099bdfbded04e",
+      "shape": [
+        6,
+        512
+      ],
+      "storage": "array",
+      "summary": {
+        "l2_norm": 137.1711312494007,
+        "max": 19.27324453010752,
+        "mean": 0.0002488129314549929,
+        "min": -26.888692949601346
+      }
+    },
+    "density_0": {
+      "array_key": "tap__density_0",
+      "atol": 0.0002,
+      "axes": [
+        "atom",
+        "channel"
+      ],
+      "dtype": "float64",
+      "sha256": "197f272d37cec56aa1fa303fd8890ba8bad9897c194a6e329ba1619af0560df8",
+      "shape": [
+        6,
+        1
+      ],
+      "storage": "array",
+      "summary": {
+        "l2_norm": 10.350474218304633,
+        "max": 4.6919068561075745,
+        "mean": 4.208142541816948,
+        "min": 3.628883444872669
+      }
+    },
+    "density_1": {
+      "array_key": "tap__density_1",
+      "atol": 0.0002,
+      "axes": [
+        "atom",
+        "channel"
+      ],
+      "dtype": "float64",
+      "sha256": "572f0651ba3d3dba447aa36babc35745fbaef6747b1be53c2ee4907be4a0517a",
+      "shape": [
+        6,
+        1
+      ],
+      "storage": "array",
+      "summary": {
+        "l2_norm": 10.350474125121547,
+        "max": 4.691906813355761,
+        "mean": 4.20814250392407,
+        "min": 3.628883411746575
+      }
+    },
+    "edge_attrs": {
+      "array_key": "tap__edge_attrs",
+      "atol": 0.0002,
+      "axes": [
+        "edge",
+        "channel"
+      ],
+      "dtype": "float64",
+      "sha256": "196ba2a2f5ac6963057148eaa163197f9f6a9c50b3ae7986bba5fec94318bcd7",
+      "shape": [
+        30,
+        16
+      ],
+      "storage": "array",
+      "summary": {
+        "l2_norm": 21.908902300206645,
+        "max": 2.1619269891283865,
+        "mean": -0.06295036744161511,
+        "min": -2.1619269891283865
+      }
+    },
+    "edge_density_0": {
+      "array_key": "tap__edge_density_0",
+      "atol": 0.0002,
+      "axes": [
+        "edge",
+        "channel"
+      ],
+      "dtype": "float64",
+      "sha256": "4a8e8e3c03e43ee70d29006159bc52ca2b09609c89c8e13e32b055894e644fed",
+      "shape": [
+        30,
+        1
+      ],
+      "storage": "array",
+      "summary": {
+        "l2_norm": 4.727143596839818,
+        "max": 0.9983449276416,
+        "mean": 0.8416285083633898,
+        "min": 0.36594167142798945
+      }
+    },
+    "edge_density_1": {
+      "array_key": "tap__edge_density_1",
+      "atol": 0.0002,
+      "axes": [
+        "edge",
+        "channel"
+      ],
+      "dtype": "float64",
+      "sha256": "c0841bb68e3674210f47fd5a514d02633a606c81baf76584b568a7e43ce4098e",
+      "shape": [
+        30,
+        1
+      ],
+      "storage": "array",
+      "summary": {
+        "l2_norm": 4.727143554714788,
+        "max": 0.9983449200091066,
+        "mean": 0.8416285007848141,
+        "min": 0.3659416679230593
+      }
+    },
+    "edge_feats": {
+      "array_key": "tap__edge_feats",
+      "atol": 0.0002,
+      "axes": [
+        "edge",
+        "channel"
+      ],
+      "dtype": "float64",
+      "sha256": "f6bb2c0dc01a55c79ca7f36f520e9bc3801a2d0563bcc82e4169787830adeb0e",
+      "shape": [
+        30,
+        10
+      ],
+      "storage": "array",
+      "summary": {
+        "l2_norm": 28.487570723739232,
+        "max": 2.938634628579474,
+        "mean": 1.4755282056225125,
+        "min": 0.30062477984701846
+      }
+    },
+    "edge_lengths": {
+      "array_key": "tap__edge_lengths",
+      "atol": 0.0002,
+      "axes": [
+        "edge",
+        "channel"
+      ],
+      "dtype": "float64",
+      "sha256": "e9e676190756b0bd0acc7409b1ef092c4f102ee23e00c6c5078fbcfc56dc2206",
+      "shape": [
+        30,
+        1
+      ],
+      "storage": "array",
+      "summary": {
+        "l2_norm": 13.618810520746665,
+        "max": 4.16568121679996,
+        "mean": 2.249931532395101,
+        "min": 0.96
+      }
+    },
+    "edge_lengths_radial": {
+      "array_key": "tap__edge_lengths_radial",
+      "atol": 0.0002,
+      "axes": [
+        "edge",
+        "channel"
+      ],
+      "dtype": "float64",
+      "sha256": "94ed467de6c7450a9b66123cc09d239a4f332b15ad99bd968bd06e792b1ae585",
+      "shape": [
+        30,
+        1
+      ],
+      "storage": "array",
+      "summary": {
+        "l2_norm": 1.2115593688269857,
+        "max": 0.34853161844668007,
+        "mean": 0.19942930189978245,
+        "min": 0.0784821551985564
+      }
+    },
+    "edge_vectors": {
+      "array_key": "tap__edge_vectors",
+      "atol": 0.0002,
+      "axes": [
+        "edge",
+        "cartesian"
+      ],
+      "dtype": "float64",
+      "sha256": "5065f6937707fbf8ebe0d4740e5b51f32c9c14979f2f7feeb387e0cb38c410d5",
+      "shape": [
+        30,
+        3
+      ],
+      "storage": "array",
+      "summary": {
+        "l2_norm": 13.618810520746662,
+        "max": 4.1,
+        "mean": 2.2204460492503132e-17,
+        "min": -4.1
+      }
+    },
+    "gate_input_0": {
+      "array_key": "tap__gate_input_0",
+      "atol": 0.0002,
+      "axes": [
+        "atom",
+        "channel"
+      ],
+      "dtype": "float64",
+      "sha256": "3d013bf69f7531f607005e9df2a624bf51a642e869eb494e9a4fde7bf5ec0631",
+      "shape": [
+        6,
+        9728
+      ],
+      "storage": "array",
+      "summary": {
+        "l2_norm": 263.67060537936027,
+        "max": 1.4987163607676555,
+        "mean": -0.38108236468405615,
+        "min": -7.468410386223713
+      }
+    },
+    "gate_input_1": {
+      "array_key": "tap__gate_input_1",
+      "atol": 0.0002,
+      "axes": [
+        "atom",
+        "channel"
+      ],
+      "dtype": "float64",
+      "sha256": "dae986e02bb492e1a926ece932154bc81115bda532dcd281aec79c1aa33e7d96",
+      "shape": [
+        6,
+        9728
+      ],
+      "storage": "array",
+      "summary": {
+        "l2_norm": 238.7048174097981,
+        "max": 3.670111547146258,
+        "mean": -0.33093685396570743,
+        "min": -8.414094744863318
+      }
+    },
+    "gate_output_0": {
+      "array_key": "tap__gate_output_0",
+      "atol": 0.0002,
+      "axes": [
+        "atom",
+        "channel"
+      ],
+      "dtype": "float64",
+      "sha256": "b3d3b5f39ea5c78927f2e99ca55ef09ea7b224e8c16e4817c35925a94414aa4e",
+      "shape": [
+        6,
+        8192
+      ],
+      "storage": "array",
+      "summary": {
+        "l2_norm": 17.389286692835086,
+        "max": 0.7724325467063842,
+        "mean": -0.0070353286090332375,
+        "min": -0.5914379664579404
+      }
+    },
+    "gate_output_1": {
+      "array_key": "tap__gate_output_1",
+      "atol": 0.0002,
+      "axes": [
+        "atom",
+        "channel"
+      ],
+      "dtype": "float64",
+      "sha256": "8e438a0955e8162c383706a11b953f0f48195cdc22b56e488697272ab76c6def",
+      "shape": [
+        6,
+        8192
+      ],
+      "storage": "array",
+      "summary": {
+        "l2_norm": 36.28715304908023,
+        "max": 2.875570009120072,
+        "mean": -0.013586932646886438,
+        "min": -2.8380376870495323
+      }
+    },
+    "interaction_output_0": {
+      "array_key": "tap__interaction_output_0",
+      "atol": 0.0002,
+      "axes": [
+        "atom",
+        "channel",
+        "channel"
+      ],
+      "dtype": "float64",
+      "sha256": "ef05dd4bc88d0a23c729b2b27d947358d6a71dff19cf8735809934908e239b87",
+      "shape": [
+        6,
+        512,
+        16
+      ],
+      "storage": "array",
+      "summary": {
+        "l2_norm": 20.39327370840172,
+        "max": 0.9252295530999332,
+        "mean": -0.0004230297380668788,
+        "min": -0.8142183114137607
+      }
+    },
+    "interaction_output_1": {
+      "array_key": "tap__interaction_output_1",
+      "atol": 0.0002,
+      "axes": [
+        "atom",
+        "channel",
+        "channel"
+      ],
+      "dtype": "float64",
+      "sha256": "2640052d0db7250883681948769deba85b5e68b4fda8fedea4b7cdb6917980f8",
+      "shape": [
+        6,
+        512,
+        16
+      ],
+      "storage": "array",
+      "summary": {
+        "l2_norm": 39.80625243020792,
+        "max": 1.4232547016214656,
+        "mean": 0.001109887552564317,
+        "min": -1.4909762212355315
+      }
+    },
+    "linear_1_message_0": {
+      "array_key": "tap__linear_1_message_0",
+      "atol": 0.0002,
+      "axes": [
+        "atom",
+        "channel"
+      ],
+      "dtype": "float64",
+      "sha256": "bd553cbbc200f4f09b48fc5205153859d662dd66f6cd76812f74fc174cdfd7b8",
+      "shape": [
+        6,
+        9728
+      ],
+      "storage": "array",
+      "summary": {
+        "l2_norm": 3398.6764795612266,
+        "max": 72.92348652433112,
+        "mean": -3.7390975965523774,
+        "min": -141.07230074959014
+      }
+    },
+    "linear_1_message_1": {
+      "array_key": "tap__linear_1_message_1",
+      "atol": 0.0002,
+      "axes": [
+        "atom",
+        "channel"
+      ],
+      "dtype": "float64",
+      "sha256": "ccbfe7e1b4a06b30a60a46e313adc9842d649f9e62f7911f940d84baee7dd752",
+      "shape": [
+        6,
+        9728
+      ],
+      "storage": "array",
+      "summary": {
+        "l2_norm": 1712.3556892498102,
+        "max": 47.70562688214838,
+        "mean": -0.9258310539522244,
+        "min": -67.66698416832378
+      }
+    },
+    "linear_2_message_0": {
+      "array_key": "tap__linear_2_message_0",
+      "atol": 0.0002,
+      "axes": [
+        "atom",
+        "channel"
+      ],
+      "dtype": "float64",
+      "sha256": "6cf34544d1990b4ca45859d289b819e6d8e17f23bd5c98b080b6d17b918dd272",
+      "shape": [
+        6,
+        8192
+      ],
+      "storage": "array",
+      "summary": {
+        "l2_norm": 20.39327370840172,
+        "max": 0.9252295530999332,
+        "mean": -0.000423029738066879,
+        "min": -0.8142183114137607
+      }
+    },
+    "linear_2_message_1": {
+      "array_key": "tap__linear_2_message_1",
+      "atol": 0.0002,
+      "axes": [
+        "atom",
+        "channel"
+      ],
+      "dtype": "float64",
+      "sha256": "4da2ccf0152b203e108cd90c3474336a9eafb53290be418b2d696e58742bce63",
+      "shape": [
+        6,
+        8192
+      ],
+      "storage": "array",
+      "summary": {
+        "l2_norm": 39.80625243020792,
+        "max": 1.4232547016214656,
+        "mean": 0.0011098875525643172,
+        "min": -1.4909762212355315
+      }
+    },
+    "linear_message_0": {
+      "array_key": "tap__linear_message_0",
+      "atol": 0.0002,
+      "axes": [
+        "atom",
+        "channel"
+      ],
+      "dtype": "float64",
+      "sha256": "bd553cbbc200f4f09b48fc5205153859d662dd66f6cd76812f74fc174cdfd7b8",
+      "shape": [
+        6,
+        9728
+      ],
+      "storage": "array",
+      "summary": {
+        "l2_norm": 3398.6764795612266,
+        "max": 72.92348652433112,
+        "mean": -3.7390975965523774,
+        "min": -141.07230074959014
+      }
+    },
+    "linear_message_1": {
+      "array_key": "tap__linear_message_1",
+      "atol": 0.0002,
+      "axes": [
+        "atom",
+        "channel"
+      ],
+      "dtype": "float64",
+      "sha256": "ccbfe7e1b4a06b30a60a46e313adc9842d649f9e62f7911f940d84baee7dd752",
+      "shape": [
+        6,
+        9728
+      ],
+      "storage": "array",
+      "summary": {
+        "l2_norm": 1712.3556892498102,
+        "max": 47.70562688214838,
+        "mean": -0.9258310539522244,
+        "min": -67.66698416832378
+      }
+    },
+    "linear_up_0": {
+      "array_key": "tap__linear_up_0",
+      "atol": 0.0002,
+      "axes": [
+        "atom",
+        "channel"
+      ],
+      "dtype": "float64",
+      "sha256": "950fb5a196ea5f0d0e372e9ebe407fd563f22a1930dc7059f2d703b50db33f64",
+      "shape": [
+        6,
+        128
+      ],
+      "storage": "array",
+      "summary": {
+        "l2_norm": 8.349234930597081,
+        "max": 0.7721829625513231,
+        "mean": -0.008533574600780814,
+        "min": -0.9135453594057722
+      }
+    },
+    "linear_up_1": {
+      "array_key": "tap__linear_up_1",
+      "atol": 0.0002,
+      "axes": [
+        "atom",
+        "channel"
+      ],
+      "dtype": "float64",
+      "sha256": "cb3bb1e57a3edcd5458e26d95a40b299c19a75260f49c643a549ab18359421d7",
+      "shape": [
+        6,
+        512
+      ],
+      "storage": "array",
+      "summary": {
+        "l2_norm": 22.42648598409651,
+        "max": 2.987422130620469,
+        "mean": -0.0033759177873997266,
+        "min": -2.374103086677475
+      }
+    },
+    "message_0": {
+      "array_key": "tap__message_0",
+      "atol": 0.0002,
+      "axes": [
+        "atom",
+        "channel"
+      ],
+      "dtype": "float64",
+      "sha256": "73eacea572e72d4936e12a6a0eb6fe42e90965df3aebadd8b8f38e5efd7e6c50",
+      "shape": [
+        6,
+        2048
+      ],
+      "storage": "array",
+      "summary": {
+        "l2_norm": 538.4692625389908,
+        "max": 48.233676216874635,
+        "mean": -0.002843498917263848,
+        "min": -67.10224311544536
+      }
+    },
+    "message_1": {
+      "array_key": "tap__message_1",
+      "atol": 0.0002,
+      "axes": [
+        "atom",
+        "channel"
+      ],
+      "dtype": "float64",
+      "sha256": "f03de9fd8fd625e7eb343a56ac82996e1955dc36a678e980d34cd0a28ac4a24a",
+      "shape": [
+        6,
+        5120
+      ],
+      "storage": "array",
+      "summary": {
+        "l2_norm": 690.1609803253319,
+        "max": 59.90430773073655,
+        "mean": 0.02015527584743624,
+        "min": -60.81587210787919
+      }
+    },
+    "mji_0": {
+      "array_key": "tap__mji_0",
+      "atol": 0.0002,
+      "axes": [
+        "edge",
+        "channel"
+      ],
+      "dtype": "float64",
+      "sha256": "88a9e94709463b4e264160e2956da5cf35ce58218b07642eac7afb864a0221c2",
+      "shape": [
+        30,
+        2048
+      ],
+      "storage": "array",
+      "summary": {
+        "l2_norm": 535.6046474938433,
+        "max": 45.245784378553736,
+        "mean": -0.0005686997834527705,
+        "min": -43.77908418559264
+      }
+    },
+    "mji_1": {
+      "array_key": "tap__mji_1",
+      "atol": 0.0002,
+      "axes": [
+        "edge",
+        "channel"
+      ],
+      "dtype": "float64",
+      "sha256": "3f3a8f7af194e777423393f817cd0568c33bc79f07de3630aae52756cbdcf204",
+      "shape": [
+        30,
+        5120
+      ],
+      "storage": "array",
+      "summary": {
+        "l2_norm": 727.5748052942889,
+        "max": 61.0032300238627,
+        "mean": 0.004031055169487247,
+        "min": -58.20657211994806
+      }
+    },
+    "node_attrs": {
+      "array_key": "tap__node_attrs",
+      "atol": 0.0002,
+      "axes": [
+        "atom",
+        "channel"
+      ],
+      "dtype": "float64",
+      "sha256": "b22b2d77eacd856b41a3fdc12b0ad3794ff4c65f14bfaad2effb7a6fd0aed01a",
+      "shape": [
+        6,
+        89
+      ],
+      "storage": "array",
+      "summary": {
+        "l2_norm": 2.449489742783178,
+        "max": 1.0,
+        "mean": 0.011235955056179775,
+        "min": 0.0
+      }
+    },
+    "node_e0": {
+      "array_key": "tap__node_e0",
+      "atol": 0.0002,
+      "axes": [
+        "atom"
+      ],
+      "dtype": "float64",
+      "sha256": "98431c89ef6bdb96ce0df7b67737b166f7d4f4122e3388fba75f261ff132104a",
+      "shape": [
+        6
+      ],
+      "storage": "array",
+      "summary": {
+        "l2_norm": 3.2351298931996193,
+        "max": -1.0784069299697876,
+        "mean": -1.2872795661290486,
+        "min": -1.7050248384475708
+      }
+    },
+    "node_feats_embedding": {
+      "array_key": "tap__node_feats_embedding",
+      "atol": 0.0002,
+      "axes": [
+        "atom",
+        "channel"
+      ],
+      "dtype": "float64",
+      "sha256": "ef4d97173e7d33ade2430d490846b38dfd727bba0ec72a970f6630922fca0bd9",
+      "shape": [
+        6,
+        512
+      ],
+      "storage": "array",
+      "summary": {
+        "l2_norm": 5.760636697745742,
+        "max": 0.312317969820404,
+        "mean": 0.004298654319677526,
+        "min": -0.3521307931222357
+      }
+    },
+    "node_feats_out": {
+      "array_key": "tap__node_feats_out",
+      "atol": 0.0002,
+      "axes": [
+        "atom",
+        "channel"
+      ],
+      "dtype": "float64",
+      "sha256": "c086521b58ae94f8c3e8a628b4eb1e42ed986259b44636d15d86ef17999428f2",
+      "shape": [
+        6,
+        2560
+      ],
+      "storage": "array",
+      "summary": {
+        "l2_norm": 73.25620580415297,
+        "max": 6.15904105732485,
+        "mean": -0.002645879048692855,
+        "min": -5.508549700417328
+      }
+    },
+    "node_feats_res_0": {
+      "array_key": "tap__node_feats_res_0",
+      "atol": 0.0002,
+      "axes": [
+        "atom",
+        "channel"
+      ],
+      "dtype": "float64",
+      "sha256": "9c06ecf5d0946572b545efb6a1d0fe4a99a3fa1185c2e718c804120be679fb0b",
+      "shape": [
+        6,
+        9728
+      ],
+      "storage": "array",
+      "summary": {
+        "l2_norm": 173.55855871503,
+        "max": 3.1973393786505113,
+        "mean": -0.1947638565120059,
+        "min": -6.970574463467276
+      }
+    },
+    "node_feats_res_1": {
+      "array_key": "tap__node_feats_res_1",
+      "atol": 0.0002,
+      "axes": [
+        "atom",
+        "channel"
+      ],
+      "dtype": "float64",
+      "sha256": "4f003fdaf3c246918f2772ebf30e10983d910723d5cdfacb4666182b00d8a130",
+      "shape": [
+        6,
+        9728
+      ],
+      "storage": "array",
+      "summary": {
+        "l2_norm": 207.7046163383562,
+        "max": 3.447245912419003,
+        "mean": -0.28304705427363175,
+        "min": -7.0439858160697915
+      }
+    },
+    "normalized_message_0": {
+      "array_key": "tap__normalized_message_0",
+      "atol": 0.0002,
+      "axes": [
+        "atom",
+        "channel"
+      ],
+      "dtype": "float64",
+      "sha256": "99295a209333a4b5f3dfabd040c483d3d5c34226f80ecf43b0a52ff7de973d5d",
+      "shape": [
+        6,
+        9728
+      ],
+      "storage": "array",
+      "summary": {
+        "l2_norm": 169.34583704135756,
+        "max": 3.630311604258038,
+        "mean": -0.18631850817205026,
+        "min": -7.016567532333708
+      }
+    },
+    "normalized_message_1": {
+      "array_key": "tap__normalized_message_1",
+      "atol": 0.0002,
+      "axes": [
+        "atom",
+        "channel"
+      ],
+      "dtype": "float64",
+      "sha256": "0719b2cbb7da159f8c606f1b108aae7b09375a321a1279cb217ecbd70338d116",
+      "shape": [
+        6,
+        9728
+      ],
+      "storage": "array",
+      "summary": {
+        "l2_norm": 88.57194652362617,
+        "max": 2.4658688032706535,
+        "mean": -0.04788979969207562,
+        "min": -3.4976566953890647
+      }
+    },
+    "pair_node_energy": {
+      "array_key": "tap__pair_node_energy",
+      "atol": 0.0002,
+      "axes": [
+        "atom"
+      ],
+      "dtype": "float64",
+      "sha256": "3e54860d400a8fc4f664c4d528d463e184702ac4cc7a2fa0d588f6f5a31c38f9",
+      "shape": [
+        6
+      ],
+      "storage": "array",
+      "summary": {
+        "l2_norm": 4.0364370998153146e-05,
+        "max": 2.3284142231637563e-05,
+        "mean": 1.5522761486766473e-05,
+        "min": 1.0801147827100183e-05
+      }
+    },
+    "product_output_0": {
+      "array_key": "tap__product_output_0",
+      "atol": 0.0002,
+      "axes": [
+        "atom",
+        "channel"
+      ],
+      "dtype": "float64",
+      "sha256": "d67662bf95681fcbb91e82b09ea8564eb1c3662e3bbe170e0a7d8da0eb16f21d",
+      "shape": [
+        6,
+        2048
+      ],
+      "storage": "array",
+      "summary": {
+        "l2_norm": 27.858023658036803,
+        "max": 5.840671293853274,
+        "mean": 0.00035782497683485586,
+        "min": -4.672520601615103
+      }
+    },
+    "product_output_1": {
+      "array_key": "tap__product_output_1",
+      "atol": 0.0002,
+      "axes": [
+        "atom",
+        "channel"
+      ],
+      "dtype": "float64",
+      "sha256": "05493a09e1d4abaece4ef22897645ee1ec03f6a34f0704820f150f88ada2cd8a",
+      "shape": [
+        6,
+        512
+      ],
+      "storage": "array",
+      "summary": {
+        "l2_norm": 67.7525070140484,
+        "max": 6.15904105732485,
+        "mean": -0.014660695150803702,
+        "min": -5.508549700417328
+      }
+    },
+    "radial_cutoff": {
+      "array_key": "tap__radial_cutoff",
+      "atol": 0.0002,
+      "axes": [
+        "edge",
+        "channel"
+      ],
+      "dtype": "float64",
+      "sha256": "59d431fe5c6ce312ca7d6ed913f635a431b3e7a052241e784abf325cb54badf8",
+      "shape": [
+        30,
+        1
+      ],
+      "storage": "array",
+      "summary": {
+        "l2_norm": 4.727143596839818,
+        "max": 0.9983449276416,
+        "mean": 0.8416285083633898,
+        "min": 0.3659416714279895
+      }
+    },
+    "readout_output_0": {
+      "array_key": "tap__readout_output_0",
+      "atol": 0.0002,
+      "axes": [
+        "atom"
+      ],
+      "dtype": "float64",
+      "sha256": "690ad44262d87fc844d7935227ff33b54baa4a3cec884e46a87b066d05defa34",
+      "shape": [
+        6
+      ],
+      "storage": "array",
+      "summary": {
+        "l2_norm": 9.634109875777115,
+        "max": -2.2062220299220114,
+        "mean": -3.513894764341328,
+        "min": -6.067472458128988
+      }
+    },
+    "readout_output_1": {
+      "array_key": "tap__readout_output_1",
+      "atol": 0.0002,
+      "axes": [
+        "atom"
+      ],
+      "dtype": "float64",
+      "sha256": "13f14de6f4f118bc34d038bc83e682a5fe2381a306e240bc09f83259a16be0ba",
+      "shape": [
+        6
+      ],
+      "storage": "array",
+      "summary": {
+        "l2_norm": 2.392906351482797,
+        "max": -0.8266928565757282,
+        "mean": -0.9666049743897686,
+        "min": -1.1786419239027226
+      }
+    },
+    "sc_0": {
+      "array_key": "tap__sc_0",
+      "atol": 0.0002,
+      "axes": [
+        "atom",
+        "channel"
+      ],
+      "dtype": "float64",
+      "sha256": "360b8375b67425fac08eee5ffaf34f655b06f42245ced6142bcb90dac861384b",
+      "shape": [
+        6,
+        2048
+      ],
+      "storage": "array",
+      "summary": {
+        "l2_norm": 24.427037928763955,
+        "max": 4.689483077287735,
+        "mean": -0.0009565314825489935,
+        "min": -3.8726512634409285
+      }
+    },
+    "sc_1": {
+      "array_key": "tap__sc_1",
+      "atol": 0.0002,
+      "axes": [
+        "atom",
+        "channel"
+      ],
+      "dtype": "float64",
+      "sha256": "13f671389e3fdbc329fb950ae5133809599c7750f5e26aabcfea3d9b8cec40ad",
+      "shape": [
+        6,
+        512
+      ],
+      "storage": "array",
+      "summary": {
+        "l2_norm": 61.115100446165044,
+        "max": 5.095629667723329,
+        "mean": 0.0015255620977807707,
+        "min": -5.046146527380117
+      }
+    },
+    "source_embedding_0": {
+      "array_key": "tap__source_embedding_0",
+      "atol": 0.0002,
+      "axes": [
+        "atom",
+        "channel"
+      ],
+      "dtype": "float64",
+      "sha256": "8c29b1c99aec6bd7135631c924acbcda0799578131f22f9178e3e15d6525c269",
+      "shape": [
+        6,
+        512
+      ],
+      "storage": "array",
+      "summary": {
+        "l2_norm": 1.4701424419396019,
+        "max": 0.2441124797435158,
+        "mean": -0.0004122431536013931,
+        "min": -0.22437037607353938
+      }
+    },
+    "source_embedding_1": {
+      "array_key": "tap__source_embedding_1",
+      "atol": 0.0002,
+      "axes": [
+        "atom",
+        "channel"
+      ],
+      "dtype": "float64",
+      "sha256": "71e39afcfdfaf18f027f0a1a3845e169fe54fac2023664c3ee36f28aeca87920",
+      "shape": [
+        6,
+        512
+      ],
+      "storage": "array",
+      "summary": {
+        "l2_norm": 0.8663493095143959,
+        "max": 0.19352484121265226,
+        "mean": 0.00015441262471777505,
+        "min": -0.17806015332333255
+      }
+    },
+    "target_embedding_0": {
+      "array_key": "tap__target_embedding_0",
+      "atol": 0.0002,
+      "axes": [
+        "atom",
+        "channel"
+      ],
+      "dtype": "float64",
+      "sha256": "6080d8e65be6d4791d7aa367a0c107441ef405b75c52755c10e6579f3acad6ff",
+      "shape": [
+        6,
+        512
+      ],
+      "storage": "array",
+      "summary": {
+        "l2_norm": 1.3818982239199666,
+        "max": 0.2359339530097326,
+        "mean": 0.0024342522499326636,
+        "min": -0.1334411036052728
+      }
+    },
+    "target_embedding_1": {
+      "array_key": "tap__target_embedding_1",
+      "atol": 0.0002,
+      "axes": [
+        "atom",
+        "channel"
+      ],
+      "dtype": "float64",
+      "sha256": "6aa1665e46e4cf8a47480e3c7670a1433780ebac991699abeca10e059aea2397",
+      "shape": [
+        6,
+        512
+      ],
+      "storage": "array",
+      "summary": {
+        "l2_norm": 0.8882895854329516,
+        "max": 0.28297071701811627,
+        "mean": 0.0008396023380104857,
+        "min": -0.06370090774025682
+      }
+    },
+    "tp_weights_0": {
+      "array_key": "tap__tp_weights_0",
+      "atol": 0.0002,
+      "axes": [
+        "edge",
+        "channel"
+      ],
+      "dtype": "float64",
+      "sha256": "8987bdd891dc631d18b7c439b4093bfe86224236876e98b614f406c975d678db",
+      "shape": [
+        30,
+        512
+      ],
+      "storage": "array",
+      "summary": {
+        "l2_norm": 860.8689448802597,
+        "max": 37.127284913175515,
+        "mean": 0.20407163099539324,
+        "min": -41.62910467174933
+      }
+    },
+    "tp_weights_1": {
+      "array_key": "tap__tp_weights_1",
+      "atol": 0.0002,
+      "axes": [
+        "edge",
+        "channel"
+      ],
+      "dtype": "float64",
+      "sha256": "47459287be0b6edaa5ea2fccb072ed1afc591301b104be39d4e47d39f20eac8d",
+      "shape": [
+        30,
+        1280
+      ],
+      "storage": "array",
+      "summary": {
+        "l2_norm": 1232.872293073921,
+        "max": 29.83996569921884,
+        "mean": 0.16826970194530752,
+        "min": -31.044036667126885
+      }
+    },
+    "zbl_edge_energy": {
+      "array_key": "tap__zbl_edge_energy",
+      "atol": 0.0002,
+      "axes": [
+        "edge",
+        "channel"
+      ],
+      "dtype": "float64",
+      "sha256": "4cd441fdf698db20292f9b7c9dd16683065627f5638184c140d9525111942022",
+      "shape": [
+        30,
+        1
+      ],
+      "storage": "array",
+      "summary": {
+        "l2_norm": 3.301453883636312e-05,
+        "max": 1.248299440156168e-05,
+        "mean": 3.104552297353295e-06,
+        "min": -0.0
+      }
+    }
+  },
+  "values_sha256": "088c304836d7e59f76d3f824c31e0a4f7f41df43000aed57bf620b20a26f1e94"
+}

@@ -86,7 +86,7 @@ def test_extraction_uses_verified_pinned_checkpoint_without_weakening_parity():
         "--chemical-symbols H O -o extract_test.json",
         '("float64", 1e-10, 1e-9)',
         '("float32", 1e-4, 1e-4)',
-        'for routing in ("direct", "reference"):',
+        'streamed_edges="direct"',
         "universal_atoms.get_potential_energy()",
         "universal_atoms.get_forces()",
     ):

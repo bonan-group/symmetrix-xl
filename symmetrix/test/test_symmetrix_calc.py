@@ -4,6 +4,7 @@
 import builtins
 import json
 import os
+import sys
 
 import numpy as np
 import pytest
@@ -15,7 +16,6 @@ from ase.atoms import Atoms
 from ase.build import bulk
 from ase.calculators.calculator import Calculator
 from ase.md.npt import NPT
-from ase.stress import full_3x3_to_voigt_6_stress
 from symmetrix.corrections import CorrectionPipeline, D2Correction, D3Correction
 
 try:
@@ -51,20 +51,43 @@ from model_downloads import test_model_cache_dir
 @pytest.mark.parametrize(
     ("kwargs", "message"),
     [
-        ({"allow_fixed_workspace": 1}, "allow_fixed_workspace must be a bool"),
+        ({"use_tiled_execution": 1}, "use_tiled_execution must be a bool"),
         (
-            {"allow_fixed_workspace": True, "streamed_edges": "materialized"},
-            "allow_fixed_workspace=True requires streamed_edges='direct'",
-        ),
-        (
-            {"allow_fixed_workspace": True, "execution_profile": "speed"},
-            "allow_fixed_workspace=True requires execution_profile='capacity'",
+            {"use_tiled_execution": True, "execution_profile": "speed"},
+            "use_tiled_execution=True requires execution_profile='capacity'",
         ),
     ],
 )
 def test_fixed_workspace_opt_in_validation(tmp_path, kwargs, message):
     with pytest.raises(ValueError, match=message):
         Symmetrix(tmp_path / "unused.json", **kwargs)
+
+
+def test_staged_metal_requests(tmp_path, monkeypatch):
+    """`metal=True` with staged is refused by name before any platform check.
+
+    No Metal staged route exists in this release, so the request used to be
+    accepted on macOS with the Metal request silently ignored. Both platform
+    states raise the same refusal, and the model path does not exist: the
+    refusal precedes every model and device check.
+    """
+    for platform in ("linux", "darwin"):
+        monkeypatch.setattr(sys, "platform", platform)
+        with pytest.raises(ValueError, match="staged") as refused:
+            Symmetrix(
+                tmp_path / "unused.json",
+                metal=True,
+                execution_pipeline="staged",
+            )
+        assert "Metal" in str(refused.value)
+
+
+def test_staged_metal_request_through_the_environment(tmp_path, monkeypatch):
+    """The environment-selected staged route refuses `metal=True` the same way."""
+    monkeypatch.setenv("SYMMETRIX_EXECUTION_PIPELINE", "staged")
+    with pytest.raises(ValueError, match="staged") as refused:
+        Symmetrix(tmp_path / "unused.json", metal=True)
+    assert "Metal" in str(refused.value)
 
 
 def test_python_graph_cardinality_guard_rejects_unrepresentable_topology():
@@ -731,23 +754,6 @@ def test_compute_macefield_rejects_a_direct_evaluator_without_the_field_surface(
     assert calculator.evaluator.reduced == []
 
 
-def test_reduced_execution_reports_a_missing_broad_entry_point():
-    class UnreducedEvaluator:
-        streamed_edges_mode = "materialized"
-
-    calculator = object.__new__(Symmetrix)
-    calculator.evaluator = UnreducedEvaluator()
-
-    with pytest.raises(
-        RuntimeError,
-        match=(
-            r"family 'MACE' declares the 'reduced' evaluator capability, but the "
-            r"evaluator does not provide 'compute_node_energies_forces'"
-        ),
-    ):
-        calculator._compute_mace(_prepared_inputs())
-
-
 def _bare_neighbor_cache_calculator(cutoff=2.5, skin=0.4):
     calculator = object.__new__(Symmetrix)
     calculator._alchemical = None
@@ -758,6 +764,10 @@ def _bare_neighbor_cache_calculator(cutoff=2.5, skin=0.4):
     calculator.neighbor_cache_reuse_count = 0
     calculator.neighbor_cache_geometry_update_count = 0
     calculator.neighbor_cache_host_geometry_materialization_count = 0
+    calculator.prepared_graph_prepare_count = 0
+    calculator._execution_graph_identity = None
+    calculator._execution_graph_native_generation = 0
+    calculator._field_factorized_graph_cache = None
     calculator._execution_native_geometry_identity = None
     calculator._execution_native_cell_identity = None
     calculator._native_model_type = "MACE"
@@ -1594,98 +1604,6 @@ def test_fractional_execution_cell_update_defers_cartesian_materialization():
     np.testing.assert_allclose(np.linalg.norm(host_inputs[5], axis=1), [0.99, 0.99])
 
 
-def test_native_all_interactions_geometry_prepares_candidates_once_and_submits_positions():
-    class NativeGeometryEvaluator:
-        streamed_edges_mode = "generic"
-
-        def __init__(self):
-            self.atomic_numbers = [1]
-            self.graphs = []
-            self.geometry = []
-            self.positions = []
-
-        def _prepare_all_interactions_graph(self, *topology):
-            self.graphs.append(topology)
-            return 23
-
-        def _prepare_all_interactions_geometry(self, token, *geometry):
-            self.geometry.append((token, geometry))
-
-        def _compute_prepared_all_interactions_positions(self, token, positions):
-            self.positions.append((token, positions.copy()))
-
-        def compute_node_energies_forces(self, *args):
-            raise AssertionError("native all must not submit host edge arrays")
-
-    atoms = Atoms(
-        "H2",
-        positions=[[0.1, 0.0, 0.0], [9.1, 0.0, 0.0]],
-        cell=[10.0, 10.0, 10.0],
-        pbc=True,
-    )
-    calculator = _bare_neighbor_cache_calculator(cutoff=2.0, skin=0.4)
-    calculator.evaluator = NativeGeometryEvaluator()
-
-    inputs = calculator._mace_inputs(atoms, native_geometry=True)
-    assert inputs[5] is None and inputs[6] is None
-    assert calculator._compute_mace(inputs, atoms=atoms) == 23
-    assert len(calculator.evaluator.graphs) == 1
-    assert len(calculator.evaluator.geometry) == 1
-    assert len(calculator.evaluator.positions) == 1
-
-    atoms.positions[1, 0] -= 10.0
-    reused = calculator._mace_inputs(atoms, native_geometry=True)
-    assert calculator._compute_mace(reused, atoms=atoms) == 23
-    assert calculator.neighbor_cache_build_count == 1
-    assert calculator.neighbor_cache_reuse_count == 1
-    assert len(calculator.evaluator.graphs) == 1
-    assert len(calculator.evaluator.geometry) == 1
-    assert len(calculator.evaluator.positions) == 2
-    np.testing.assert_allclose(
-        calculator.evaluator.positions[-1][1], atoms.positions.reshape(-1)
-    )
-
-    atoms.positions[1, 1] += 0.3
-    rebuilt = calculator._mace_inputs(atoms, native_geometry=True)
-    assert calculator._compute_mace(rebuilt, atoms=atoms) == 23
-    assert calculator.neighbor_cache_build_count == 2
-    assert len(calculator.evaluator.graphs) == 2
-    assert len(calculator.evaluator.geometry) == 2
-    assert len(calculator.evaluator.positions) == 3
-
-
-def test_collect_results_preserves_materialized_stress_fallback():
-    class MaterializedEvaluator:
-        node_energies = np.array([1.0, 2.0])
-        node_forces = np.array([[1.0, 2.0, 3.0], [-1.0, -2.0, -3.0]])
-
-        def _reduce_atom_forces(self, num_nodes, receivers, sources, token):
-            return np.zeros((num_nodes, 3))
-
-    calculator = object.__new__(Symmetrix)
-    calculator._alchemical = None
-    calculator.evaluator = MaterializedEvaluator()
-    calculator.implemented_properties = list(Symmetrix.implemented_properties)
-    calculator._model_has_field_coupling = False
-    xyz = np.array([[2.0, 0.5, -0.25], [-2.0, -0.5, 0.25]])
-    inputs = (
-        2,
-        [0, 0],
-        np.array([1, 1]),
-        np.array([1, 0]),
-        [0, 0],
-        xyz,
-        np.linalg.norm(xyz, axis=1),
-        np.array([0, 1]),
-    )
-    atoms = Atoms("H2", positions=[[0, 0, 0], [1, 0, 0]], cell=[5, 5, 5], pbc=True)
-    expected = full_3x3_to_voigt_6_stress(
-        (-MaterializedEvaluator.node_forces.T @ xyz) / atoms.get_volume()
-    )
-    results = calculator._collect_mace_results(atoms, inputs, ["stress"])
-    np.testing.assert_array_equal(results["stress"], expected)
-
-
 def test_collect_results_uses_mace_effective_volume_for_zero_cell_stress():
     class StressEvaluator:
         node_energies = np.array([0.0, 0.0])
@@ -1797,7 +1715,8 @@ def test_calc_caching(monkeypatch, generated_standard_mace_zbl_model):
 
     calc = Symmetrix(
         generated_standard_mace_zbl_model,
-        streamed_edges="reference",
+        streamed_edges="direct",
+        execution_profile="speed",
     )
     atoms.calc = calc
 
@@ -1829,6 +1748,8 @@ def _fake_base_correction_calculator(configuration):
     calc = object.__new__(Symmetrix)
     Calculator.__init__(calc)
     calc._is_mace_les = False
+    calc._mh1_pipeline_active = False
+    calc.policy_resolution = None
     calc._alchemical = None
     main_cache = type(
         "MainGraphCache",
@@ -2074,7 +1995,7 @@ def test_legacy_dispersion_translates_to_native_d3_without_torch_dftd(
     with pytest.warns(FutureWarning, match="corrections"):
         calc = Symmetrix(
             compact_mace_model,
-            streamed_edges="reference",
+            streamed_edges="direct",
             dispersion=True,
             dispersion_damping="zero",
             dispersion_xc="pbe",
@@ -2100,7 +2021,7 @@ def test_preferred_corrections_constructor_runs_native_ase_evaluation(
     )
     atoms.calc = Symmetrix(
         compact_mace_model,
-        streamed_edges="reference",
+        streamed_edges="direct",
         corrections=[D2Correction(cutoff=4.0)],
     )
 
@@ -2169,6 +2090,8 @@ def test_ase_npt_reuses_stress_and_factorized_skin_topology():
 
     calculator = object.__new__(Symmetrix)
     calculator._alchemical = None
+    calculator._mh1_pipeline_active = False
+    calculator.policy_resolution = None
     Calculator.__init__(calculator)
     calculator.evaluator = NPTFactorizedEvaluator()
     calculator.cutoff = 2.0
@@ -2177,6 +2100,9 @@ def test_ase_npt_reuses_stress_and_factorized_skin_topology():
     calculator.neighbor_cache_build_count = 0
     calculator.neighbor_cache_reuse_count = 0
     calculator.neighbor_cache_geometry_update_count = 0
+    calculator.prepared_graph_prepare_count = 0
+    calculator._execution_graph_identity = None
+    calculator._execution_graph_native_generation = 0
     calculator.neighbor_cache_host_geometry_materialization_count = 0
     calculator._execution_native_geometry_identity = None
     calculator._execution_native_cell_identity = None
@@ -2239,7 +2165,8 @@ def test_symmetrix_calc_finite_diff(generated_standard_mace_zbl_model):
     calc = Symmetrix(
         generated_standard_mace_zbl_model,
         dtype="float64",
-        streamed_edges="reference",
+        streamed_edges="direct",
+        execution_profile="speed",
     )
     do_grad_test(atoms, calc, True)
 
@@ -2250,7 +2177,8 @@ def test_stress_uses_the_cell_volume_on_nonperiodic_axes(
     calc = Symmetrix(
         generated_standard_mace_zbl_model,
         dtype="float64",
-        streamed_edges="reference",
+        streamed_edges="direct",
+        execution_profile="speed",
     )
     try:
         from ase.calculators.fd import calculate_numerical_stress
@@ -2295,7 +2223,8 @@ def test_native_results_are_new_float64_arrays(generated_standard_mace_zbl_model
     calc = Symmetrix(
         generated_standard_mace_zbl_model,
         dtype="float64",
-        streamed_edges="reference",
+        streamed_edges="direct",
+        execution_profile="speed",
     )
     # ZBL-only fixture energy: keep the H-O contacts inside 2 A.
     atoms = Atoms(
@@ -2338,7 +2267,8 @@ def test_native_results_are_new_float64_arrays(generated_standard_mace_zbl_model
     fresh = Symmetrix(
         generated_standard_mace_zbl_model,
         dtype="float64",
-        streamed_edges="reference",
+        streamed_edges="direct",
+        execution_profile="speed",
     )
     fresh.calculate(start, ["stress"])
     np.testing.assert_allclose(fresh.results["stress"], stress, rtol=1e-12, atol=0.0)
@@ -2358,7 +2288,6 @@ def test_mace_onthefly_calc_finite_diff(mace_foundation_model):
     calc = Symmetrix(
         mace_foundation_model,
         species=[1, 8],
-        radial_format="compact",
         dtype="float64",
     )
     do_grad_test(atoms, calc, True)
@@ -2380,7 +2309,6 @@ def test_symmetrix_vs_pytorch(mace_foundation_model):
     calc_sym = Symmetrix(
         mace_foundation_model,
         species=[1, 8],
-        radial_format="compact",
         dtype="float64",
     )
     atoms_s.calc = calc_sym
@@ -2644,18 +2572,8 @@ def test_compact_macefield_calculator_replaces_active_composition_cache(
 
     if not native_symmetrix._kokkos_is_initialized():
         native_symmetrix._init_kokkos()
-    partial_node_types = np.asarray([0, 99], dtype=np.int32)[::2]
-    partial_num_neigh = np.asarray([1, 99], dtype=np.int32)[::2]
-    partial_neigh_types = np.asarray([3, 99], dtype=np.int32)[::2]
-    partial_r = np.asarray([1.5, 99.0], dtype=float)[::2]
     evaluator = native_symmetrix.MACEKokkos(str(json_path))
-    evaluator.compute_R1(
-        1,
-        partial_node_types,
-        partial_num_neigh,
-        partial_neigh_types,
-        partial_r,
-    )
+    evaluator.prepare_active_types(np.asarray([0, 3], dtype=np.int32))
     assert evaluator.active_atomic_numbers == [7, 13]
 
     structures = (
@@ -2858,7 +2776,8 @@ def test_macefield_native_json_accepts_singleton_graph_field(monkeypatch, tmp_pa
     atoms.calc = Symmetrix(
         json_path,
         dtype="float64",
-        streamed_edges="reference",
+        streamed_edges="direct",
+        _defer_direct_jit=True,
     )
 
     assert np.isfinite(atoms.get_potential_energy())
@@ -2943,7 +2862,8 @@ def test_macefield_native_json_polarization_uses_single_native_field_call(
     atoms.calc = Symmetrix(
         json_path,
         dtype="float64",
-        streamed_edges="reference",
+        streamed_edges="direct",
+        _defer_direct_jit=True,
     )
 
     assert np.allclose(
@@ -3018,7 +2938,8 @@ def test_macefield_native_json_polarizability_uses_native_field_hessian(
     atoms.calc = Symmetrix(
         json_path,
         dtype="float64",
-        streamed_edges="reference",
+        streamed_edges="direct",
+        _defer_direct_jit=True,
     )
 
     expected = (
@@ -3098,7 +3019,8 @@ def test_macefield_native_json_becs_use_native_force_field_derivative(
     atoms.calc = Symmetrix(
         json_path,
         dtype="float64",
-        streamed_edges="reference",
+        streamed_edges="direct",
+        _defer_direct_jit=True,
     )
 
     num_nodes, _, _, j_list, _, xyz, _, i_list = atoms.calc._mace_inputs(atoms)
@@ -3177,7 +3099,8 @@ def test_macefield_native_json_cache_tracks_only_electric_field(monkeypatch, tmp
     atoms.calc = Symmetrix(
         json_path,
         dtype="float64",
-        streamed_edges="reference",
+        streamed_edges="direct",
+        _defer_direct_jit=True,
     )
 
     assert np.isfinite(atoms.get_potential_energy())
@@ -3243,7 +3166,8 @@ def test_macefield_native_json_calculator_electric_field_override(
     atoms.calc = Symmetrix(
         json_path,
         dtype="float64",
-        streamed_edges="reference",
+        streamed_edges="direct",
+        _defer_direct_jit=True,
     )
 
     atoms.calc.electric_field = [0.0, 0.0, 0.02]
@@ -3323,7 +3247,8 @@ def test_macefield_json_with_kokkos_requested_constructs_kokkos_evaluator(
     calc = Symmetrix(
         json_path,
         dtype="float64",
-        streamed_edges="reference",
+        streamed_edges="direct",
+        _defer_direct_jit=True,
     )
 
     assert constructed == ["init", "kokkos"]
@@ -3383,7 +3308,8 @@ def test_plain_mace_model_uses_native_symmetrix_path(monkeypatch, tmp_path):
     calc = Symmetrix(
         tmp_path / "plain.model",
         dtype="float64",
-        streamed_edges="reference",
+        streamed_edges="direct",
+        _defer_direct_jit=True,
     )
 
     assert calc.evaluator.r_cut == 3.0

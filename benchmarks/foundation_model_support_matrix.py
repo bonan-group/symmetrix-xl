@@ -527,19 +527,7 @@ def run_worker(args) -> dict:
     directed_edges = len(direct_inputs[6])
     direct_values = evaluate(direct, atoms.copy())
     identity = direct_identity(direct, args.backend, args.profile)
-    non_compiled_options = dict(options)
-    non_compiled_options.pop("_debug_execution_plan", None)
-    non_compiled = Symmetrix(
-        args.compact_model, streamed_edges="non-compiled", **non_compiled_options
-    )
-    non_compiled_values = evaluate(non_compiled, atoms.copy())
-    errors = numerical_errors(non_compiled_values, direct_values, len(atoms))
-    limits = manifest["tolerances"][args.dtype]
-    failed_parity_fields = parity_failures(errors, limits)
-    failures = [
-        *identity["gate_failures"],
-        *[f"{name} exceeds tolerance" for name in failed_parity_fields],
-    ]
+    failures = list(identity["gate_failures"])
     cross_precision = None
     if args.reference_output is not None:
         reference_record = json.loads(args.reference_output.read_text())
@@ -612,7 +600,6 @@ def run_worker(args) -> dict:
             "build_info": build_info,
         },
         "direct": identity,
-        "parity": {"errors": errors, "tolerances": limits},
         "cross_precision": cross_precision,
         "failures": failures,
         "outputs": {

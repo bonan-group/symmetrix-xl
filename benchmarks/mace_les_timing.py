@@ -668,7 +668,7 @@ def run(args: argparse.Namespace) -> dict:
         graph_generation_before_warmup,
         graph_generation_before_timing,
         graph_generation_after_timing,
-        require_prepared_graph=args.streamed_edges == "direct",
+        require_prepared_graph=True,
     )
 
     results = calculator.results
@@ -713,11 +713,7 @@ def run(args: argparse.Namespace) -> dict:
         "backend": descriptor["backend"],
         "backend_selector": descriptor["selector"],
         "kokkos_execution_space": execution_space,
-        "execution_mode": (
-            "prepared-direct"
-            if args.streamed_edges == "direct"
-            else "generic-full-graph"
-        ),
+        "execution_mode": "prepared-direct",
         "streamed_edges": args.streamed_edges,
         "execution_profile": args.execution_profile,
         "jit_status": calculator.jit_status,
@@ -851,9 +847,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--skin", type=float, default=0.0)
     parser.add_argument("--warmups", type=int, default=3)
     parser.add_argument("--samples", type=int, default=10)
-    parser.add_argument(
-        "--streamed-edges", choices=("reference", "direct"), default="reference"
-    )
+    parser.add_argument("--streamed-edges", choices=("direct",), default="direct")
     parser.add_argument(
         "--execution-profile", choices=("speed", "capacity"), default="speed"
     )

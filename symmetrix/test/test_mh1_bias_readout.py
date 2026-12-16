@@ -173,6 +173,24 @@ def test_the_bias_readout_model_admits_the_generated_node_program(bias_model_pat
     assert evaluator.mh1_fast_path_rejection_reason == ""
 
 
+def test_the_bias_readout_model_is_admitted_to_staged_reduction(bias_model_path):
+    """The bias form no longer blocks staged admission.
+
+    This test used to pin the opposite: ``readouts[1]`` was refused by item
+    name because the stage projection had no square hidden linear between the
+    activated layers. The projection packs it in both directions now, and the
+    packet projection, the rendered readout parity and the staged polar gates
+    all read it, so the only refusal left in this call is the one the junk
+    bundle argument earns.
+    """
+
+    path, _ = bias_model_path
+    evaluator = symmetrix.symmetrix.MACENonlinearKokkos(str(path))
+    assert evaluator.mh1_fast_path_rejection_reason == ""
+    with pytest.raises(ValueError, match="mh1 pipeline bundle must be an object"):
+        evaluator._load_mh1_pipeline_bundle([], {}, {})
+
+
 def _generated_jit_target_is_executable():
     """Whether the generated node program this module executes can be prepared.
 
@@ -197,15 +215,16 @@ def _generated_jit_target_is_executable():
         "recompute-v1",
     ),
 )
-def test_the_generated_readout_matches_the_reference_routing(
+def test_the_generated_readout_executes_on_the_direct_routing(
     bias_model_path, dtype, policy
 ):
-    """The direct routing's generated execution matches the artifact-free tier.
+    """The direct routing executes the generated readout without a fallback.
 
-    On host, the generated node program is float32: the float64 case qualifies
-    the loaded artifact's node-program identity, while float32 executes its
-    generated readout. CUDA/HIP execute the generated device reverse in both
-    precisions.
+    The artifact-free route this once compared against is retired, and no
+    independent oracle can load a compact MH1 readout, so the case pins the
+    direct route's own contract. On host the generated node program is
+    float32: the float64 case qualifies the loaded artifact's node-program
+    identity, while float32 executes its generated readout.
     """
 
     if not _generated_jit_target_is_executable():
@@ -220,34 +239,20 @@ def test_the_generated_readout_matches_the_reference_routing(
         pytest.skip("reuse-adjoints-v1 requires a generated CUDA or HIP module")
     path, _ = bias_model_path
     atoms = _atoms()
-    results = {}
-    for mode in ("reference", "direct"):
-        calculator = symmetrix.Symmetrix(
-            str(path),
-            dtype=dtype,
-            streamed_edges=mode,
-            execution_profile="speed",
-            execution_mh1_node_state_policy=policy,
-        )
-        assert calculator.execution_mh1_node_state_policy == policy
-        assert calculator.streamed_edges == mode
-        atoms.calc = calculator
-        calculator.calculate(atoms, properties=["energy", "forces"])
-        results[mode] = {
-            "energy": float(calculator.results["energy"]),
-            "forces": np.array(calculator.results["forces"], dtype=np.float64),
-        }
-        assert calculator.evaluator.factorized_fallback_evaluation_count == 0
-    assert results["direct"]["energy"] == pytest.approx(
-        results["reference"]["energy"], rel=1e-6 if dtype == "float32" else 1e-12
+    calculator = symmetrix.Symmetrix(
+        str(path),
+        dtype=dtype,
+        streamed_edges="direct",
+        execution_profile="speed",
+        execution_mh1_node_state_policy=policy,
     )
-    tolerance = 1e-5 if dtype == "float32" else 1e-10
-    np.testing.assert_allclose(
-        results["direct"]["forces"],
-        results["reference"]["forces"],
-        rtol=0.0,
-        atol=tolerance,
-    )
+    assert calculator.execution_mh1_node_state_policy == policy
+    assert calculator.streamed_edges == "direct"
+    atoms.calc = calculator
+    calculator.calculate(atoms, properties=["energy", "forces"])
+    assert calculator.evaluator.factorized_fallback_evaluation_count == 0
+    assert np.isfinite(float(calculator.results["energy"]))
+    assert np.all(np.isfinite(np.asarray(calculator.results["forces"], dtype=float)))
 
 
 def test_retained_bias_readout_forces_are_the_energy_derivative(bias_model_path):

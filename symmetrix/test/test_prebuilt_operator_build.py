@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import importlib
 import json
 import os
@@ -78,7 +79,45 @@ def test_full_mode_plans_all_deduplicated_foundation_bundle_operators():
 def test_off_mode_plans_no_operator_artifacts():
     plan = _cpu_plan("off")
 
-    assert plan == {"mode": "off", "artifacts": []}
+    assert plan == {
+        "mode": "off",
+        "artifacts": [],
+    }
+
+
+def test_normal_build_has_no_stage_prebuild_planner_or_catalog():
+    cmake = (ROOT / "libsymmetrix/cmake/prebuilt_operator_artifacts.cmake").read_text()
+    for needle in (
+        "stage_bundle",
+        "STAGE_BUNDLE",
+        "stage-bundle",
+        "canonical_json_root",
+        "CANONICAL_JSON_ROOT",
+        "PREBUILT_OPERATOR_SOURCE_ROOT",
+    ):
+        assert needle not in cmake, needle
+    library = (ROOT / "libsymmetrix/CMakeLists.txt").read_text()
+    # The native executable is still built, but it is never a stage target.
+    assert "add_executable(symmetrix_stage_bundle_prepare" in library
+    assert "add_custom_target(symmetrix_stage_bundle" not in library
+
+
+def test_cuda_full_plan_matches_wheel_selector_and_runtime_target():
+    def plan(target):
+        return prebuilt.plan_foundation_operator_artifacts(
+            manifest_path=(
+                ROOT / "symmetrix/source/symmetrix/foundation_operator_manifest.json"
+            ),
+            mode="full",
+            backend="cuda",
+            target=target,
+            source_content_sha256="d" * 64,
+        )
+
+    runtime = plan("sm_120")
+    assert plan("sm120") == runtime
+    assert len(runtime["artifacts"]) == 32
+    assert {row["target"] for row in runtime["artifacts"]} == {"sm_120"}
 
 
 @pytest.mark.parametrize(
@@ -500,6 +539,7 @@ def test_host_prebuilt_target_binds_ambient_isa_flags(tmp_path):
         "-B",
         build,
         "-DCMAKE_CXX_FLAGS=-mavx512f",
+        "-DSYMMETRIX_FAST_MATH=ON",
         "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
     )
 
@@ -517,6 +557,10 @@ def test_host_prebuilt_target_binds_ambient_isa_flags(tmp_path):
     ]
     assert generated_commands
     assert all("-mavx512f" in command for command in generated_commands)
+    for command in generated_commands:
+        assert "-ffast-math" not in command
+        assert "-fno-fast-math" in command
+        assert "-ffp-contract=off" in command
     assert all("-march=x86-64-v3" in command for command in generated_commands)
 
 
@@ -734,11 +778,7 @@ def test_cpu_verified_build_is_noop_until_manifest_dependency_changes(tmp_path):
     cmake = shutil.which("cmake")
     if compiler is None or cmake is None:
         pytest.skip("CMake and a C++ compiler are required")
-    manifest = tmp_path / "foundation_operator_manifest.json"
-    shutil.copyfile(
-        ROOT / "symmetrix/source/symmetrix/foundation_operator_manifest.json",
-        manifest,
-    )
+    manifest, _canonical_root = _canonical_model_root(tmp_path, all_models=True)
     source = tmp_path / "source"
     build = tmp_path / "build"
     mode = "r0"
@@ -772,13 +812,22 @@ def test_cpu_verified_build_is_noop_until_manifest_dependency_changes(tmp_path):
     build_inputs = build / "generated-operator-artifacts/build-inputs.txt"
     assert "source_content_sha256=" + "b" * 64 in build_inputs.read_text()
     assert "generation_version_header_sha256=" in build_inputs.read_text()
+    assert "canonical_json_root=" not in build_inputs.read_text()
+    assert "stage_bundle_target=" not in build_inputs.read_text()
     first = _artifact_mtimes(build)
-    expected_artifacts = 6 if mode == "r0" else 32
+    expected_artifacts = 6
     assert len([name for name in first if name.endswith(".so")]) == expected_artifacts
     assert len([name for name in first if name.endswith(".cpp")]) == expected_artifacts
     assert len([name for name in first if name.endswith(".json")]) == (
         expected_artifacts + 2
     )
+    plan = json.loads((build / "generated-operator-artifacts/plan.json").read_text())
+    assert "stage_bundles" not in plan
+    assert "stage_bundle_status" not in plan
+    assert not (build / "generated-operator-artifacts/stage-bundles").exists()
+    assert not (
+        build / "generated-operator-artifacts/stage-bundle-catalog.json"
+    ).exists()
     assert all(
         os.fsencode(private_runtime) not in path.read_bytes()
         for path in (build / "generated-operator-artifacts").glob("*.so")
@@ -828,9 +877,7 @@ def test_cpu_verified_build_is_noop_until_manifest_dependency_changes(tmp_path):
     installed_binaries = sorted(package_data.glob("*/*.so"))
     assert installed_catalog == catalog
     assert len(installed_binaries) == expected_artifacts
-    assert {path.parent.name for path in installed_binaries} == (
-        {"r0"} if mode == "r0" else {"r0", "r1", "m0", "m1"}
-    )
+    assert {path.parent.name for path in installed_binaries} == {"r0"}
     assert not list(package_data.rglob("*.cpp"))
     assert not list(package_data.rglob("*.o"))
     assert list(package_data.rglob("*.json")) == [package_data / "catalog.json"]
@@ -894,6 +941,10 @@ def test_cpu_verified_build_is_noop_until_manifest_dependency_changes(tmp_path):
     assert {item["build_provenance"]["source_content_sha256"] for item in metadata} == {
         "c" * 64
     }
+
+    noop_after_reconfigure = _run(cmake, "--build", build, "--parallel", "2")
+    assert noop_after_reconfigure.returncode == 0, noop_after_reconfigure.stderr
+    assert _artifact_mtimes(build) == fingerprint_after
 
 
 def test_catalog_uses_exact_outputs_and_emits_aggregate_provenance(
@@ -1218,13 +1269,13 @@ def test_accelerator_compiler_installs_exact_package_paths(
     source = tmp_path / "source"
     source.mkdir()
     manifest = ROOT / "symmetrix/source/symmetrix/foundation_operator_manifest.json"
+    compiler_setup = ""
     if backend == "cuda":
         compiler_setup = f"""
 set(CMAKE_CUDA_COMPILER {compiler})
 """
         configure_arguments = ()
     else:
-        compiler_setup = ""
         configure_arguments = (f"-DCMAKE_CXX_COMPILER={compiler}",)
     (source / "CMakeLists.txt").write_text(
         f"""
@@ -1260,7 +1311,8 @@ symmetrix_add_prebuilt_operator_artifacts()
 
     root = install / "fixture_package/_operator_artifacts"
     catalog = json.loads((root / "catalog.json").read_text())
-    expected_artifacts = 6 if mode == "r0" else 32
+    plan = json.loads((build / "generated-operator-artifacts/plan.json").read_text())
+    expected_artifacts = len(plan["artifacts"])
     assert len(catalog["artifacts"]) == expected_artifacts
     assert {item["identity"]["backend"] for item in catalog["artifacts"]} == {backend}
     assert {item["identity"]["target"] for item in catalog["artifacts"]} == {target}
@@ -1313,3 +1365,391 @@ symmetrix_add_prebuilt_operator_artifacts()
 
     assert configured.returncode != 0
     assert f"{backend.upper()} compiler is unavailable" in configured.stderr
+
+
+MANIFEST_JSON = ROOT / "symmetrix/source/symmetrix/foundation_operator_manifest.json"
+SYNTHETIC_MODEL_JSON = ROOT / "symmetrix/test/data/synthetic_one_interaction_mace.json"
+
+
+def _canonical_model_root(
+    tmp_path, *, model_id="mace-mpa-0-medium", data=None, all_models=False
+):
+    """Write one small existing test JSON plus a hash-pinned manifest copy."""
+
+    manifest = json.loads(MANIFEST_JSON.read_text())
+    payload = data
+    if payload is None:
+        payload = json.loads(SYNTHETIC_MODEL_JSON.read_text())
+    root = tmp_path / "canonical-json"
+    root.mkdir()
+
+    def _pin(model):
+        model_path = root / model["prebuilt"]["model_json"]
+        model_path.parent.mkdir(parents=True, exist_ok=True)
+        model_path.write_text(
+            json.dumps(payload, separators=(",", ":")), encoding="utf-8"
+        )
+        model["prebuilt"]["model_json_sha256"] = (
+            "sha256:" + hashlib.sha256(model_path.read_bytes()).hexdigest()
+        )
+        model["prebuilt"]["atomic_numbers"] = list(payload["atomic_numbers"])
+
+    if all_models:
+        for model in manifest["models"]:
+            if "prebuilt" in model:
+                _pin(model)
+    else:
+        _pin(next(value for value in manifest["models"] if value["id"] == model_id))
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+    return manifest_path, root
+
+
+def _resolve(manifest_path, root, **overrides):
+    arguments = {
+        "manifest_path": manifest_path,
+        "canonical_json_root": root,
+        "backend": "host",
+        "target": "x86-64-v3",
+        "models": ("mace-mpa-0-medium",),
+    }
+    arguments.update(overrides)
+    return prebuilt.resolve_canonical_model_inputs(**arguments)
+
+
+def test_canonical_model_inputs_resolve_verified_rows(tmp_path):
+    manifest, root = _canonical_model_root(tmp_path)
+
+    rows = _resolve(manifest, root)
+
+    assert [row["precision"] for row in rows] == ["float32", "float64"]
+    for row in rows:
+        assert row["model_type"] == "MACE"
+        assert row["pipeline"] == "mh0"
+        assert row["artifact_mode"] == "stage-bundle"
+        assert row["target"] == "host-isa-x86-64-v3"
+        assert row["model_json"].endswith(".json")
+        assert row["model_json_sha256"].startswith("sha256:")
+        assert row["atomic_numbers"] == [7, 13]
+        assert row["expansion"] == "universal"
+        assert row["bundle_ids"] == ["standard-l1"]
+        assert row["model_identity_sha256"].startswith("sha256:")
+    assert len({row["model_identity_sha256"] for row in rows}) == 1
+
+
+def test_canonical_model_input_missing_file_fails_before_compilation(tmp_path):
+    manifest, root = _canonical_model_root(tmp_path)
+    (root / "mace-mpa-0-medium.json").unlink()
+
+    with pytest.raises(ValueError, match="missing"):
+        _resolve(manifest, root)
+
+
+def test_canonical_model_input_wrong_hash_fails_before_compilation(tmp_path):
+    manifest, root = _canonical_model_root(tmp_path)
+    value = json.loads((root / "mace-mpa-0-medium.json").read_text())
+    value["atomic_energies"] = [0.0, 0.0]
+    (root / "mace-mpa-0-medium.json").write_text(json.dumps(value))
+
+    with pytest.raises(ValueError, match="hashes to"):
+        _resolve(manifest, root)
+
+
+def test_canonical_model_input_path_escape_is_rejected(tmp_path):
+    manifest, root = _canonical_model_root(tmp_path)
+    value = json.loads(manifest.read_text())
+    model = next(item for item in value["models"] if item["id"] == "mace-mpa-0-medium")
+    model["prebuilt"]["model_json"] = "../mace-mpa-0-medium.json"
+
+    with pytest.raises(ValueError, match="manifest-confined"):
+        _resolve_manifest_value(value, tmp_path, root)
+
+
+def test_canonical_model_input_symlink_escape_is_rejected(tmp_path):
+    manifest, root = _canonical_model_root(tmp_path)
+    outside = tmp_path / "outside.json"
+    target = root / "mace-mpa-0-medium.json"
+    outside.write_bytes(target.read_bytes())
+    target.unlink()
+    target.symlink_to(outside)
+
+    with pytest.raises(ValueError, match="escapes the canonical JSON root"):
+        _resolve(manifest, root)
+
+
+def _write_manifest_value(value, tmp_path, name="manifest-escape.json"):
+    path = tmp_path / name
+    path.write_text(json.dumps(value), encoding="utf-8")
+    return path
+
+
+def _resolve_manifest_value(value, tmp_path, root, **overrides):
+    return _resolve(_write_manifest_value(value, tmp_path), root, **overrides)
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "message"),
+    (
+        ("model_type", "MACELES", "model type"),
+        ("pipeline", None, "pipeline"),
+    ),
+)
+def test_canonical_model_input_wrong_family_or_pipeline_is_rejected(
+    tmp_path, field, value, message
+):
+    payload = json.loads(SYNTHETIC_MODEL_JSON.read_text())
+    payload["pipeline" if field == "pipeline" else "model_type"] = value
+    manifest, root = _canonical_model_root(tmp_path, data=payload)
+
+    with pytest.raises(ValueError, match=message):
+        _resolve(manifest, root)
+
+
+def test_canonical_model_input_runtime_element_set_must_match_identity(tmp_path):
+    payload = json.loads(SYNTHETIC_MODEL_JSON.read_text())
+    payload["atomic_numbers"] = [7, 8]
+    payload["num_elements"] = 2
+    manifest, root = _canonical_model_root(tmp_path, data=payload)
+    value = json.loads(manifest.read_text())
+    model = next(item for item in value["models"] if item["id"] == "mace-mpa-0-medium")
+    model["prebuilt"]["atomic_numbers"] = [7, 13]
+
+    with pytest.raises(ValueError, match="pinned\\s+training atomic_numbers"):
+        _resolve_manifest_value(value, tmp_path, root)
+
+
+def test_canonical_model_input_foundation_element_identity_must_agree(tmp_path):
+    payload = json.loads(SYNTHETIC_MODEL_JSON.read_text())
+    payload["foundation_pipeline"] = {"atomic_numbers": [7, 8]}
+    manifest, root = _canonical_model_root(tmp_path, data=payload)
+
+    with pytest.raises(ValueError, match="foundation pipeline element set"):
+        _resolve(manifest, root)
+
+
+def test_canonical_model_input_duplicate_alias_is_rejected(tmp_path):
+    manifest, root = _canonical_model_root(tmp_path)
+
+    with pytest.raises(ValueError, match="duplicate alias"):
+        _resolve(
+            manifest,
+            root,
+            models=("mace-mp-0b3-medium", "mace-mp-0b3-medium"),
+        )
+
+
+def test_canonical_model_inputs_are_resolved_without_torch_or_network(tmp_path):
+    manifest, root = _canonical_model_root(tmp_path)
+    script = """
+import json
+import socket
+import sys
+
+class Blocked(socket.socket):
+    def connect(self, *args, **kwargs):
+        raise AssertionError("network access is forbidden")
+
+    def connect_ex(self, *args, **kwargs):
+        raise AssertionError("network access is forbidden")
+
+socket.socket = Blocked
+sys.path.insert(0, sys.argv[1])
+from _symmetrix_build import prebuilt_operator_artifacts as planner
+rows = planner.resolve_canonical_model_inputs(
+    manifest_path=sys.argv[2],
+    canonical_json_root=sys.argv[3],
+    backend="host",
+    target="x86-64-v3",
+    models=("mace-mpa-0-medium",),
+)
+forbidden = sorted(
+    name for name in sys.modules
+    if name == "torch" or name.startswith(("torch.", "mace", "e3nn"))
+)
+assert not forbidden, forbidden
+assert len(rows) == 2
+print(json.dumps(rows))
+"""
+    completed = subprocess.run(
+        (
+            sys.executable,
+            "-I",
+            "-c",
+            script,
+            str(TOOLS),
+            str(manifest),
+            str(root),
+        ),
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    assert json.loads(completed.stdout)[0]["id"] == "mace-mpa-0-medium"
+
+
+def test_model_inputs_release_dry_run_uses_existing_test_json(tmp_path):
+    manifest, root = _canonical_model_root(tmp_path)
+    output = tmp_path / "model-inputs.json"
+
+    completed = subprocess.run(
+        (
+            sys.executable,
+            "-m",
+            "_symmetrix_build.prebuilt_operator_artifacts",
+            "model-inputs",
+            "--manifest",
+            str(manifest),
+            "--canonical-json-root",
+            str(root),
+            "--backend",
+            "host",
+            "--target",
+            "x86-64-v3",
+            "--precision",
+            "float32",
+            "--model",
+            "mace-mpa-0-medium",
+            "--output",
+            str(output),
+        ),
+        cwd=TOOLS,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+    assert completed.returncode == 0, completed.stderr
+    rows = json.loads(output.read_text())
+    assert (
+        rows[0]["model_json_sha256"]
+        == json.loads(manifest.read_text())["models"][1]["prebuilt"][
+            "model_json_sha256"
+        ]
+    )
+    assert rows[0]["precision"] == "float32"
+
+
+def test_canonical_model_bundle_identity_includes_element_set_and_json_digest(tmp_path):
+    manifest, root = _canonical_model_root(tmp_path)
+    base = _resolve(manifest, root)[0]
+
+    value = json.loads(manifest.read_text())
+    model = next(item for item in value["models"] if item["id"] == "mace-mpa-0-medium")
+    model["prebuilt"]["atomic_numbers"] = [6, 7]
+    payload = json.loads(SYNTHETIC_MODEL_JSON.read_text())
+    payload["atomic_numbers"] = [6, 7]
+    payload["num_elements"] = 2
+    target = root / model["prebuilt"]["model_json"]
+    target.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
+    model["prebuilt"]["model_json_sha256"] = (
+        "sha256:" + hashlib.sha256(target.read_bytes()).hexdigest()
+    )
+    changed = _resolve_manifest_value(value, tmp_path, root)[0]
+
+    assert base["model_identity_sha256"] != changed["model_identity_sha256"]
+    assert base["atomic_numbers"] != changed["atomic_numbers"]
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    (
+        ("atomic_numbers", [6, 7]),
+        ("model_json_sha256", "sha256:" + "0" * 64),
+        ("expansion", "restricted"),
+        ("model_type", "MACELES"),
+        ("pipeline", "mh1"),
+        ("artifact_mode", "generated-operator"),
+    ),
+)
+def test_canonical_model_identity_changes_for_each_pinned_field(field, value):
+    entry = {
+        "model_type": "MACE",
+        "pipeline": "mh0",
+        "artifact_mode": "stage-bundle",
+        "model_json_sha256": "sha256:" + "a" * 64,
+        "atomic_numbers": [7, 13],
+        "expansion": "universal",
+    }
+    changed = dict(entry)
+    changed[field] = value
+
+    assert prebuilt._canonical_model_identity_sha256(
+        entry
+    ) != prebuilt._canonical_model_identity_sha256(changed)
+    assert prebuilt._canonical_model_identity_sha256(
+        entry
+    ) == prebuilt._canonical_model_identity_sha256(dict(entry))
+
+
+def test_native_request_identity_covers_elements_expansion_and_raw_json():
+    from symmetrix.foundation_pipeline_artifact import _canonical_fingerprint
+
+    base = {
+        "model_type": "MACE",
+        "atomic_numbers": [7, 13],
+        "expansion": "universal",
+        "H1_weights": [1.0, 2.0],
+    }
+
+    def keys(data):
+        return (
+            _canonical_fingerprint(data),
+            _canonical_fingerprint({"model_file": data}),
+        )
+
+    # index 0 is the semantic model_sha256; index 1 is the model_file directory
+    # key, so both must move for a mutation to be detected.
+    model_sha256, model_file_sha256 = keys(base)
+
+    element_only = {**base, "atomic_numbers": [6, 7]}
+    assert model_sha256 != keys(element_only)[0]
+    assert model_file_sha256 != keys(element_only)[1]
+
+    expansion_only = {**base, "expansion": "restricted"}
+    assert model_sha256 != keys(expansion_only)[0]
+    assert model_file_sha256 != keys(expansion_only)[1]
+
+    weight_only = {**base, "H1_weights": [1.0, 3.0]}
+    assert model_sha256 != keys(weight_only)[0]
+    assert model_file_sha256 != keys(weight_only)[1]
+
+    reordered = dict(reversed(list(base.items())))
+    assert model_sha256 == keys(reordered)[0]
+    assert model_file_sha256 == keys(reordered)[1]
+    assert model_sha256 != model_file_sha256
+
+
+def test_confined_symlink_aliases_to_one_model_json_are_rejected(tmp_path, monkeypatch):
+    manifest, root = _canonical_model_root(tmp_path)
+    value = json.loads(manifest.read_text())
+    payload = json.loads(SYNTHETIC_MODEL_JSON.read_text())
+    shared = root / "shared.json"
+    shared.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
+    digest = "sha256:" + hashlib.sha256(shared.read_bytes()).hexdigest()
+    admitted = next(
+        item for item in value["models"] if item["id"] == "mace-mpa-0-medium"
+    )
+    alias = json.loads(json.dumps(admitted))
+    alias["id"] = "mace-alias"
+    for model, name in ((admitted, "medium.json"), (alias, "small.json")):
+        model["prebuilt"]["model_json"] = name
+        model["prebuilt"]["model_json_sha256"] = digest
+        model["prebuilt"]["atomic_numbers"] = list(payload["atomic_numbers"])
+        target = root / name
+        target.unlink(missing_ok=True)
+        target.symlink_to(shared)
+    value["models"] = [admitted, alias]
+    foundation, _ = prebuilt._build_modules()
+    monkeypatch.setattr(
+        foundation, "load_foundation_operator_manifest", lambda path: value
+    )
+
+    with pytest.raises(ValueError, match="resolves to\\s+the same file"):
+        _resolve(
+            manifest,
+            root,
+            models=("mace-mpa-0-medium", "mace-alias"),
+        )

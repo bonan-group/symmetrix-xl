@@ -1,4 +1,4 @@
-"""Benchmark compact MACEField execution through the direct and reference routings."""
+"""Benchmark compact MACEField execution through the direct routing."""
 
 import argparse
 import gc
@@ -93,15 +93,10 @@ from symmetrix import symmetrix as native_symmetrix  # noqa: E402
 
 ATOM_COUNT_TO_REPEAT = {256: 4, 864: 6, 4000: 10}
 STREAMED_EDGE_ALIASES = {
-    "all_interactions": "generic",
     "factorized": "direct",
     "direct_streamed": "direct",
 }
-STREAMED_EDGE_MODES = (
-    "materialized",
-    "generic",
-    "direct",
-)
+STREAMED_EDGE_MODES = ("direct",)
 
 
 def _sha256(path):
@@ -294,17 +289,15 @@ def _evaluate(
 ):
     process_memory_before = _process_memory_mib()
     gpu_memory_before = _gpu_process_memory_mib()
-    # The retired serial evaluator is the family's artifact-free ``reference``
-    # routing, which is what the legacy non-Kokkos backend spelling measures.
     calculator = Symmetrix(
         model,
         dtype=dtype,
-        streamed_edges=mode if backend == "kokkos" else "reference",
+        streamed_edges=mode,
         kernel_launch_policy=kernel_launch_policy,
     )
-    if mode not in ("materialized", "reference") and standard_r0_executor is not None:
+    if standard_r0_executor is not None:
         calculator.evaluator._set_standard_r0_executor(standard_r0_executor)
-    if mode not in ("materialized", "reference") and standard_m0_executor is not None:
+    if standard_m0_executor is not None:
         calculator.evaluator._set_standard_m0_executor(standard_m0_executor)
     scalar_bytes = 4 if dtype == "float32" else 8
     evaluator_scalar_bytes = calculator.evaluator.scalar_size_bytes
@@ -576,15 +569,12 @@ def main():
     parser.add_argument("model", type=pathlib.Path)
     parser.add_argument(
         "--backend",
-        choices=("native", "kokkos"),
+        choices=("kokkos",),
         default="kokkos",
-        help=(
-            "legacy stack selector; the retired 'native' spelling measures the "
-            "artifact-free reference routing"
-        ),
+        help="Kokkos execution backend",
     )
     parser.add_argument("--dtype", choices=("float32", "float64"), default="float32")
-    parser.add_argument("--modes", default="materialized,generic")
+    parser.add_argument("--modes", default="direct")
     parser.add_argument(
         "--factorized-launch-policy",
         choices=("automatic", "static"),
@@ -631,22 +621,12 @@ def main():
         mode not in STREAMED_EDGE_MODES and mode not in STREAMED_EDGE_ALIASES
         for mode in requested_modes
     ):
-        parser.error(
-            "--modes must contain only materialized,generic,direct or a "
-            "compatibility alias"
-        )
+        parser.error("--modes must contain only direct or a compatibility alias")
     modes = [STREAMED_EDGE_ALIASES.get(mode, mode) for mode in requested_modes]
-    if args.factorized_r0_executor is not None and not (set(modes) - {"materialized"}):
+    if args.factorized_r0_executor is not None and "direct" not in modes:
         parser.error("--factorized-r0-executor requires a streamed mode in --modes")
-    if args.factorized_m0_executor is not None and not (set(modes) - {"materialized"}):
+    if args.factorized_m0_executor is not None and "direct" not in modes:
         parser.error("--factorized-m0-executor requires a streamed mode in --modes")
-    # ``--backend`` selected the removed serial evaluator.  Its artifact-free
-    # single-thread host path is now the family's ``reference`` routing, so the
-    # legacy spelling measures that one routing instead of one row per
-    # requested mode; every other routing is Kokkos-only.
-    reference_backend = args.backend != "kokkos"
-    if reference_backend:
-        modes = ["reference"]
     sizes = _parse_csv(args.sizes, int, "--sizes", parser)
     invalid_sizes = [size for size in sizes if size not in ATOM_COUNT_TO_REPEAT]
     if invalid_sizes:
@@ -666,11 +646,7 @@ def main():
             "sha256": _sha256(model),
         },
         "backend": args.backend,
-        "execution_space": (
-            "reference routing (single-thread host generic)"
-            if reference_backend
-            else native_symmetrix._kokkos_default_execution_space()
-        ),
+        "execution_space": native_symmetrix._kokkos_default_execution_space(),
         "dtype": args.dtype,
         "warmups": args.warmups,
         "repeats": args.repeats,

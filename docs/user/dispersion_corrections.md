@@ -171,7 +171,9 @@ qualified by tests run with its exact backend package and device architecture.
 Accelerator required-test manifests exercise graph residency, reuse, and
 precision on appropriately equipped CI or deployment hosts. A successful
 compile for an architecture does not replace runtime qualification on a device
-with a visible driver.
+with a visible driver. The source-keyed stage lifecycle does not change these
+correction qualifications: D2, D3, and FourierD3 remain native whole-model
+additions with the backend and architecture boundaries stated above.
 
 After a calculation, `calc.correction_diagnostics` is a tuple with one entry
 per correction. Each entry reports `method`, `graph_backend`,

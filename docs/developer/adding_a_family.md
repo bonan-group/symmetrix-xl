@@ -53,8 +53,8 @@ The family declares one `FamilyEntry` in a module whose basename ends in
 package with `pkgutil` for `DECLARATION_SUFFIX`/`ENTRY_ATTRIBUTE`, so no shared
 list enumerates families: a new declaration module is registered by existing.
 `FamilyRegistry.__init__` rejects duplicate keys, duplicate precedences, a
-routing set other than `ROUTING_KEYS = ("direct", "reference")`, and a routing
-naming an undeclared `EvaluatorSurface`.
+routing set other than `ROUTING_KEYS = ("direct",)`, and a routing naming an
+undeclared `EvaluatorSurface`.
 
 The compact frontend's accepted spellings are declared here too, as
 `COMPACT_MODE_VOCABULARY` (`family_registry.py:209`): one table beside the
@@ -116,10 +116,11 @@ writing yours; each is a declaration-only module of the same shape.
   and target.
 
 `ModeVocabulary` is the accepted-spelling table: `aliases`, `primary`, and
-`deprecated`. **Every non-direct spelling resolves to the single `reference`
-routing** — that is why `materialized` is an alias and not a routing of its own.
+`deprecated`. **Every accepted spelling resolves to the single `direct`
+routing** — `factorized` and `direct_streamed` are aliases, not routings, and
+the removed spellings raise naming mace-torch as the reference implementation.
 Each `Routing(key, native_mode, surface, reduces_stress)` names the neutral
-routing (`direct` or `reference`), the spelling its native evaluator accepts,
+routing (`direct`), the spelling its native evaluator accepts,
 the surface it drives, and whether it leaves a completed evaluation the stress
 reduction can consume. The two compact families share
 `family_registry.COMPACT_MODE_VOCABULARY`, declared beside the entry data model
@@ -245,9 +246,9 @@ routing-parity suite read whatever the family's own module registers.
 11. **routing parity, declared in that same cases module** — a
     `RoutingParityCase(key, structure, build_model, calculator, ...)` beside the
     family's other declarations. `test_execution_routing_parity.py` parametrizes
-    over `ROUTING_CASES` and edits nothing: it is where `direct` and `reference`
-    are proven to be the same model evaluated two ways, and that a `reference`
-    request reaches the artifact preparer zero times.
+    over `ROUTING_CASES` and edits nothing: it is where a `direct` request is
+    proven to evaluate the complete model and to fail at preparation without
+    its artifact rather than falling back.
 12. **`symmetrix/test/test_mace_streamed_edges.py`** — extend the
     `_DECLARED_PLAN_IDS` contract in
     `test_declared_plan_space_is_the_cross_language_plan_id_contract` when the
@@ -282,10 +283,9 @@ routing-parity suite read whatever the family's own module registers.
   readiness query), and the compile-time half is the `static_assert` in the
   family's own translation unit.
 - **Routing parity** — the case you declare in that module is what
-  `symmetrix/test/test_execution_routing_parity.py` parametrizes over: the two
-  routings agree within the family's own tolerance, and `reference` evaluates
-  with an empty cache and RTC disabled while `direct` fails at preparation
-  rather than falling back.
+  `symmetrix/test/test_execution_routing_parity.py` parametrizes over: `direct`
+  evaluates the complete model within the family's own tolerance, and it fails
+  at preparation with an empty cache and RTC disabled rather than falling back.
 - **Matrix regeneration with drift check** — regenerate the support matrix and
   confirm the drift test is green (`--check` or
   `test_execution_support_matrix.py`).

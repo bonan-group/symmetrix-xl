@@ -2,6 +2,7 @@ import copy
 import importlib
 import itertools
 import logging
+import math
 import re
 import sys
 import weakref
@@ -10,7 +11,6 @@ from pathlib import Path
 
 import numpy as np
 import torch
-from scipy.interpolate import CubicSpline
 
 with torch.serialization.safe_globals([slice]):
     from e3nn.o3 import Irreps, Linear, wigner_3j
@@ -19,6 +19,7 @@ from mace.modules.radial import ZBLBasis
 from mace.tools.cg import U_matrix_real
 from mace.tools.scripts_utils import remove_pt_head
 
+from .foundation_pipeline_export import export_foundation_pipeline
 from .h1_affine import (
     BASIS_KEYS,
     FORMAT_VERSION,
@@ -165,8 +166,8 @@ def _extract_mace_les_parameters(
             "R1": base_contracts["R1"]["fingerprint"],
         },
         # Keep the intrinsic LES schema stable.  Format-4 MACE backbones use
-        # this vector on the retained affine scalar block; legacy v1/v2 files
-        # continue to interpret it on post-linear-up H1.
+        # this vector on the retained affine scalar block; legacy compact
+        # format-2 files continue to interpret it on post-linear-up H1.
         "readout_1_weights": linear_weights.tolist(),
         "readout_2_hidden_size": hidden,
         "readout_2_weights_1": (
@@ -1088,12 +1089,43 @@ def _refuse_unrepresented_mace_options(model, single_layer_invariant_readout):
         )
 
 
+COMPACT_GRID_DEFAULT_MIN = 1e-12
+
+
+def _compact_grid_controls(r1_num_spline_points, spline_grid_min):
+    """Validate the optional compact-MH0 radial grid controls.
+
+    Absent controls return no interaction override and the historical
+    ``1e-12`` grid minimum, which keeps ordinary extractions byte-identical.
+    """
+
+    if r1_num_spline_points is None and spline_grid_min is None:
+        return None, COMPACT_GRID_DEFAULT_MIN
+    if r1_num_spline_points is not None and (
+        isinstance(r1_num_spline_points, bool)
+        or not isinstance(r1_num_spline_points, int)
+        or r1_num_spline_points < 4
+    ):
+        raise ValueError("Compact radial R1 output requires at least 4 spline points.")
+    if spline_grid_min is None:
+        return r1_num_spline_points, COMPACT_GRID_DEFAULT_MIN
+    if isinstance(spline_grid_min, bool) or not isinstance(
+        spline_grid_min, (int, float)
+    ):
+        raise ValueError("spline_grid_min must be a positive finite number.")
+    grid_min = float(spline_grid_min)
+    if not math.isfinite(grid_min) or grid_min <= 0.0:
+        raise ValueError("spline_grid_min must be a positive finite number.")
+    return r1_num_spline_points, grid_min
+
+
 def _extract_single_head_data(
     model,
     species=None,
     head=None,
     num_spline_points=None,
-    radial_format="compact",
+    r1_num_spline_points=None,
+    spline_grid_min=None,
 ):
     """Extract data from pytorch model file into structure that can be
     written as symmetrix JSON data file
@@ -1112,41 +1144,31 @@ def _extract_single_head_data(
         number of spline points to approximate various functions (256 if
         omitted). For MACE_Nonlinear models it sets the runtime pair-spline
         table size and is only written to the JSON when given.
-    radial_format: str, default "compact"
-        compact stores the shared radial model and materializes splines for
-        active compositions at runtime. pair-splines stores format-v4 JSON
-        with explicit pair tables and remains on materialized edge execution.
+    r1_num_spline_points: int, default None
+        optional interaction-1 compact-radial spline count. When given, the
+        compact radial block declares ``num_spline_points_by_interaction``
+        with the base count for interaction 0 and this count for interaction 1.
+    spline_grid_min: float, default None
+        optional compact-radial spline grid minimum (``1e-12`` when omitted).
 
     Returns
     -------
     output_data: dict with symmetrix model data
     """
+    grid_controls_requested = (
+        r1_num_spline_points is not None or spline_grid_min is not None
+    )
+    r1_num_spline_points, spline_grid_min = _compact_grid_controls(
+        r1_num_spline_points, spline_grid_min
+    )
     device = torch.device("cpu")
     if not isinstance(model, torch.nn.Module):
         model = _load_mace_checkpoint(model, device)
     model = model.to(device=device, dtype=torch.float64)
     model.eval()
 
-    if radial_format not in ("compact", "pair-splines"):
-        raise ValueError(
-            f"Unsupported radial_format '{radial_format}'. "
-            "Expected 'compact' or 'pair-splines'."
-        )
-    if (
-        radial_format == "compact"
-        and num_spline_points is not None
-        and num_spline_points < 4
-    ):
+    if num_spline_points is not None and num_spline_points < 4:
         raise ValueError("Compact radial output requires at least 4 spline points.")
-    if radial_format == "pair-splines":
-        logging.warning(
-            "Generating format-v4 pair-spline radial tables. This representation "
-            "uses materialized edge execution; use radial_format='compact' for "
-            "streamed execution."
-        )
-
-    # ensure that splines goes smoothly to 0 at outer cutoff
-    spline_bc_type = ("not-a-knot", "clamped")
 
     ### ----- EXTRACT SINGLE HEAD -----
 
@@ -1179,13 +1201,15 @@ def _extract_single_head_data(
                 "MACE_Nonlinear extraction always serializes the complete "
                 "checkpoint species domain; species subsets are unsupported."
             )
-        if radial_format != "compact":
-            raise ValueError(
-                "MACE_Nonlinear models require the format-version-3 compact schema; "
-                "pair-splines is only available for standard MACE interactions."
-            )
         from .extract_mace_nonlinear import extract_mace_nonlinear_data
         from .extract_mace_polar import extract_mace_polar_data, is_polar_mace_model
+
+        if grid_controls_requested:
+            family = "PolarMACE" if is_polar_mace_model(model) else "MACE_Nonlinear"
+            raise ValueError(
+                "r1_num_spline_points and spline_grid_min select a compact-MH0 "
+                f"radial grid and are not supported for {family} models."
+            )
 
         # A PolarMACE checkpoint is the same nonlinear backbone plus the polar
         # deltas; the family's own extractor stamps its model type and validates
@@ -1217,6 +1241,10 @@ def _extract_single_head_data(
         raise ValueError("Duplicate species are not supported during MACE extraction.")
 
     num_interactions = len(model.interactions)
+    if r1_num_spline_points is not None and num_interactions != 2:
+        raise ValueError(
+            "r1_num_spline_points requires a two-interaction compact MACE model."
+        )
     single_layer_invariant_readout = (
         num_interactions == 1
         and len(getattr(model, "readout_reshapes", ())) == 1
@@ -1343,9 +1371,16 @@ def _extract_single_head_data(
                 "per model channel."
             )
 
-    if model.spherical_harmonics._lmax != 3:
+    edge_l_max = model.spherical_harmonics._lmax
+    if isinstance(edge_l_max, bool) or not isinstance(edge_l_max, int):
         raise RuntimeError(
-            "Currently, symmetrix only supports MACE models with l_max=3."
+            "symmetrix supports MACE models whose edge l_max must be "
+            f"an integer in (0, 1, 2, 3); got l_max={edge_l_max!r}."
+        )
+    if not 0 <= edge_l_max <= 3:
+        raise RuntimeError(
+            "symmetrix supports MACE models with an edge l_max in (0, 1, 2, 3); "
+            f"got l_max={edge_l_max!r}."
         )
 
     ### ----- HELPER FUNCTION -----
@@ -1424,7 +1459,7 @@ def _extract_single_head_data(
             raise RuntimeError(
                 f"Compact radial extraction does not support {name} network "
                 f"{type(network).__module__}.{type(network).__name__}. "
-                "Use radial_format='pair-splines' with an explicit species list."
+                "The compact export does not support this network shape."
             )
 
         layers = list(network._modules.values())
@@ -1443,12 +1478,12 @@ def _extract_single_head_data(
             if getattr(layer, "bias", None) is not None:
                 raise RuntimeError(
                     f"Compact radial extraction does not support biases in {name}. "
-                    "Use radial_format='pair-splines' with an explicit species list."
+                    "The compact export does not support this network shape."
                 )
             if layer.var_in != 1 or layer.var_out != 1:
                 raise RuntimeError(
                     f"Compact radial extraction only supports unit e3nn variances in {name}. "
-                    "Use radial_format='pair-splines' with an explicit species list."
+                    "The compact export does not support this network shape."
                 )
 
             is_final = layer_index == len(layers) - 1
@@ -1465,7 +1500,7 @@ def _extract_single_head_data(
                 ):
                     raise RuntimeError(
                         f"Compact radial extraction only supports normalized SiLU in {name}. "
-                        "Use radial_format='pair-splines' with an explicit species list."
+                        "The compact export does not support this network shape."
                     )
                 if activation_scale is None:
                     activation_scale = float(act.cst)
@@ -1499,19 +1534,19 @@ def _extract_single_head_data(
         if not isinstance(radial, RadialEmbeddingBlock):
             raise RuntimeError(
                 "Compact radial extraction requires mace.modules.blocks.RadialEmbeddingBlock. "
-                "Use radial_format='pair-splines' with an explicit species list."
+                "The compact export does not support this network shape."
             )
         if not isinstance(radial.bessel_fn, BesselBasis):
             raise RuntimeError(
                 f"Compact radial extraction does not support basis {type(radial.bessel_fn).__name__}. "
-                "Use radial_format='pair-splines' with an explicit species list."
+                "The compact export does not support this network shape."
             )
         if not isinstance(radial.cutoff_fn, PolynomialCutoff) or not getattr(
             radial, "apply_cutoff", True
         ):
             raise RuntimeError(
                 "Compact radial extraction requires an applied PolynomialCutoff. "
-                "Use radial_format='pair-splines' with an explicit species list."
+                "The compact export does not support this network shape."
             )
 
         transform = getattr(radial, "distance_transform", None)
@@ -1521,8 +1556,8 @@ def _extract_single_head_data(
             if not isinstance(transform, AgnesiTransform):
                 raise RuntimeError(
                     f"Compact radial extraction does not support distance transform "
-                    f"{type(transform).__name__}. Use radial_format='pair-splines' "
-                    "with an explicit species list."
+                    f"{type(transform).__name__}. The compact export does not "
+                    "support this network shape."
                 )
             distance_transform = {
                 "type": "agnesi",
@@ -1555,22 +1590,39 @@ def _extract_single_head_data(
             )
             networks["A1"]["postprocess"] = "tanh-square"
 
-        return {
-            "spline_grid_min": 1e-12,
+        if not spline_grid_min < float(radial.cutoff_fn.r_max):
+            raise ValueError(
+                "Compact radial spline_grid_min must be below the model cutoff."
+            )
+
+        compact_radial = {
+            "spline_grid_min": spline_grid_min,
             "num_spline_points": int(num_spline_points),
-            "basis": {
-                "type": "bessel",
-                "weights": radial.bessel_fn.bessel_weights.numpy(force=True).tolist(),
-                "prefactor": float(radial.bessel_fn.prefactor),
-            },
-            "cutoff": {
-                "type": "polynomial",
-                "r_max": float(radial.cutoff_fn.r_max),
-                "p": int(radial.cutoff_fn.p),
-            },
-            "distance_transform": distance_transform,
-            "networks": networks,
         }
+        if r1_num_spline_points is not None:
+            compact_radial["num_spline_points_by_interaction"] = {
+                "0": int(num_spline_points),
+                "1": int(r1_num_spline_points),
+            }
+        compact_radial.update(
+            {
+                "basis": {
+                    "type": "bessel",
+                    "weights": radial.bessel_fn.bessel_weights.numpy(
+                        force=True
+                    ).tolist(),
+                    "prefactor": float(radial.bessel_fn.prefactor),
+                },
+                "cutoff": {
+                    "type": "polynomial",
+                    "r_max": float(radial.cutoff_fn.r_max),
+                    "p": int(radial.cutoff_fn.p),
+                },
+                "distance_transform": distance_transform,
+                "networks": networks,
+            }
+        )
+        return compact_radial
 
     ### ----- BASIC MODEL INFO -----
 
@@ -1666,10 +1718,8 @@ def _extract_single_head_data(
     output["symmetrix_format_version"] = FORMAT_VERSION
     output["h1_affine_mode"] = h1_affine_mode
     output["h1_affine_version"] = H1_AFFINE_VERSION
-    output["radial_representation"] = radial_format
-
-    if radial_format == "compact":
-        output["compact_radial"] = serialize_compact_radial(model, atomic_numbers)
+    output["radial_representation"] = "compact"
+    output["compact_radial"] = serialize_compact_radial(model, atomic_numbers)
 
     ### --- ZBL ---
 
@@ -1687,68 +1737,6 @@ def _extract_single_head_data(
         output["zbl_p"] = zbl.p.item()
     else:
         output["has_zbl"] = False
-
-    ### ----- RADIAL SPLINES -----
-
-    if radial_format == "pair-splines":
-        logging.info("R0+R1")
-        r, h = np.linspace(1e-12, r_cut, num_spline_points, retstep=True)
-        spline_values_0 = []
-        spline_derivatives_0 = []
-        spline_values_1 = []
-        spline_derivatives_1 = []
-        for a_i in atomic_numbers:
-            for a_j in atomic_numbers:
-                if a_j < a_i:
-                    continue
-                model_i = model.atomic_numbers.tolist().index(a_i)
-                model_j = model.atomic_numbers.tolist().index(a_j)
-                bessels = model.radial_embedding(
-                    torch.tensor(r, dtype=model_dtype).unsqueeze(-1),
-                    torch.eye(len(model.atomic_numbers), dtype=model_dtype),
-                    torch.tensor([[model_i], [model_j]], dtype=torch.int64),
-                    model.atomic_numbers,
-                )
-                cutoff = None
-                if isinstance(bessels, tuple):
-                    # newer versions return (bessels, cutoff); the cutoff is a
-                    # tensor only when the model applies it outside the basis
-                    # (apply_cutoff=False), as the interaction blocks then do.
-                    bessels, cutoff = bessels
-                # radial basis for interaction 0
-                R = model.interactions[0].conv_tp_weights(bessels)
-                if cutoff is not None:
-                    R = R * cutoff
-                R = R.numpy(force=True)
-                spl_0 = [
-                    CubicSpline(r, R[:, k], bc_type=spline_bc_type)
-                    for k in range(R.shape[1])
-                ]
-                spline_values_0.append([spl(r).tolist() for spl in spl_0])
-                spline_derivatives_0.append(
-                    [spl.derivative()(r).tolist() for spl in spl_0]
-                )
-                if num_interactions == 2:
-                    R = model.interactions[1].conv_tp_weights(bessels)
-                    if cutoff is not None:
-                        R = R * cutoff
-                    R = R.numpy(force=True)
-                    spl_1 = [
-                        CubicSpline(r, R[:, k], bc_type=spline_bc_type)
-                        for k in range(R.shape[1])
-                    ]
-                    spline_values_1.append([spl(r).tolist() for spl in spl_1])
-                    spline_derivatives_1.append(
-                        [spl.derivative()(r).tolist() for spl in spl_1]
-                    )
-
-        output["radial_spline_h"] = float(h)
-        output["radial_spline_min"] = float(r[0])
-        output["radial_spline_values_0"] = spline_values_0
-        output["radial_spline_derivs_0"] = spline_derivatives_0
-        if num_interactions == 2:
-            output["radial_spline_values_1"] = spline_values_1
-            output["radial_spline_derivs_1"] = spline_derivatives_1
 
     ### ----- H0 -----
 
@@ -1778,39 +1766,6 @@ def _extract_single_head_data(
     logging.info("A0")
     A0_scaled = True if ("Density" in type(model.interactions[0]).__name__) else False
     output["A0_scaled"] = A0_scaled
-    if A0_scaled and radial_format == "pair-splines":
-        r, h = np.linspace(1e-12, r_cut, num_spline_points, retstep=True)
-        A0_spline_values = []
-        A0_spline_derivs = []
-        for a_i in atomic_numbers:
-            for a_j in atomic_numbers:
-                if a_j < a_i:
-                    continue
-                model_i = model.atomic_numbers.tolist().index(a_i)
-                model_j = model.atomic_numbers.tolist().index(a_j)
-                bessels = model.radial_embedding(
-                    torch.tensor(r, dtype=model_dtype).unsqueeze(-1),
-                    torch.eye(len(model.atomic_numbers), dtype=model_dtype),
-                    torch.tensor([[model_i], [model_j]], dtype=torch.int64),
-                    model.atomic_numbers,
-                )
-                cutoff = None
-                if isinstance(bessels, tuple):
-                    # newer versions return (bessels, cutoff); the cutoff is a
-                    # tensor only when the model applies it outside the basis
-                    # (apply_cutoff=False), as the interaction blocks then do.
-                    bessels, cutoff = bessels
-                R = torch.tanh(model.interactions[0].density_fn(bessels) ** 2)
-                if cutoff is not None:
-                    R = R * cutoff
-                R = R.numpy(force=True)
-                spl = CubicSpline(r, R[:, 0], bc_type=spline_bc_type)
-                A0_spline_values.append(spl(r).tolist())
-                A0_spline_derivs.append(spl.derivative()(r).tolist())
-        output["A0_spline_h"] = float(h)
-        output["A0_spline_min"] = float(r[0])
-        output["A0_spline_values"] = A0_spline_values
-        output["A0_spline_derivs"] = A0_spline_derivs
     A0_weights = []
     for i, a in enumerate(atomic_numbers):
         A0_weights.append([])
@@ -2129,52 +2084,54 @@ def _extract_single_head_data(
         ).tolist()
         output["readout_2_scale_factor"] = readout.non_linearity.acts[0].cst
 
-        if radial_format == "compact":
-            r0_tensor_product = model.interactions[0].conv_tp
-            r0_instructions = [
-                serialize_instruction(instruction)
-                for instruction in r0_tensor_product.instructions
-            ]
-            output["execution_contracts"] = {
-                "M0": make_standard_m0_contract(
-                    channels=num_channels,
-                    type_count=len(atomic_numbers),
-                    input_l_max=l_max,
-                    output_l_max=L_max,
-                    correlation=correlation,
-                    monomials=M,
-                ),
-                "M1": make_generated_m1_contract(
-                    channels=num_channels,
-                    type_count=len(atomic_numbers),
-                    input_l_max=L_max,
-                    correlation=readout_correlation,
-                    monomials=output["M1_monomials"],
-                ),
-                "R0": make_standard_r0_contract(
-                    channels=num_channels,
-                    radial_embedding=output["compact_radial"]["networks"]["R0"][
-                        "shape"
-                    ][-2],
-                    edge_l_max=l_max,
-                    source_irreps=str(r0_tensor_product.irreps_in1),
-                    edge_irreps=str(r0_tensor_product.irreps_in2),
-                    output_irreps=str(r0_tensor_product.irreps_out),
-                    output_l=[
-                        r0_tensor_product.irreps_out[instruction.i_out].ir.l
-                        for instruction in r0_tensor_product.instructions
-                    ],
-                    edge_l=[
-                        r0_tensor_product.irreps_in2[instruction.i_in2].ir.l
-                        for instruction in r0_tensor_product.instructions
-                    ],
-                    source_l=[
-                        r0_tensor_product.irreps_in1[instruction.i_in1].ir.l
-                        for instruction in r0_tensor_product.instructions
-                    ],
-                    instructions=r0_instructions,
-                ),
-            }
+        r0_tensor_product = model.interactions[0].conv_tp
+        r0_instructions = [
+            serialize_instruction(instruction)
+            for instruction in r0_tensor_product.instructions
+        ]
+        output["execution_contracts"] = {
+            "M0": make_standard_m0_contract(
+                channels=num_channels,
+                type_count=len(atomic_numbers),
+                input_l_max=l_max,
+                output_l_max=L_max,
+                correlation=correlation,
+                monomials=M,
+            ),
+            "M1": make_generated_m1_contract(
+                channels=num_channels,
+                type_count=len(atomic_numbers),
+                input_l_max=L_max,
+                correlation=readout_correlation,
+                monomials=output["M1_monomials"],
+            ),
+            "R0": make_standard_r0_contract(
+                channels=num_channels,
+                radial_embedding=output["compact_radial"]["networks"]["R0"]["shape"][
+                    -2
+                ],
+                edge_l_max=l_max,
+                source_irreps=str(r0_tensor_product.irreps_in1),
+                edge_irreps=str(r0_tensor_product.irreps_in2),
+                output_irreps=str(r0_tensor_product.irreps_out),
+                output_l=[
+                    r0_tensor_product.irreps_out[instruction.i_out].ir.l
+                    for instruction in r0_tensor_product.instructions
+                ],
+                edge_l=[
+                    r0_tensor_product.irreps_in2[instruction.i_in2].ir.l
+                    for instruction in r0_tensor_product.instructions
+                ],
+                source_l=[
+                    r0_tensor_product.irreps_in1[instruction.i_in1].ir.l
+                    for instruction in r0_tensor_product.instructions
+                ],
+                instructions=r0_instructions,
+            ),
+        }
+        foundation_pipeline = export_foundation_pipeline(model, atomic_numbers, output)
+        if foundation_pipeline is not None:
+            output["foundation_pipeline"] = foundation_pipeline
         return output
 
     ### ----- Phi1 -----
@@ -2261,39 +2218,6 @@ def _extract_single_head_data(
     logging.info("A1")
     A1_scaled = True if ("Density" in type(model.interactions[1]).__name__) else False
     output["A1_scaled"] = A1_scaled
-    if A1_scaled and radial_format == "pair-splines":
-        r, h = np.linspace(1e-12, r_cut, num_spline_points, retstep=True)
-        A1_spline_values = []
-        A1_spline_derivs = []
-        for a_i in atomic_numbers:
-            for a_j in atomic_numbers:
-                if a_j < a_i:
-                    continue
-                model_i = model.atomic_numbers.tolist().index(a_i)
-                model_j = model.atomic_numbers.tolist().index(a_j)
-                bessels = model.radial_embedding(
-                    torch.tensor(r, dtype=model_dtype).unsqueeze(-1),
-                    torch.eye(len(model.atomic_numbers), dtype=model_dtype),
-                    torch.tensor([[model_i], [model_j]], dtype=torch.int64),
-                    model.atomic_numbers,
-                )
-                cutoff = None
-                if isinstance(bessels, tuple):
-                    # newer versions return (bessels, cutoff); the cutoff is a
-                    # tensor only when the model applies it outside the basis
-                    # (apply_cutoff=False), as the interaction blocks then do.
-                    bessels, cutoff = bessels
-                R = torch.tanh(model.interactions[1].density_fn(bessels) ** 2)
-                if cutoff is not None:
-                    R = R * cutoff
-                R = R.numpy(force=True)
-                spl = CubicSpline(r, R[:, 0], bc_type=spline_bc_type)
-                A1_spline_values.append(spl(r).tolist())
-                A1_spline_derivs.append(spl.derivative()(r).tolist())
-        output["A1_spline_h"] = float(h)
-        output["A1_spline_min"] = float(r[0])
-        output["A1_spline_values"] = A1_spline_values
-        output["A1_spline_derivs"] = A1_spline_derivs
     A1_weights = []
     num_eta = [sum([l == ll for ll in Phi1_l]) for l in range(l_max + 1)]
     A1_linear = linear_simplify(model.interactions[1].linear)
@@ -2307,76 +2231,75 @@ def _extract_single_head_data(
         A1_weights.append(w_linear.flatten().tolist())
     output["A1_weights"] = A1_weights
 
-    if radial_format == "compact":
-        r0_tensor_product = model.interactions[0].conv_tp
-        r0_instructions = [
-            serialize_instruction(instruction)
-            for instruction in r0_tensor_product.instructions
-        ]
-        r1_instructions = [
-            serialize_instruction(instruction)
-            for instruction in model.interactions[1].conv_tp.instructions
-        ]
-        output["execution_contracts"] = {
-            "M0": make_standard_m0_contract(
-                channels=num_channels,
-                type_count=len(atomic_numbers),
-                input_l_max=l_max,
-                output_l_max=L_max,
-                correlation=correlation,
-                monomials=M,
-            ),
-            "R0": make_standard_r0_contract(
-                channels=num_channels,
-                radial_embedding=output["compact_radial"]["networks"]["R0"]["shape"][
-                    -2
-                ],
-                edge_l_max=l_max,
-                source_irreps=str(r0_tensor_product.irreps_in1),
-                edge_irreps=str(r0_tensor_product.irreps_in2),
-                output_irreps=str(r0_tensor_product.irreps_out),
-                output_l=[
-                    r0_tensor_product.irreps_out[instruction.i_out].ir.l
-                    for instruction in r0_tensor_product.instructions
-                ],
-                edge_l=[
-                    r0_tensor_product.irreps_in2[instruction.i_in2].ir.l
-                    for instruction in r0_tensor_product.instructions
-                ],
-                source_l=[
-                    r0_tensor_product.irreps_in1[instruction.i_in1].ir.l
-                    for instruction in r0_tensor_product.instructions
-                ],
-                instructions=r0_instructions,
-            ),
-            "R1": make_factorized_contract(
-                channels=num_channels,
-                radial_embedding=output["compact_radial"]["networks"]["R1"]["shape"][
-                    -2
-                ],
-                edge_l_max=l_max,
-                source_l_max=L_max,
-                source_irreps=str(model.interactions[1].conv_tp.irreps_in1),
-                edge_irreps=str(model.interactions[1].conv_tp.irreps_in2),
-                output_irreps=str(model.interactions[1].conv_tp.irreps_out),
-                output_l=Phi1_l,
-                edge_l=Phi1_l1,
-                source_l=Phi1_l2,
-                instructions=r1_instructions,
-                sparse_lme=Phi1_lme,
-                sparse_coefficients=Phi1_clebsch_gordan,
-                sparse_rows=Phi1_lelm1lm2,
-                sparse_lm1=Phi1_sparse_lm1,
-                sparse_lm2=Phi1_sparse_lm2,
-            ),
-        }
+    r0_tensor_product = model.interactions[0].conv_tp
+    r0_instructions = [
+        serialize_instruction(instruction)
+        for instruction in r0_tensor_product.instructions
+    ]
+    r1_instructions = [
+        serialize_instruction(instruction)
+        for instruction in model.interactions[1].conv_tp.instructions
+    ]
+    output["execution_contracts"] = {
+        "M0": make_standard_m0_contract(
+            channels=num_channels,
+            type_count=len(atomic_numbers),
+            input_l_max=l_max,
+            output_l_max=L_max,
+            correlation=correlation,
+            monomials=M,
+        ),
+        "R0": make_standard_r0_contract(
+            channels=num_channels,
+            radial_embedding=output["compact_radial"]["networks"]["R0"]["shape"][-2],
+            edge_l_max=l_max,
+            source_irreps=str(r0_tensor_product.irreps_in1),
+            edge_irreps=str(r0_tensor_product.irreps_in2),
+            output_irreps=str(r0_tensor_product.irreps_out),
+            output_l=[
+                r0_tensor_product.irreps_out[instruction.i_out].ir.l
+                for instruction in r0_tensor_product.instructions
+            ],
+            edge_l=[
+                r0_tensor_product.irreps_in2[instruction.i_in2].ir.l
+                for instruction in r0_tensor_product.instructions
+            ],
+            source_l=[
+                r0_tensor_product.irreps_in1[instruction.i_in1].ir.l
+                for instruction in r0_tensor_product.instructions
+            ],
+            instructions=r0_instructions,
+        ),
+        "R1": make_factorized_contract(
+            channels=num_channels,
+            radial_embedding=output["compact_radial"]["networks"]["R1"]["shape"][-2],
+            edge_l_max=l_max,
+            source_l_max=L_max,
+            source_irreps=str(model.interactions[1].conv_tp.irreps_in1),
+            edge_irreps=str(model.interactions[1].conv_tp.irreps_in2),
+            output_irreps=str(model.interactions[1].conv_tp.irreps_out),
+            output_l=Phi1_l,
+            edge_l=Phi1_l1,
+            source_l=Phi1_l2,
+            instructions=r1_instructions,
+            sparse_lme=Phi1_lme,
+            sparse_coefficients=Phi1_clebsch_gordan,
+            sparse_rows=Phi1_lelm1lm2,
+            sparse_lm1=Phi1_sparse_lm1,
+            sparse_lm2=Phi1_sparse_lm2,
+        ),
+    }
 
     ### ----- M1 -----
 
     logging.info("M1")
-    # TODO: generalize
     correlation = model.products[1].symmetric_contractions.contractions[0].correlation
-    irreps_in = Irreps("0e + 1o + 2e + 3o")
+    irreps_in = Irreps(
+        " + ".join(
+            f"{l_value}e" if l_value % 2 == 0 else f"{l_value}o"
+            for l_value in range(l_max + 1)
+        )
+    )
     irreps_out = Irreps("0e")
     # extract U in sparse format
     U = [[]]
@@ -2442,14 +2365,13 @@ def _extract_single_head_data(
             M = [list(key) for key in P_ik.keys()]
     output["M1_weights"] = C
     output["M1_monomials"] = M
-    if radial_format == "compact":
-        output["execution_contracts"]["M1"] = make_generated_m1_contract(
-            channels=num_channels,
-            type_count=len(atomic_numbers),
-            input_l_max=l_max,
-            correlation=correlation,
-            monomials=M,
-        )
+    output["execution_contracts"]["M1"] = make_generated_m1_contract(
+        channels=num_channels,
+        type_count=len(atomic_numbers),
+        input_l_max=l_max,
+        correlation=correlation,
+        monomials=M,
+    )
 
     ### ----- H2 -----
 
@@ -2546,6 +2468,10 @@ def _extract_single_head_data(
         * model.scale_shift.scale.item()
     ).tolist()
     output["readout_2_scale_factor"] = model.readouts[1].non_linearity.acts[0].cst
+
+    foundation_pipeline = export_foundation_pipeline(model, atomic_numbers, output)
+    if foundation_pipeline is not None:
+        output["foundation_pipeline"] = foundation_pipeline
 
     if _is_maceles(model):
         output["les"] = _extract_mace_les_parameters(
@@ -2673,7 +2599,8 @@ def extract_mace_data(
     species=None,
     head=None,
     num_spline_points=None,
-    radial_format="compact",
+    r1_num_spline_points=None,
+    spline_grid_min=None,
 ):
     """Extract a checkpoint while retaining every compatible prediction head.
 
@@ -2681,6 +2608,10 @@ def extract_mace_data(
     multi-head checkpoint, ``head`` chooses the declared default; all heads are
     stored in ``prediction_heads`` and the default payload is also retained at
     top level for compatibility with older Symmetrix loaders.
+
+    ``r1_num_spline_points`` and ``spline_grid_min`` are optional compact-MH0
+    radial grid controls; omitting them preserves the historical 256-point
+    ``1e-12`` grid.
     """
 
     device = torch.device("cpu")
@@ -2693,7 +2624,8 @@ def extract_mace_data(
             species=species,
             head=head,
             num_spline_points=num_spline_points,
-            radial_format=radial_format,
+            r1_num_spline_points=r1_num_spline_points,
+            spline_grid_min=spline_grid_min,
         )
 
     default_head = _default_prediction_head(heads, head)
@@ -2705,7 +2637,8 @@ def extract_mace_data(
         species=species,
         head=default_head,
         num_spline_points=num_spline_points,
-        radial_format=radial_format,
+        r1_num_spline_points=r1_num_spline_points,
+        spline_grid_min=spline_grid_min,
     )
     nonlinear = default_data.get("model_type") == "MACE_Nonlinear"
     default_payload = _prediction_head_payload(default_data)

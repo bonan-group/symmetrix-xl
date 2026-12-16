@@ -2,95 +2,57 @@
 
 All notable changes to Symmetrix-XL are documented in this file.
 
-## 0.2.1 - Unreleased
+## 0.3.0 - Unreleased
 
-- Fixed run-to-run variation of stresses and edge forces on GPUs for
-  A1-scaled models under MH-0 adjoint reuse (the capacity and low-memory
-  plans) with the generated M1: the M1 reverse now reduces the A1 scale
-  adjoint in a fixed order after the module, instead of the module adding each
-  channel's partial with an FP64 atomic in arrival order. The host plugin
-  takes the same reduction. The built-in M1 and the generated module text are
-  unchanged.
-- The generated M0 device reverse stores its input adjoint and no longer
-  carries the M1 accumulate branch, which M0 launches never take and which
-  made the compiler spill the reverse (about 3.5 KB of scratch per thread at
-  hidden L = 2 on gfx1201). The chunk32 M0 forward and reverse helpers also
-  read each chunk's weights before its terms, so the compiler issues those
-  loads together instead of one per term. On CUDA the FP64 M0 reverse also
-  requires one resident 256-thread block per multiprocessor: given only the
-  block size, NVRTC compiled the store-only FP64 reverse at hidden L = 2 with
-  128 registers and about 3 KB of stack per thread on sm_86. The terms and
-  their order are unchanged; with floating-point contraction the reverse can
-  round differently in the last bit. The M0 device chunk32 and table schedule
-  revisions are now 3 and 2, so modules and artifacts from the previous
-  generator are rebuilt rather than loaded.
-- Moved the MACE and MACEField model tables out of managed memory on CUDA
-  and HIP. Kernels read them at every evaluation while host code touches the
-  same pages, so the pages migrated between host and device during MD.
-  Tables loaded through the one-dimensional `toKokkosView` are now device
-  arrays, the View-of-Views keep their owning outer arrays on the host with
-  device handle arrays for the kernels that index them, and the streamed
-  candidate graph of the `non-compiled` route reuses its device storage
-  across rebuilds; the values are unchanged. The one-dimensional converter is
-  shared, so its other callers (for example ZBL, the e3nn helpers, MACE-MH-1
-  and LES) also get device arrays.
-- A warm ASE call on a fully periodic cell admits its cached neighbor topology
-  with less host work. While the cell equals the cell the topology was built
-  at, a fixed-cell limit precomputed with the topology admits geometries whose
-  largest Cartesian displacement component stays inside both a skin bound and
-  an image bound (no fractional displacement reaches half a cell, so
-  minimum-image rounding keeps every stored image). The limit applies under
-  native geometry whether the host or the device built the graph, and only at
-  the cutoff and skin it was computed for. Everything else (cell changes,
-  partial periodicity, wraps, larger moves, a changed skin, and joined,
-  explicit-edge, field-coupled and stateful evaluations) takes the existing
-  check, which no longer forms host displacements that native geometry never
-  reads. The limit only admits geometries the existing check admits, so
-  rebuild decisions, and therefore energies, forces and stresses, are
-  unchanged. On a 135,000-atom cubic frame the host admission of a warm call
-  falls from 16.8 ms to 0.5 ms at unchanged positions and to 0.8 ms with every
-  atom moved (one CPU thread); a geometry the limit declines pays about 6 ms
-  instead of about 12 ms for the existing check. On a fully periodic cell,
-  `NeighborReuseDecision.maximum_displacement` of a reusable geometry is now
-  the non-affine displacement the check tested (from the topology reference)
-  rather than a second minimum-image displacement from the current geometry
-  reference, and `None` when the limit certified the reuse; the two differ
-  after a cell change.
-- A neighbor topology is rebuilt when a raised `neighbor_skin` (or cutoff)
-  asks for a longer candidate list than the one it was built with; a raise
-  that fits the stored list is reused as before. The reuse check used to test
-  the raised skin against the shorter list, which could drop a pair that had
-  moved inside the cutoff.
-- Native evaluators return node energies, atom forces and stresses as NumPy
-  `float64` arrays filled by one copy from the evaluator's result view, without
-  a host mirror, an element loop or a Python list; on a GPU the one
-  device-to-host transfer now lands in the array. This covers every native
-  family: MACE, MACEField and MACE-LES share the MACE binding, MACE-MH-1 and
-  MACE-Polar the MH-1 binding. `evaluator.node_energies` is now an ndarray of
-  shape `(N,)` instead of a list in every family. The MH-1 and Polar force
-  and stress reductions return flat arrays (`(3N,)`, `(9,)`, `(9B,)`) instead
-  of lists; the MACE reductions keep their shapes (`(N, 3)`, `(3, 3)`,
-  `(B, 3, 3)`). Values and element order are unchanged, and every read returns
-  a new array, so results already held are never modified. Code that needs a
-  list can call `.tolist()`. Built-in `sum()` over the array adds NumPy
-  scalars without the compensated summation Python 3.12 applies to a list of
-  floats, so it can differ in the last digits (by 2.3e-10 eV over 135,000
-  atom energies); `np.sum` and the calculator's FP64 energy sum are unchanged.
-  On a 135,000-atom frame the result marshalling of a call (reductions
-  excluded) falls from 3.7 ms to 0.3 ms (one CPU thread).
-- Pack and unpack LAMMPS H1 messages with channel-fast 32-bit indexing and
-  remove atomics from reverse unpack.
+### Staged execution
 
-### Execution and JIT
+- Added opt-in staged execution in ASE (`execution_pipeline="staged"`) and the
+  Python `Pipeline` API. The mode runs the 5,000-atom SrTiO3 benchmark faster
+  than whole-module execution on one CPU core and an RTX 5090. Staged execution
+  supports a subset of whole-module features. For example, staged MACEField
+  and MACELES are limited to FP32. Whole-module execution is the default. See
+  model, precision, property, and backend coverage in the
+  [execution support matrix](docs/reference/execution_support_matrix.md).
+- Stage artifacts use a source-keyed cache. Cold preparation compiles missing
+  stages with up to four workers by default. A standalone stage-package builder
+  can precompile stages for a selected model and target. Standard CPU and CUDA
+  wheels support staged execution through runtime preparation.
+- Added staged MH-0 and MH-1 LAMMPS execution through
+  `execution_stage_pipeline staged`, with fixed-workspace staged MH-0 on
+  qualified CUDA configurations. Added an optional deterministic reverse for
+  supported MH-0 graphs.
+- Added one-shot and persistent joined-batch evaluation for supported
+  contracts. Retained graphs refresh their species data when atom types change.
+- Exposed intermediate stage outputs and lockstep comparisons for debugging
+  custom kernels.
 
-- Reuse tile-scale storage and identity-mapped H1 rows, and skip unused
-  force clearing and virial work in tiled plans.
-- Use built-in R0 reverse preparation and report `r0_implementation` as
-  `builtin` for tiled execution. Use edge-owned R0 coordinate reverse on
-  every dual-layer tile when the executor is selected automatically.
-- Enable the existing single- and dual-layer fixed-workspace plans on HIP.
-- Allow fixed-workspace ranks with no owned receivers to participate in
-  H1 exchange, including format-4 ranks with ghost features.
+### Performance and correctness
+
+- Reduced temporary edge storage, kernel launches, and host-device transfers
+  in staged MH-0 and MH-1. Warm FP32 ASE evaluation on the 5,000-atom SrTiO3
+  workload reaches 120.828 µs/atom on one CPU core and 0.769 µs/atom on an
+  RTX 5090. The [README](README.md#demonstrated-speed) compares these staged
+  timings with the published v0.2.0 direct-execution results.
+- Added the A100 opt-in `SYMMETRIX_STAGED_FUSED_FP16_GEMM=1` for eligible
+  FP32 staged MH-0 products. Out-of-range operands raise an error before
+  results are returned.
+- Fixed neighbor-list reuse when a larger cutoff or skin requires more
+  candidate edges and improved cache admission for fully periodic cells.
+  Native result accessors now return NumPy arrays.
+- Enabled fixed-workspace MH-0 plans on HIP. The support matrix describes
+  architecture and route qualification.
+
+### Migration
+
+- Re-export models that use the retired format-1 pair spline with the current
+  exporter. Remove `--radial-format` from export commands.
+- Use the prepared `direct` route in place of the removed `reference` and
+  `non-compiled` routings. Update custom execution policies to use
+  `whole-module` for the whole-model pipeline value.
+- LAMMPS users can select single-rank `no_domain_decomposition` or
+  `mpi_message_passing` in place of the removed `no_mpi_message_passing`
+  mode. See the [pair-style guide](pair_symmetrix/README.md) for current
+  stage-package and execution keywords.
 
 ## 0.2.0 - 2026-11-17
 
@@ -124,9 +86,8 @@ All notable changes to Symmetrix-XL are documented in this file.
   target was passed on as `device`. `jit_product_artifact LAYER PATH BLOCKS`
   now names each layer's module, `jit_device_artifact` selects the CUDA or HIP
   backend of the build, and `pair_coeff` stops when an artifact comes without
-  its complete product set. `polar_lammps_jit_arguments` returns the settings
-  for a prepared calculator, and `format_lammps_arguments` quotes them for the
-  LAMMPS input.
+  its complete product set. Supply explicitly prepared Polar artifacts for
+  this LAMMPS route. The ASE direct route needs no generated Polar artifacts.
 - Fixed the CUDA dual-layer fixed-workspace plan (`mh0-dual-layer-tiled-v1`)
   for format-4 models when it runs more than one tile: each tile's
   second-interaction reverse added its direct M0 adjoint to rows that still

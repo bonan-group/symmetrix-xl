@@ -1,7 +1,7 @@
 """Host check of the direct-plan Y normalization against the retained rounding.
 
 The direct (y-only) plan normalizes the hardcoded harmonics with
-``spherical_harmonic_mace_normalize`` from ``spherical_harmonic_device.hpp``;
+``spherical_harmonic_model_normalize`` from ``spherical_harmonic_device.hpp``;
 the retained plan computes ``float(double(y) * C)``. The header is compiled
 here with a small Kokkos stand-in (only the scalar math it uses), so the test
 needs a C++17 compiler but no Kokkos build, and it checks every float input.
@@ -80,13 +80,13 @@ std::uint32_t to_bits(float value)
 float retained(float value)
 {
     return static_cast<float>(
-        static_cast<double>(value)*symmetrix::spherical_harmonic_mace_normalization);
+        static_cast<double>(value)*symmetrix::spherical_harmonic_model_normalization);
 }
 
 // Previous direct-plan product: raw times the float-rounded constant.
 float float_constant(float value)
 {
-    return value*static_cast<float>(symmetrix::spherical_harmonic_mace_normalization);
+    return value*static_cast<float>(symmetrix::spherical_harmonic_model_normalization);
 }
 
 bool same(float a, float b)
@@ -116,7 +116,7 @@ void sweep(std::uint64_t begin, std::uint64_t end, Tally& tally)
 {
     for (std::uint64_t bits = begin; bits < end; ++bits) {
         const float value = from_bits(static_cast<std::uint32_t>(bits));
-        const float normalized = symmetrix::spherical_harmonic_mace_normalize(value);
+        const float normalized = symmetrix::spherical_harmonic_model_normalize(value);
         const float expected = retained(value);
         tally.checked += 1;
         if (!same(normalized, expected)) {
@@ -154,7 +154,7 @@ std::uint64_t check_values()
                 ? from_bits(next())
                 : static_cast<float>(static_cast<std::int32_t>(bits))*0x1p-31f;
         }
-        symmetrix::spherical_harmonic_mace_normalize_values<size>(raw, values);
+        symmetrix::spherical_harmonic_model_normalize_values<size>(raw, values);
         for (int index = 0; index < size; ++index)
             if (!same(values[index], retained(raw[index])))
                 mismatches += 1;
@@ -189,7 +189,7 @@ int main()
     const float y00 = static_cast<float>(0.28209479177387814);
     double raw_double[1] = {0.28209479177387814};
     double normalized_double[1];
-    symmetrix::spherical_harmonic_mace_normalize_values<1>(raw_double, normalized_double);
+    symmetrix::spherical_harmonic_model_normalize_values<1>(raw_double, normalized_double);
     std::printf(
         "{\"checked\": %llu, \"mismatches\": %llu, \"first_mismatch\": %u, "
         "\"max_ulp_vs_float_constant\": %lld, \"values_mismatches\": %llu, "
@@ -200,7 +200,7 @@ int main()
         sum.first_mismatch,
         static_cast<long long>(sum.max_ulp_vs_float_constant),
         static_cast<unsigned long long>(check_values()),
-        to_bits(symmetrix::spherical_harmonic_mace_normalize(y00)),
+        to_bits(symmetrix::spherical_harmonic_model_normalize(y00)),
         to_bits(float_constant(y00)),
         normalized_double[0]);
     return 0;

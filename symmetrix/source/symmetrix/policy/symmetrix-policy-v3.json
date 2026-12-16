@@ -1,0 +1,499 @@
+{
+  "schema": "symmetrix.selection-policy",
+  "version": 3,
+  "description": "v3 selection policy. Every cell records the execution the calculator selects today and maps the two execution profiles (capacity, speed) to a named artifact recipe; recipes carry a model family, pipeline and sparse concrete stage->variant overrides that resolution expands over the selected pipeline's registry (MH1 for MACE_Nonlinear bundle, the nine-stage foundation registry for MACE and explicit MACELES bundles). Whole-module and R1 recipes resolve an empty stage map. The v2 reporting-only cell stage_variants and promotion stage_variant label are removed. Promotion entries hold the defaults each cell applies when callers leave an argument unset, including the default execution profile. Size regimes remain data-driven bands with every cell stating its admission (supported/regressed/forbidden); the runtime size thresholds are the band implementation.",
+  "artifact_recipes": {
+    "mh1-host-bundle": {
+      "model_type": "MACE_Nonlinear",
+      "pipeline": "bundle",
+      "stage_variants": {}
+    },
+    "mh0-foundation-bundle": {
+      "model_type": "MACE",
+      "pipeline": "bundle",
+      "stage_variants": {}
+    },
+    "mh0-les-foundation-bundle": {
+      "model_type": "MACELES",
+      "pipeline": "bundle",
+      "stage_variants": {}
+    },
+    "polar-mh1-backbone-bundle": {
+      "model_type": "MACE_Polar",
+      "pipeline": "bundle",
+      "stage_variants": {}
+    },
+    "mh1-whole-module": {
+      "model_type": "MACE_Nonlinear",
+      "pipeline": "whole-module",
+      "stage_variants": {}
+    },
+    "mh0-whole-module": {
+      "model_type": "MACE",
+      "pipeline": "whole-module",
+      "stage_variants": {}
+    },
+    "macefield-foundation-bundle": {
+      "model_type": "MACEField",
+      "pipeline": "bundle",
+      "stage_variants": {}
+    },
+    "macefield-whole-module": {
+      "model_type": "MACEField",
+      "pipeline": "whole-module",
+      "stage_variants": {}
+    }
+  },
+  "key_fields": [
+    "model_type",
+    "backend",
+    "precision",
+    "property_set",
+    "size_regime"
+  ],
+  "property_sets": {
+    "energy_forces_stress": "force-capable set: forward and reverse stages (spec :473-474)"
+  },
+  "size_regimes": {
+    "wildcard": "any",
+    "description": "Ordered bands with INCLUSIVE integer bounds on two axes: atom count and directed-edge count. A configuration matches the FIRST band whose every stated bound holds; a cell keyed on the wildcard applies to any band it does not name explicitly. Inclusive bounds mirror the runtime comparisons they implement (num_atoms >= 512, num_edges >= 40960), so a boundary value belongs to the 'at or above' band and the data needs no off-by-one translation. Bands may constrain one axis only: the two runtime thresholds are independent mechanisms, and a full two-axis partition would invent a product grid that no measurement supports.",
+    "bands": [
+      {
+        "name": "small-graph",
+        "max_atoms": 40,
+        "description": "The documented 40-atom workload class (STO40; ordinary-MACE repeat 2): per-call preparation, launch and reduction costs are not amortized at this size. Inclusive at 40 atoms; the benchmark graphs carry 4,104 candidates / 2,960 physical edges.",
+        "evidence": "benchmarks/upstream_mace_foundation_specialization_report.md:429-437,482-490"
+      },
+      {
+        "name": "compact",
+        "min_atoms": 41,
+        "max_atoms": 511,
+        "max_directed_edges": 40959,
+        "description": "Above the 40-atom class and below the automatic Kokkos neighbour-graph atom threshold and the Y-only directed-edge threshold.",
+        "evidence": "runtime_thresholds.automatic_kokkos_neighbor_min_atoms, runtime_thresholds.y_only_throughput_min_directed_edges"
+      },
+      {
+        "name": "throughput",
+        "min_atoms": 512,
+        "max_directed_edges": 40959,
+        "description": "From the atom count where the automatic neighbour backend selects the Kokkos periodic graph (formerly the calculator literal 512), below the Y-only directed-edge threshold.",
+        "evidence": "symmetrix/source/symmetrix/neighbor_graph.py (use_device_neighbor_graph)"
+      },
+      {
+        "name": "y-only-workspace",
+        "min_directed_edges": 40960,
+        "description": "At or above the native Y-only harmonics throughput threshold (formerly the mace_kokkos_runtime.cpp literal 40960): the capacity plan keeps one retained gradient copy.",
+        "evidence": "libsymmetrix/source/mace_kokkos_runtime.cpp (preferred_speed_policy)"
+      }
+    ]
+  },
+  "runtime_thresholds": {
+    "automatic_kokkos_neighbor_min_atoms": {
+      "band": "throughput",
+      "bound": "min_atoms",
+      "cite": "The atom count from which the automatic neighbour backend selects the Kokkos periodic graph; neighbor_graph.use_device_neighbor_graph reads this band bound instead of holding the literal 512."
+    },
+    "y_only_throughput_min_directed_edges": {
+      "band": "y-only-workspace",
+      "bound": "min_directed_edges",
+      "cite": "The directed-edge count from which the native capacity plan keeps one retained harmonic-gradient copy; mace_kokkos_runtime.cpp preferred_speed_policy holds the constexpr y_only_throughput_threshold_edges and this band records the same value (a source-parity test pins the two; no native edit is made)."
+    }
+  },
+  "admissions": {
+    "size-regime-agnostic": {
+      "state": "supported",
+      "execution": "any-size",
+      "evidence": [
+        "docs/reference/execution_support_matrix.md:1-63"
+      ],
+      "provenance": "Carried from the v1 cell seed (M6 Task 4) and made explicit by M6 Task 6: no band-specific defect is recorded for this cell, so the wildcard cell states supported for every size regime.",
+      "reason": "no size-regime admission defect is recorded for this cell"
+    },
+    "mace-direct-small-graph-regressed": {
+      "state": "regressed",
+      "execution": "direct (measured on the direct foundation pipeline, cuda SM120 float32)",
+      "evidence": [
+        "benchmarks/upstream_mace_foundation_specialization_report.md:429-437",
+        "benchmarks/upstream_mace_foundation_specialization_report.md:482-490",
+        "benchmarks/upstream_mace_foundation_specialization_report.md:606-650",
+        "docs/reference/execution_support_matrix.md:52-57",
+        "docs/streamed_edge_execution.md:153-157",
+        "benchmarks/foundation_model_support_manifest.json structures.STO40 (40 atoms)"
+      ],
+      "provenance": "Benchmark record: the direct foundation pipeline (C) is faster at 5,000 and 16,875 atoms but regresses against B at 40 atoms — native B/C 16.52336/28.64454 us/atom, +73.36%, reproduced by two independent processes at 16.54316/28.92844 and 16.76180/29.62524; the small kernel sums are C 23.894216 versus upstream 2.749843 us/atom with preparation and assembly at 76.15% of the kernel gap. Prose: the measured active-CSR C path remains experimental, primary/large workloads improve over B, but the 40-atom case regresses and no all-size performance qualification or automatic fallback is implied. The regression is a real, unwaived small-workload cost, so the small-graph band admits no promotion of the direct path: this record is the admission input, never a variant switch.",
+      "reason": "the 40-atom small-graph workload class regresses on the measured direct path (cuda SM120 float32); direct execution is not promoted at this band and no size-based fallback exists"
+    }
+  },
+  "promotions": {
+    "mh1-host-whole-module": {
+      "state": "promoted",
+      "pipeline": "whole-module",
+      "bundle_walk": "whole-module",
+      "streamed_edges": "direct",
+      "execution_profile": "capacity",
+      "kernel_launch_policy": "automatic",
+      "m1_polynomial_policy": "automatic",
+      "execution_mh1_node_state_policy": "full-retention-v1",
+      "execution_mh1_node_arena_policy": "throughput-v1",
+      "execution_mh0_state_policy": "full-retention-v1",
+      "edge_geometry_policy": "cartesian-f64-v1",
+      "provenance": "M7-A target default (M7 plan Task 4; design :'MH1 whole-module remains the default'): the release branch's MH1 host and device execution is the whole-module plugin (ABI v7 composed), and the measured staged CPU route remains slower than the whole-module monolith at 512 atoms (the recorded 2.53x-class gap), so no staged default is promoted. The stage bundle stays available as an explicit opt-in through the separately named `mh1-host-bundle` artifact recipe (`symmetrix prepare --stages`).",
+      "reason": "MH1 host direct execution uses the whole-module plugin by default; the stage bundle is an explicit opt-in"
+    },
+    "mh1-device-whole-module": {
+      "state": "promoted",
+      "pipeline": "whole-module",
+      "bundle_walk": "whole-module",
+      "streamed_edges": "direct",
+      "execution_profile": "capacity",
+      "kernel_launch_policy": "automatic",
+      "m1_polynomial_policy": "automatic",
+      "execution_mh1_node_state_policy": "full-retention-v1",
+      "execution_mh1_node_arena_policy": "throughput-v1",
+      "execution_mh0_state_policy": "full-retention-v1",
+      "edge_geometry_policy": "cartesian-f64-v1",
+      "provenance": "M5 Task 7: the bundle walk launches host stage artifacts, so the device bundle walk is harness-qualified only against the CUDA-domain oracle token; the production device path is the whole-module plugin. The recorded bundle walk is the pair style's compile-time `mh1_walk auto` outcome on a device build (pair_symmetrix_mace_kokkos.cpp), so the data and the native default cannot diverge. M6 R2 qualifies the device whole-module padded-tile contract: the CUDA/HIP V3 packets carry the per-edge distances plus the model cutoff and the device v5 spline packet its exact cutoff, and every device consumer (forward weights, density, conditioning forward/reverse, source and edge reverses) masks `!(distance < cutoff)` exactly as the host owners do, so a retained skin-padded candidate clamped to exactly the cutoff contributes no energy, force, or stress. Acceptance: the M6 padded-tile regression on the device route (512 nodes, 47112 directed candidates, 6728 at exactly the cutoff) reproduces the active-only tile's energies bit-identically and its forces and stress within 1e-4 relative, on both the staged device spline and the generated CUDA MLP routes.",
+      "reason": "the pipeline bundle walk is host-qualified; the device backend keeps the whole-module plugin"
+    },
+    "mh0-whole-module-direct": {
+      "state": "carried",
+      "pipeline": "whole-module",
+      "bundle_walk": "native",
+      "streamed_edges": "direct",
+      "execution_profile": "capacity",
+      "kernel_launch_policy": "automatic",
+      "m1_polynomial_policy": "automatic",
+      "execution_mh1_node_state_policy": "full-retention-v1",
+      "execution_mh1_node_arena_policy": "throughput-v1",
+      "execution_mh0_state_policy": "full-retention-v1",
+      "edge_geometry_policy": "cartesian-f64-v1",
+      "provenance": "carried from the v1 cell seed (M6 Task 4): the generated factorized R1 module is the direct-execution path the evaluator builds for compact MACE/MACEField; no promotion decision is recorded in M6 Task 5.",
+      "reason": "compact MACE/MACEField direct execution runs the generated factorized R1 module"
+    }
+  },
+  "cells": [
+    {
+      "model_type": "MACE_Nonlinear",
+      "backend": "host",
+      "precision": "float32",
+      "property_set": "energy_forces_stress",
+      "size_regime": "any",
+      "pipeline": "whole-module",
+      "artifact_recipes": {
+        "capacity": "mh1-whole-module",
+        "speed": "mh1-whole-module"
+      },
+      "walk": "whole-module",
+      "compile_policy": "prepare-on-miss",
+      "reason": "MH1 direct execution uses the whole-module host plugin by default; the stage bundle is an explicit opt-in through the named mh1-host-bundle recipe",
+      "promotion": "mh1-host-whole-module",
+      "admission": "size-regime-agnostic"
+    },
+    {
+      "model_type": "MACE_Nonlinear",
+      "backend": "host",
+      "precision": "float64",
+      "property_set": "energy_forces_stress",
+      "size_regime": "any",
+      "pipeline": "whole-module",
+      "artifact_recipes": {
+        "capacity": "mh1-whole-module",
+        "speed": "mh1-whole-module"
+      },
+      "walk": "whole-module",
+      "compile_policy": "prepare-on-miss",
+      "reason": "MH1 direct execution uses the whole-module host plugin by default; the stage bundle is an explicit opt-in through the named mh1-host-bundle recipe",
+      "promotion": "mh1-host-whole-module",
+      "admission": "size-regime-agnostic"
+    },
+    {
+      "model_type": "MACE_Nonlinear",
+      "backend": "cuda",
+      "precision": "float32",
+      "property_set": "energy_forces_stress",
+      "size_regime": "any",
+      "pipeline": "whole-module",
+      "artifact_recipes": {
+        "capacity": "mh1-whole-module",
+        "speed": "mh1-whole-module"
+      },
+      "walk": "whole-module",
+      "compile_policy": "prepare-on-miss",
+      "reason": "the pipeline bundle walk is host-qualified; the device backend keeps the whole-module plugin",
+      "promotion": "mh1-device-whole-module",
+      "admission": "size-regime-agnostic"
+    },
+    {
+      "model_type": "MACE_Nonlinear",
+      "backend": "cuda",
+      "precision": "float64",
+      "property_set": "energy_forces_stress",
+      "size_regime": "any",
+      "pipeline": "whole-module",
+      "artifact_recipes": {
+        "capacity": "mh1-whole-module",
+        "speed": "mh1-whole-module"
+      },
+      "walk": "whole-module",
+      "compile_policy": "prepare-on-miss",
+      "reason": "the pipeline bundle walk is host-qualified; the device backend keeps the whole-module plugin",
+      "promotion": "mh1-device-whole-module",
+      "admission": "size-regime-agnostic"
+    },
+    {
+      "model_type": "MACE_Nonlinear",
+      "backend": "hip",
+      "precision": "float32",
+      "property_set": "energy_forces_stress",
+      "size_regime": "any",
+      "pipeline": "whole-module",
+      "artifact_recipes": {
+        "capacity": "mh1-whole-module",
+        "speed": "mh1-whole-module"
+      },
+      "walk": "whole-module",
+      "compile_policy": "prepare-on-miss",
+      "reason": "the pipeline bundle walk is host-qualified; the device backend keeps the whole-module plugin",
+      "promotion": "mh1-device-whole-module",
+      "admission": "size-regime-agnostic"
+    },
+    {
+      "model_type": "MACE_Nonlinear",
+      "backend": "hip",
+      "precision": "float64",
+      "property_set": "energy_forces_stress",
+      "size_regime": "any",
+      "pipeline": "whole-module",
+      "artifact_recipes": {
+        "capacity": "mh1-whole-module",
+        "speed": "mh1-whole-module"
+      },
+      "walk": "whole-module",
+      "compile_policy": "prepare-on-miss",
+      "reason": "the pipeline bundle walk is host-qualified; the device backend keeps the whole-module plugin",
+      "promotion": "mh1-device-whole-module",
+      "admission": "size-regime-agnostic"
+    },
+    {
+      "model_type": "MACE",
+      "backend": "host",
+      "precision": "float32",
+      "property_set": "energy_forces_stress",
+      "size_regime": "any",
+      "pipeline": "whole-module",
+      "artifact_recipes": {
+        "capacity": "mh0-whole-module",
+        "speed": "mh0-whole-module"
+      },
+      "walk": "direct",
+      "compile_policy": "prepare-on-miss",
+      "reason": "compact MACE direct execution runs the generated factorized R1 module",
+      "promotion": "mh0-whole-module-direct",
+      "admission": "size-regime-agnostic"
+    },
+    {
+      "model_type": "MACE",
+      "backend": "host",
+      "precision": "float64",
+      "property_set": "energy_forces_stress",
+      "size_regime": "any",
+      "pipeline": "whole-module",
+      "artifact_recipes": {
+        "capacity": "mh0-whole-module",
+        "speed": "mh0-whole-module"
+      },
+      "walk": "direct",
+      "compile_policy": "prepare-on-miss",
+      "reason": "compact MACE direct execution runs the generated factorized R1 module",
+      "promotion": "mh0-whole-module-direct",
+      "admission": "size-regime-agnostic"
+    },
+    {
+      "model_type": "MACE",
+      "backend": "cuda",
+      "precision": "float32",
+      "property_set": "energy_forces_stress",
+      "size_regime": "any",
+      "pipeline": "whole-module",
+      "artifact_recipes": {
+        "capacity": "mh0-whole-module",
+        "speed": "mh0-whole-module"
+      },
+      "walk": "direct",
+      "compile_policy": "prepare-on-miss",
+      "reason": "compact MACE direct execution runs the generated device R1 module",
+      "promotion": "mh0-whole-module-direct",
+      "admission": "size-regime-agnostic"
+    },
+    {
+      "model_type": "MACE",
+      "backend": "cuda",
+      "precision": "float64",
+      "property_set": "energy_forces_stress",
+      "size_regime": "any",
+      "pipeline": "whole-module",
+      "artifact_recipes": {
+        "capacity": "mh0-whole-module",
+        "speed": "mh0-whole-module"
+      },
+      "walk": "direct",
+      "compile_policy": "prepare-on-miss",
+      "reason": "compact MACE direct execution runs the generated device R1 module",
+      "promotion": "mh0-whole-module-direct",
+      "admission": "size-regime-agnostic"
+    },
+    {
+      "model_type": "MACE",
+      "backend": "hip",
+      "precision": "float32",
+      "property_set": "energy_forces_stress",
+      "size_regime": "any",
+      "pipeline": "whole-module",
+      "artifact_recipes": {
+        "capacity": "mh0-whole-module",
+        "speed": "mh0-whole-module"
+      },
+      "walk": "direct",
+      "compile_policy": "prepare-on-miss",
+      "reason": "compact MACE direct execution runs the generated device R1 module",
+      "promotion": "mh0-whole-module-direct",
+      "admission": "size-regime-agnostic"
+    },
+    {
+      "model_type": "MACE",
+      "backend": "hip",
+      "precision": "float64",
+      "property_set": "energy_forces_stress",
+      "size_regime": "any",
+      "pipeline": "whole-module",
+      "artifact_recipes": {
+        "capacity": "mh0-whole-module",
+        "speed": "mh0-whole-module"
+      },
+      "walk": "direct",
+      "compile_policy": "prepare-on-miss",
+      "reason": "compact MACE direct execution runs the generated device R1 module",
+      "promotion": "mh0-whole-module-direct",
+      "admission": "size-regime-agnostic"
+    },
+    {
+      "model_type": "MACEField",
+      "backend": "host",
+      "precision": "float32",
+      "property_set": "energy_forces_stress",
+      "size_regime": "any",
+      "pipeline": "whole-module",
+      "artifact_recipes": {
+        "capacity": "macefield-whole-module",
+        "speed": "macefield-whole-module"
+      },
+      "walk": "direct",
+      "compile_policy": "prepare-on-miss",
+      "reason": "MACEField direct execution runs the generated factorized R1 module",
+      "promotion": "mh0-whole-module-direct",
+      "admission": "size-regime-agnostic"
+    },
+    {
+      "model_type": "MACEField",
+      "backend": "host",
+      "precision": "float64",
+      "property_set": "energy_forces_stress",
+      "size_regime": "any",
+      "pipeline": "whole-module",
+      "artifact_recipes": {
+        "capacity": "macefield-whole-module",
+        "speed": "macefield-whole-module"
+      },
+      "walk": "direct",
+      "compile_policy": "prepare-on-miss",
+      "reason": "MACEField direct execution runs the generated factorized R1 module",
+      "promotion": "mh0-whole-module-direct",
+      "admission": "size-regime-agnostic"
+    },
+    {
+      "model_type": "MACEField",
+      "backend": "cuda",
+      "precision": "float32",
+      "property_set": "energy_forces_stress",
+      "size_regime": "any",
+      "pipeline": "whole-module",
+      "artifact_recipes": {
+        "capacity": "macefield-whole-module",
+        "speed": "macefield-whole-module"
+      },
+      "walk": "direct",
+      "compile_policy": "prepare-on-miss",
+      "reason": "MACEField direct execution runs the generated device R1 module",
+      "promotion": "mh0-whole-module-direct",
+      "admission": "size-regime-agnostic"
+    },
+    {
+      "model_type": "MACEField",
+      "backend": "cuda",
+      "precision": "float64",
+      "property_set": "energy_forces_stress",
+      "size_regime": "any",
+      "pipeline": "whole-module",
+      "artifact_recipes": {
+        "capacity": "macefield-whole-module",
+        "speed": "macefield-whole-module"
+      },
+      "walk": "direct",
+      "compile_policy": "prepare-on-miss",
+      "reason": "MACEField direct execution runs the generated device R1 module",
+      "promotion": "mh0-whole-module-direct",
+      "admission": "size-regime-agnostic"
+    },
+    {
+      "model_type": "MACEField",
+      "backend": "hip",
+      "precision": "float32",
+      "property_set": "energy_forces_stress",
+      "size_regime": "any",
+      "pipeline": "whole-module",
+      "artifact_recipes": {
+        "capacity": "macefield-whole-module",
+        "speed": "macefield-whole-module"
+      },
+      "walk": "direct",
+      "compile_policy": "prepare-on-miss",
+      "reason": "MACEField direct execution runs the generated device R1 module",
+      "promotion": "mh0-whole-module-direct",
+      "admission": "size-regime-agnostic"
+    },
+    {
+      "model_type": "MACEField",
+      "backend": "hip",
+      "precision": "float64",
+      "property_set": "energy_forces_stress",
+      "size_regime": "any",
+      "pipeline": "whole-module",
+      "artifact_recipes": {
+        "capacity": "macefield-whole-module",
+        "speed": "macefield-whole-module"
+      },
+      "walk": "direct",
+      "compile_policy": "prepare-on-miss",
+      "reason": "MACEField direct execution runs the generated device R1 module",
+      "promotion": "mh0-whole-module-direct",
+      "admission": "size-regime-agnostic"
+    },
+    {
+      "model_type": "MACE",
+      "backend": "cuda",
+      "precision": "float32",
+      "property_set": "energy_forces_stress",
+      "size_regime": "small-graph",
+      "pipeline": "whole-module",
+      "artifact_recipes": {
+        "capacity": "mh0-whole-module",
+        "speed": "mh0-whole-module"
+      },
+      "walk": "direct",
+      "compile_policy": "prepare-on-miss",
+      "reason": "compact MACE direct execution runs the generated device R1 module; the small-graph band admits no promotion of the direct path because the measured direct foundation pipeline regresses at 40 atoms",
+      "promotion": "mh0-whole-module-direct",
+      "admission": "mace-direct-small-graph-regressed"
+    }
+  ]
+}

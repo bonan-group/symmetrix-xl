@@ -370,7 +370,45 @@ def _audit_release_metadata(archive: zipfile.ZipFile) -> tuple[dict, str]:
     return descriptor, version
 
 
-def audit_wheel(path: Path, *, require_cpu_runtime: bool = False) -> None:
+def _audit_stage_package_roots(archive: zipfile.ZipFile) -> list[str]:
+    """Validate every installed source-free stage root in the archive."""
+
+    from .stage_package import (
+        STAGE_ARTIFACT_DIRECTORY,
+        audit_stage_package_files,
+    )
+
+    findings: list[str] = []
+    roots: set[PurePosixPath] = set()
+    for info in archive.infolist():
+        member = PurePosixPath(info.filename)
+        if STAGE_ARTIFACT_DIRECTORY not in member.parts:
+            continue
+        index = member.parts.index(STAGE_ARTIFACT_DIRECTORY)
+        roots.add(PurePosixPath(*member.parts[: index + 1]))
+    for root in sorted(roots):
+        prefix = str(root) + "/"
+        files: dict[str, bytes] = {}
+        for info in archive.infolist():
+            if info.is_dir() or not info.filename.startswith(prefix):
+                continue
+            relative = info.filename[len(prefix) :]
+            if not relative:
+                continue
+            files[relative] = archive.read(info)
+        try:
+            audit_stage_package_files(files)
+        except BuildError as error:
+            findings.append(f"{root}: {error}")
+    return findings
+
+
+def audit_wheel(
+    path: Path,
+    *,
+    require_cpu_runtime: bool = False,
+    require_stage_package: Path | None = None,
+) -> None:
     findings: list[str] = []
     try:
         archive = zipfile.ZipFile(path)
@@ -464,6 +502,11 @@ def audit_wheel(path: Path, *, require_cpu_runtime: bool = False) -> None:
                     PurePosixPath(catalog_info.filename).parent.parent
                 )
                 cpu_operators.extend(host_records)
+        findings.extend(_audit_stage_package_roots(archive))
+        if require_stage_package is not None:
+            from .stage_package import verify_wheel_stage_package
+
+            verify_wheel_stage_package(archive, require_stage_package)
         if cpu_operators:
             with tempfile.TemporaryDirectory(
                 prefix=".symmetrix-wheel-audit-", dir=path.parent
@@ -525,10 +568,19 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="require original GNU runtime hash and canonical private CPU closure",
     )
+    parser.add_argument(
+        "--require-stage-package",
+        type=Path,
+        help="require the exact source-free producer directory in the final wheel",
+    )
     args = parser.parse_args(argv)
     for wheel in args.wheel:
         try:
-            audit_wheel(wheel, require_cpu_runtime=args.require_cpu_runtime)
+            audit_wheel(
+                wheel,
+                require_cpu_runtime=args.require_cpu_runtime,
+                require_stage_package=args.require_stage_package,
+            )
         except BuildError as error:
             parser.exit(1, f"error: {error}\n")
         print(f"wheel content audit passed: {wheel.name}")

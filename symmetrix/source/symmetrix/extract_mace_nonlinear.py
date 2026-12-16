@@ -8,11 +8,23 @@ graph, so this module records its e3nn metadata and learned tensors directly.
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from typing import Any
+
+import numpy as np
 
 from .mace_nonlinear_execution_contract import (
     MH1_CONTRACT_KEY,
     maybe_make_execution_mh1_contract,
+)
+from .mh1_pipeline_projection import (
+    MH1_NATIVE_TREE_STAGE_CARRIER,
+    MH1_NATIVE_TREE_STAGE_SCHEMA,
+    MH1_NATIVE_TREE_STAGE_VERSION,
+    MH1_PRODUCT_TREE_PLAN_ORDER,
+    native_tree_arrays_digest,
+    native_tree_source_digest,
+    qualified_tree_plan,
 )
 
 torch = None
@@ -274,6 +286,312 @@ def _product(product) -> dict[str, Any]:
     }
 
 
+def _native_tree_tables(
+    module,
+    layer: int,
+    elements: Sequence[int],
+    tolerance: float = 1e-6,
+) -> dict[str, Any]:
+    """One contraction's upstream ``B``/``M`` tables in ``Tables`` order.
+
+    Faithful port of the upstream Symmetrix 0.3.0 exporter's
+    ``symmetric_contraction`` (MIT; see ``foundation_pipeline_export.py`` for
+    the license text). This is the exporter's native weight transform, not a
+    fold of the composed product polynomial: the least squares below solves
+    the tree-basis coefficients ``R`` from the module's own ``U`` tensors and
+    contracts them with the checkpoint's own contraction weights. The product
+    and basis lists are emitted in the upstream plan order and are never
+    re-sorted; only ``weights`` depends on the checkpoint.
+
+    ``elements`` selects the contraction-weight rows to contract: one row for
+    an agnostic product (all species share it), or one row per exported
+    species otherwise.
+    """
+
+    _load_torch_dependencies()
+    multiplicities = [int(multiplicity) for multiplicity, _ in module.irreps_in]
+    if len(set(multiplicities)) != 1:
+        raise RuntimeError(
+            "the native tree stage requires a uniform input channel multiplicity"
+        )
+    channels = multiplicities[0]
+    input_components = sum(2 * ir.l + 1 for _, ir in module.irreps_in)
+    output_components = sum(2 * ir.l + 1 for _, ir in module.irreps_out)
+    irreps_in = [ir for _, ir in module.irreps_in]
+    irreps_out = [ir for _, ir in module.irreps_out]
+    offsets = np.cumsum([0] + [2 * ir.l + 1 for ir in irreps_in])
+    correlation = module.contractions[0].correlation
+
+    nodes = [
+        dict(l=ir.l, p=ir.p, depth=1, j=j, parent=None, cg=[], poly=[])
+        for j, ir in enumerate(irreps_in)
+    ]
+    for j, node in enumerate(nodes):
+        node["poly"] = [{(offsets[j] + m,): 1.0} for m in range(2 * node["l"] + 1)]
+    targets = {(ir.l, ir.p) for ir in irreps_out}
+    for depth in range(2, correlation + 1):
+        for node in [item for item in nodes if item["depth"] == depth - 1]:
+            for j, ir in enumerate(irreps_in):
+                if depth == 2 and j < node["j"]:
+                    continue
+                for level in range(abs(node["l"] - ir.l), node["l"] + ir.l + 1):
+                    parity = node["p"] * ir.p
+                    if depth == correlation and (level, parity) not in targets:
+                        continue
+                    wigner = o3.wigner_3j(
+                        node["l"], ir.l, level, dtype=torch.float64
+                    ).numpy()
+                    cg = [
+                        (M, m1, m2, wigner[m1, m2, M])
+                        for m1, m2, M in zip(*np.nonzero(np.abs(wigner) > 1e-12))
+                    ]
+                    poly = [{} for _ in range(2 * level + 1)]
+                    for M, m1, m2, coefficient in cg:
+                        for monomial, value in node["poly"][m1].items():
+                            key = tuple(sorted(monomial + (offsets[j] + m2,)))
+                            poly[M][key] = poly[M].get(key, 0.0) + coefficient * value
+                    if any(
+                        abs(value) > 1e-12
+                        for component in poly
+                        for value in component.values()
+                    ):
+                        nodes.append(
+                            dict(
+                                l=level,
+                                p=parity,
+                                depth=depth,
+                                j=j,
+                                parent=node,
+                                cg=cg,
+                                poly=poly,
+                            )
+                        )
+
+    used: set[int] = set()
+
+    def cost(node) -> int:
+        if node["parent"] is None or id(node) in used:
+            return 0
+        return len(node["cg"]) + cost(node["parent"])
+
+    basis = []
+    for output_index, ir in enumerate(irreps_out):
+        for depth in range(1, correlation + 1):
+            u_matrix = (
+                module.contractions[output_index].U_tensors(depth).numpy(force=True)
+            )
+            u_matrix = u_matrix.reshape(2 * ir.l + 1, *u_matrix.shape[-depth - 1 :])
+            if not u_matrix.any():
+                continue
+            pool = [
+                node
+                for node in nodes
+                if node["depth"] == depth and (node["l"], node["p"]) == (ir.l, ir.p)
+            ]
+            nonzero = list(zip(*np.nonzero(u_matrix)))
+            monomials = {
+                monomial
+                for node in pool
+                for component in node["poly"]
+                for monomial in component
+            }
+            monomials |= {tuple(sorted(index[1:-1])) for index in nonzero}
+            monomial_index = {
+                monomial: position
+                for position, monomial in enumerate(sorted(monomials))
+            }
+
+            def row(poly):
+                result = np.zeros((2 * ir.l + 1) * len(monomial_index))
+                for component, values in enumerate(poly):
+                    for monomial, value in values.items():
+                        result[
+                            component * len(monomial_index) + monomial_index[monomial]
+                        ] += value
+                return result
+
+            q_matrix = np.zeros((0, (2 * ir.l + 1) * len(monomial_index)))
+            chosen = []
+            while True:
+                best = None
+                for node in pool:
+                    vector = row(node["poly"])
+                    residual = vector - q_matrix.T @ (q_matrix @ vector)
+                    independent = np.linalg.norm(residual) > 1e-8 * np.linalg.norm(
+                        vector
+                    )
+                    if independent and (best is None or cost(node) < best[0]):
+                        best = (cost(node), node, residual)
+                if best is None:
+                    break
+                q_matrix = np.vstack([q_matrix, best[2] / np.linalg.norm(best[2])])
+                chosen.append(best[1])
+                node = best[1]
+                while node["parent"] is not None:
+                    used.add(id(node))
+                    node = node["parent"]
+            value_matrix = np.zeros(
+                (u_matrix.shape[-1], (2 * ir.l + 1) * len(monomial_index))
+            )
+            for index in nonzero:
+                value_matrix[
+                    index[-1],
+                    index[0] * len(monomial_index)
+                    + monomial_index[tuple(sorted(index[1:-1]))],
+                ] += u_matrix[index]
+            basis_matrix = np.array([row(node["poly"]) for node in chosen])
+            solved = np.linalg.lstsq(basis_matrix.T, value_matrix.T, rcond=None)[0]
+            if (
+                np.abs(basis_matrix.T @ solved - value_matrix.T).max()
+                > tolerance * np.abs(value_matrix).max()
+            ):
+                raise RuntimeError(
+                    f"M{layer}: the coupling trees do not span MACE's basis"
+                )
+            contraction = module.contractions[output_index]
+            weight = (
+                contraction.weights_max
+                if depth == correlation
+                else contraction.weights[correlation - 1 - depth]
+            ).numpy(force=True)[elements]
+            for basis_index, node in enumerate(chosen):
+                basis.append(
+                    (
+                        output_index,
+                        node,
+                        np.einsum("e,aek->ak", solved[basis_index], weight),
+                    )
+                )
+
+    values = {
+        id(node): offsets[j] + np.arange(2 * node["l"] + 1)
+        for j, node in enumerate(nodes[: len(irreps_in)])
+    }
+    num_values = int(offsets[-1])
+    terms: dict[tuple[int, int, int], float] = {}
+    for node in nodes:
+        if id(node) not in used:
+            continue
+        values[id(node)] = num_values + np.arange(2 * node["l"] + 1)
+        num_values += 2 * node["l"] + 1
+        for M, m1, m2, coefficient in node["cg"]:
+            destination = int(values[id(node)][M])
+            left = int(values[id(node["parent"])][m1])
+            right = int(offsets[node["j"]] + m2)
+            key = (destination, min(left, right), max(left, right))
+            terms[key] = terms.get(key, 0.0) + float(coefficient)
+
+    output_offsets = np.cumsum([0] + [2 * ir.l + 1 for ir in irreps_out])
+    weights = np.stack([weight for _, _, weight in basis], axis=1)
+    if (
+        weights.ndim != 3
+        or weights.shape[1] != len(basis)
+        or weights.shape[2] != channels
+    ):
+        raise RuntimeError(
+            "the native tree weights must be [species][basis][channels]; got "
+            f"{weights.shape}"
+        )
+    return {
+        "num_b": len(terms),
+        "num_m": len(basis),
+        "num_values": num_values,
+        "channels": int(channels),
+        "input_components": int(input_components),
+        "output_components": int(output_components),
+        "input_irreps": str(module.irreps_in),
+        "output_irreps": str(module.irreps_out),
+        "products": [list(key) for key in terms],
+        "coefficients": list(terms.values()),
+        "basis": [
+            [int(output_offsets[output]), int(values[id(node)][0]), 2 * node["l"] + 1]
+            for output, node, _ in basis
+        ],
+        "weights": weights.tolist(),
+    }
+
+
+def _assert_stage_matches_plan(
+    stage: Mapping[str, Any], plan: Mapping[str, Any], layer: int
+) -> None:
+    """Refuse an export whose native tables disagree with the qualified plan."""
+
+    if stage["products"] != [list(row) for row in plan["products"]]:
+        raise RuntimeError(
+            f"M{layer}: native tree products do not match the qualified "
+            "upstream plan"
+        )
+    if stage["basis"] != [list(row) for row in plan["basis"]]:
+        raise RuntimeError(
+            f"M{layer}: native tree basis does not match the qualified " "upstream plan"
+        )
+    for key in ("num_b", "num_m", "num_values"):
+        if stage[key] != int(plan[key]):
+            raise RuntimeError(
+                f"M{layer}: native tree {key} is {stage[key]}, expected "
+                f"{int(plan[key])} from the qualified upstream plan"
+            )
+    if [float(np.float32(value)) for value in stage["coefficients"]] != [
+        float(np.float32(value)) for value in plan["coefficients"]
+    ]:
+        raise RuntimeError(
+            f"M{layer}: native tree coefficients do not match the qualified "
+            "upstream plan"
+        )
+
+
+def _native_tree_stage(
+    model,
+    model_indices: Sequence[int],
+    serialized: Mapping[str, Any],
+) -> dict[str, Any]:
+    """The versioned native tree block attached to the MH1 model JSON.
+
+    Each stage is bound to the serialized head/contraction source by
+    ``source_digest`` and to its own arrays by ``arrays_digest``. When the
+    model's topology is one the qualified plan covers, the stage must equal
+    that plan before the JSON is written; other topologies still carry their
+    native tables and fail closed at projection time.
+    """
+
+    stages: dict[str, Any] = {}
+    agnostic_layers = [
+        int(product.symmetric_contractions.contractions[0].weights_max.shape[0]) == 1
+        for product in model.products
+    ]
+    species_agnostic = all(agnostic_layers)
+    for layer, (product, agnostic) in enumerate(
+        zip(model.products, agnostic_layers, strict=True)
+    ):
+        module = product.symmetric_contractions
+        if species_agnostic:
+            elements = [0]
+        elif agnostic:
+            # A mixed block is species-dependent overall; emit the agnostic
+            # layer's one row once per species so every stage has the same
+            # species-axis policy the block declares.
+            elements = [0] * len(model_indices)
+        else:
+            elements = [int(index) for index in model_indices]
+        stage = _native_tree_tables(module, layer, elements)
+        symmetric = serialized["products"][layer]["symmetric_contractions"]
+        plan = qualified_tree_plan(symmetric)
+        if plan is not None:
+            _assert_stage_matches_plan(stage, plan, layer)
+        stage["source_digest"] = native_tree_source_digest(serialized, layer)
+        stage["arrays_digest"] = native_tree_arrays_digest(stage)
+        stages[f"M{layer}"] = stage
+    return {
+        "schema": MH1_NATIVE_TREE_STAGE_SCHEMA,
+        "version": MH1_NATIVE_TREE_STAGE_VERSION,
+        "plan_order": MH1_PRODUCT_TREE_PLAN_ORDER,
+        "carrier": MH1_NATIVE_TREE_STAGE_CARRIER,
+        "source": "native_checkpoint",
+        "species_agnostic": species_agnostic,
+        "stages": stages,
+    }
+
+
 def extract_mace_nonlinear_data(
     model,
     atomic_numbers: list[int] | None = None,
@@ -433,4 +751,9 @@ def extract_mace_nonlinear_data(
             "covalent_radii": _tensor(zbl.covalent_radii),
             "p": _tensor(zbl.p),
         }
+    # The MH0 expander is not built for the compressed MH1 schema, so the
+    # native monomial stage cannot be recovered from ``products[*]
+    # .symmetric_contractions`` after export. Attach the upstream tables here,
+    # in upstream order, while the contraction modules are still available.
+    output["native_tree_stage"] = _native_tree_stage(model, model_indices, output)
     return output

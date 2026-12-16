@@ -90,7 +90,8 @@ For an operator that needs specialization, resolution is exact and ordered:
 2. Validate and load an exact artifact from `SYMMETRIX_JIT_CACHE`.
 3. Compile the same canonical request with C++20, NVRTC, or hipRTC, publish it
    to the cache, then validate and load it.
-4. Use generic execution only when the selected execution mode permits it.
+4. Fail closed when no qualified implementation is available; a direct
+   request never silently changes algorithms.
 
 That ordering describes the generated-artifact resolver, but is not yet
 universal for every admitted low-memory M0/R0 node. During shadow
@@ -109,8 +110,8 @@ use quarantine and one rebuild/reload attempt. `streamed_edges="direct"`
 requires its generated R1 artifact and fails closed when resolution is
 exhausted. `SYMMETRIX_JIT_POLICY=required` is the default. Setting it to
 `none` is a diagnostic way to disable compilation, not permission to silently
-change algorithms; select `streamed_edges="non-compiled"` explicitly for the
-compiler-free generic route.
+change algorithms. There is no compiler-free execution route; use mace-torch
+for the reference implementation.
 
 The published R0 state is semantic rather than loader-specific:
 
@@ -125,6 +126,71 @@ particular, `prebuilt` and `runtime` are origins of the same generated
 implementation. During the remaining R0 retirement campaign, the internal
 frozen oracle reports through this public schema with a null origin and a
 `frozen` schedule; its private loader route is qualification-only.
+
+## Source-keyed stage preparation
+
+This source-keyed stage preparation covers staged MH0 (nine stages) and MH1
+(seventeen stages) with one identity rule:
+`stage_key = SHA-256(semantic generated source)`. The semantic bytes are the
+exact generated source with exactly one delimited query-only metadata block
+removed. Target, portability, ISA, ABI, JIT generation, precision, numerical
+policy, and effective compile options stay inside the hash; package version,
+compilation date, compiler identity, paths, and source revisions may appear in
+the excluded block but never select an artifact. There is no bundle key,
+request key, or expanded build-request document.
+
+Each stage is resolved independently: explicitly requested source-retaining
+roots, installed source-free package roots, the user stage cache, then
+compile-on-miss. A local cache entry retains generated source and recomputes
+the stage key before admission. An installed package entry contains only the
+artifact and its per-stage manifest; the recorded source hash is trusted
+release provenance, because no source is shipped to recompute it. Package roots
+are read-only and compilation writes only to the user cache. Cold preparation
+compiles missing stages with four workers by default (`stage_jobs=1` is
+sequential); warm reuse loads validated entries without a compiler.
+
+Host stages carry a semantic portability tag and effective ISA identity.
+`automatic` tries native then portable (x86-64-v3) candidates without a
+compiler probe. The requested and selected tiers both contribute to the key.
+On x86-64-v3 capable CPUs the Python MH0 and MH1 FP32 resolvers also check for a
+complete package built with `--host-target portable` after both automatic
+candidates miss. This last probe requires all rows from package roots and
+never compiles. Explicit targets or flags disable this extra probe. Other
+declared tiers require a matching `SYMMETRIX_JIT_HOST_TARGET`.
+
+An optional standalone prebuild uses the same native registry, resolver,
+hashing, scheduler, and loader after a native build:
+
+```bash
+python tools/symmetrix_build.py stage-package \
+    --model model.json --pipeline mh1 --target host --host-target portable \
+    --output-root /path/to/stage-package --stage-jobs 4
+```
+
+It is not a CMake configure or build dependency, and `--wheel/--output-wheel`
+injects a validated source-free root into a new wheel rather than editing one
+in place. After repair, run
+`python tools/check_wheel_contents.py --require-cpu-runtime --require-stage-package /path/to/stage-package final.whl`
+for a CPU wheel. This requires the exact producer manifests and binaries
+beside the backend, including stages that a particular walk may skip.
+An installed calculator still needs the matching model and explicit
+`execution_pipeline="staged"`. The operator-artifact modes below remain a
+separate catalog.
+
+For two-interaction compact MACE, use `--pipeline mh0`. Learned table
+values can vary across exports when all nine rendered stage keys and access
+contracts still match. For example, changing only the R1 spline count
+invalidates both R1 stages. An incomplete explicitly portable set cannot
+satisfy the extra automatic probe. With preparation enabled the resolver
+resumes the original automatic candidate order. An explicitly portable
+request can reuse the matching rows and compile only the missing ones.
+Package-only lookup still permits ordinary cache hits, so use an empty
+private cache to verify installed coverage.
+
+The calculator also needs the direct R1 plugin and any R0, M0 and M1
+operators requested by the execution plan. Verify their installed identities
+and origins separately. A stage package alone does not guarantee a
+compiler-free launch.
 
 ## Package modes and release policy
 
@@ -197,7 +263,9 @@ mutable cache artifacts; package data is never modified or quarantined.
 Host artifacts are model-, precision-, ABI-, generation-, and target-specific.
 Automatic CUDA and HIP specialization uses NVRTC and hipRTC. Deprecated
 explicit NVCC and hipcc selections remain only for compatible standard R1
-artifacts. LAMMPS consumes prepared artifacts but never invokes a compiler.
+artifacts. LAMMPS consumes prepared artifacts, and an explicit staged request
+may compile missing stages during setup on the supported host and `sm_120`
+paths when compile-on-miss is enabled; disabling it never invokes a compiler.
 
 Use a task- and backend-specific cache and require specialization when
 qualifying it:

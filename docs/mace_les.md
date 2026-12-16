@@ -17,8 +17,7 @@ Export an upstream `MACELES` or `FoundationMACELES` checkpoint to compact JSON:
 ```bash
 symmetrix_extract_mace \
     --model trained-mace-les.model \
-    --output trained-mace-les.json \
-    --radial-format compact
+    --output trained-mace-les.json
 ```
 
 Conversion requires a MACE-Torch installation that provides
@@ -133,10 +132,10 @@ The reciprocal cutoff test, table values, and accumulators use double precision
 for FP32 and FP64 model evaluation. Team reductions avoid atomics and reuse
 backend-resident workspaces during steady-state evaluation.
 
-`streamed_edges="reference"` evaluates the same complete model through the
-generic full-graph route. Both routes publish the same output fields. The
-internal periodic algorithms are named `explicit_sum` and `particle_mesh`;
-they select an implementation within MACELES and do not change model identity.
+Direct execution evaluates the same complete model. The internal periodic
+algorithms are named `explicit_sum` and `particle_mesh`; they select an
+implementation within MACELES and do not change model identity. mace-torch is
+the reference implementation.
 
 ## Supported boundary
 
@@ -146,7 +145,7 @@ they select an implementation within MACELES and do not change model identity.
 | Structures | One fully periodic or nonperiodic ASE structure |
 | Precision | FP32 and FP64 |
 | Native backends | CPU/OpenMP, CUDA, or HIP |
-| Routing | Prepared `streamed_edges="direct"` or comparison `"reference"` |
+| Routing | Prepared `streamed_edges="direct"` |
 | Additional additive terms | D2 and D3 |
 
 MACELES does not support fixed-workspace/tiled plans, alchemical coefficients,
@@ -157,8 +156,8 @@ LAMMPS pair style. Unsupported requests fail with a MACELES capability error.
 
 Implementation availability covers one fully periodic or nonperiodic ASE
 structure on CPU/OpenMP, CUDA, and HIP in FP32 and FP64. A checkpoint-free
-qualification packet passed on CPU/OpenMP and HIP `gfx1151` for FP32/FP64,
-`reference` and `direct` routing, periodic and nonperiodic structures, and
+qualification packet passed on CPU/OpenMP and HIP `gfx1151` for FP32/FP64
+direct routing, periodic and nonperiodic structures, and
 energy, forces, stress, and latent charges. Mixed periodicity, batches, fixed
 workspace, alchemical mixing, Metal, multi-GPU/distributed execution, and
 LAMMPS remain excluded. HIP is experimental and source-build/runtime only;

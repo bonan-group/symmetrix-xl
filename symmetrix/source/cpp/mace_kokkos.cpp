@@ -9,12 +9,16 @@
 #include <algorithm>
 #include <cstdint>
 #include <cmath>
+#include <cstring>
 #include <memory>
 #include <numeric>
 #include <stdexcept>
 
 #include "utilities_kokkos.hpp"
 #include "mace_kokkos.hpp"
+#include "foundation_pipeline_cursor.hpp"
+
+#include "nlohmann/json.hpp"
 
 namespace py = pybind11;
 using ContiguousIntArray =
@@ -121,6 +125,111 @@ py::dict dual_layer_source_schedule_for_testing(
 }
 
 template <typename Precision>
+py::dict foundation_pipeline_source_row_index_for_testing(
+    const MACEKokkos<Precision>& self)
+{
+    if (!self.foundation_pipeline_active_stream_valid)
+        throw std::logic_error(
+            "Foundation pipeline compact edge stream has not been built.");
+    const auto offsets_host = Kokkos::create_mirror_view_and_copy(
+        Kokkos::HostSpace(), self.foundation_pipeline_source_row_offsets);
+    if (offsets_host.extent(0) == 0)
+        throw std::logic_error(
+            "Foundation pipeline source-row index is unavailable.");
+    const std::size_t nodes = offsets_host.extent(0)-1;
+    const std::size_t edges = static_cast<std::size_t>(offsets_host(nodes));
+    py::dict result;
+    result["nodes"] = nodes;
+    result["edges"] = edges;
+    result["source_row_offsets"] = shaped_array(
+        view_prefix_1d(
+            self.foundation_pipeline_source_row_offsets, nodes+1),
+        {static_cast<py::ssize_t>(nodes+1)});
+    result["source_row_edges"] = shaped_array(
+        view_prefix_1d(self.foundation_pipeline_source_row_edges, edges),
+        {static_cast<py::ssize_t>(edges)});
+    result["source_rows"] = shaped_array(
+        view_prefix_1d(self.foundation_pipeline_source_rows, edges),
+        {static_cast<py::ssize_t>(edges)});
+    return result;
+}
+
+template <typename Precision>
+py::dict foundation_pipeline_active_stream_for_testing(
+    const MACEKokkos<Precision>& self)
+{
+    if (!self.foundation_pipeline_active_stream_valid)
+        throw std::logic_error(
+            "Foundation pipeline compact edge stream has not been built.");
+    const std::size_t nodes = self.execution_prepared_node_types.extent(0);
+    const std::size_t active_types =
+        static_cast<std::size_t>(std::max(self.num_active_types, 0));
+    const std::size_t stride = active_types+1;
+    const std::size_t edges = static_cast<std::size_t>(
+        std::max<std::int64_t>(
+            self.foundation_pipeline_active_compact_edges, 0));
+    auto vector_array = [&] (const auto& view, const std::size_t count,
+                              std::initializer_list<py::ssize_t> shape) {
+        using T = typename std::decay_t<decltype(view)>::non_const_value_type;
+        if (count == 0) {
+            const std::vector<T> empty;
+            return shaped_array(empty, shape);
+        }
+        return shaped_array(view_prefix_1d(view, count), shape);
+    };
+    py::dict result;
+    result["nodes"] = nodes;
+    result["active_types"] = active_types;
+    result["edges"] = edges;
+    result["receiver_offsets"] = vector_array(
+        self.foundation_pipeline_receiver_offsets, nodes+1,
+        {static_cast<py::ssize_t>(nodes+1)});
+    result["neighbor_offsets"] = vector_array(
+        self.foundation_pipeline_neighbor_offsets, nodes*stride,
+        {static_cast<py::ssize_t>(nodes), static_cast<py::ssize_t>(stride)});
+    result["active_counts"] = vector_array(
+        self.foundation_pipeline_active_counts, nodes*stride,
+        {static_cast<py::ssize_t>(nodes), static_cast<py::ssize_t>(stride)});
+    result["compact_indices"] = vector_array(
+        self.foundation_pipeline_active_neigh_indices, edges,
+        {static_cast<py::ssize_t>(edges)});
+    result["compact_rows"] = vector_array(
+        self.foundation_pipeline_source_rows, edges,
+        {static_cast<py::ssize_t>(edges)});
+    result["packed_receivers"] = vector_array(
+        self.foundation_pipeline_packed_edge_receivers, edges,
+        {static_cast<py::ssize_t>(edges)});
+    result["pair_types"] = vector_array(
+        self.foundation_pipeline_pair_types, edges,
+        {static_cast<py::ssize_t>(edges)});
+    result["original_edges"] = vector_array(
+        self.foundation_pipeline_original_edges, edges,
+        {static_cast<py::ssize_t>(edges)});
+    result["geometry"] = vector_array(
+        self.foundation_pipeline_geometry, 4*edges,
+        {static_cast<py::ssize_t>(edges), 4});
+    result["r0_intervals"] = vector_array(
+        self.foundation_pipeline_r0_spline_intervals, edges,
+        {static_cast<py::ssize_t>(edges)});
+    result["r0_coordinates"] = vector_array(
+        self.foundation_pipeline_r0_spline_coordinates, edges,
+        {static_cast<py::ssize_t>(edges)});
+    result["r1_intervals"] = vector_array(
+        self.foundation_pipeline_r1_spline_intervals, edges,
+        {static_cast<py::ssize_t>(edges)});
+    result["r1_coordinates"] = vector_array(
+        self.foundation_pipeline_r1_spline_coordinates, edges,
+        {static_cast<py::ssize_t>(edges)});
+    result["inverse_density0"] = vector_array(
+        self.foundation_pipeline_inverse_density0, nodes,
+        {static_cast<py::ssize_t>(nodes)});
+    result["inverse_density1"] = vector_array(
+        self.foundation_pipeline_inverse_density1, nodes,
+        {static_cast<py::ssize_t>(nodes)});
+    return result;
+}
+
+template <typename Precision>
 py::dict factorized_operator_benchmark_outputs(
     MACEKokkos<Precision>& self,
     const std::uint64_t token)
@@ -216,18 +325,8 @@ template <typename Precision>
 std::unique_ptr<MACEKokkos<Precision>> load_mace_kokkos(
     const std::string& filename, const std::string& requested_head)
 {
-    auto evaluator = std::make_unique<MACEKokkos<Precision>>(
+    return std::make_unique<MACEKokkos<Precision>>(
         filename, requested_head);
-    if (!evaluator->supports_streamed_edges()) {
-        if (PyErr_WarnEx(
-                PyExc_UserWarning,
-                "Loaded a pair-spline radial representation; using "
-                "streamed_edges='materialized'. Re-export with radial_format='compact' "
-                "to enable streamed execution.",
-                1) < 0)
-            throw py::error_already_set();
-    }
-    return evaluator;
 }
 
 template <typename Precision>
@@ -264,6 +363,74 @@ void prepare_active_types(
     self.prepare_active_types(std::move(types));
 }
 
+// The direct foundation pipeline owns the complete prepared evaluation; the
+// low-level standalone stages would overwrite active species, layouts, or
+// results that the pipeline reads, so public stage requests are rejected
+// before any state changes while the native methods stay callable from the
+// supported internal execution path.
+namespace foundation_bridge {
+
+nlohmann::json py_to_json(const py::handle& value)
+{
+    if (value.is_none())
+        return nullptr;
+    if (py::isinstance<py::dict>(value)) {
+        nlohmann::json object = nlohmann::json::object();
+        for (const auto& item : py::reinterpret_borrow<py::dict>(value)) {
+            object[py::cast<std::string>(item.first)] = py_to_json(item.second);
+        }
+        return object;
+    }
+    if (py::isinstance<py::list>(value) || py::isinstance<py::tuple>(value)) {
+        nlohmann::json array = nlohmann::json::array();
+        const auto sequence = py::reinterpret_borrow<py::sequence>(value);
+        for (py::ssize_t index=0; index<sequence.size(); ++index)
+            array.push_back(py_to_json(sequence[index]));
+        return array;
+    }
+    if (py::isinstance<py::str>(value))
+        return py::cast<std::string>(value);
+    if (py::isinstance<py::bool_>(value))
+        return py::cast<bool>(value);
+    if (py::isinstance<py::int_>(value))
+        return py::cast<std::int64_t>(value);
+    if (py::isinstance<py::float_>(value))
+        return py::cast<double>(value);
+    throw py::type_error("Foundation stage manifest value type is unsupported.");
+}
+
+} // namespace foundation_bridge
+
+template <typename Precision>
+void reject_foundation_pipeline_stage(
+    const MACEKokkos<Precision>& self,
+    const char* stage)
+{
+    if (self.direct_foundation_pipeline_requested())
+        throw std::invalid_argument(
+            std::string("direct_foundation_pipeline does not support the "
+                "standalone stage '")+stage+"'.");
+}
+
+template <typename Precision>
+void reject_foundation_pipeline_field(
+    const MACEKokkos<Precision>& self)
+{
+    if (self.direct_foundation_pipeline_requested())
+        throw std::invalid_argument(
+            "Foundation pipeline evaluation does not support field coupling.");
+}
+
+template <typename Precision>
+void reject_foundation_pipeline_operator_benchmark(
+    const MACEKokkos<Precision>& self)
+{
+    if (self.direct_foundation_pipeline_requested())
+        throw std::invalid_argument(
+            "direct_foundation_pipeline does not support the factorized "
+            "operator benchmark.");
+}
+
 template <typename Precision>
 void bind_mace_kokkos(py::module_ &m, const char* class_name)
 {
@@ -298,6 +465,8 @@ void bind_mace_kokkos(py::module_ &m, const char* class_name)
                 result["state"] = report.state;
                 result["selected_id"] = report.selected_id;
                 result["selection_reason"] = report.selection_reason;
+                result["direct_foundation_requested"] =
+                    self.direct_foundation_requested();
                 result["available_bytes"] = report.available_bytes;
                 result["reserve_bytes"] = report.reserve_bytes;
                 result["boundary_attempt"] = report.boundary_attempt;
@@ -495,6 +664,140 @@ void bind_mace_kokkos(py::module_ &m, const char* class_name)
             &MACEKokkos<Precision>::metal_r1_device_name)
         .def("_set_standard_r0_executor",
             &MACEKokkos<Precision>::set_standard_r0_executor)
+        .def("_set_direct_foundation",
+            [] (MACEKokkos<Precision>& self, py::object enabled) {
+                if (!py::isinstance<py::bool_>(enabled))
+                    throw py::type_error("direct_foundation must be a bool.");
+                self.set_direct_foundation(enabled.cast<bool>());
+            }, py::arg("enabled"))
+        .def("_set_direct_foundation_pipeline",
+            [] (MACEKokkos<Precision>& self, py::object enabled) {
+                if (!py::isinstance<py::bool_>(enabled))
+                    throw py::type_error(
+                        "direct_foundation_pipeline must be a bool.");
+                self.set_direct_foundation_pipeline(enabled.cast<bool>());
+            }, py::arg("enabled"))
+        .def("_load_foundation_pipeline_bundle",
+            [] (MACEKokkos<Precision>& self, const py::list& requests) {
+                std::vector<symmetrix::execution::FoundationStageModuleRequest> native;
+                native.reserve(requests.size());
+                for (const auto handle : requests) {
+                    const auto request = py::reinterpret_borrow<py::dict>(handle);
+                    // Optional profile request field: absent or empty means
+                    // the generic profile; the generic request dict shape is
+                    // unchanged.
+                    std::string profile;
+                    if (request.contains("profile")) {
+                        if (!py::isinstance<py::str>(request["profile"]))
+                            throw py::type_error(
+                                "foundation stage request profile must be a "
+                                "string.");
+                        profile = request["profile"].cast<std::string>();
+                    }
+                const auto request_sha = request.contains("cubin_sha256")
+                    ? request["cubin_sha256"].cast<std::string>()
+                    : request["so_sha256"].cast<std::string>();
+                std::string stage_key;
+                if (request.contains("stage_key")) {
+                    if (!py::isinstance<py::str>(request["stage_key"]))
+                        throw py::type_error(
+                            "foundation stage request stage_key must be a "
+                            "string.");
+                    stage_key = request["stage_key"].cast<std::string>();
+                }
+                bool source_free = false;
+                if (request.contains("source_free")) {
+                    if (!py::isinstance<py::bool_>(request["source_free"]))
+                        throw py::type_error(
+                            "foundation stage request source_free must be a "
+                            "bool.");
+                    source_free = request["source_free"].cast<bool>();
+                }
+                native.push_back({
+                    request["stage"].cast<std::string>(),
+                    request["path"].cast<std::string>(),
+                    request["artifact_id"].cast<std::string>(),
+                    request["stage_fingerprint"].cast<std::string>(),
+                    request["cache_key"].cast<std::string>(),
+                    request_sha,
+                    request["variant"].cast<std::string>(),
+                    request["layout"].cast<std::string>(),
+                    request["target"].cast<std::string>(),
+                    request["native_source_content_sha256"].cast<std::string>(),
+                    request["model_sha256"].cast<std::string>(),
+                    request["model_file_sha256"].cast<std::string>(),
+                    request["access"].cast<std::string>(),
+                    request["access_sha256"].cast<std::string>(),
+                    std::move(profile),
+                    std::move(stage_key),
+                    source_free});
+                }
+                self.load_foundation_pipeline_bundle(native);
+            }, py::arg("requests"))
+        .def("_load_foundation_stage_host_module",
+            [] (MACEKokkos<Precision>& self, const py::dict& request) {
+                for (const char* field : {"stage", "path", "artifact_id",
+                    "stage_fingerprint", "cache_key", "variant", "layout",
+                    "target", "native_source_content_sha256", "model_sha256",
+                    "model_file_sha256", "access", "access_sha256"}) {
+                    if (!request.contains(field)
+                        || !py::isinstance<py::str>(request[field]))
+                        throw py::type_error(
+                            std::string("foundation stage host request field ")
+                                + field + " must be a string.");
+                }
+                if (!request.contains("so_sha256")
+                    || !py::isinstance<py::str>(request["so_sha256"]))
+                    throw py::type_error(
+                        "foundation stage host request field so_sha256 must "
+                        "be a string.");
+                std::string profile;
+                if (request.contains("profile")) {
+                    if (!py::isinstance<py::str>(request["profile"]))
+                        throw py::type_error(
+                            "foundation stage request profile must be a "
+                            "string.");
+                    profile = request["profile"].cast<std::string>();
+                }
+                std::string stage_key;
+                if (request.contains("stage_key")) {
+                    if (!py::isinstance<py::str>(request["stage_key"]))
+                        throw py::type_error(
+                            "foundation stage request stage_key must be a "
+                            "string.");
+                    stage_key = request["stage_key"].cast<std::string>();
+                }
+                bool source_free = false;
+                if (request.contains("source_free")) {
+                    if (!py::isinstance<py::bool_>(request["source_free"]))
+                        throw py::type_error(
+                            "foundation stage request source_free must be a "
+                            "bool.");
+                    source_free = request["source_free"].cast<bool>();
+                }
+                self.load_foundation_stage_module({
+                    request["stage"].cast<std::string>(),
+                    request["path"].cast<std::string>(),
+                    request["artifact_id"].cast<std::string>(),
+                    request["stage_fingerprint"].cast<std::string>(),
+                    request["cache_key"].cast<std::string>(),
+                    request["so_sha256"].cast<std::string>(),
+                    request["variant"].cast<std::string>(),
+                    request["layout"].cast<std::string>(),
+                    request["target"].cast<std::string>(),
+                    request["native_source_content_sha256"].cast<std::string>(),
+                    request["model_sha256"].cast<std::string>(),
+                    request["model_file_sha256"].cast<std::string>(),
+                    request["access"].cast<std::string>(),
+                    request["access_sha256"].cast<std::string>(),
+                    std::move(profile),
+                    std::move(stage_key),
+                    source_free});
+            }, py::arg("request"))
+        .def("_model_file_sha256",
+            &MACEKokkos<Precision>::foundation_model_file_sha256)
+        .def("_native_source_content_sha256",
+            &MACEKokkos<Precision>::foundation_native_source_sha256)
         .def("_set_standard_m0_executor",
             &MACEKokkos<Precision>::set_standard_m0_executor)
         .def("_set_kernel_launch_policy",
@@ -524,6 +827,9 @@ void bind_mace_kokkos(py::module_ &m, const char* class_name)
                     stage["active_blocks_per_compute_unit"] =
                         diagnostic.active_blocks_per_compute_unit;
                     stage["persistent_blocks"] = diagnostic.persistent_blocks;
+                    stage["resident_blocks_per_compute_unit"] =
+                        diagnostic.resident_blocks_per_compute_unit;
+                    stage["wave_utilization"] = diagnostic.wave_utilization;
                     stage["calibration_candidates"] =
                         diagnostic.calibration_candidates;
                     stage["calibration_permitted"] =
@@ -546,10 +852,18 @@ void bind_mace_kokkos(py::module_ &m, const char* class_name)
         .def("_set_mh0_state_policy",
             [] (MACEKokkos<Precision>& self, const std::string& policy,
                 const bool pin) {
-                if (pin)
-                    self.mh0_state_policy_pinned = true;
-                self.set_mh0_state_policy(policy);
+                self.set_mh0_state_policy(policy, pin);
             }, py::arg("policy"), py::arg("pin") = true)
+        .def("_validate_foundation_reuse_access",
+            [] (const MACEKokkos<Precision>& self) {
+                self.validate_foundation_reuse_access();
+            })
+        .def("_validate_foundation_reuse_access",
+            [] (const MACEKokkos<Precision>& self, const std::string& stage,
+                const std::string& access, const std::string& alias_class) {
+                self.validate_foundation_reuse_access(
+                    stage, access, alias_class);
+            }, py::arg("stage"), py::arg("access"), py::arg("alias_class"))
         .def("_set_edge_geometry_policy",
             [] (MACEKokkos<Precision>& self, const std::string& policy,
                 const bool pin) {
@@ -572,12 +886,25 @@ void bind_mace_kokkos(py::module_ &m, const char* class_name)
         .def("_set_dual_layer_workspace_receiver_limit_for_testing",
             &MACEKokkos<Precision>::
                 set_dual_layer_workspace_receiver_limit_for_testing)
+        .def("_inject_foundation_pipeline_stream_failure_for_testing",
+            [] (MACEKokkos<Precision>& self, const bool injected) {
+                self.foundation_pipeline_stream_failure_injected = injected;
+            },
+            py::arg("injected"))
         .def("_dual_layer_source_schedule_for_testing",
             &dual_layer_source_schedule_for_testing<Precision>)
-        .def("_set_allow_fixed_workspace",
-            &MACEKokkos<Precision>::set_allow_fixed_workspace)
-        .def_property_readonly("allow_fixed_workspace",
-            &MACEKokkos<Precision>::allow_fixed_workspace)
+        .def("_foundation_pipeline_source_row_index_for_testing",
+            &foundation_pipeline_source_row_index_for_testing<Precision>)
+        .def("_foundation_pipeline_active_stream_for_testing",
+            &foundation_pipeline_active_stream_for_testing<Precision>)
+        .def("_set_use_tiled_execution",
+            &MACEKokkos<Precision>::set_use_tiled_execution)
+        .def_property_readonly("use_tiled_execution",
+            &MACEKokkos<Precision>::use_tiled_execution)
+        .def_property_readonly("single_layer_workspace_receiver_limit",
+            [] (const MACEKokkos<Precision>& self) {
+                return self.single_layer_workspace_receiver_limit;
+            })
         .def("_set_low_memory",
             &MACEKokkos<Precision>::set_low_memory)
         .def("_set_readout_policy",
@@ -691,10 +1018,6 @@ void bind_mace_kokkos(py::module_ &m, const char* class_name)
             &MACEKokkos<Precision>::phi1_policy_name)
         .def_property_readonly("phi1_workspace_bytes",
             &MACEKokkos<Precision>::phi1_workspace_bytes)
-        .def_property_readonly("generic_phi1_source_adjoint_workspace_bytes",
-            &MACEKokkos<Precision>::generic_phi1_source_adjoint_workspace_bytes)
-        .def_readonly("generic_phi1_source_adjoint_allocation_count",
-            &MACEKokkos<Precision>::generic_phi1_source_adjoint_allocation_count)
         .def_property_readonly("low_memory",
             &MACEKokkos<Precision>::low_memory_enabled)
         .def_property_readonly("low_memory_requested",
@@ -797,6 +1120,14 @@ void bind_mace_kokkos(py::module_ &m, const char* class_name)
             &MACEKokkos<Precision>::edge_geometry_policy_name)
         .def_property_readonly("compact_edge_geometry_bytes",
             &MACEKokkos<Precision>::compact_edge_geometry_bytes)
+        .def_property_readonly("execution_prepared_graph_extents",
+            &MACEKokkos<Precision>::execution_prepared_graph_extents)
+        .def("foundation_pipeline_tiled_graph_bytes",
+            &MACEKokkos<Precision>::foundation_pipeline_tiled_graph_bytes,
+            py::arg("num_receivers"), py::arg("num_edges"),
+            py::arg("positions_geometry"))
+        .def_property_readonly("prepared_graph_staged_tiled",
+            &MACEKokkos<Precision>::prepared_graph_staged_tiled)
         .def_property_readonly("harmonic_storage_policy",
             &MACEKokkos<Precision>::harmonic_storage_policy_name)
         .def_property_readonly("harmonic_storage_policy_request",
@@ -890,12 +1221,6 @@ void bind_mace_kokkos(py::module_ &m, const char* class_name)
                     .macefield_response_radial_inline_evaluation_count;
             })
         .def_property_readonly(
-            "macefield_response_radial_materialized_evaluation_count",
-            [] (const MACEKokkos<Precision>& self) {
-                return self
-                    .macefield_response_radial_materialized_evaluation_count;
-            })
-        .def_property_readonly(
             "macefield_response_phi1r_slab_launch_count",
             [] (const MACEKokkos<Precision>& self) {
                 return self.macefield_response_phi1r_slab_launch_count;
@@ -912,8 +1237,6 @@ void bind_mace_kokkos(py::module_ &m, const char* class_name)
             })
         .def_property_readonly(
             "streamed_edges_mode", &MACEKokkos<Precision>::streamed_edges_mode)
-        .def_property_readonly(
-            "supports_streamed_edges", &MACEKokkos<Precision>::supports_streamed_edges)
         .def_property_readonly(
             "supports_factorized", &MACEKokkos<Precision>::supports_factorized)
         .def_property_readonly(
@@ -1081,6 +1404,12 @@ void bind_mace_kokkos(py::module_ &m, const char* class_name)
             [] (const MACEKokkos<Precision>& self) {
                 return self.factorized_schedule_bytes;
             })
+        .def_property_readonly("factorized_prepared_r1_metadata_bytes",
+            &MACEKokkos<Precision>::factorized_prepared_r1_metadata_bytes)
+        .def_property_readonly(
+            "factorized_prepared_r1_metadata_capacity_bytes",
+            &MACEKokkos<Precision>::
+                factorized_prepared_r1_metadata_capacity_bytes)
         .def_property_readonly("model_load_phase_ms",
             [] (const MACEKokkos<Precision>& self) {
                 auto result = py::dict();
@@ -1093,30 +1422,6 @@ void bind_mace_kokkos(py::module_ &m, const char* class_name)
         .def_property_readonly("factorized_graph_generation",
             [] (const MACEKokkos<Precision>& self) {
                 return self.factorized_prepared_graph_generation;
-            })
-        .def_property_readonly("all_interactions_graph_generation",
-            [] (const MACEKokkos<Precision>& self) {
-                return self.all_interactions_prepared_graph_generation;
-            })
-        .def_property_readonly("all_interactions_prepared_graph_count",
-            [] (const MACEKokkos<Precision>& self) {
-                return self.all_interactions_prepared_graph_count;
-            })
-        .def_property_readonly("all_interactions_prepared_evaluation_count",
-            [] (const MACEKokkos<Precision>& self) {
-                return self.all_interactions_prepared_evaluation_count;
-            })
-        .def_property_readonly("all_interactions_geometry_update_count",
-            [] (const MACEKokkos<Precision>& self) {
-                return self.all_interactions_geometry_update_count;
-            })
-        .def_property_readonly("all_interactions_schedule_build_count",
-            [] (const MACEKokkos<Precision>& self) {
-                return self.all_interactions_schedule_build_count;
-            })
-        .def_property_readonly("all_interactions_active_edge_count",
-            [] (const MACEKokkos<Precision>& self) {
-                return self.all_interactions_active_edge_count;
             })
         .def_property_readonly("factorized_prepared_graph_count",
             [] (const MACEKokkos<Precision>& self) {
@@ -1234,6 +1539,11 @@ void bind_mace_kokkos(py::module_ &m, const char* class_name)
             [] (const MACEKokkos<Precision>& self) {
                 return self.factorized_jit_reverse_launch_count;
             })
+        .def_property_readonly(
+            "factorized_jit_prepared_r1_reverse_launch_count",
+            [] (const MACEKokkos<Precision>& self) {
+                return self.factorized_jit_prepared_r1_reverse_launch_count;
+            })
         .def_property_readonly("factorized_custom_blas_launch_count",
             &MACEKokkos<Precision>::factorized_custom_blas_launch_count)
         .def_property_readonly("batched_a1_blas_launch_count",
@@ -1250,6 +1560,22 @@ void bind_mace_kokkos(py::module_ &m, const char* class_name)
             &MACEKokkos<Precision>::admits_device_h2_stages)
         .def_property_readonly("factorized_blas_stream_bind_count",
             &MACEKokkos<Precision>::factorized_blas_stream_bind_count)
+        .def_property_readonly(
+            "factorized_cuda_small_gemm_planned_descriptor_count",
+            &MACEKokkos<Precision>::
+                factorized_cuda_small_gemm_planned_descriptor_count)
+        .def_property_readonly("factorized_cuda_small_gemm_custom_launch_count",
+            &MACEKokkos<Precision>::factorized_cuda_small_gemm_custom_launch_count)
+        .def_property_readonly(
+            "factorized_cuda_small_gemm_cublas_fallback_descriptor_count",
+            &MACEKokkos<Precision>::
+                factorized_cuda_small_gemm_cublas_fallback_descriptor_count)
+        .def_property_readonly(
+            "factorized_cuda_small_gemm_cublas_fallback_call_count",
+            &MACEKokkos<Precision>::
+                factorized_cuda_small_gemm_cublas_fallback_call_count)
+        .def_property_readonly("factorized_cuda_small_gemm_backend",
+            &MACEKokkos<Precision>::factorized_cuda_small_gemm_backend)
         .def_property_readonly("factorized_last_graph_prepare_ms",
             [] (const MACEKokkos<Precision>& self) {
                 return self.factorized_last_graph_prepare_ms;
@@ -1279,6 +1605,14 @@ void bind_mace_kokkos(py::module_ &m, const char* class_name)
             &MACEKokkos<Precision>::standard_r0_executor_name)
         .def_property_readonly("standard_r0_selected_executor",
             &MACEKokkos<Precision>::standard_r0_selected_executor_name)
+        .def_property_readonly("direct_foundation_requested",
+            &MACEKokkos<Precision>::direct_foundation_requested)
+        .def_property_readonly("direct_foundation_pipeline_requested",
+            &MACEKokkos<Precision>::direct_foundation_pipeline_requested)
+        .def_property_readonly("foundation_pipeline_ready",
+            &MACEKokkos<Precision>::foundation_pipeline_ready)
+        .def_property_readonly("foundation_pipeline_report",
+            &MACEKokkos<Precision>::foundation_pipeline_report)
         .def_property_readonly("standard_m0_module_ready",
             [] (const MACEKokkos<Precision>& self) {
                 return self.standard_m0_module_ready;
@@ -1375,6 +1709,15 @@ void bind_mace_kokkos(py::module_ &m, const char* class_name)
         .def_property_readonly("standard_r0_module_launch_count",
             [] (const MACEKokkos<Precision>& self) {
                 return self.standard_r0_module_launch_count;
+            })
+        .def_property_readonly("standard_r0_prepared_forward_launch_count",
+            [] (const MACEKokkos<Precision>& self) {
+                return self.standard_r0_prepared_forward_launch_count;
+            })
+        .def_property_readonly(
+            "standard_r0_prepared_coordinate_reverse_launch_count",
+            [] (const MACEKokkos<Precision>& self) {
+                return self.standard_r0_prepared_coordinate_reverse_launch_count;
             })
         .def_property_readonly("r0_module_launch_count",
             [] (const MACEKokkos<Precision>& self) {
@@ -1532,6 +1875,10 @@ void bind_mace_kokkos(py::module_ &m, const char* class_name)
             [] (const MACEKokkos<Precision>& self) {
                 return self.execution_parameter_gradients_workspace_bytes;
             })
+        .def_property_readonly("execution_parameter_gradient_replay",
+            [] (const MACEKokkos<Precision>& self) {
+                return self.execution_parameter_gradient_replay;
+            })
         .def("set_execution_parameter_gradients",
             [] (MACEKokkos<Precision>& self,
                 const bool enabled,
@@ -1540,6 +1887,11 @@ void bind_mace_kokkos(py::module_ &m, const char* class_name)
             },
             py::arg("enabled"),
             py::arg("max_bytes") = std::size_t(256)*1024*1024)
+        .def("set_execution_parameter_gradient_replay",
+            [] (MACEKokkos<Precision>& self, const std::string& mode) {
+                self.set_execution_parameter_gradient_replay(mode);
+            },
+            py::arg("mode"))
         .def("execution_parameter_gradients",
             [] (const MACEKokkos<Precision>& self) {
                 const auto double_array = [] (const std::vector<double>& values) {
@@ -1559,10 +1911,21 @@ void bind_mace_kokkos(py::module_ &m, const char* class_name)
                 result["max_bytes"] = self.execution_parameter_gradients_max_bytes;
                 result["owner"] = "parameter-element,receiver-order";
                 result["dtype"] = "float64";
-                result["parameterization"] = "extracted-compact-v2";
-                result["coverage"] = "two-interaction-execution-replay";
-                result["source_checkpoint_mapping"] =
-                    "compact-radial-exact;H0-A0-runtime-fused";
+                // The staged route replays the retained slabs of the
+                // foundation walk and chains through its table fold, so its
+                // declared parameterization and coverage differ from the
+                // whole-module host replay over the compact checkpoint.
+                if (self.direct_foundation_pipeline_enabled) {
+                    result["parameterization"] = "staged-table-fold-v1";
+                    result["coverage"] = "staged-reverse-pass-replay";
+                    result["source_checkpoint_mapping"] =
+                        "R0-A0-H0-A1-R1-staged-table-fold";
+                } else {
+                    result["parameterization"] = "extracted-compact-v2";
+                    result["coverage"] = "two-interaction-execution-replay";
+                    result["source_checkpoint_mapping"] =
+                        "compact-radial-exact;H0-A0-runtime-fused";
+                }
                 py::dict phase_times_ms;
                 phase_times_ms["r1"] =
                     self.execution_parameter_gradients_r1_ms;
@@ -1589,6 +1952,62 @@ void bind_mace_kokkos(py::module_ &m, const char* class_name)
                 result["groups"] = std::move(groups);
                 return result;
             })
+        .def("execution_parameter_gradient_group",
+            [] (const MACEKokkos<Precision>& self,
+                const std::string& name) {
+                const auto found = std::find_if(
+                    self.execution_parameter_gradient_groups.begin(),
+                    self.execution_parameter_gradient_groups.end(),
+                    [&] (const ExecutionParameterGradientGroup& candidate) {
+                        return candidate.name == name;
+                    });
+                if (found == self.execution_parameter_gradient_groups.end()) {
+                    if (self.direct_foundation_pipeline_enabled) {
+                        if (self.execution_parameter_gradient_groups
+                                .empty()) {
+                            // The setter refused this route before any
+                            // group was built (the MACELES route), so
+                            // name the route instead of rendering an
+                            // empty served set.
+                            if (self.has_les_section)
+                                throw std::invalid_argument(
+                                    "Foundation pipeline evaluation does "
+                                    "not support parameter gradients on "
+                                    "the MACELES route.");
+                        } else {
+                            std::string served;
+                            for (const auto& group :
+                                    self.execution_parameter_gradient_groups) {
+                                if (!served.empty())
+                                    served += ", ";
+                                served += "'"+group.name+"'";
+                            }
+                            throw std::invalid_argument(
+                                "The staged foundation route serves the "
+                                "parameter-gradient groups "+served
+                                +" only; '"+name+"' is refused.");
+                        }
+                    }
+                    throw std::runtime_error(
+                        "Execution parameter-gradient group is missing: "
+                        +name+".");
+                }
+                const auto double_array = [] (const std::vector<double>& values) {
+                    py::array_t<double> result(values.size());
+                    std::copy(values.begin(), values.end(), result.mutable_data());
+                    return result;
+                };
+                py::dict group;
+                group["name"] = found->name;
+                group["layout"] = found->layout;
+                group["shape"] = found->shape;
+                group["values"] = double_array(found->values);
+                return group;
+            },
+            py::arg("name"),
+            "Return one published parameter-gradient group by name; the "
+            "staged foundation route refuses every unserved group by name.")
+
         .def("_set_factorized_observer",
             [] (MACEKokkos<Precision>& self,
                 const bool enabled,
@@ -1682,6 +2101,49 @@ void bind_mace_kokkos(py::module_ &m, const char* class_name)
                     double_array(self.standard_r0_observer_directed_force_delta);
                 return result;
             })
+        .def("_capture_foundation_pipeline_observer",
+            [] (MACEKokkos<Precision>& self, const py::list& fields) {
+                std::vector<
+                    typename MACEKokkos<Precision>::FoundationObserverField>
+                    captured;
+                captured.reserve(fields.size());
+                for (const auto& item : fields) {
+                    const py::sequence entry = item.cast<py::sequence>();
+                    typename MACEKokkos<Precision>::FoundationObserverField
+                        field;
+                    field.name = entry[0].cast<std::string>();
+                    for (const auto& extent : entry[1].cast<py::sequence>())
+                        field.shape.push_back(extent.cast<std::size_t>());
+                    const auto array = entry[2].cast<py::array_t<Precision,
+                        py::array::c_style | py::array::forcecast>>();
+                    field.values.assign(
+                        array.data(), array.data()+array.size());
+                    captured.push_back(std::move(field));
+                }
+                self.capture_foundation_pipeline_observer(std::move(captured));
+            },
+            py::arg("fields"),
+            "Copy the staged walk's retained fields into evaluator-owned storage.")
+        .def_property_readonly("foundation_pipeline_observer",
+            [] (const MACEKokkos<Precision>& self) {
+                py::dict result;
+                for (const auto& field :
+                        self.foundation_pipeline_observer_fields) {
+                    py::dict entry;
+                    py::tuple shape(field.shape.size());
+                    for (std::size_t index=0; index<field.shape.size(); ++index)
+                        shape[index] = field.shape[index];
+                    entry["shape"] = std::move(shape);
+                    entry["ready"] = field.ready;
+                    entry["bytes"] = field.bytes;
+                    py::array_t<Precision> array(field.values.size());
+                    std::copy(field.values.begin(), field.values.end(),
+                        array.mutable_data());
+                    entry["array"] = std::move(array);
+                    result[py::str(field.name)] = std::move(entry);
+                }
+                return result;
+            })
         .def_property_readonly("factorized_radial_workspace_bytes",
             [] (const MACEKokkos<Precision>& self) {
                 return self.factorized_radial_workspace_bytes;
@@ -1728,57 +2190,6 @@ void bind_mace_kokkos(py::module_ &m, const char* class_name)
             &MACEKokkos<Precision>::set_factorized_reverse_cache_policy)
         .def("_set_factorized_planner_budget_bytes",
             &MACEKokkos<Precision>::set_factorized_planner_budget_bytes)
-        .def("_prepare_all_interactions_graph",
-            [] (MACEKokkos<Precision>& self,
-                    const int num_nodes,
-                    ContiguousIntArray node_types,
-                    ContiguousIntArray num_neigh,
-                    ContiguousIntArray neigh_indices,
-                    ContiguousIntArray neigh_types) {
-                prepare_active_types(self, node_types, neigh_types);
-                return self.prepare_all_interactions_graph(
-                    num_nodes,
-                    std::span<const int>(node_types.data(), node_types.size()),
-                    std::span<const int>(num_neigh.data(), num_neigh.size()),
-                    std::span<const int>(
-                        neigh_indices.data(), neigh_indices.size()),
-                    std::span<const int>(
-                        neigh_types.data(), neigh_types.size()));
-            },
-            py::arg("num_nodes"), py::arg("node_types"),
-            py::arg("num_neigh"), py::arg("neigh_indices"),
-            py::arg("neigh_types"))
-        .def("_prepare_all_interactions_geometry",
-            [] (MACEKokkos<Precision>& self,
-                    const std::uint64_t graph_generation,
-                    ContiguousDoubleArray reference_positions,
-                    ContiguousDoubleArray reference_xyz,
-                    ContiguousDoubleArray cell,
-                    ContiguousDoubleArray inverse_cell,
-                    ContiguousIntArray pbc) {
-                self.prepare_all_interactions_geometry(
-                    graph_generation,
-                    std::span<const double>(
-                        reference_positions.data(), reference_positions.size()),
-                    std::span<const double>(
-                        reference_xyz.data(), reference_xyz.size()),
-                    std::span<const double>(cell.data(), cell.size()),
-                    std::span<const double>(
-                        inverse_cell.data(), inverse_cell.size()),
-                    std::span<const int>(pbc.data(), pbc.size()));
-            },
-            py::arg("graph_generation"),
-            py::arg("reference_positions"), py::arg("reference_xyz"),
-            py::arg("cell"), py::arg("inverse_cell"), py::arg("pbc"))
-        .def("_compute_prepared_all_interactions_positions",
-            [] (MACEKokkos<Precision>& self,
-                    const std::uint64_t graph_generation,
-                    ContiguousDoubleArray positions) {
-                self.compute_prepared_all_interactions_positions(
-                    graph_generation,
-                    std::span<const double>(positions.data(), positions.size()));
-            },
-            py::arg("graph_generation"), py::arg("positions"))
         .def("_set_alchemical_weights",
             [] (MACEKokkos<Precision>& self,
                     const std::uint64_t graph_generation,
@@ -1802,46 +2213,141 @@ void bind_mace_kokkos(py::module_ &m, const char* class_name)
                     ContiguousIntArray node_types,
                     ContiguousIntArray num_neigh,
                     ContiguousIntArray neigh_indices,
-                    ContiguousIntArray neigh_types) {
-                prepare_active_types(self, node_types, neigh_types);
-                return self.prepare_factorized_graph(
+                    ContiguousIntArray neigh_types,
+                    const py::object& num_receivers_request,
+                    const py::object& receiver_feature_indices_request,
+                    const py::object& feature_types_request) {
+                if (num_receivers_request.is_none()
+                    && receiver_feature_indices_request.is_none()
+                    && feature_types_request.is_none()) {
+                    if (self.direct_foundation_pipeline_requested()) {
+                        if (num_nodes < 0
+                            || node_types.size() != static_cast<std::size_t>(num_nodes)
+                            || num_neigh.size() != static_cast<std::size_t>(num_nodes)
+                            || neigh_indices.size() != neigh_types.size())
+                            throw std::invalid_argument(
+                                "Foundation pipeline graph extents are inconsistent.");
+                        for (py::ssize_t edge=0; edge<neigh_indices.size(); ++edge) {
+                            const int source = neigh_indices.data()[edge];
+                            if (source < 0 || source >= num_nodes
+                                || neigh_types.data()[edge] != node_types.data()[source])
+                                throw std::invalid_argument(
+                                    "Foundation pipeline neighbor types must match source feature types.");
+                        }
+                    }
+                    prepare_active_types(self, node_types, neigh_types);
+                    return self.prepare_factorized_graph(
+                        num_nodes,
+                        std::span<const int>(node_types.data(), node_types.size()),
+                        std::span<const int>(num_neigh.data(), num_neigh.size()),
+                        std::span<const int>(
+                            neigh_indices.data(), neigh_indices.size()),
+                        std::span<const int>(neigh_types.data(), neigh_types.size()));
+                }
+                // Partial-receiver form (the single-rank distributed shape):
+                // num_nodes is the feature-node count, receivers are a subset
+                // given in receiver-row order, and the native overload owns
+                // every index, uniqueness, and type-agreement check.
+                const char* missing = nullptr;
+                if (num_receivers_request.is_none())
+                    missing = "num_receivers";
+                else if (receiver_feature_indices_request.is_none())
+                    missing = "receiver_feature_indices";
+                else if (feature_types_request.is_none())
+                    missing = "feature_types";
+                if (missing != nullptr)
+                    throw std::invalid_argument(std::string(
+                        "Prepared Execution R1 partial graph requires num_receivers, "
+                        "receiver_feature_indices, and feature_types together; ")
+                        + missing + " is missing.");
+                if (!py::isinstance<py::int_>(num_receivers_request))
+                    throw std::invalid_argument("num_receivers must be an integer.");
+                const int num_receivers = num_receivers_request.cast<int>();
+                const auto one_dimensional = [] (
+                        const py::object& request, const char* name) {
+                    if (!py::isinstance<py::buffer>(request))
+                        throw std::invalid_argument(
+                            std::string(name) + " must be an integer array.");
+                    const auto array = request.cast<ContiguousIntArray>();
+                    if (array.ndim() != 1)
+                        throw std::invalid_argument(
+                            std::string(name) + " must be one-dimensional.");
+                    return array;
+                };
+                const auto receiver_feature_indices = one_dimensional(
+                    receiver_feature_indices_request, "receiver_feature_indices");
+                const auto feature_types = one_dimensional(
+                    feature_types_request, "feature_types");
+                if (num_nodes < 0 || num_receivers < 0 || num_receivers > num_nodes)
+                    throw std::invalid_argument(
+                        "num_receivers must satisfy 0 <= num_receivers <= num_nodes.");
+                if (receiver_feature_indices.size()
+                    != static_cast<std::size_t>(num_receivers))
+                    throw std::invalid_argument(
+                        "receiver_feature_indices must hold num_receivers entries.");
+                if (node_types.size() != static_cast<std::size_t>(num_receivers)
+                    || num_neigh.size() != static_cast<std::size_t>(num_receivers))
+                    throw std::invalid_argument(
+                        "node_types and num_neigh must hold num_receivers entries.");
+                if (feature_types.size() != static_cast<std::size_t>(num_nodes))
+                    throw std::invalid_argument(
+                        "feature_types must hold num_nodes entries.");
+                if (neigh_indices.size() != neigh_types.size())
+                    throw std::invalid_argument(
+                        "neigh_indices and neigh_types must have the same length.");
+                if (self.direct_foundation_pipeline_requested())
+                    for (py::ssize_t edge=0; edge<neigh_indices.size(); ++edge) {
+                        const int source = neigh_indices.data()[edge];
+                        if (source < 0 || source >= num_nodes
+                            || neigh_types.data()[edge] != feature_types.data()[source])
+                            throw std::invalid_argument(
+                                "Foundation pipeline neighbor types must match source feature types.");
+                    }
+                // A rank that owns no receiver carries no receiver or
+                // neighbor type of its own: its expanded distributed graph
+                // holds one receiver row per local feature, so those features
+                // are the types it activates. A graph with no rows at all has
+                // none to activate and keeps whatever its last prepare
+                // established, so an empty rank prepares cleanly instead of
+                // refusing the compact radial cache.
+                if (num_receivers == 0 && neigh_types.size() == 0) {
+                    if (feature_types.size() != 0)
+                        prepare_active_types(self, feature_types);
+                } else {
+                    prepare_active_types(self, node_types, neigh_types);
+                }
+                const auto generation = self.prepare_factorized_graph(
+                    num_receivers,
                     num_nodes,
+                    std::span<const int>(
+                        receiver_feature_indices.data(),
+                        receiver_feature_indices.size()),
                     std::span<const int>(node_types.data(), node_types.size()),
+                    std::span<const int>(feature_types.data(), feature_types.size()),
                     std::span<const int>(num_neigh.data(), num_neigh.size()),
                     std::span<const int>(
                         neigh_indices.data(), neigh_indices.size()),
                     std::span<const int>(neigh_types.data(), neigh_types.size()));
-            },
-            py::arg("num_nodes"), py::arg("node_types"),
-            py::arg("num_neigh"), py::arg("neigh_indices"),
-            py::arg("neigh_types"))
-        .def("_prepare_factorized_graph",
-            [] (MACEKokkos<Precision>& self,
-                    const int num_receivers, const int num_features,
-                    ContiguousIntArray receiver_features,
-                    ContiguousIntArray node_types, ContiguousIntArray feature_types,
-                    ContiguousIntArray num_neigh, ContiguousIntArray neigh_indices,
-                    ContiguousIntArray neigh_types) {
-                prepare_active_types(self, feature_types, neigh_types);
-                const auto span = [] (const ContiguousIntArray& values) {
-                    return std::span<const int>(values.data(), values.size());
-                };
-                const auto generation = self.prepare_factorized_graph(
-                    num_receivers, num_features,
-                    span(receiver_features), span(node_types), span(feature_types),
-                    span(num_neigh), span(neigh_indices), span(neigh_types));
+                // The retained route indexes its rows by receiver order, so a
+                // permuted receiver map would be evaluated against the wrong
+                // feature rows. Tiled plans and the staged pipeline map rows
+                // explicitly; every other caller keeps identity rows.
                 if (!self.execution_receiver_feature_rows_identity
                     && !self.single_layer_tiled_plan_active
-                    && !self.dual_layer_tiled_plan_active) {
+                    && !self.dual_layer_tiled_plan_active
+                    && !self.direct_foundation_pipeline_requested()) {
                     self.invalidate_factorized_prepared_graph();
                     throw std::invalid_argument(
                         "Non-identity receiver feature indices require a tiled plan.");
                 }
                 return generation;
             },
-            py::arg("num_receivers"), py::arg("num_features"),
-            py::arg("receiver_features"), py::arg("node_types"), py::arg("feature_types"),
-            py::arg("num_neigh"), py::arg("neigh_indices"), py::arg("neigh_types"))
+            py::arg("num_nodes"), py::arg("node_types"),
+            py::arg("num_neigh"), py::arg("neigh_indices"),
+            py::arg("neigh_types"), py::kw_only(),
+            py::arg("num_receivers") = py::none(),
+            py::arg("receiver_feature_indices") = py::none(),
+            py::arg("feature_types") = py::none())
         .def("_prepare_periodic_factorized_graph",
             [] (MACEKokkos<Precision>& self,
                     ContiguousIntArray node_types,
@@ -1993,6 +2499,7 @@ void bind_mace_kokkos(py::module_ &m, const char* class_name)
                     const std::uint64_t graph_generation,
                     ContiguousDoubleArray xyz,
                     ContiguousDoubleArray r) {
+                reject_foundation_pipeline_operator_benchmark(self);
                 return self.prepare_factorized_operator_benchmark(
                     graph_generation,
                     std::span<const double>(xyz.data(), xyz.size()),
@@ -2004,6 +2511,7 @@ void bind_mace_kokkos(py::module_ &m, const char* class_name)
                     const std::uint64_t token,
                     const std::string& mode,
                     const bool synchronize) {
+                reject_foundation_pipeline_operator_benchmark(self);
                 self.run_factorized_operator_benchmark(token, mode);
                 if (synchronize)
                     self.synchronize_factorized_operator_benchmark(token);
@@ -2019,6 +2527,7 @@ void bind_mace_kokkos(py::module_ &m, const char* class_name)
                     const std::size_t min_samples,
                     const std::size_t max_samples,
                     const double min_sample_ms) {
+                reject_foundation_pipeline_operator_benchmark(self);
                 const auto measurement =
                     self.measure_factorized_operator_benchmark(
                         token, mode,
@@ -2137,6 +2646,36 @@ void bind_mace_kokkos(py::module_ &m, const char* class_name)
                 self.compute_prepared_factorized_positions(
                     execution_graph_generation,
                     std::span<const double>(positions.data(), positions.size()));
+            },
+            py::arg("execution_graph_generation"), py::arg("positions"))
+        .def("_prepare_prepared_factorized_positions",
+            [] (MACEKokkos<Precision>& self, ContiguousDoubleArray positions) {
+                self.prepare_prepared_factorized_positions(
+                    std::span<const double>(positions.data(), positions.size()));
+                return self.factorized_prepared_graph_generation;
+            },
+            py::arg("positions"))
+        .def("_update_prepared_factorized_positions_geometry_device",
+            [] (MACEKokkos<Precision>& self,
+                    const std::uint64_t execution_graph_generation,
+                    ContiguousDoubleArray positions) {
+                // The pair style's positions route hands the device entry
+                // a view in the evaluator's execution space; stage the
+                // caller's host array into one before the call.
+                Kokkos::View<double*> device_positions(
+                    "prepared positions device input",
+                    positions.size());
+                const auto host_positions = Kokkos::create_mirror_view(
+                    device_positions);
+                if (positions.size() != 0)
+                    std::memcpy(
+                        host_positions.data(), positions.data(),
+                        positions.size()*sizeof(double));
+                Kokkos::deep_copy(
+                    self.factorized_execution_space, device_positions,
+                    host_positions);
+                self.update_prepared_factorized_positions_geometry_device(
+                    execution_graph_generation, device_positions);
             },
             py::arg("execution_graph_generation"), py::arg("positions"))
         .def("_compute_prepared_factorized_positions_field",
@@ -2260,9 +2799,11 @@ void bind_mace_kokkos(py::module_ &m, const char* class_name)
                 auto nodal_values = std::vector<double>();
                 auto coefficient_values = std::vector<double>();
                 int function_count = -1;
-                const int node_count = self.compact_radial_model->num_spline_points();
+                const int node_count =
+                    self.compact_radial_model->num_spline_points(network);
                 const int interval_count = node_count-1;
-                const double h = self.compact_radial_model->spline_h();
+                const double h =
+                    self.compact_radial_model->spline_h(network);
                 for (const auto& pair : pair_types) {
                     RadialSplineData data;
                     if (factorized) {
@@ -2345,7 +2886,7 @@ void bind_mace_kokkos(py::module_ &m, const char* class_name)
                     coefficient_adjoints_array.data()+coefficient_adjoints_array.size());
                 const auto nodal_adjoints =
                     self.compact_radial_model->transpose_spline_coefficients(
-                        coefficient_adjoints, pair_count, function_count);
+                        network, coefficient_adjoints, pair_count, function_count);
                 const auto gradients =
                     self.compact_radial_model->backpropagate_network_nodal_values(
                         network,
@@ -2380,6 +2921,7 @@ void bind_mace_kokkos(py::module_ &m, const char* class_name)
             py::arg("final_projection_adjoints") = std::vector<double>())
         .def("prepare_active_types",
             [] (MACEKokkos<Precision>& self, ContiguousIntArray node_types) {
+                reject_foundation_pipeline_stage(self, "prepare_active_types");
                 prepare_active_types(self, node_types);
             })
         .def_readonly("r_cut", &MACEKokkos<Precision>::r_cut)
@@ -2406,6 +2948,24 @@ void bind_mace_kokkos(py::module_ &m, const char* class_name)
             [] (MACEKokkos<Precision>& self, ContiguousDoubleArray node_forces) {
                 set_kokkos_view(self.node_forces, node_forces);
             })
+        .def("_node_energies",
+            [] (MACEKokkos<Precision>& self, const int num_nodes) {
+                const std::size_t extent =
+                    static_cast<std::size_t>(num_nodes);
+                if (extent == 0 || self.node_energies.extent(0) < extent)
+                    throw std::logic_error(
+                        "A node-energy export extent is invalid.");
+                py::array_t<double> result(
+                    {static_cast<py::ssize_t>(extent)});
+                auto host = Kokkos::create_mirror_view(
+                    Kokkos::HostSpace(), self.node_energies);
+                Kokkos::deep_copy(host, self.node_energies);
+                auto* destination = result.mutable_data();
+                for (std::size_t i=0; i<extent; ++i)
+                    destination[i] = host(i);
+                return result;
+            },
+            py::arg("num_nodes"))
         .def("_reduce_atom_forces",
             [] (MACEKokkos<Precision>& self,
                     const int num_nodes,
@@ -2413,13 +2973,13 @@ void bind_mace_kokkos(py::module_ &m, const char* class_name)
                     ContiguousIntArray edge_sources,
                     const std::uint64_t execution_graph_generation) {
                 if (execution_graph_generation != 0) {
-                    if (self.streamed_edges == ExecutionMode::generic)
-                        self.reduce_prepared_all_interactions_node_forces(
-                            execution_graph_generation);
-                    else
-                        self.reduce_prepared_node_forces(
-                            execution_graph_generation);
+                    self.reduce_prepared_node_forces(
+                        execution_graph_generation);
                 } else {
+                    if (self.direct_foundation_pipeline_requested())
+                        throw std::invalid_argument(
+                            "direct_foundation_pipeline requires a nonzero "
+                            "prepared graph token.");
                     if (edge_receivers.size() != edge_sources.size())
                         throw std::invalid_argument(
                             "Atom-force reduction edge extents are inconsistent.");
@@ -2436,19 +2996,109 @@ void bind_mace_kokkos(py::module_ &m, const char* class_name)
             py::arg("num_nodes"), py::arg("edge_receivers"),
             py::arg("edge_sources"),
             py::arg("execution_graph_generation") = 0)
+        .def("_collect_prepared_results",
+            [] (MACEKokkos<Precision>& self,
+                    const int num_nodes,
+                    const double volume,
+                    const bool want_stress,
+                    const std::uint64_t execution_graph_generation) {
+                const std::size_t nodes = static_cast<std::size_t>(num_nodes);
+                if (nodes == 0)
+                    throw std::logic_error("A result export extent is invalid.");
+                self.reduce_prepared_node_forces(execution_graph_generation);
+                if (want_stress)
+                    self.reduce_prepared_stress(
+                        volume, execution_graph_generation);
+                if (self.node_energies.extent(0) < nodes)
+                    throw std::logic_error(
+                        "A node-energy export extent is invalid.");
+                if (self.atom_forces.extent(0) < 3*nodes)
+                    throw std::logic_error(
+                        "An atom-force export extent is invalid.");
+                if (want_stress && self.stress_tensor.extent(0) < 9)
+                    throw std::logic_error(
+                        "A stress export extent is invalid.");
+                const std::size_t force_values = 3*nodes;
+                const std::size_t stress_values = want_stress ? 9 : 0;
+                if (self.factorized_results_energy_staging.extent(0) < nodes)
+                    Kokkos::realloc(self.factorized_results_energy_staging, nodes);
+                if (self.factorized_results_scalar_staging.extent(0)
+                        < force_values+stress_values)
+                    Kokkos::realloc(
+                        self.factorized_results_scalar_staging,
+                        force_values+stress_values);
+                const auto energy_staging = Kokkos::subview(
+                    self.factorized_results_energy_staging,
+                    Kokkos::make_pair(std::size_t(0), nodes));
+                const auto force_staging = Kokkos::subview(
+                    self.factorized_results_scalar_staging,
+                    Kokkos::make_pair(std::size_t(0), force_values));
+                // The reductions above already run on this execution space, so
+                // the three copies queue behind them and one fence retires all
+                // of it.
+                Kokkos::deep_copy(
+                    self.factorized_execution_space, energy_staging,
+                    Kokkos::subview(
+                        self.node_energies,
+                        Kokkos::make_pair(std::size_t(0), nodes)));
+                Kokkos::deep_copy(
+                    self.factorized_execution_space, force_staging,
+                    Kokkos::subview(
+                        self.atom_forces,
+                        Kokkos::make_pair(std::size_t(0), force_values)));
+                if (want_stress)
+                    Kokkos::deep_copy(
+                        self.factorized_execution_space,
+                        Kokkos::subview(
+                            self.factorized_results_scalar_staging,
+                            Kokkos::make_pair(
+                                force_values, force_values+stress_values)),
+                        Kokkos::subview(
+                            self.stress_tensor,
+                            Kokkos::make_pair(std::size_t(0), std::size_t(9))));
+                self.factorized_execution_space.fence(
+                    "Execution R1 prepared result readback");
+
+                py::array_t<double> energies(
+                    {static_cast<py::ssize_t>(nodes)});
+                auto* energies_out = energies.mutable_data();
+                for (std::size_t i=0; i<nodes; ++i)
+                    energies_out[i] = static_cast<double>(energy_staging(i));
+                py::array_t<double> forces(
+                    {static_cast<py::ssize_t>(num_nodes),
+                     static_cast<py::ssize_t>(3)});
+                std::memcpy(
+                    forces.mutable_data(), force_staging.data(),
+                    force_values*sizeof(double));
+                py::object stress = py::none();
+                if (want_stress) {
+                    py::array_t<double> tensor(
+                        {static_cast<py::ssize_t>(3),
+                         static_cast<py::ssize_t>(3)});
+                    std::memcpy(
+                        tensor.mutable_data(),
+                        self.factorized_results_scalar_staging.data()
+                            + force_values,
+                        stress_values*sizeof(double));
+                    stress = std::move(tensor);
+                }
+                return py::make_tuple(energies, forces, stress);
+            },
+            py::arg("num_nodes"), py::arg("volume"), py::arg("want_stress"),
+            py::arg("execution_graph_generation") = 0)
         .def("_reduce_stress",
             [] (MACEKokkos<Precision>& self,
                     const double volume,
                     ContiguousDoubleArray xyz,
                     const std::uint64_t execution_graph_generation) {
                 if (execution_graph_generation != 0) {
-                    if (self.streamed_edges == ExecutionMode::generic)
-                        self.reduce_prepared_all_interactions_stress(
-                            volume, execution_graph_generation);
-                    else
-                        self.reduce_prepared_stress(
-                            volume, execution_graph_generation);
+                    self.reduce_prepared_stress(
+                        volume, execution_graph_generation);
                 } else {
+                    if (self.direct_foundation_pipeline_requested())
+                        throw std::invalid_argument(
+                            "direct_foundation_pipeline requires a nonzero "
+                            "prepared graph token.");
                     self.reduce_stress(
                         volume, create_kokkos_view("stress xyz", xyz));
                 }
@@ -2533,6 +3183,10 @@ void bind_mace_kokkos(py::module_ &m, const char* class_name)
                     ContiguousDoubleArray r,
                     const std::uint64_t execution_graph_generation) {
                 if (execution_graph_generation == 0) {
+                    if (self.direct_foundation_pipeline_requested())
+                        throw std::invalid_argument(
+                            "direct_foundation_pipeline requires a nonzero "
+                            "prepared graph token.");
                     prepare_active_types(self, node_types, neigh_types);
                     self.compute_node_energies_forces(
                         num_nodes,
@@ -2589,6 +3243,7 @@ void bind_mace_kokkos(py::module_ &m, const char* class_name)
                     ContiguousDoubleArray xyz,
                     ContiguousDoubleArray r,
                     ContiguousDoubleArray electric_field) {
+                reject_foundation_pipeline_field(self);
                 prepare_active_types(self, node_types, neigh_types);
                 self.compute_electric_field_hessian(
                     num_nodes,
@@ -2610,6 +3265,7 @@ void bind_mace_kokkos(py::module_ &m, const char* class_name)
                     ContiguousDoubleArray xyz,
                     ContiguousDoubleArray r,
                     ContiguousDoubleArray electric_field) {
+                reject_foundation_pipeline_field(self);
                 prepare_active_types(self, node_types, neigh_types);
                 self.compute_electric_field_force_derivative(
                     num_nodes,
@@ -2708,23 +3364,9 @@ void bind_mace_kokkos(py::module_ &m, const char* class_name)
                 return view2vector(self.R0);
             },
             [] (MACEKokkos<Precision>& self, ContiguousPrecisionArray R0) {
+                reject_foundation_pipeline_stage(self, "R0 setter");
                 const int total_num_neigh = R0.size()/((self.l_max+1)*self.num_channels);
                 set_kokkos_view(self.R0, R0, total_num_neigh, (self.l_max+1)*self.num_channels);
-            })
-        .def("compute_R0",
-            [](MACEKokkos<Precision>& self,
-                    const int num_nodes,
-                    ContiguousIntArray node_types,
-                    ContiguousIntArray num_neigh,
-                    ContiguousIntArray neigh_types,
-                    ContiguousDoubleArray r) {
-                prepare_active_types(self, node_types, neigh_types);
-                self.compute_R0(
-                    num_nodes,
-                    create_kokkos_view("node_types", node_types),
-                    create_kokkos_view("num_neigh", num_neigh),
-                    create_kokkos_view("neigh_types", neigh_types),
-                    create_kokkos_view("r", r));
             })
         // R1
         .def_property("R1",
@@ -2732,29 +3374,16 @@ void bind_mace_kokkos(py::module_ &m, const char* class_name)
                 return view2vector(self.R1);
             },
             [] (MACEKokkos<Precision>& self, ContiguousPrecisionArray R1) {
+                reject_foundation_pipeline_stage(self, "R1 setter");
                 const int num_le = self.Phi1_l.size();
                 const int total_num_neigh = R1.size()/(num_le*self.num_channels);
                 set_kokkos_view(self.R1, R1, total_num_neigh, num_le*self.num_channels);
-            })
-        .def("compute_R1",
-            [](MACEKokkos<Precision>& self,
-                    const int num_nodes,
-                    ContiguousIntArray node_types,
-                    ContiguousIntArray num_neigh,
-                    ContiguousIntArray neigh_types,
-                    ContiguousDoubleArray r) {
-                prepare_active_types(self, node_types, neigh_types);
-                self.compute_R1(
-                    num_nodes,
-                    create_kokkos_view("node_types", node_types),
-                    create_kokkos_view("num_neigh", num_neigh),
-                    create_kokkos_view("neigh_types", neigh_types),
-                    create_kokkos_view("r", r));
             })
         // Y
         .def("compute_Y",
             [] (MACEKokkos<Precision>& self,
                     ContiguousDoubleArray xyz) {
+                reject_foundation_pipeline_stage(self, "compute_Y");
                 self.compute_Y(
                     create_kokkos_view("xyz", xyz));
             })
@@ -2764,6 +3393,7 @@ void bind_mace_kokkos(py::module_ &m, const char* class_name)
                 return view2vector(self.A0);
             },
             [] (MACEKokkos<Precision>& self, ContiguousPrecisionArray A0) {
+                reject_foundation_pipeline_stage(self, "A0 setter");
                 const int num_nodes = A0.size()/(self.num_lm*self.num_channels);
                 set_kokkos_view(self.A0, A0, num_nodes, self.num_lm, self.num_channels);
             })
@@ -2772,36 +3402,9 @@ void bind_mace_kokkos(py::module_ &m, const char* class_name)
                 return view2vector(self.A0_adj);
             },
             [] (MACEKokkos<Precision>& self, ContiguousPrecisionArray A0_adj) {
+                reject_foundation_pipeline_stage(self, "A0_adj setter");
                 const int num_nodes = A0_adj.size()/(self.num_lm*self.num_channels);
                 set_kokkos_view(self.A0_adj, A0_adj, num_nodes, self.num_lm, self.num_channels);
-            })
-        .def("compute_A0",
-            [] (MACEKokkos<Precision>& self,
-                    int num_nodes,
-                    ContiguousIntArray node_types,
-                    ContiguousIntArray num_neigh,
-                    ContiguousIntArray neigh_types) {
-                self.compute_A0(
-                    num_nodes,
-                    create_kokkos_view("node_types", node_types),
-                    create_kokkos_view("num_neigh", num_neigh),
-                    create_kokkos_view("neigh_types", neigh_types));
-            })
-        .def("reverse_A0",
-            [] (MACEKokkos<Precision>& self,
-                    int num_nodes,
-                    ContiguousIntArray node_types,
-                    ContiguousIntArray num_neigh,
-                    ContiguousIntArray neigh_types,
-                    ContiguousDoubleArray xyz,
-                    ContiguousDoubleArray r) {
-                self.reverse_A0(
-                    num_nodes,
-                    create_kokkos_view("node_types", node_types),
-                    create_kokkos_view("num_neigh", num_neigh),
-                    create_kokkos_view("neigh_types", neigh_types),
-                    create_kokkos_view("xyz", xyz),
-                    create_kokkos_view("r", r));
             })
         .def("compute_A0_scaled",
             [](MACEKokkos<Precision>& self,
@@ -2810,6 +3413,7 @@ void bind_mace_kokkos(py::module_ &m, const char* class_name)
                     ContiguousIntArray num_neigh,
                     ContiguousIntArray neigh_types,
                     ContiguousDoubleArray r) {
+                reject_foundation_pipeline_stage(self, "compute_A0_scaled");
                 prepare_active_types(self, node_types, neigh_types);
                 self.compute_A0_scaled(
                     num_nodes,
@@ -2826,6 +3430,7 @@ void bind_mace_kokkos(py::module_ &m, const char* class_name)
                     ContiguousIntArray neigh_types,
                     ContiguousDoubleArray xyz,
                     ContiguousDoubleArray r) {
+                reject_foundation_pipeline_stage(self, "reverse_A0_scaled");
                 prepare_active_types(self, node_types, neigh_types);
                 self.reverse_A0_scaled(
                     num_nodes,
@@ -2841,6 +3446,7 @@ void bind_mace_kokkos(py::module_ &m, const char* class_name)
                 return view2vector(self.M0);
             },
             [] (MACEKokkos<Precision>& self, ContiguousPrecisionArray M0) {
+                reject_foundation_pipeline_stage(self, "M0 setter");
                 const int num_nodes = M0.size()/(self.num_LM*self.num_channels);
                 set_kokkos_view(self.M0, M0, num_nodes, self.num_LM, self.num_channels);
             })
@@ -2849,6 +3455,7 @@ void bind_mace_kokkos(py::module_ &m, const char* class_name)
                 return view2vector(self.M0_adj);
             },
             [] (MACEKokkos<Precision>& self, ContiguousPrecisionArray M0_adj) {
+                reject_foundation_pipeline_stage(self, "M0_adj setter");
                 const int num_nodes = M0_adj.size()/(self.num_LM*self.num_channels);
                 set_kokkos_view(self.M0_adj, M0_adj, num_nodes, self.num_LM, self.num_channels);
             })
@@ -2856,6 +3463,7 @@ void bind_mace_kokkos(py::module_ &m, const char* class_name)
             [] (MACEKokkos<Precision>& self,
                     int num_nodes,
                     ContiguousIntArray node_types) {
+                reject_foundation_pipeline_stage(self, "compute_M0");
                 self.compute_M0(
                     num_nodes,
                     create_kokkos_view("node_types", node_types));
@@ -2864,6 +3472,7 @@ void bind_mace_kokkos(py::module_ &m, const char* class_name)
             [] (MACEKokkos<Precision>& self,
                     int num_nodes,
                     ContiguousIntArray node_types) {
+                reject_foundation_pipeline_stage(self, "reverse_M0");
                 self.reverse_M0(
                     num_nodes,
                     create_kokkos_view("node_types", node_types));
@@ -2874,6 +3483,7 @@ void bind_mace_kokkos(py::module_ &m, const char* class_name)
                 return view2vector(self.H1);
             },
             [] (MACEKokkos<Precision>& self, ContiguousPrecisionArray H1) {
+                reject_foundation_pipeline_stage(self, "H1 setter");
                 const int num_nodes = H1.size()/(self.num_LM*self.num_channels);
                 set_kokkos_view(self.H1, H1, num_nodes, self.num_LM, self.num_channels);
             })
@@ -2882,6 +3492,7 @@ void bind_mace_kokkos(py::module_ &m, const char* class_name)
                 return view2vector(self.H1_adj);
             },
             [] (MACEKokkos<Precision>& self, ContiguousPrecisionArray H1_adj) {
+                reject_foundation_pipeline_stage(self, "H1_adj setter");
                 const int num_nodes = H1_adj.size()/(self.num_LM*self.num_channels);
                 set_kokkos_view(self.H1_adj, H1_adj, num_nodes, self.num_LM, self.num_channels);
             })
@@ -2893,16 +3504,52 @@ void bind_mace_kokkos(py::module_ &m, const char* class_name)
             [] (MACEKokkos<Precision>& self) {
                 return view2vector(self.H1_first_residual_weights);
             })
-        .def("compute_H1", &MACEKokkos<Precision>::compute_H1)
-        .def("reverse_H1", &MACEKokkos<Precision>::reverse_H1)
-        .def("compute_H1_product", &MACEKokkos<Precision>::compute_H1_product)
-        .def("compute_H1_linear_up", &MACEKokkos<Precision>::compute_H1_linear_up)
-        .def("reverse_H1_linear_up", &MACEKokkos<Precision>::reverse_H1_linear_up)
-        .def("reverse_H1_product", &MACEKokkos<Precision>::reverse_H1_product)
+        .def("compute_H1",
+            [] (MACEKokkos<Precision>& self, int num_nodes) {
+                reject_foundation_pipeline_stage(self, "compute_H1");
+                self.compute_H1(num_nodes);
+            })
+        .def("reverse_H1",
+            [] (MACEKokkos<Precision>& self, int num_nodes) {
+                reject_foundation_pipeline_stage(self, "reverse_H1");
+                self.reverse_H1(num_nodes);
+            })
+        .def("add_H1_first_residual",
+            [] (MACEKokkos<Precision>& self,
+                    int num_nodes,
+                    ContiguousIntArray node_types,
+                    bool fused) {
+                reject_foundation_pipeline_stage(self, "add_H1_first_residual");
+                self.add_H1_first_residual(
+                    num_nodes,
+                    create_kokkos_view("node_types", node_types),
+                    fused);
+            })
+        .def("compute_H1_product",
+            [] (MACEKokkos<Precision>& self, int num_nodes) {
+                reject_foundation_pipeline_stage(self, "compute_H1_product");
+                self.compute_H1_product(num_nodes);
+            })
+        .def("compute_H1_linear_up",
+            [] (MACEKokkos<Precision>& self, int num_nodes) {
+                reject_foundation_pipeline_stage(self, "compute_H1_linear_up");
+                self.compute_H1_linear_up(num_nodes);
+            })
+        .def("reverse_H1_linear_up",
+            [] (MACEKokkos<Precision>& self, int num_nodes) {
+                reject_foundation_pipeline_stage(self, "reverse_H1_linear_up");
+                self.reverse_H1_linear_up(num_nodes);
+            })
+        .def("reverse_H1_product",
+            [] (MACEKokkos<Precision>& self, int num_nodes) {
+                reject_foundation_pipeline_stage(self, "reverse_H1_product");
+                self.reverse_H1_product(num_nodes);
+            })
         .def("compute_field_H1",
             [] (MACEKokkos<Precision>& self,
                     const int num_nodes,
                     ContiguousDoubleArray electric_field) {
+                reject_foundation_pipeline_stage(self, "compute_field_H1");
                 self.compute_field_H1(
                     num_nodes,
                     create_kokkos_view("electric_field", electric_field));
@@ -2911,6 +3558,7 @@ void bind_mace_kokkos(py::module_ &m, const char* class_name)
             [] (MACEKokkos<Precision>& self,
                     const int num_nodes,
                     ContiguousDoubleArray electric_field) {
+                reject_foundation_pipeline_stage(self, "reverse_field_H1");
                 self.reverse_field_H1(
                     num_nodes,
                     create_kokkos_view("electric_field", electric_field));
@@ -2921,6 +3569,7 @@ void bind_mace_kokkos(py::module_ &m, const char* class_name)
                 return view2vector(self.Phi1);
             },
             [] (MACEKokkos<Precision>& self, ContiguousPrecisionArray Phi1) {
+                reject_foundation_pipeline_stage(self, "Phi1 setter");
                 const int num_nodes = Phi1.size()/(self.num_lme*self.num_channels);
                 set_kokkos_view(self.Phi1, Phi1, num_nodes, self.num_lme, self.num_channels);
             })
@@ -2929,43 +3578,18 @@ void bind_mace_kokkos(py::module_ &m, const char* class_name)
                 return view2vector(self.dPhi1);
             },
             [] (MACEKokkos<Precision>& self, ContiguousPrecisionArray dPhi1) {
+                reject_foundation_pipeline_stage(self, "Phi1_adj setter");
                 const int num_nodes = dPhi1.size()/(self.num_lme*self.num_channels);
                 set_kokkos_view(self.dPhi1, dPhi1, num_nodes, self.num_lme, self.num_channels);
             })
-        .def("compute_Phi1",
-            [] (MACEKokkos<Precision>& self,
-                    const int num_nodes,
-                    ContiguousIntArray num_neigh,
-                    ContiguousIntArray neigh_types) {
-                self.compute_Phi1(
-                    num_nodes,
-                    create_kokkos_view("num_neigh", num_neigh),
-                    create_kokkos_view("neigh_types", neigh_types));
-            })
-        .def("reverse_Phi1",
-            [] (MACEKokkos<Precision>& self,
-                    const int num_nodes,
-                    ContiguousIntArray num_neigh,
-                    ContiguousIntArray neigh_indices,
-                    ContiguousDoubleArray xyz,
-                    ContiguousDoubleArray r,
-                    bool zero_dxyz,
-                    bool zero_H1_adj) {
-                self.reverse_Phi1(
-                    num_nodes,
-                    create_kokkos_view("num_neigh", num_neigh),
-                    create_kokkos_view("neigh_indices", neigh_indices),
-                    create_kokkos_view("xyz", xyz),
-                    create_kokkos_view("r", r),
-                    zero_dxyz,
-                    zero_H1_adj);
-            })
+
         // A1
         .def_property("A1",
             [] (MACEKokkos<Precision>& self) {
                 return view2vector(self.A1);
             },
             [] (MACEKokkos<Precision>& self, ContiguousPrecisionArray A1) {
+                reject_foundation_pipeline_stage(self, "A1 setter");
                 const int num_nodes = A1.size()/(self.num_lm*self.num_channels);
                 set_kokkos_view(self.A1, A1, num_nodes, self.num_lm, self.num_channels);
             })
@@ -2974,15 +3598,18 @@ void bind_mace_kokkos(py::module_ &m, const char* class_name)
                 return view2vector(self.A1_adj);
             },
             [] (MACEKokkos<Precision>& self, ContiguousPrecisionArray A1_adj) {
+                reject_foundation_pipeline_stage(self, "A1_adj setter");
                 const int num_nodes = A1_adj.size()/(self.num_lm*self.num_channels);
                 set_kokkos_view(self.A1_adj, A1_adj, num_nodes, self.num_lm, self.num_channels);
             })
         .def("compute_A1",
             [] (MACEKokkos<Precision>& self, int num_nodes) {
+                reject_foundation_pipeline_stage(self, "compute_A1");
                 self.compute_A1(num_nodes);
             })
         .def("reverse_A1",
             [] (MACEKokkos<Precision>& self, int num_nodes) {
+                reject_foundation_pipeline_stage(self, "reverse_A1");
                 self.reverse_A1(num_nodes);
             })
         .def("compute_A1_scaled",
@@ -2992,6 +3619,7 @@ void bind_mace_kokkos(py::module_ &m, const char* class_name)
                     ContiguousIntArray num_neigh,
                     ContiguousIntArray neigh_types,
                     ContiguousDoubleArray r) {
+                reject_foundation_pipeline_stage(self, "compute_A1_scaled");
                 prepare_active_types(self, node_types, neigh_types);
                 self.compute_A1_scaled(
                     num_nodes,
@@ -3008,6 +3636,7 @@ void bind_mace_kokkos(py::module_ &m, const char* class_name)
                     ContiguousIntArray neigh_types,
                     ContiguousDoubleArray xyz,
                     ContiguousDoubleArray r) {
+                reject_foundation_pipeline_stage(self, "reverse_A1_scaled");
                 prepare_active_types(self, node_types, neigh_types);
                 self.reverse_A1_scaled(
                     num_nodes,
@@ -3023,6 +3652,7 @@ void bind_mace_kokkos(py::module_ &m, const char* class_name)
                 return view2vector(self.M1);
             },
             [] (MACEKokkos<Precision>& self, ContiguousPrecisionArray M1) {
+                reject_foundation_pipeline_stage(self, "M1 setter");
                 const int num_nodes = M1.size()/(self.num_channels);
                 set_kokkos_view(self.M1, M1, num_nodes, self.num_channels);
             })
@@ -3031,6 +3661,7 @@ void bind_mace_kokkos(py::module_ &m, const char* class_name)
                 return view2vector(self.M1_adj);
             },
             [] (MACEKokkos<Precision>& self, ContiguousPrecisionArray M1_adj) {
+                reject_foundation_pipeline_stage(self, "M1_adj setter");
                 const int num_nodes = M1_adj.size()/(self.num_channels);
                 set_kokkos_view(self.M1_adj, M1_adj, num_nodes, self.num_channels);
             })
@@ -3038,6 +3669,7 @@ void bind_mace_kokkos(py::module_ &m, const char* class_name)
             [] (MACEKokkos<Precision>& self,
                     int num_nodes,
                     ContiguousIntArray node_types) {
+                reject_foundation_pipeline_stage(self, "compute_M1");
                 self.compute_M1(
                     num_nodes,
                     create_kokkos_view("node_types", node_types));
@@ -3046,6 +3678,7 @@ void bind_mace_kokkos(py::module_ &m, const char* class_name)
             [] (MACEKokkos<Precision>& self,
                     int num_nodes,
                     ContiguousIntArray node_types) {
+                reject_foundation_pipeline_stage(self, "reverse_M1");
                 self.reverse_M1(
                     num_nodes,
                     create_kokkos_view("node_types", node_types));
@@ -3056,6 +3689,7 @@ void bind_mace_kokkos(py::module_ &m, const char* class_name)
                 return view2vector(self.H2);
             },
             [] (MACEKokkos<Precision>& self, ContiguousDoubleArray H2) {
+                reject_foundation_pipeline_stage(self, "H2 setter");
                 const int num_nodes = H2.size()/self.num_channels;
                 set_kokkos_view(self.H2, H2, num_nodes, self.num_channels);
             })
@@ -3064,6 +3698,7 @@ void bind_mace_kokkos(py::module_ &m, const char* class_name)
                 return view2vector(self.H2_adj);
             },
             [] (MACEKokkos<Precision>& self, ContiguousDoubleArray H2_adj) {
+                reject_foundation_pipeline_stage(self, "H2_adj setter");
                 const int num_nodes = H2_adj.size()/self.num_channels;
                 set_kokkos_view(self.H2_adj, H2_adj, num_nodes, self.num_channels);
             })
@@ -3071,6 +3706,7 @@ void bind_mace_kokkos(py::module_ &m, const char* class_name)
             [] (MACEKokkos<Precision>& self,
                     const int num_nodes,
                     ContiguousIntArray node_types) {
+                reject_foundation_pipeline_stage(self, "compute_H2");
                 self.compute_H2(
                     num_nodes,
                     create_kokkos_view("node_types", node_types));
@@ -3080,6 +3716,7 @@ void bind_mace_kokkos(py::module_ &m, const char* class_name)
                     const int num_nodes,
                     ContiguousIntArray node_types,
                     bool zero_H1_adj) {
+                reject_foundation_pipeline_stage(self, "reverse_H2");
                 self.reverse_H2(
                     num_nodes,
                     create_kokkos_view("node_types", node_types),
@@ -3090,6 +3727,7 @@ void bind_mace_kokkos(py::module_ &m, const char* class_name)
             [] (MACEKokkos<Precision>& self,
                     const int num_nodes,
                     ContiguousIntArray node_types) {
+                reject_foundation_pipeline_stage(self, "compute_readouts");
                 return self.compute_readouts(
                     num_nodes,
                     create_kokkos_view("node_types", node_types));
@@ -3105,6 +3743,170 @@ void bind_mace_kokkos(py::module_ &m)
         const bool ready = symmetrix_metal_device_ready(reason);
         return py::make_tuple(ready, reason);
     }, "Return (ready, reason) for the Metal GPU used by metal=True.");
+    // Staged tiled-walk testing entry (packet ABI 8): one native
+    // tile-by-tile walk over the evaluator's prepared graph, finalised
+    // once. The result dict matches the Foundation cursor's
+    // reduce_results shape; arrays cross the GIL boundary as copies and
+    // the walk runs with the GIL released.
+    m.def("compute_tiled_foundation_pipeline_evaluation",
+        [] (py::object evaluator_object,
+            ContiguousDoubleArray xyz,
+            ContiguousDoubleArray radii,
+            const std::int64_t tile_rows,
+            const double volume) {
+            const auto values = [] (const ContiguousDoubleArray& array) {
+                return std::vector<double>(
+                    array.data(), array.data()+array.size());
+            };
+            const std::vector<double> xyz_values = values(xyz);
+            const std::vector<double> radii_values = values(radii);
+            using symmetrix::foundation_pipeline::
+                FoundationPipelineReducedResult;
+            const auto reduced_result_dict =
+                [] (const FoundationPipelineReducedResult& result) {
+                    py::dict output;
+                    output["node_energies"] = result.node_energies;
+                    output["atom_forces"] = result.atom_forces;
+                    output["stress"] = result.stress;
+                    output["electric_field_adj"] = result.electric_field_adj;
+                    output["polarization"] = result.polarization;
+                    return output;
+                };
+            if (py::isinstance<MACEKokkos<double>>(evaluator_object)) {
+                auto& native =
+                    evaluator_object.cast<MACEKokkos<double>&>();
+                FoundationPipelineReducedResult result;
+                {
+                    py::gil_scoped_release release;
+                    result = native
+                        .compute_tiled_foundation_pipeline_evaluation(
+                            xyz_values, radii_values, tile_rows, volume);
+                }
+                return reduced_result_dict(result);
+            }
+            if (py::isinstance<MACEKokkos<float>>(evaluator_object)) {
+                auto& native =
+                    evaluator_object.cast<MACEKokkos<float>&>();
+                FoundationPipelineReducedResult result;
+                {
+                    py::gil_scoped_release release;
+                    result = native
+                        .compute_tiled_foundation_pipeline_evaluation(
+                            xyz_values, radii_values, tile_rows, volume);
+                }
+                return reduced_result_dict(result);
+            }
+            throw py::type_error(
+                "compute_tiled_foundation_pipeline_evaluation requires an "
+                "MH0 evaluator");
+        }, py::arg("evaluator"), py::arg("xyz"), py::arg("radii"),
+        py::arg("tile_rows"), py::arg("volume"),
+        "Run the staged tiled walk over the evaluator's prepared graph: "
+        "every rendered stage runs once per type-grouped row tile inside "
+        "that tile's window, the layer transitions and the finalize run "
+        "once on the full window, and the forces and the virial are "
+        "finalised once in double precision. Serves single-layer "
+        "field-free standard MACE only (a two-layer, field, LES or "
+        "alchemical model is refused by name); adjoint reuse is refused "
+        "by name.");
+    // Device-view testing entries: the run stages the array-likes into
+    // views in the evaluator's execution space and leaves the walk's
+    // results on the device; the reader fences and copies those views
+    // without running anything.
+    m.def("run_tiled_foundation_pipeline_evaluation_for_testing",
+        [] (py::object evaluator_object,
+            ContiguousDoubleArray xyz,
+            ContiguousDoubleArray radii,
+            const std::int64_t tile_rows,
+            const double volume) {
+            const auto stage = [] (const ContiguousDoubleArray& array) {
+                const std::size_t size =
+                    static_cast<std::size_t>(array.size());
+                if (size == 0)
+                    return Kokkos::View<double*>();
+                Kokkos::View<double*> view(
+                    Kokkos::view_alloc("tiled walk testing coordinates",
+                        Kokkos::WithoutInitializing),
+                    size);
+                using HostView = Kokkos::View<const double*,
+                    Kokkos::HostSpace,
+                    Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+                Kokkos::deep_copy(view, HostView(array.data(), size));
+                return view;
+            };
+            if (py::isinstance<MACEKokkos<double>>(evaluator_object)) {
+                auto& native = evaluator_object.cast<MACEKokkos<double>&>();
+                const Kokkos::View<double*> xyz_view = stage(xyz);
+                const Kokkos::View<double*> radii_view = stage(radii);
+                {
+                    py::gil_scoped_release release;
+                    native.run_tiled_foundation_pipeline_evaluation(
+                        xyz_view, radii_view, tile_rows, volume);
+                }
+                return py::none();
+            }
+            if (py::isinstance<MACEKokkos<float>>(evaluator_object)) {
+                auto& native = evaluator_object.cast<MACEKokkos<float>&>();
+                const Kokkos::View<double*> xyz_view = stage(xyz);
+                const Kokkos::View<double*> radii_view = stage(radii);
+                {
+                    py::gil_scoped_release release;
+                    native.run_tiled_foundation_pipeline_evaluation(
+                        xyz_view, radii_view, tile_rows, volume);
+                }
+                return py::none();
+            }
+            throw py::type_error(
+                "run_tiled_foundation_pipeline_evaluation_for_testing "
+                "requires an MH0 evaluator");
+        }, py::arg("evaluator"), py::arg("xyz"), py::arg("radii"),
+        py::arg("tile_rows"), py::arg("volume"),
+        "Run the staged tiled walk over the evaluator's prepared graph from "
+        "device coordinate views and leave the finalised results in the "
+        "evaluator's device views.");
+
+    m.def("foundation_pipeline_result_views_for_testing",
+        [] (py::object evaluator_object) {
+            const auto copy = [] (const auto& view) {
+                const auto host = Kokkos::create_mirror_view_and_copy(
+                    Kokkos::HostSpace(), view);
+                return std::vector<double>(
+                    host.data(), host.data()+host.extent(0));
+            };
+            const auto read_views = [&copy] (auto& native) {
+                std::vector<double> node_energies;
+                std::vector<double> atom_forces;
+                std::vector<double> stress;
+                {
+                    py::gil_scoped_release release;
+                    native.factorized_execution_space.fence(
+                        "Foundation pipeline result views");
+                    node_energies = copy(native.node_energies);
+                    atom_forces = copy(native.atom_forces);
+                    stress = copy(native.stress_tensor);
+                }
+                py::dict output;
+                output["node_energies"] = shaped_array(node_energies,
+                    {static_cast<py::ssize_t>(node_energies.size())});
+                output["atom_forces"] = shaped_array(atom_forces,
+                    {static_cast<py::ssize_t>(atom_forces.size())});
+                output["stress"] = shaped_array(stress,
+                    {static_cast<py::ssize_t>(stress.size())});
+                return output;
+            };
+            if (py::isinstance<MACEKokkos<double>>(evaluator_object))
+                return read_views(
+                    evaluator_object.cast<MACEKokkos<double>&>());
+            if (py::isinstance<MACEKokkos<float>>(evaluator_object))
+                return read_views(
+                    evaluator_object.cast<MACEKokkos<float>&>());
+            throw py::type_error(
+                "foundation_pipeline_result_views_for_testing requires an "
+                "MH0 evaluator");
+        }, py::arg("evaluator"),
+        "Return the evaluator's node energies, atom forces and stress "
+        "device views as NumPy copies taken after a fence; runs no "
+        "evaluation or reduction.");
     bind_mace_kokkos<double>(m, "MACEKokkos");
     bind_mace_kokkos<float>(m, "MACEKokkosFloat");
 }

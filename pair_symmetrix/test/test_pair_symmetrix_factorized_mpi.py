@@ -304,7 +304,7 @@ def _run_lammps_case(
     domain_mode="mpi_message_passing",
     profile="speed",
     low_memory=None,
-    allow_fixed_workspace=False,
+    use_tiled_execution=False,
     jit_host_artifact=None,
     jit_device_artifact=None,
     jit_m0_device_artifact=None,
@@ -330,7 +330,7 @@ def _run_lammps_case(
         label_parts.append("default-profile")
     elif profile != "speed":
         label_parts.append(profile)
-    if allow_fixed_workspace:
+    if use_tiled_execution:
         label_parts.append("fixed-workspace")
     if pair_comm != "default":
         label_parts.append(pair_comm)
@@ -346,9 +346,7 @@ def _run_lammps_case(
     low_memory_option = (
         "" if low_memory is None else f"low_memory {'yes' if low_memory else 'no'} "
     )
-    fixed_workspace_option = (
-        "allow_fixed_workspace yes " if allow_fixed_workspace else ""
-    )
+    fixed_workspace_option = "use_tiled_execution yes " if use_tiled_execution else ""
     debug_option = ""
     if debug_execution_plan is not None:
         debug_option += f"_debug_execution_plan {debug_execution_plan} "
@@ -406,8 +404,8 @@ def _run_lammps_case(
         )
     elif pair_backend == "cpu":
         # The serial pair style is retired, so the CPU path is the Kokkos host
-        # execution space.  Without an artifact the pair style's `auto` default
-        # resolves to the compiler-free reference implementation.
+        # execution space.  The pair style's `auto` default resolves to the
+        # prepared direct route.
         pair_style = (
             "symmetrix/mace/float32/kk/host"
             if precision == "float32"
@@ -547,7 +545,7 @@ def _run_timing_case(tmp_path, executable, model, pair_backend, ranks, domain_mo
         atom_style = "atomic/kk"
         package_command = "package kokkos neigh half newton on"
         pair_style = "symmetrix/mace/kk"
-        pair_options = " streamed_edges generic"
+        pair_options = " streamed_edges direct"
         kokkos_arguments = ["-k", "on", "t", "1"]
         kokkos_gpus = os.environ.get("SYMMETRIX_LAMMPS_KOKKOS_GPUS")
         if kokkos_gpus:
@@ -555,8 +553,8 @@ def _run_timing_case(tmp_path, executable, model, pair_backend, ranks, domain_mo
         kokkos_arguments.extend(("-sf", "kk"))
     elif pair_backend == "cpu":
         # The serial pair style is retired, so the CPU path is the Kokkos host
-        # execution space.  Without an artifact the pair style's `auto` default
-        # resolves to the compiler-free reference implementation.
+        # execution space.  The pair style's `auto` default resolves to the
+        # prepared direct route.
         atom_style = "atomic/kk"
         package_command = "package kokkos neigh half newton on"
         pair_style = "symmetrix/mace/kk/host"
@@ -848,7 +846,7 @@ thermo_modify   format float %.16g
 dump            state all custom 1 {initial_dump} id type x y z fx fy fz c_atom_energy proc
 dump_modify     state sort id format float %.16g
 run             0
-print           "RESULT mode=generic pe=$(pe:%.16g) pxx=$(pxx:%.16g) pyy=$(pyy:%.16g) pzz=$(pzz:%.16g) pxy=$(pxy:%.16g) pxz=$(pxz:%.16g) pyz=$(pyz:%.16g)"
+print           "RESULT mode=direct pe=$(pe:%.16g) pxx=$(pxx:%.16g) pyy=$(pyy:%.16g) pzz=$(pzz:%.16g) pxy=$(pxy:%.16g) pxz=$(pxz:%.16g) pyz=$(pyz:%.16g)"
 """
     )
     environment = os.environ.copy()
@@ -903,58 +901,12 @@ def test_kokkos_per_atom_energy_uses_neighbor_list_atom_indices(tmp_path, precis
     )
     rtol = 2.0e-5 if precision == "float32" else 1.0e-12
     atol = 2.0e-4 if precision == "float32" else 1.0e-10
-    for domain_mode in (
-        "no_domain_decomposition",
-        "no_mpi_message_passing",
-    ):
-        per_atom, energy = _run_kokkos_hybrid_index_case(
-            tmp_path, executable, model, precision, domain_mode
-        )
-        assert np.allclose(per_atom[per_atom[:, 1] == 1, 8], 0.0)
-        assert np.all(np.abs(per_atom[per_atom[:, 1] == 2, 8]) > 1.0)
-        assert np.sum(per_atom[:, 8]) == pytest.approx(energy, rel=rtol, abs=atol)
-
-
-@pytest.mark.parametrize("pair_backend", ["cpu", "kokkos"])
-def test_no_mpi_message_passing_ghost_neighbors_match_single_rank(
-    tmp_path, pair_backend
-):
-    executable = _required_path(
-        "SYMMETRIX_LAMMPS_EXECUTABLE", "an MPI-enabled LAMMPS executable"
+    per_atom, energy = _run_kokkos_hybrid_index_case(
+        tmp_path, executable, model, precision, "no_domain_decomposition"
     )
-    model = _required_path(
-        "SYMMETRIX_LAMMPS_COMPACT_MODEL", "a compact standard-MACE model"
-    )
-    distributed = _run_lammps_case(
-        tmp_path,
-        executable,
-        model,
-        "generic",
-        domain_mode="no_mpi_message_passing",
-        pair_backend=pair_backend,
-    )
-    single_rank = _run_lammps_case(
-        tmp_path,
-        executable,
-        model,
-        "generic",
-        ranks=1,
-        domain_mode="no_domain_decomposition",
-        pair_backend=pair_backend,
-    )
-
-    assert re.search(r"Nghost:\s+[1-9]", distributed["log_text"])
-    for key in ("initial_atoms", "migrated_atoms"):
-        np.testing.assert_allclose(
-            distributed[key][:, :9],
-            single_rank[key][:, :9],
-            rtol=1.0e-11,
-            atol=1.0e-10,
-        )
-    for key in ("initial_global", "migrated_global"):
-        np.testing.assert_allclose(
-            distributed[key], single_rank[key], rtol=1.0e-11, atol=1.0e-9
-        )
+    assert np.allclose(per_atom[per_atom[:, 1] == 1, 8], 0.0)
+    assert np.all(np.abs(per_atom[per_atom[:, 1] == 2, 8]) > 1.0)
+    assert np.sum(per_atom[:, 8]) == pytest.approx(energy, rel=rtol, abs=atol)
 
 
 def test_capacity_event_parser(tmp_path):
@@ -1150,10 +1102,7 @@ def test_symmetrix_timing_reports_reduced_mpi_communication(tmp_path, pair_backe
 
 @pytest.mark.parametrize(
     ("ranks", "domain_mode"),
-    (
-        pytest.param(1, "no_domain_decomposition", id="single-rank"),
-        pytest.param(2, "no_mpi_message_passing", id="two-rank-no-pair-comm"),
-    ),
+    (pytest.param(1, "no_domain_decomposition", id="single-rank"),),
 )
 def test_symmetrix_timing_zero_communication_controls(tmp_path, ranks, domain_mode):
     executable = _required_path(
@@ -1192,6 +1141,27 @@ def test_symmetrix_timing_zero_communication_controls(tmp_path, ranks, domain_mo
         "reverse_calls_per_eval_max",
     ):
         assert record[field] == 0.0
+
+
+def test_pair_style_refuses_no_mpi_message_passing(tmp_path):
+    executable = _required_path(
+        "SYMMETRIX_LAMMPS_EXECUTABLE", "an MPI-enabled LAMMPS executable"
+    )
+    model = _required_path(
+        "SYMMETRIX_LAMMPS_COMPACT_MODEL", "a compact standard-MACE model"
+    )
+    with pytest.raises(subprocess.CalledProcessError) as excinfo:
+        _run_lammps_case(
+            tmp_path,
+            executable,
+            model,
+            "direct",
+            domain_mode="no_mpi_message_passing",
+        )
+    logs = "\n".join(path.read_text() for path in sorted(tmp_path.glob("*.log")))
+    combined = (excinfo.value.stderr or "") + (excinfo.value.stdout or "") + logs
+    assert "no_domain_decomposition" in combined
+    assert "mpi_message_passing" in combined
 
 
 @pytest.mark.parametrize(
@@ -1348,7 +1318,7 @@ def test_direct_single_layer_fixed_workspace_mpi_matches_retained_after_migratio
         "direct",
         precision="float32",
         profile="capacity",
-        allow_fixed_workspace=True,
+        use_tiled_execution=True,
         migrated_run_commands="run 0\nrun 0",
         debug_execution_plan="mh0-single-layer-tiled-v1",
         debug_single_layer_workspace_receivers=4,
@@ -1433,7 +1403,7 @@ def test_direct_dual_layer_fixed_workspace_mpi_matches_retained_after_migration(
         precision="float32",
         triclinic=triclinic,
         profile="capacity",
-        allow_fixed_workspace=True,
+        use_tiled_execution=True,
         migrated_run_commands="thermo 2\nrun 4",
         debug_execution_plan="mh0-dual-layer-tiled-v1",
         debug_dual_layer_workspace_receivers=4,
@@ -1610,88 +1580,8 @@ def test_direct_low_memory_mpi_matches_retained_after_migration(
         )
 
 
-@pytest.mark.parametrize(
-    ("precision", "triclinic"),
-    [
-        pytest.param("float64", False, id="float64-orthogonal"),
-        pytest.param("float32", False, id="float32-orthogonal"),
-        pytest.param("float64", True, id="float64-triclinic"),
-        pytest.param("float32", True, id="float32-triclinic"),
-    ],
-)
-def test_generic_mpi_matches_non_compiled_after_migration(
-    tmp_path, precision, triclinic
-):
-    executable = _required_path(
-        "SYMMETRIX_LAMMPS_EXECUTABLE", "a Kokkos and MPI-enabled LAMMPS executable"
-    )
-    model = _required_path(
-        "SYMMETRIX_LAMMPS_COMPACT_MODEL", "a compact standard-MACE model"
-    )
-    reference = _run_lammps_case(
-        tmp_path,
-        executable,
-        model,
-        "non-compiled",
-        precision=precision,
-        triclinic=triclinic,
-    )
-    generic = _run_lammps_case(
-        tmp_path,
-        executable,
-        model,
-        "generic",
-        precision=precision,
-        triclinic=triclinic,
-    )
-    single_rank = _run_lammps_case(
-        tmp_path,
-        executable,
-        model,
-        "generic",
-        precision=precision,
-        triclinic=triclinic,
-        ranks=1,
-        domain_mode="no_domain_decomposition",
-    )
-
-    rtol = 2.0e-4 if precision == "float32" else 1.0e-11
-    atom_atol = 1.0e-4 if precision == "float32" else 1.0e-10
-    global_atol = 1.0e-1 if precision == "float32" else 1.0e-9
-    for key in ("initial_atoms", "migrated_atoms"):
-        np.testing.assert_allclose(
-            generic[key], reference[key], rtol=rtol, atol=atom_atol
-        )
-        assert np.max(np.abs(generic[key][:, 5:8] - reference[key][:, 5:8])) < atom_atol
-    for key in ("initial_global", "migrated_global"):
-        np.testing.assert_allclose(
-            generic[key], reference[key], rtol=rtol, atol=global_atol
-        )
-        if precision == "float32":
-            np.testing.assert_allclose(
-                generic[key][:1], single_rank[key][:1], rtol=1.0e-6, atol=1.0e-3
-            )
-            np.testing.assert_allclose(
-                generic[key][1:], single_rank[key][1:], rtol=5.0e-4, atol=0.1
-            )
-        else:
-            np.testing.assert_allclose(
-                generic[key], single_rank[key], rtol=rtol, atol=global_atol
-            )
-    for key in ("initial_atoms", "migrated_atoms"):
-        np.testing.assert_allclose(
-            generic[key][:, :9],
-            single_rank[key][:, :9],
-            rtol=rtol,
-            atol=atom_atol,
-        )
-        assert (
-            np.max(np.abs(generic[key][:, 5:8] - single_rank[key][:, 5:8])) < atom_atol
-        )
-
-
 @pytest.mark.parametrize("precision", ["float64", "float32"])
-def test_generic_mpi_legacy_pair_callbacks_match_kokkos_after_migration(
+def test_direct_mpi_legacy_pair_callbacks_match_kokkos_after_migration(
     tmp_path, precision
 ):
     executable = _required_path(
@@ -1700,20 +1590,23 @@ def test_generic_mpi_legacy_pair_callbacks_match_kokkos_after_migration(
     model = _required_path(
         "SYMMETRIX_LAMMPS_COMPACT_MODEL", "a compact standard-MACE model"
     )
+    artifact_arguments = _host_artifact_arguments(precision)
     kokkos = _run_lammps_case(
         tmp_path,
         executable,
         model,
-        "generic",
+        "direct",
         precision=precision,
+        **artifact_arguments,
     )
     legacy = _run_lammps_case(
         tmp_path,
         executable,
         model,
-        "generic",
+        "direct",
         precision=precision,
         pair_comm="legacy",
+        **artifact_arguments,
     )
 
     rtol = 2.0e-4 if precision == "float32" else 1.0e-11
@@ -1727,27 +1620,30 @@ def test_generic_mpi_legacy_pair_callbacks_match_kokkos_after_migration(
         )
 
 
-def test_generic_mpi_four_rank_migration_matches_single_rank(tmp_path):
+def test_direct_mpi_four_rank_migration_matches_single_rank(tmp_path):
     executable = _required_path(
         "SYMMETRIX_LAMMPS_EXECUTABLE", "a Kokkos and MPI-enabled LAMMPS executable"
     )
     model = _required_path(
         "SYMMETRIX_LAMMPS_COMPACT_MODEL", "a compact standard-MACE model"
     )
+    artifact_arguments = _host_artifact_arguments("float64")
     four_rank = _run_lammps_case(
         tmp_path,
         executable,
         model,
-        "generic",
+        "direct",
         ranks=4,
+        **artifact_arguments,
     )
     single_rank = _run_lammps_case(
         tmp_path,
         executable,
         model,
-        "generic",
+        "direct",
         ranks=1,
         domain_mode="no_domain_decomposition",
+        **artifact_arguments,
     )
 
     for key in ("initial_atoms", "migrated_atoms"):
@@ -1769,78 +1665,6 @@ def test_generic_mpi_four_rank_migration_matches_single_rank(tmp_path):
         pytest.param("float32", True, id="float32-triclinic"),
     ],
 )
-def test_generic_macefield_mpi_matches_after_migration(tmp_path, precision, triclinic):
-    executable = _required_path(
-        "SYMMETRIX_LAMMPS_EXECUTABLE", "a Kokkos and MPI-enabled LAMMPS executable"
-    )
-    model = _required_path("SYMMETRIX_LAMMPS_FIELD_MODEL", "a compact MACEField model")
-    field = (0.01, 0.02, -0.03)
-    reference = _run_lammps_case(
-        tmp_path,
-        executable,
-        model,
-        "non-compiled",
-        field,
-        precision,
-        triclinic,
-    )
-    generic = _run_lammps_case(
-        tmp_path,
-        executable,
-        model,
-        "generic",
-        field,
-        precision,
-        triclinic,
-    )
-    single_rank = _run_lammps_case(
-        tmp_path,
-        executable,
-        model,
-        "generic",
-        field,
-        precision,
-        triclinic,
-        ranks=1,
-        domain_mode="no_domain_decomposition",
-    )
-
-    rtol = 2.0e-4 if precision == "float32" else 1.0e-11
-    atom_atol = 1.0e-4 if precision == "float32" else 1.0e-10
-    global_atol = 1.0e-1 if precision == "float32" else 1.0e-8
-    for key in ("initial_atoms", "migrated_atoms"):
-        np.testing.assert_allclose(
-            generic[key], reference[key], rtol=rtol, atol=atom_atol
-        )
-        assert np.max(np.abs(generic[key][:, 5:8] - reference[key][:, 5:8])) < atom_atol
-    for key in ("initial_global", "migrated_global"):
-        np.testing.assert_allclose(
-            generic[key], reference[key], rtol=rtol, atol=global_atol
-        )
-        np.testing.assert_allclose(
-            generic[key], single_rank[key], rtol=rtol, atol=global_atol
-        )
-    for key in ("initial_atoms", "migrated_atoms"):
-        np.testing.assert_allclose(
-            generic[key][:, :9],
-            single_rank[key][:, :9],
-            rtol=rtol,
-            atol=atom_atol,
-        )
-        assert (
-            np.max(np.abs(generic[key][:, 5:8] - single_rank[key][:, 5:8])) < atom_atol
-        )
-
-
-@pytest.mark.parametrize(
-    ("precision", "triclinic"),
-    [
-        pytest.param("float64", False, id="float64-orthogonal"),
-        pytest.param("float32", False, id="float32-orthogonal"),
-        pytest.param("float64", True, id="float64-triclinic"),
-        pytest.param("float32", True, id="float32-triclinic"),
-    ],
-)
 def test_direct_low_memory_macefield_mpi_matches_after_migration(
     tmp_path, precision, triclinic
 ):
@@ -1850,15 +1674,6 @@ def test_direct_low_memory_macefield_mpi_matches_after_migration(
     model = _required_path("SYMMETRIX_LAMMPS_FIELD_MODEL", "a compact MACEField model")
     artifact_arguments = _host_artifact_arguments(precision)
     field = (0.01, 0.02, -0.03)
-    reference = _run_lammps_case(
-        tmp_path,
-        executable,
-        model,
-        "generic",
-        field,
-        precision,
-        triclinic,
-    )
     retained = _run_lammps_case(
         tmp_path,
         executable,
@@ -1920,9 +1735,6 @@ def test_direct_low_memory_macefield_mpi_matches_after_migration(
     global_atol = 1.0e-1 if precision == "float32" else 1.0e-8
     for key in ("initial_atoms", "migrated_atoms"):
         np.testing.assert_allclose(
-            retained[key], reference[key], rtol=rtol, atol=atom_atol
-        )
-        np.testing.assert_allclose(
             low_memory[key], retained[key], rtol=rtol, atol=atom_atol
         )
         np.testing.assert_allclose(
@@ -1932,9 +1744,6 @@ def test_direct_low_memory_macefield_mpi_matches_after_migration(
             atol=atom_atol,
         )
     for key in ("initial_global", "migrated_global"):
-        np.testing.assert_allclose(
-            retained[key], reference[key], rtol=rtol, atol=global_atol
-        )
         np.testing.assert_allclose(
             low_memory[key], retained[key], rtol=rtol, atol=global_atol
         )
@@ -2125,39 +1934,42 @@ def residual_first_model(tmp_path_factory):
 
 
 @pytest.mark.parametrize("ranks", (1, 2))
-@pytest.mark.parametrize(
-    "domain_mode", ("mpi_message_passing", "no_mpi_message_passing")
-)
-@pytest.mark.parametrize("mode", ("non-compiled", "materialized"))
 @pytest.mark.parametrize("precision", ("float64", "float32"))
 @pytest.mark.parametrize("family", ("mace", "macefield"))
 def test_manual_schedules_match_whole_model_for_residual_first_models(
-    tmp_path, residual_first_model, family, precision, mode, domain_mode, ranks
+    tmp_path, residual_first_model, family, precision, ranks
 ):
     executable = _required_path(
         "SYMMETRIX_LAMMPS_EXECUTABLE", "a Kokkos and MPI-enabled LAMMPS executable"
     )
     model = residual_first_model(family)
+    prepare_jit_host_artifact = _import_or_skip("symmetrix").prepare_jit_host_artifact
+    artifact = prepare_jit_host_artifact(
+        model, precision=precision, cache_root=model.parent / "jit"
+    ).artifact_path
     field = (0.01, 0.02, -0.03) if family == "macefield" else None
+    domain_mode = "no_domain_decomposition" if ranks == 1 else "mpi_message_passing"
     manual = _run_lammps_case(
         tmp_path,
         executable,
         model,
-        mode,
+        "direct",
         field,
         precision,
         ranks=ranks,
         domain_mode=domain_mode,
+        jit_host_artifact=artifact,
     )
     whole_model = _run_lammps_case(
         tmp_path,
         executable,
         model,
-        mode,
+        "direct",
         field,
         precision,
         ranks=1,
         domain_mode="no_domain_decomposition",
+        jit_host_artifact=artifact,
     )
 
     rtol = 2.0e-4 if precision == "float32" else 1.0e-11
@@ -2192,7 +2004,7 @@ def _run_empty_rank_case(
         "symmetrix/mace/float32/kk" if precision == "float32" else "symmetrix/mace/kk"
     )
     fixed_workspace = (
-        f"allow_fixed_workspace yes _debug_execution_plan {plan}" if plan else ""
+        f"use_tiled_execution yes _debug_execution_plan {plan}" if plan else ""
     )
     log_path = tmp_path / f"{label}.log"
     dump_path = tmp_path / f"{label}.dump"

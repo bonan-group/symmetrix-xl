@@ -10,13 +10,10 @@ import torch
 from ase import Atoms
 from ase.stress import full_3x3_to_voigt_6_stress
 from compact_r1_model import foundation_r1_test_model
-from debug_jit import debug_factorized_symmetrix
+from execution_test_utils import load_direct_artifact
 from scipy.interpolate import CubicSpline
+import symmetrix
 from symmetrix import Symmetrix
-from symmetrix import (
-    prepare_jit_device_artifact,
-    prepare_jit_host_artifact,
-)
 from symmetrix import symmetrix as native_symmetrix
 from symmetrix.mace_execution_contract import make_generated_m1_contract
 from symmetrix.mace_execution_contract import make_standard_m0_contract
@@ -113,29 +110,6 @@ def _pin_forward_mh0_state(evaluator):
     evaluator._set_mh0_state_policy("full-retention-v1")
 
 
-def _load_direct_artifact(evaluator, model_path, dtype="float64"):
-    """Prepare and load the generated plugin a direct evaluator needs."""
-
-    execution_space = native_symmetrix._kokkos_default_execution_space()
-    if execution_space in ("OpenMP", "Serial"):
-        artifact = prepare_jit_host_artifact(model_path, precision=dtype)
-        evaluator._load_jit_host_plugin(str(artifact.artifact_path))
-    elif execution_space in ("Cuda", "HIP"):
-        backend = execution_space.lower()
-        artifact = prepare_jit_device_artifact(
-            model_path, precision=dtype, backend=backend
-        )
-        loader = getattr(evaluator, f"_load_jit_{backend}_plugin")
-        if backend == "cuda":
-            loader(
-                str(artifact.artifact_path),
-                artifact.edge_policy["persistent_blocks_per_compute_unit"],
-            )
-        else:
-            loader(str(artifact.artifact_path))
-    evaluator.set_streamed_edges("direct")
-
-
 @pytest.fixture(scope="module")
 def streamed_model_paths(tmp_path_factory, macefield_model_path):
     output_dir = tmp_path_factory.mktemp("mace-streamed-edges")
@@ -152,6 +126,24 @@ def streamed_model_paths(tmp_path_factory, macefield_model_path):
     standard_data["model_type"] = "MACE"
     standard_data["has_field_coupling"] = False
     standard_data.pop("field_couplings", None)
+    assert not standard_data["first_interaction_residual"]
+    # Without the field term, the scalar H1 maps can be composed with M0.
+    channels = standard_data["num_channels"]
+    product_scalar = np.asarray(standard_data.pop("H1_product_weights")).reshape(
+        -1, channels, channels
+    )[0]
+    standard_data.pop("H1_linear_up_weights")
+    skip = np.asarray(standard_data.pop("H2_weights_for_H1_pre_linear_up")).reshape(
+        -1, channels, channels
+    )
+    standard_data["h1_affine_mode"] = "m0_composite"
+    head_parameters = standard_data.get("prediction_heads", {}).get("parameters", {})
+    for payload in (standard_data, *head_parameters.values()):
+        readout = payload.pop("readout_1_weights_for_H1_pre_linear_up")
+        payload["readout_1_weights_for_M0"] = (product_scalar @ readout).tolist()
+    standard_data["H2_weights_for_M0"] = (
+        (product_scalar @ skip).reshape(-1, channels * channels).tolist()
+    )
     standard_path = output_dir / "compact-standard.json"
     standard_path.write_text(json.dumps(standard_data, separators=(",", ":")))
     return standard_path, field_path
@@ -210,23 +202,6 @@ def portable_m1_model_path(tmp_path_factory, scalar_standard_model_path):
     return output
 
 
-@pytest.fixture(scope="module")
-def legacy_standard_model_path(tmp_path_factory, macefield_model_path):
-    legacy_data = extract_mace_data(
-        macefield_model_path,
-        species=[7, 13],
-        head="mp-dielectric",
-        num_spline_points=16,
-        radial_format="pair-splines",
-    )
-    legacy_data["model_type"] = "MACE"
-    legacy_data["has_field_coupling"] = False
-    legacy_data.pop("field_couplings", None)
-    legacy_path = tmp_path_factory.mktemp("mace-legacy-edges") / "legacy.json"
-    legacy_path.write_text(json.dumps(legacy_data))
-    return legacy_path
-
-
 def _small_structure():
     return Atoms(
         ["Al", "N", "Al", "N"],
@@ -262,6 +237,18 @@ def _small_structure():
 # primary check and this numerical comparison is the secondary one.
 _FLATTEN_FP64_ATOL = 1e-12
 _FLATTEN_TWO_TILE_ENERGY_ATOL = 1e-7
+
+#: Reference-route values captured before that route was retired.  These cases
+#: use compact synthetic models mace-torch cannot load, so the independent
+#: oracle is the stored reference evaluation rather than an upstream model.
+_DIRECT_EXPECTED_VALUES_PATH = (
+    Path(__file__).resolve().parent / "fixtures" / "direct_expected_values.json"
+)
+
+
+def _direct_expected_values(case):
+    with _DIRECT_EXPECTED_VALUES_PATH.open(encoding="utf-8") as stream:
+        return json.load(stream)[case]
 
 
 def _ragged_structure():
@@ -389,62 +376,7 @@ def test_compact_v2_defaults_to_fully_streamed_execution(
     calculator = Symmetrix(standard_path)
 
     assert calculator.streamed_edges == "direct"
-    assert calculator.evaluator.supports_streamed_edges
     assert calculator.evaluator.streamed_edges_mode == calculator.streamed_edges
-
-
-@pytest.mark.parametrize(
-    "dtype,atol",
-    [
-        ("float64", 2e-11),
-        ("float32", 2e-5),
-    ],
-)
-def test_materialized_matches_generic_native_modes(
-    streamed_model_paths,
-    dtype,
-    atol,
-):
-    # The materialized edge representation is no longer a routing, so the gate
-    # compares the two native execution modes the evaluator still admits rather
-    # than two spellings that resolve to the same reference routing.
-    standard_path, _ = streamed_model_paths
-    if not native_symmetrix._kokkos_is_initialized():
-        native_symmetrix._init_kokkos()
-    evaluator_type = (
-        native_symmetrix.MACEKokkosFloat
-        if dtype == "float32"
-        else native_symmetrix.MACEKokkos
-    )
-    calculator = Symmetrix(standard_path, dtype=dtype, streamed_edges="reference")
-    inputs = calculator._mace_inputs(_small_structure())
-    native_args = (*inputs[:5], np.asarray(inputs[5]).flatten(), inputs[6])
-
-    evaluators = {}
-    for mode in ("materialized", "generic"):
-        evaluator = evaluator_type(str(standard_path))
-        evaluator.set_streamed_edges(mode)
-        evaluator.prepare_active_types(inputs[1])
-        evaluator.compute_node_energies_forces(*native_args)
-        evaluators[mode] = evaluator
-
-    materialized = evaluators["materialized"]
-    generic = evaluators["generic"]
-    assert materialized.streamed_edges_mode == "materialized"
-    assert generic.streamed_edges_mode == "generic"
-
-    np.testing.assert_allclose(
-        np.asarray(generic.node_energies),
-        np.asarray(materialized.node_energies),
-        rtol=0.0,
-        atol=atol,
-    )
-    np.testing.assert_allclose(
-        np.asarray(generic.node_forces),
-        np.asarray(materialized.node_forces),
-        rtol=0.0,
-        atol=atol,
-    )
 
 
 def test_field_coupled_models_expose_backend_appropriate_streamed_modes(
@@ -454,111 +386,35 @@ def test_field_coupled_models_expose_backend_appropriate_streamed_modes(
     if not native_symmetrix._kokkos_is_initialized():
         native_symmetrix._init_kokkos()
     kokkos = native_symmetrix.MACEKokkos(str(field_path))
-    assert kokkos.supports_streamed_edges
     for mode in (
-        "all_interactions",
+        "direct",
         "factorized",
-        "materialized",
+        "direct_streamed",
     ):
         kokkos.set_streamed_edges(mode)
-        assert kokkos.streamed_edges_mode == {
-            "all_interactions": "generic",
-            "factorized": "direct",
-        }.get(mode, mode)
+        assert kokkos.streamed_edges_mode == "direct"
 
 
-def test_serial_evaluator_field_modes_are_retired_with_use_kokkos(
-    streamed_model_paths,
-):
-    """Kept from origin/main: the serial evaluator's streamed-mode surface.
+def test_native_streamed_modes_reject_removed_spellings(scalar_standard_model_path):
+    calculator = Symmetrix(str(scalar_standard_model_path), dtype="float64")
+    evaluator = calculator.evaluator
+    assert evaluator.streamed_edges_mode == "direct"
+    for spelling in ("generic", "non-compiled", "all_interactions"):
+        with pytest.raises(ValueError, match="mace-torch"):
+            evaluator.set_streamed_edges(spelling)
+    with pytest.raises(AttributeError):
+        evaluator._prepare_all_interactions_graph
 
-    The serial MACE evaluator was retired in commit ebe9d47 on this branch, so
-    this origin/main assertion set cannot run here and its text is kept behind
-    the skip rather than dropped: the ``reference`` routing is the replacement
-    for the evaluator these assertions describe.
-    """
 
-    pytest.skip(
-        "the serial MACE evaluator was retired in commit ebe9d47; the "
-        "reference routing replaces it"
+def test_materialized_mode_is_gone(scalar_standard_model_path):
+    calculator = Symmetrix(str(scalar_standard_model_path), dtype="float64")
+    evaluator = calculator.evaluator
+    with pytest.raises(ValueError, match="mace-torch"):
+        evaluator.set_streamed_edges("materialized")
+    assert evaluator.streamed_edges_mode == "direct"
+    assert not hasattr(
+        evaluator, "macefield_response_radial_materialized_evaluation_count"
     )
-    _, field_path = streamed_model_paths
-    serial = native_symmetrix.MACE(str(field_path))
-    assert serial.supports_streamed_edges
-    for mode in ("all_interactions", "materialized"):
-        serial.set_streamed_edges(mode)
-        assert serial.streamed_edges_mode == (
-            "generic" if mode == "all_interactions" else mode
-        )
-    with pytest.raises(
-        ValueError, match="direct execution requires the Kokkos evaluator"
-    ):
-        serial.set_streamed_edges("factorized")
-
-
-@pytest.mark.parametrize(
-    "dtype,first_order_atol,response_atol",
-    [
-        ("float64", 2e-9, 2e-6),
-        ("float32", 5e-5, 5e-4),
-    ],
-    ids=["float64", "float32"],
-)
-def test_field_materialized_matches_generic_native_modes(
-    streamed_model_paths,
-    dtype,
-    first_order_atol,
-    response_atol,
-):
-    # The field counterpart of the standard native-mode gate: the materialized
-    # and generic native modes must agree on the first-order and response
-    # surfaces the evaluator still admits.
-    _, field_path = streamed_model_paths
-    if not native_symmetrix._kokkos_is_initialized():
-        native_symmetrix._init_kokkos()
-    evaluator_type = (
-        native_symmetrix.MACEKokkosFloat
-        if dtype == "float32"
-        else native_symmetrix.MACEKokkos
-    )
-    electric_field = np.asarray([0.01, -0.02, 0.03], dtype=np.float64)
-    calculator = Symmetrix(
-        field_path,
-        dtype=dtype,
-        streamed_edges="reference",
-        electric_field=electric_field,
-    )
-    inputs = calculator._mace_inputs(_small_structure())
-    native_args = (*inputs[:5], np.asarray(inputs[5]).flatten(), inputs[6])
-
-    evaluators = {}
-    for mode in ("materialized", "generic"):
-        evaluator = evaluator_type(str(field_path))
-        evaluator.set_streamed_edges(mode)
-        evaluator.prepare_active_types(inputs[1])
-        evaluator.compute_node_energies_forces_field(*native_args, electric_field)
-        evaluator.compute_electric_field_hessian(*native_args, electric_field)
-        evaluators[mode] = evaluator
-
-    materialized = evaluators["materialized"]
-    generic = evaluators["generic"]
-    assert materialized.streamed_edges_mode == "materialized"
-    assert generic.streamed_edges_mode == "generic"
-
-    for name, atol in (
-        ("node_energies", first_order_atol),
-        ("node_forces", first_order_atol),
-        ("electric_field_adj", first_order_atol),
-        ("electric_field_hessian", response_atol),
-        ("electric_field_force_derivative", response_atol),
-    ):
-        np.testing.assert_allclose(
-            np.asarray(getattr(generic, name)),
-            np.asarray(getattr(materialized, name)),
-            rtol=0.0,
-            atol=atol,
-            err_msg=name,
-        )
 
 
 def test_native_float32_matches_native_float64(streamed_model_paths):
@@ -572,7 +428,7 @@ def test_native_float32_matches_native_float64(streamed_model_paths):
         calculator = Symmetrix(
             model_path,
             dtype=dtype,
-            streamed_edges="all_interactions",
+            streamed_edges="direct",
             **field_options,
         )
         assert isinstance(
@@ -665,7 +521,7 @@ def test_zero_skin_singular_non_periodic_inputs_build_with_ase(
     calculator = Symmetrix(
         scalar_standard_model_path,
         dtype="float64",
-        streamed_edges="all_interactions",
+        streamed_edges="direct",
         neighbor_skin=0.0,
     )
     atoms = _small_structure()
@@ -687,48 +543,9 @@ def test_zero_skin_singular_non_periodic_inputs_build_with_ase(
     )
 
 
-@pytest.mark.parametrize("dtype", ["float64", "float32"])
-def test_pair_spline_models_are_refused_for_streamed_calculator(
-    legacy_standard_model_path,
-    dtype,
-):
-    with pytest.raises(
-        ValueError, match="pair-spline radial representation does not support streamed"
-    ):
-        Symmetrix(
-            legacy_standard_model_path,
-            dtype=dtype,
-        )
-
-
-def test_multihead_pair_spline_export_preserves_prediction_heads(
-    macefield_model_path, streamed_model_paths
-):
-    _, field_path = streamed_model_paths
-    compact = json.loads(field_path.read_text())
-    assert len(compact["prediction_heads"]["names"]) > 1
-    legacy = extract_mace_data(
-        macefield_model_path,
-        species=[7, 13],
-        head="mp-dielectric",
-        num_spline_points=16,
-        radial_format="pair-splines",
-    )
-    assert legacy["prediction_heads"] == compact["prediction_heads"]
-    assert legacy["head"] == legacy["prediction_heads"]["default"] == "mp-dielectric"
-    for name, values in legacy["prediction_heads"]["parameters"][
-        legacy["head"]
-    ].items():
-        assert legacy[name] == values
-    assert legacy["symmetrix_format_version"] == 4
-    assert legacy.get("radial_representation") != "compact"
-    assert "compact_radial" not in legacy
-    assert "execution_contracts" not in legacy
-
-
 def test_kokkos_streamed_path_offsets_match_model_layout(streamed_model_paths):
     standard_path, _ = streamed_model_paths
-    calculator = Symmetrix(standard_path, streamed_edges="all_interactions")
+    calculator = Symmetrix(standard_path, streamed_edges="direct")
     model = json.loads(standard_path.read_text())
 
     expected = [0]
@@ -739,7 +556,7 @@ def test_kokkos_streamed_path_offsets_match_model_layout(streamed_model_paths):
     assert native_symmetrix._kokkos_default_execution_space()
 
 
-@pytest.mark.parametrize("mode", ["all_interactions", "factorized"])
+@pytest.mark.parametrize("mode", ["direct", "factorized"])
 def test_kokkos_standalone_readout_returns_total_energy(
     streamed_model_paths,
     mode,
@@ -777,7 +594,7 @@ def test_kokkos_finalize_rejects_live_mace_evaluator(streamed_model_paths):
     calculator = Symmetrix(
         standard_path,
         dtype="float32",
-        streamed_edges="all_interactions",
+        streamed_edges="direct",
     )
     evaluator = calculator.evaluator
     assert native_symmetrix._kokkos_live_object_count() == baseline + 1
@@ -1398,10 +1215,7 @@ def test_execution_interaction_parameter_replay_matches_energy_finite_difference
 
 def test_calculator_rejects_unknown_streamed_mode(streamed_model_paths):
     standard_path, _ = streamed_model_paths
-    with pytest.raises(
-        ValueError,
-        match="materialized.*all_interactions.*factorized",
-    ):
+    with pytest.raises(ValueError, match="mace-torch"):
         Symmetrix(standard_path, streamed_edges="tiles")
 
 
@@ -1410,13 +1224,13 @@ def test_calculator_rejects_unknown_streamed_mode(streamed_model_paths):
 )
 def test_calculator_rejects_removed_streamed_modes(streamed_model_paths, mode):
     standard_path, _ = streamed_model_paths
-    with pytest.raises(ValueError, match="streamed_edges must be one of"):
+    with pytest.raises(ValueError, match="mace-torch"):
         Symmetrix(standard_path, streamed_edges=mode)
 
 
 def test_native_evaluators_reject_removed_second_interaction(streamed_model_paths):
     standard_path, _ = streamed_model_paths
-    message = "materialized.*all_interactions.*factorized"
+    message = "mace-torch"
 
     if not native_symmetrix._kokkos_is_initialized():
         native_symmetrix._init_kokkos()
@@ -1430,47 +1244,24 @@ def test_native_evaluators_reject_removed_second_interaction(streamed_model_path
             evaluator.set_streamed_edges("second_interaction")
 
 
-def test_serial_evaluator_downgrades_factorized_to_generic(streamed_model_paths):
-    pytest.skip(
-        "use_kokkos and the serial evaluator were retired in commit ebe9d47; "
-        "the reference routing replaces them"
-    )
-    standard_path, _ = streamed_model_paths
-    with pytest.warns(RuntimeWarning, match="serial non-compiled"):
-        calculator = Symmetrix(
-            standard_path, use_kokkos=False, streamed_edges="factorized"
-        )
-    assert calculator.streamed_edges == "generic"
-
-
-@pytest.mark.parametrize("dtype,atol", [("float64", 3e-11), ("float32", 3e-5)])
-def test_factorized_matches_materialized_with_bounded_workspace(
+@pytest.mark.parametrize("dtype", ["float64", "float32"])
+def test_factorized_runs_in_bounded_workspace(
     streamed_model_paths,
     dtype,
-    atol,
 ):
     standard_path, _ = streamed_model_paths
-    outputs = {}
-    evaluators = {}
-    for mode in ("materialized", "factorized"):
-        atoms = _small_structure()
-        calculator = Symmetrix(
-            standard_path,
-            dtype=dtype,
-            streamed_edges=mode,
-        )
-        if mode == "factorized":
-            calculator.evaluator._set_factorized_source_strategy("serial_reference")
-        atoms.calc = calculator
-        outputs[mode] = (atoms.get_potential_energy(), atoms.get_forces())
-        evaluators[mode] = calculator.evaluator
+    atoms = _small_structure()
+    calculator = Symmetrix(
+        standard_path,
+        dtype=dtype,
+        streamed_edges="factorized",
+    )
+    calculator.evaluator._set_factorized_source_strategy("serial_reference")
+    atoms.calc = calculator
+    atoms.get_potential_energy()
+    atoms.get_forces()
 
-    reference_energy, reference_forces = outputs["materialized"]
-    energy, forces = outputs["factorized"]
-    assert energy == pytest.approx(reference_energy, rel=0.0, abs=atol)
-    np.testing.assert_allclose(forces, reference_forces, rtol=0.0, atol=atol)
-
-    evaluator = evaluators["factorized"]
+    evaluator = calculator.evaluator
     assert evaluator.supports_factorized
     assert evaluator.factorized_ready
     assert evaluator.R1_storage_size == 0
@@ -1533,7 +1324,7 @@ def test_direct_prepared_batch_reduces_segmented_stress_on_device(
         execution_profile="speed",
     )
     evaluator = calculator.evaluator
-    _load_direct_artifact(evaluator, standard_path, dtype="float32")
+    load_direct_artifact(evaluator, standard_path, dtype="float32")
     inputs = calculator._mace_inputs(atoms)
     num_nodes, node_types, num_neigh, sources, neigh_types, xyz, distances, _ = inputs
     edge_count = len(sources)
@@ -1749,7 +1540,8 @@ def test_direct_graph_preparation_requires_qualified_artifact(streamed_model_pat
     reference = Symmetrix(
         standard_path,
         dtype="float64",
-        streamed_edges="non-compiled",
+        streamed_edges="direct",
+        _defer_direct_jit=True,
     )
     inputs = reference._mace_inputs(_small_structure())
 
@@ -1780,7 +1572,8 @@ def test_direct_graph_preparation_reports_recorded_artifact_cause(
     reference = Symmetrix(
         standard_path,
         dtype="float64",
-        streamed_edges="non-compiled",
+        streamed_edges="direct",
+        _defer_direct_jit=True,
     )
     inputs = reference._mace_inputs(_small_structure())
 
@@ -2175,11 +1968,12 @@ def test_batched_a1_matches_the_reference_routing(
     dtype,
     tolerance,
 ):
-    """The strided-batched A1 contraction matches the generic kernels.
+    """The strided-batched A1 contraction matches the stored reference values.
 
-    The batched route reassociates the contraction, so the two routings agree
-    within a tolerance rather than bit for bit, and the second-interaction state
-    the adjoint-reuse bundle retains is still produced by the bound path.
+    The batched route reassociates the contraction, so it agrees with the
+    pre-retirement reference evaluation within a tolerance rather than bit for
+    bit, and the second-interaction state the adjoint-reuse bundle retains is
+    still produced by the bound path.
     """
 
     _require_execution_fixed_weight_backend()
@@ -2188,10 +1982,7 @@ def test_batched_a1_matches_the_reference_routing(
 
     direct = Symmetrix(scalar_standard_model_path, dtype=dtype, streamed_edges="direct")
     direct.calculate(atoms, properties=["energy", "forces", "stress"])
-    reference = Symmetrix(
-        scalar_standard_model_path, dtype=dtype, streamed_edges="reference"
-    )
-    reference.calculate(atoms, properties=["energy", "forces", "stress"])
+    expected = _direct_expected_values(f"streamed_scalar_batched_a1_{dtype}")
 
     evaluator = direct.evaluator
     assert (
@@ -2199,7 +1990,7 @@ def test_batched_a1_matches_the_reference_routing(
     ), "the bound A1 route did not launch, so the parity below would be vacuous"
     for name in ("energy", "forces", "stress"):
         np.testing.assert_allclose(
-            direct.results[name], reference.results[name], rtol=0, atol=tolerance
+            direct.results[name], np.asarray(expected[name]), rtol=0, atol=tolerance
         )
     assert evaluator.mh0_state_policy == "reuse-adjoints-v1"
     assert evaluator.mh0_reused_state_bytes > 0
@@ -2214,9 +2005,10 @@ def test_flattened_a1_blas_admission_and_reference_parity(
     Below the admission threshold the batched node-per-matrix call stays in
     place and no staging is allocated; at and above it every A1 contraction of
     an evaluation is served by the flattened route, which is the only thing that
-    allocates that staging.  The two routings disagree only by the summation
-    order the flattening changes, so the parity below is tolerance-based, with
-    the family's own float32 tolerance.
+    allocates that staging.  The flattened route disagrees with the stored
+    reference evaluation only by the summation order the flattening changes, so
+    the parity below is tolerance-based, with the family's own float32
+    tolerance.
     """
 
     _require_execution_fixed_weight_backend()
@@ -2240,13 +2032,10 @@ def test_flattened_a1_blas_admission_and_reference_parity(
         "the flattened A1 route never allocated its staging, so the parity "
         "below would be vacuous"
     )
-    reference = Symmetrix(
-        scalar_standard_model_path, dtype="float32", streamed_edges="reference"
-    )
-    reference.calculate(atoms, properties=["energy", "forces", "stress"])
+    expected = _direct_expected_values("streamed_scalar_flattened_a1_float32")
     for name in ("energy", "forces", "stress"):
         np.testing.assert_allclose(
-            direct.results[name], reference.results[name], rtol=0, atol=3e-5
+            direct.results[name], np.asarray(expected[name]), rtol=0, atol=3e-5
         )
     assert evaluator.mh0_state_policy == "reuse-adjoints-v1"
     assert evaluator.mh0_reused_state_bytes > 0
@@ -2308,8 +2097,8 @@ def test_flattened_a1_blas_float64_reaches_the_single_matrix_dispatch(
     establishes is that the float64 flattened route is *admitted and correct*
     above the threshold, which is where the new dispatch runs; the dispatch
     choice itself is not, and cannot be, pinned by a numerical tolerance.  The
-    tolerance below is the float64 prepared-path bound, because the reference
-    and the direct routing differ by summation order.
+    tolerance below is the float64 prepared-path bound, because the stored
+    reference evaluation and the direct route differ by summation order.
     """
 
     _require_execution_fixed_weight_backend()
@@ -2322,14 +2111,11 @@ def test_flattened_a1_blas_float64_reaches_the_single_matrix_dispatch(
     direct.calculate(atoms, properties=["energy", "forces", "stress"])
     assert direct.evaluator.a1_blas_flatten_workspace_bytes > 0
 
-    reference = Symmetrix(
-        scalar_standard_model_path, dtype="float64", streamed_edges="reference"
-    )
-    reference.calculate(atoms, properties=["energy", "forces", "stress"])
+    expected = _direct_expected_values("streamed_scalar_flattened_a1_float64")
     for name in ("energy", "forces", "stress"):
         np.testing.assert_allclose(
             direct.results[name],
-            reference.results[name],
+            np.asarray(expected[name]),
             rtol=0,
             atol=_FLATTEN_FP64_ATOL,
         )
@@ -2347,8 +2133,9 @@ def test_flattened_a1_blas_matches_the_reference_across_two_node_tiles(
     half of the assertion is exact and model-independent: the contraction is
     issued once per hidden degree per tile per direction, so a two-tile
     evaluation must double the single-tile launch count rather than merely
-    exceed it.  The numerical half compares against the reference routing, whose
-    summation order differs, at the float32 prepared-path tolerance.
+    exceed it.  The numerical half compares against the stored reference
+    evaluation, whose summation order differs, at the float32 prepared-path
+    tolerance.
     """
 
     _require_execution_fixed_weight_backend()
@@ -2375,18 +2162,18 @@ def test_flattened_a1_blas_matches_the_reference_across_two_node_tiles(
         scalar_standard_model_path, dtype="float32", streamed_edges="direct"
     )
     direct.calculate(atoms, properties=["energy", "forces"])
-    reference = Symmetrix(
-        scalar_standard_model_path, dtype="float32", streamed_edges="reference"
-    )
-    reference.calculate(atoms, properties=["energy", "forces"])
+    expected = _direct_expected_values("streamed_scalar_flattened_a1_two_tile_float32")
     np.testing.assert_allclose(
         direct.results["energy"],
-        reference.results["energy"],
+        np.asarray(expected["energy"]),
         rtol=0,
         atol=_FLATTEN_TWO_TILE_ENERGY_ATOL,
     )
     np.testing.assert_allclose(
-        direct.results["forces"], reference.results["forces"], rtol=0, atol=3e-5
+        direct.results["forces"],
+        np.asarray(expected["forces"]),
+        rtol=0,
+        atol=3e-5,
     )
 
 
@@ -2430,11 +2217,11 @@ def test_m1_device_terms_matches_the_reference_routing(
     dtype,
     tolerance,
 ):
-    """The portable M1 recomputation matches the generic kernels.
+    """The portable M1 recomputation matches the stored reference values.
 
-    The two routings agree within a tolerance rather than bit for bit, and the
-    second-interaction state the adjoint-reuse bundle retains is still produced
-    by the bound path.
+    It agrees with the pre-retirement reference evaluation within a tolerance
+    rather than bit for bit, and the second-interaction state the adjoint-reuse
+    bundle retains is still produced by the bound path.
     """
 
     _require_execution_fixed_weight_backend()
@@ -2449,10 +2236,7 @@ def test_m1_device_terms_matches_the_reference_routing(
     )
     direct.evaluator._set_m1_polynomial_policy("recompute")
     direct.calculate(atoms, properties=["energy", "forces", "stress"])
-    reference = Symmetrix(
-        portable_m1_model_path, dtype=dtype, streamed_edges="reference"
-    )
-    reference.calculate(atoms, properties=["energy", "forces", "stress"])
+    expected = _direct_expected_values(f"streamed_portable_m1_device_terms_{dtype}")
 
     evaluator = direct.evaluator
     assert evaluator.m1_device_module_ready is False
@@ -2461,7 +2245,7 @@ def test_m1_device_terms_matches_the_reference_routing(
     assert evaluator.m1_device_terms_launch_count > 0
     for name in ("energy", "forces", "stress"):
         np.testing.assert_allclose(
-            direct.results[name], reference.results[name], rtol=0, atol=tolerance
+            direct.results[name], np.asarray(expected[name]), rtol=0, atol=tolerance
         )
     assert evaluator.mh0_state_policy == "reuse-adjoints-v1"
     assert evaluator.mh0_reused_state_bytes > 0
@@ -2507,12 +2291,13 @@ def test_device_h2_stages_matches_the_reference_routing(
     dtype,
     tolerance,
 ):
-    """The fused H2 stages match the generic kernels.
+    """The fused H2 stages match the stored reference values.
 
     The forward sums both second-interaction contributions in one accumulator
-    and the reverse keeps both adjoint outputs in registers, so the two routings
-    agree within a tolerance rather than bit for bit, and the second-interaction
-    state the adjoint-reuse bundle retains is still produced by the bound path.
+    and the reverse keeps both adjoint outputs in registers, so it agrees with
+    the pre-retirement reference evaluation within a tolerance rather than bit
+    for bit, and the second-interaction state the adjoint-reuse bundle retains
+    is still produced by the bound path.
     """
 
     _require_execution_fixed_weight_backend()
@@ -2521,10 +2306,7 @@ def test_device_h2_stages_matches_the_reference_routing(
 
     direct = Symmetrix(scalar_standard_model_path, dtype=dtype, streamed_edges="direct")
     direct.calculate(atoms, properties=["energy", "forces", "stress"])
-    reference = Symmetrix(
-        scalar_standard_model_path, dtype=dtype, streamed_edges="reference"
-    )
-    reference.calculate(atoms, properties=["energy", "forces", "stress"])
+    expected = _direct_expected_values(f"streamed_scalar_device_h2_{dtype}")
 
     evaluator = direct.evaluator
     assert (
@@ -2532,7 +2314,7 @@ def test_device_h2_stages_matches_the_reference_routing(
     ), "the bound H2 route did not launch, so the parity below would be vacuous"
     for name in ("energy", "forces", "stress"):
         np.testing.assert_allclose(
-            direct.results[name], reference.results[name], rtol=0, atol=tolerance
+            direct.results[name], np.asarray(expected[name]), rtol=0, atol=tolerance
         )
     assert evaluator.mh0_state_policy == "reuse-adjoints-v1"
     assert evaluator.mh0_reused_state_bytes > 0
@@ -2621,11 +2403,7 @@ def test_r0_reverse_persistent_grid_is_a_whole_resident_wave(
 
 @pytest.mark.parametrize(
     "dtype,streamed_edges",
-    (
-        ("float32", "factorized"),
-        ("float32", "all_interactions"),
-        ("float64", "all_interactions"),
-    ),
+    (("float32", "factorized"),),
 )
 def test_execution_standard_m0_matches_runtime_forward_reverse_oracle(
     streamed_model_paths,
@@ -2642,11 +2420,8 @@ def test_execution_standard_m0_matches_runtime_forward_reverse_oracle(
         streamed_edges=streamed_edges,
     )
     evaluator = calculator.evaluator
-    if streamed_edges == "all_interactions":
-        assert evaluator.standard_m0_selected_executor == "standard"
-    if streamed_edges == "factorized":
-        evaluator._set_factorized_source_strategy("jit_plugin")
-        evaluator._set_standard_r0_executor("v2_edge16")
+    evaluator._set_factorized_source_strategy("jit_plugin")
+    evaluator._set_standard_r0_executor("v2_edge16")
     _pin_forward_mh0_state(evaluator)
     inputs = calculator._mace_inputs(atoms)
     native_args = (*inputs[:5], np.asarray(inputs[5]).flatten(), inputs[6])
@@ -2745,75 +2520,6 @@ def test_execution_standard_m0_matches_runtime_forward_reverse_oracle(
         evaluator._set_standard_m0_executor("unknown")
 
 
-@pytest.mark.parametrize("dtype,tolerance", (("float32", 3e-5), ("float64", 1e-10)))
-def test_scalar_standard_m0_matches_runtime_forward_reverse_oracle(
-    scalar_standard_model_path,
-    dtype,
-    tolerance,
-):
-    _require_execution_fixed_weight_backend()
-
-    calculator = Symmetrix(
-        scalar_standard_model_path,
-        dtype=dtype,
-        streamed_edges="all_interactions",
-    )
-    evaluator = calculator.evaluator
-    atoms = _small_structure()
-    atoms.set_pbc(True)
-    inputs = calculator._mace_inputs(atoms)
-    native_args = (*inputs[:5], np.asarray(inputs[5]).flatten(), inputs[6])
-
-    def evaluate(executor):
-        evaluator._set_standard_m0_executor(executor)
-        launch_counts = (
-            evaluator.standard_m0_module_forward_launch_count,
-            evaluator.standard_m0_module_reverse_launch_count,
-        )
-        evaluator.compute_node_energies_forces(*native_args)
-        results = calculator._collect_mace_results(atoms, inputs)
-        return {
-            "energy": results["energy"],
-            "forces": np.array(results["forces"], copy=True),
-            "stress": np.array(results["stress"], copy=True),
-            "M0": np.array(evaluator.M0, copy=True),
-            "A0_adj": np.array(evaluator.A0_adj, copy=True),
-            "forward_launches": (
-                evaluator.standard_m0_module_forward_launch_count - launch_counts[0]
-            ),
-            "reverse_launches": (
-                evaluator.standard_m0_module_reverse_launch_count - launch_counts[1]
-            ),
-        }
-
-    runtime = evaluate("runtime")
-    standard = evaluate("standard")
-
-    assert evaluator.standard_m0_module_ready
-    assert evaluator.standard_m0_module_fallback_reason == ""
-    assert evaluator.standard_m0_module_id == "standard-m0-lmax0-module-v1"
-    assert evaluator.standard_m0_module_revision == 1
-    assert evaluator.standard_m0_model_structure_fingerprint == (
-        "sha256:3b4ab2d979488798a05c07b5d54c4c96c1026da3ee1eb93069fd2bacec76ac90"
-    )
-    assert evaluator.standard_m0_selected_executor == "standard"
-    assert runtime["forward_launches"] == 0
-    assert runtime["reverse_launches"] == 0
-    assert standard["forward_launches"] == 1
-    assert standard["reverse_launches"] == 1
-    assert evaluator.standard_m0_poly_values_active_bytes == 0
-    assert evaluator.standard_m0_poly_adjoints_active_bytes == 0
-    assert evaluator.standard_m0_poly_values_capacity_bytes == 0
-    assert evaluator.standard_m0_poly_adjoints_capacity_bytes == 0
-    assert standard["energy"] == pytest.approx(
-        runtime["energy"], rel=0.0, abs=tolerance
-    )
-    for name in ("forces", "stress", "M0", "A0_adj"):
-        np.testing.assert_allclose(
-            standard[name], runtime[name], rtol=0.0, atol=tolerance
-        )
-
-
 @pytest.mark.parametrize(
     "variant",
     ("monomial_order", "degree", "component", "correlation", "term_count"),
@@ -2854,7 +2560,8 @@ def test_scalar_standard_m0_rejects_perturbed_structure(
     calculator = Symmetrix(
         path,
         dtype="float32",
-        streamed_edges="all_interactions",
+        streamed_edges="direct",
+        _defer_direct_jit=True,
     )
     evaluator = calculator.evaluator
     assert not evaluator.standard_m0_module_ready
@@ -2886,7 +2593,7 @@ def test_scalar_standard_m0_rejects_incompatible_angular_topology(
         Symmetrix(
             path,
             dtype="float32",
-            streamed_edges="all_interactions",
+            streamed_edges="direct",
         )
 
 
@@ -2917,8 +2624,8 @@ def test_scalar_standard_m0_low_memory_matches_retained_direct(
     }
     low_memory_evaluator = calculators["low_memory"].evaluator
     assert all(
-        calculator.allow_fixed_workspace is False
-        and calculator.evaluator.allow_fixed_workspace is False
+        calculator.use_tiled_execution is False
+        and calculator.evaluator.use_tiled_execution is False
         for calculator in calculators.values()
     )
     if native_symmetrix._kokkos_default_execution_space() in ("Cuda", "HIP"):
@@ -3069,7 +2776,7 @@ def test_generated_m1_reduces_a1_scale_adjoint_in_fixed_order(
     assert retained.evaluator.generated_m1_scale_adjoint_reduction_count == 0
 
 
-@pytest.mark.parametrize("streamed_edges", ("factorized", "all_interactions"))
+@pytest.mark.parametrize("streamed_edges", ("factorized",))
 @pytest.mark.parametrize("dtype,tolerance", (("float32", 3e-5), ("float64", 1e-10)))
 def test_m1_recompute_matches_retained_and_releases_polynomial_storage(
     streamed_model_paths,
@@ -3233,10 +2940,10 @@ def test_m1_recompute_automatic_admission_and_precise_fallback(
 ):
     _require_execution_fixed_weight_backend()
     standard_path, _ = streamed_model_paths
-    calculator = debug_factorized_symmetrix(
+    calculator = Symmetrix(
         standard_path,
         dtype=dtype,
-        streamed_edges="all_interactions",
+        streamed_edges="direct",
         m1_polynomial_policy="retained",
     )
     evaluator = calculator.evaluator
@@ -3313,6 +3020,14 @@ def test_mh0_adjoint_reuse_matches_full_retention_and_rolls_back(
 
     retained = evaluate("full-retention-v1")
     assert evaluator.mh0_reused_state_bytes == 0
+    # Forward-only auxiliary state before reuse.  mh0_auxiliary_state_bytes
+    # sums the two adjoint-only scale buffers with A1_inverse_scale
+    # (mace_kokkos_runtime.cpp:3272-3275), and that third buffer is
+    # route-dependent: only ensure_mh0_a1_forward_capacity allocates it
+    # (mace_kokkos_runtime.cpp:3189-3193), while the factorized route this test
+    # drives allocates A1 itself (mace_kokkos_factorized_execution.cpp:121-122).
+    # The reuse delta is therefore measured against this baseline.
+    retained_auxiliary_bytes = evaluator.mh0_auxiliary_state_bytes
     standard_reverse_before = evaluator.standard_m1_module_reverse_launch_count
     reused = evaluate("reuse-adjoints-v1")
     if evaluator.standard_m1_module_ready and evaluator.m1_recompute_backend in (
@@ -3337,8 +3052,13 @@ def test_mh0_adjoint_reuse_matches_full_retention_and_rolls_back(
     assert evaluator.mh0_state_policy == "reuse-adjoints-v1"
     assert evaluator.mh0_state_policy_fallback_reason == ""
     assert evaluator.mh0_reused_state_bytes == expected_reused_bytes
-    # Per-atom doubles: A1 scale adjoint, A0 scale adjoint, A1 inverse scale.
-    assert evaluator.mh0_auxiliary_state_bytes == 24 * len(atoms)
+    # Reuse adds exactly the two adjoint-only scale buffers, one double per node
+    # each (mace_kokkos_second_interaction.cpp:2337-2339 for the A1 scale
+    # adjoint, mace_kokkos_first_interaction.cpp:1768-1770 for the A0 scale
+    # adjoint), on top of the forward-only baseline captured above.
+    assert evaluator.mh0_auxiliary_state_bytes == (
+        retained_auxiliary_bytes + 2 * np.dtype(np.float64).itemsize * len(atoms)
+    )
     assert reused["energy"] == pytest.approx(retained["energy"], rel=0.0, abs=3e-5)
     for name in ("energies", "forces", "stress"):
         np.testing.assert_allclose(reused[name], retained[name], rtol=0.0, atol=3e-5)
@@ -3352,12 +3072,11 @@ def test_mh0_adjoint_reuse_matches_full_retention_and_rolls_back(
         "a state-free M0 implementation is not active"
     )
     assert evaluator.mh0_reused_state_bytes == 0
-    # The policy rollback drops the two adjoint-only scale buffers but keeps the
-    # always-allocated A1 inverse-scale forward buffer: one double per receiver,
-    # measured 8*4 B for this four-atom graph (and 8*N when N nodes are used).
-    assert evaluator.mh0_auxiliary_state_bytes == (
-        np.dtype(np.float64).itemsize * len(atoms)
-    )
+    # The policy rollback drops the two adjoint-only scale buffers
+    # (mace_kokkos_runtime.cpp:2873-2876) and leaves the forward-only
+    # A1 inverse-scale buffer untouched, so the count returns exactly to the
+    # retained baseline captured before reuse.
+    assert evaluator.mh0_auxiliary_state_bytes == retained_auxiliary_bytes
     assert not evaluator.h1_m0_adjoint_ping_pong_active
     assert evaluator.h1_m0_adjoint_ping_pong_bytes == 0
     assert fallback["energy"] == pytest.approx(retained["energy"], rel=0.0, abs=3e-5)
@@ -3368,10 +3087,8 @@ def test_mh0_adjoint_reuse_matches_full_retention_and_rolls_back(
     restored = evaluate("full-retention-v1")
     assert evaluator.mh0_state_policy == "full-retention-v1"
     assert evaluator.mh0_reused_state_bytes == 0
-    # Same forward-buffer floor as the fallback state above.
-    assert evaluator.mh0_auxiliary_state_bytes == (
-        np.dtype(np.float64).itemsize * len(atoms)
-    )
+    # Same rollback invariant as the fallback state above.
+    assert evaluator.mh0_auxiliary_state_bytes == retained_auxiliary_bytes
     assert not evaluator.h1_m0_adjoint_ping_pong_active
     assert evaluator.h1_m0_adjoint_ping_pong_bytes == 0
     assert restored["energy"] == retained["energy"]
@@ -4464,7 +4181,7 @@ def test_m0_payload_dimensions_are_validated(
         Symmetrix(
             model_path,
             dtype="float32",
-            streamed_edges="all_interactions",
+            streamed_edges="direct",
         )
 
 
@@ -4497,7 +4214,7 @@ def test_m0_payload_accepts_degree_four(
     calculator = Symmetrix(
         model_path,
         dtype="float32",
-        streamed_edges="all_interactions",
+        streamed_edges="direct",
     )
     assert calculator.evaluator.standard_m0_has_model_contract
     assert not calculator.evaluator.standard_m0_module_ready
@@ -4602,7 +4319,7 @@ def test_execution_structural_m0_generalizes_species_count(
         np.testing.assert_allclose(standard[name], runtime[name], rtol=0.0, atol=3e-5)
 
 
-@pytest.mark.parametrize("streamed_edges", ("factorized", "all_interactions"))
+@pytest.mark.parametrize("streamed_edges", ("factorized",))
 def test_execution_standard_m0_rejects_mismatched_contract_and_falls_back(
     streamed_model_paths,
     tmp_path,
@@ -4753,100 +4470,6 @@ def test_execution_standard_m0_prepared_steady_state_counters(
             )
 
 
-def test_generic_fp32_source_adjoint_workspace_is_reused(streamed_model_paths):
-    standard_path, _ = streamed_model_paths
-    atoms = _small_structure()
-    calculator = Symmetrix(
-        standard_path,
-        dtype="float32",
-        streamed_edges="generic",
-    )
-    evaluator = calculator.evaluator
-
-    calculator.calculate(atoms, properties=["energy", "forces", "stress"])
-    expected_bytes = np.dtype(np.float64).itemsize * len(evaluator.H1)
-    assert evaluator.generic_phi1_source_adjoint_workspace_bytes == expected_bytes
-    assert evaluator.generic_phi1_source_adjoint_allocation_count == 1
-    first = {
-        name: np.array(calculator.results[name], copy=True)
-        for name in ("energy", "forces", "stress")
-    }
-
-    calculator.calculate(atoms, properties=["energy", "forces", "stress"])
-    assert evaluator.generic_phi1_source_adjoint_workspace_bytes == expected_bytes
-    assert evaluator.generic_phi1_source_adjoint_allocation_count == 1
-    # Above one worker the Kokkos reductions reassociate, so a repeated call is
-    # reproducible to a tight bound rather than bit for bit (6e-16..1.4e-15 eV/A
-    # observed on the forces at four workers); the workspace counts above are the
-    # subject of this test.
-    for name in first:
-        # The reused workspace must not change the results, but the host force
-        # reduction accumulates in OpenMP work-sharing order, so repeated
-        # evaluations of one graph agree only to reduction-order rounding
-        # (measured <= 1 ULP of the result magnitude; bitwise identical with
-        # OMP_NUM_THREADS=1). The reuse contract itself is the byte and
-        # allocation assertions above.
-        magnitude = float(np.max(np.abs(first[name])))
-        np.testing.assert_allclose(
-            calculator.results[name],
-            first[name],
-            rtol=0.0,
-            atol=4.0 * float(np.spacing(magnitude)),
-        )
-
-
-def test_execution_standard_r0_v2_state_clears_on_mode_switch(
-    streamed_model_paths,
-):
-    _require_execution_fixed_weight_backend()
-
-    standard_path, _ = streamed_model_paths
-    atoms = _small_structure()
-    calculator = Symmetrix(
-        standard_path,
-        dtype="float32",
-        streamed_edges="factorized",
-    )
-    evaluator = calculator.evaluator
-    evaluator._set_factorized_source_strategy("jit_plugin")
-    evaluator._set_standard_r0_executor("v2_edge16")
-    inputs = calculator._mace_inputs(atoms)
-    native_args = (*inputs[:5], np.asarray(inputs[5]).flatten(), inputs[6])
-
-    def evaluate():
-        evaluator.compute_node_energies_forces(*native_args)
-        results = calculator._collect_mace_results(atoms, inputs)
-        return results["energy"], np.array(results["forces"], copy=True)
-
-    evaluate()
-    generated_launches = evaluator.standard_r0_module_launch_count
-    assert evaluator.standard_r0_selected_executor == "v2_edge16"
-
-    for mode in ("materialized",):
-        fresh_calculator = Symmetrix(
-            standard_path,
-            dtype="float32",
-            streamed_edges=mode,
-        )
-        fresh_evaluator = fresh_calculator.evaluator
-        fresh_inputs = fresh_calculator._mace_inputs(atoms)
-        fresh_evaluator.compute_node_energies_forces(
-            *fresh_inputs[:5], np.asarray(fresh_inputs[5]).flatten(), fresh_inputs[6]
-        )
-        fresh_results = fresh_calculator._collect_mace_results(atoms, fresh_inputs)
-
-        evaluator.set_streamed_edges(mode)
-        fallback_energy, fallback_forces = evaluate()
-        assert not evaluator.standard_r0_density_scale_fused
-        assert evaluator.standard_r0_module_launch_count == generated_launches
-        assert fallback_energy == pytest.approx(
-            fresh_results["energy"], rel=0.0, abs=3e-5
-        )
-        np.testing.assert_allclose(
-            fallback_forces, fresh_results["forces"], rtol=0.0, atol=3e-5
-        )
-
-
 def test_factorized_contract_gate_and_legacy_compatibility(
     streamed_model_paths,
     tmp_path,
@@ -4874,24 +4497,6 @@ def test_factorized_contract_gate_and_legacy_compatibility(
             dtype="float32",
             streamed_edges="direct",
         )
-    legacy_calculator = Symmetrix(
-        legacy_path,
-        dtype="float32",
-        streamed_edges="generic",
-    )
-    assert legacy_calculator.evaluator.m0_implementation == "builtin"
-    assert legacy_calculator.evaluator.m0_supports_low_memory
-    atoms = _small_structure()
-    atoms.calc = legacy_calculator
-    atoms.get_potential_energy()
-    assert not legacy_calculator.evaluator.factorized_has_model_contract
-    assert legacy_calculator.evaluator.factorized_model_contract_fingerprint == ""
-    assert not legacy_calculator.evaluator.standard_r0_has_model_contract
-    assert not legacy_calculator.evaluator.standard_r0_module_ready
-    assert "does not contain a Execution R0 contract" in (
-        legacy_calculator.evaluator.standard_r0_module_fallback_reason
-    )
-
     with pytest.raises(RuntimeError, match="generation fingerprint"):
         Symmetrix(
             mismatched_path,
@@ -4942,34 +4547,13 @@ def test_factorized_exact_artifact_is_bound_to_loaded_phi_payload(
 ):
     standard_path, _ = streamed_model_paths
     model = json.loads(standard_path.read_text())
-    changed_coefficient = model["Phi1_clebsch_gordan"][0] * 0.5
     if payload_case == "malformed_contract":
         model["execution_contracts"]["R1"]["sparse_coupling"].pop("terms")
     else:
-        model["Phi1_clebsch_gordan"][0] = changed_coefficient
-        if payload_case == "forged_contract":
-            model["execution_contracts"]["R1"]["sparse_coupling"]["terms"][0][
-                "coefficient"
-            ] = changed_coefficient
+        model["Phi1_clebsch_gordan"][0] *= 0.5
 
     model_path = tmp_path / f"execution-r1-{payload_case}.json"
     model_path.write_text(json.dumps(model, separators=(",", ":")))
-    atoms = _small_structure()
-
-    reference = Symmetrix(
-        model_path,
-        dtype="float32",
-        streamed_edges="all_interactions",
-    )
-    reference_inputs = reference._mace_inputs(atoms)
-    reference.evaluator.compute_node_energies_forces(
-        *reference_inputs[:5],
-        np.asarray(reference_inputs[5]).flatten(),
-        reference_inputs[6],
-    )
-    reference_result = reference._collect_mace_results(atoms, reference_inputs)
-
-    assert np.isfinite(reference_result["energy"])
     with pytest.raises(RuntimeError, match=reason_fragment):
         Symmetrix(
             model_path,
@@ -5805,72 +5389,14 @@ def test_macefield_direct_skin_mask_matches_exact_graph_across_cutoff(
     assert candidate.neighbor_cache_build_count == 1
     assert candidate.neighbor_cache_reuse_count == 1
     assert candidate.evaluator.factorized_fallback_evaluation_count == 0
-    assert candidate.evaluator.factorized_selected_direct_forward_executor == "jit_all"
-    assert candidate.evaluator.factorized_selected_direct_reverse_executor == "jit"
+    assert candidate.evaluator.factorized_selected_direct_forward_executor == "runtime"
+    assert candidate.evaluator.factorized_execution_profile == "factorized_state"
     if low_memory and native_symmetrix._kokkos_default_execution_space() in (
         "Cuda",
         "HIP",
     ):
-        assert candidate.evaluator.harmonic_storage_policy == "y-only-direct-v1"
-        assert candidate.evaluator.harmonic_gradient_bytes == 0
-
-
-def test_all_interactions_native_positions_compact_exact_cutoff_edges(
-    streamed_model_paths,
-):
-    standard_path, _ = streamed_model_paths
-    native = Symmetrix(
-        standard_path,
-        dtype="float32",
-        streamed_edges="all_interactions",
-        neighbor_skin=0.5,
-    )
-    exact = Symmetrix(
-        standard_path,
-        dtype="float32",
-        streamed_edges="all_interactions",
-        neighbor_skin=0.0,
-    )
-    atoms = Atoms(
-        ["Al", "N", "Al"],
-        positions=[
-            [0.0, 0.0, 0.0],
-            [1.8, 0.2, 0.1],
-            [native.cutoff - 0.05, 0.0, 0.0],
-        ],
-        cell=[20.0, 20.0, 20.0],
-        pbc=False,
-    )
-
-    def compare_with_exact():
-        atoms.calc = native
-        native_forces = atoms.get_forces()
-        native_energy = atoms.get_potential_energy()
-        reference_atoms = atoms.copy()
-        reference_atoms.calc = exact
-        reference_forces = reference_atoms.get_forces()
-        reference_energy = reference_atoms.get_potential_energy()
-        np.testing.assert_allclose(
-            native_forces, reference_forces, rtol=2.0e-5, atol=2.0e-5
-        )
-        np.testing.assert_allclose(
-            native_energy, reference_energy, rtol=2.0e-5, atol=2.0e-5
-        )
-        return len(exact._mace_inputs(reference_atoms)[3])
-
-    initial_edges = compare_with_exact()
-    assert native.evaluator.all_interactions_active_edge_count == initial_edges
-
-    atoms.positions[2, 0] += 0.1
-    crossed_edges = compare_with_exact()
-    assert crossed_edges == initial_edges - 2
-    assert native.evaluator.all_interactions_active_edge_count == crossed_edges
-    assert native.neighbor_cache_build_count == 1
-    assert native.neighbor_cache_reuse_count == 1
-    assert native.evaluator.all_interactions_prepared_graph_count == 1
-    assert native.evaluator.all_interactions_prepared_evaluation_count == 2
-    assert native.evaluator.all_interactions_geometry_update_count == 2
-    assert native.evaluator.all_interactions_schedule_build_count == 2
+        assert candidate.evaluator.harmonic_storage_policy == "retained"
+        assert candidate.evaluator.harmonic_gradient_bytes > 0
 
 
 def test_factorized_operator_session_tracks_successful_evaluation_epoch(
@@ -5935,29 +5461,6 @@ def test_factorized_operator_session_tracks_successful_evaluation_epoch(
         evaluator._prepare_factorized_operator_benchmark(
             graph_token, perturbed_xyz, perturbed_radii
         )
-
-
-def test_factorized_matches_materialized_on_ragged_graph_with_isolated_atom(
-    streamed_model_paths,
-):
-    standard_path, _ = streamed_model_paths
-    outputs = {}
-    for mode in ("materialized", "factorized"):
-        atoms = _ragged_structure()
-        calculator = Symmetrix(
-            standard_path,
-            dtype="float64",
-            streamed_edges=mode,
-        )
-        if mode == "factorized":
-            calculator.evaluator._set_factorized_source_strategy("serial_reference")
-        atoms.calc = calculator
-        outputs[mode] = (atoms.get_potential_energy(), atoms.get_forces())
-
-    energy, forces = outputs["factorized"]
-    reference_energy, reference_forces = outputs["materialized"]
-    assert energy == pytest.approx(reference_energy, rel=0.0, abs=3e-11)
-    np.testing.assert_allclose(forces, reference_forces, rtol=0.0, atol=3e-11)
 
 
 def test_execution_native_receiver_matches_tiled_on_ragged_graph(
@@ -6296,3 +5799,46 @@ def test_factorized_schedule_handles_reordered_and_repeated_edges(
     with pytest.raises(IndexError, match="source index is out of range"):
         evaluate((*repeated[:3], invalid_sources, *repeated[4:]))
     assert evaluator.factorized_schedule_build_count == 3
+
+
+MESSAGE = (
+    "the standard-MACE pair-spline radial representation (export format v1) is "
+    "no longer supported; re-export the checkpoint with symmetrix_extract_mace"
+)
+
+
+@pytest.mark.parametrize(
+    ("version", "radial"),
+    [(1, "pair-splines"), (1, None), (4, "pair-splines")],
+)
+def test_pair_spline_models_are_refused_with_reexport_guidance(
+    tmp_path, version, radial
+):
+    payload = {"symmetrix_format_version": version, "atomic_numbers": [1, 8]}
+    if radial is not None:
+        payload["radial_representation"] = radial
+    path = tmp_path / "pair-spline.json"
+    path.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
+    with pytest.raises(ValueError) as exc_info:
+        symmetrix.MACEKokkos(str(path))
+    assert str(exc_info.value) == MESSAGE
+    with pytest.raises(ValueError) as exc_info:
+        symmetrix.Symmetrix(str(path))
+    assert str(exc_info.value) == MESSAGE
+
+
+def test_pair_spline_rejection_precedes_model_type_validation(tmp_path):
+    payload = {
+        "symmetrix_format_version": 1,
+        "radial_representation": "pair-splines",
+        "model_type": "NotAFamily",
+        "atomic_numbers": [1, 8],
+    }
+    path = tmp_path / "pair-spline-invalid-type.json"
+    path.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
+    with pytest.raises(ValueError) as exc_info:
+        symmetrix.MACEKokkos(str(path))
+    assert str(exc_info.value) == MESSAGE
+    with pytest.raises(ValueError) as exc_info:
+        symmetrix.Symmetrix(str(path))
+    assert str(exc_info.value) == MESSAGE

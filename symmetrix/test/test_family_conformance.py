@@ -362,7 +362,11 @@ def test_compiler_free_evaluation_needs_no_artifact(instance, monkeypatch, tmp_p
 
     instance.assert_tier_state(evaluator, "portable")
     assert instance.artifact_ready(evaluator) is False
-    assert evaluator.family_diagnostics["fallback_count"] == 0
+    # A prepared plan serves its evaluation from the graph token it prepared, so
+    # the direct route counts no unprepared evaluation; the whole-evaluator
+    # field entry carries raw topology instead and is counted as one.
+    expected_fallbacks = 1 if instance.field_coupled else 0
+    assert evaluator.family_diagnostics["fallback_count"] == expected_fallbacks
     # The compiler-free path must report itself as such: a diagnostic that
     # names a generated implementation here would mean generated code ran with
     # no artifact and the coverage proof is void.

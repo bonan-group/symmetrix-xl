@@ -41,6 +41,7 @@
 #include "kernel_launch_profile.hpp"
 #include "host_dense_kernels.hpp"
 #include "host_worker_blas.hpp"
+#include "mace_h1_field_kernels.hpp"
 
 using Kokkos::ALL;
 using Kokkos::LayoutRight;
@@ -116,94 +117,6 @@ void launch_host_h1_gemm(
 
 }
 
-template <typename Precision>
-struct GlobalFieldH1ReverseReducer {
-    using value_type = double[];
-
-    static constexpr unsigned value_count = 3;
-
-    int num_channels;
-    int num_LM;
-    int num_entries;
-    Kokkos::View<Precision***,Kokkos::LayoutRight> H1_adj;
-    Kokkos::View<Precision***,Kokkos::LayoutRight> H1_pre_adj;
-    Kokkos::View<Precision***,Kokkos::LayoutRight> H1_pre_field;
-    Kokkos::View<int*> entry_input_lm;
-    Kokkos::View<int*> entry_component;
-    Kokkos::View<int*> entry_output_lm;
-    Kokkos::View<int*> entry_path;
-    Kokkos::View<Precision*> entry_coefficient;
-    Kokkos::View<Precision***,Kokkos::LayoutRight> path_matrix;
-    Kokkos::View<const double*> electric_field;
-    Kokkos::View<double*> electric_field_adj;
-
-    KOKKOS_INLINE_FUNCTION
-    void operator()(const std::size_t index, double local_field_adj[]) const {
-        const std::size_t row = static_cast<std::size_t>(num_LM)*num_channels;
-        const std::size_t i = index/row;
-        const int input_lm =
-            (index/static_cast<std::size_t>(num_channels))%num_LM;
-        const int input = index%static_cast<std::size_t>(num_channels);
-        Precision value = H1_adj(i,input_lm,input);
-        const Precision input_feature = H1_pre_field(i,input_lm,input);
-        for (int entry=0; entry<num_entries; ++entry) {
-            if (entry_input_lm(entry) != input_lm)
-                continue;
-            const int component = entry_component(entry);
-            const int output_lm = entry_output_lm(entry);
-            const int path = entry_path(entry);
-            const Precision coefficient = entry_coefficient(entry);
-            Precision transformed_adjoint = Precision(0);
-            for (int output=0; output<num_channels; ++output) {
-                transformed_adjoint += path_matrix(path,input,output)
-                    *H1_adj(i,output_lm,output);
-            }
-            const Precision contribution = coefficient*transformed_adjoint;
-            value += static_cast<Precision>(electric_field(component))
-                *contribution;
-            local_field_adj[component] += static_cast<double>(
-                input_feature*contribution);
-        }
-        H1_pre_adj(i,input_lm,input) = value;
-    }
-
-    KOKKOS_INLINE_FUNCTION
-    void init(double update[]) const {
-        for (int component=0; component<3; ++component)
-            update[component] = 0.0;
-    }
-
-    KOKKOS_INLINE_FUNCTION
-    void join(double dst[], const double src[]) const {
-        for (int component=0; component<3; ++component)
-            dst[component] += src[component];
-    }
-
-    KOKKOS_INLINE_FUNCTION
-    void final(double update[]) const {
-        for (int component=0; component<3; ++component)
-            electric_field_adj(component) = update[component];
-    }
-};
-
-KOKKOS_INLINE_FUNCTION
-double deterministic_gpu_wave32_sum(double value) {
-#if defined(__CUDA_ARCH__)
-    const unsigned mask = __activemask();
-    const int lane = (
-        threadIdx.x+blockDim.x*(threadIdx.y+blockDim.y*threadIdx.z))&31;
-    for (int offset=16; offset>0; offset/=2) {
-        const double other = Kokkos::shfl_down(value, offset, 32, mask);
-        const int source_lane = lane+offset;
-        if (source_lane < 32 && (mask&(1u<<source_lane)) != 0)
-            value += other;
-    }
-#elif defined(__HIP_DEVICE_COMPILE__)
-    for (int offset=16; offset>0; offset/=2)
-        value += Kokkos::shfl_down(value, offset, 32);
-#endif
-    return value;
-}
 template <typename Precision>
 void MACEKokkos<Precision>::ensure_h1_affine_capacity(
     const int local_rows, const int graph_rows)
@@ -895,46 +808,27 @@ void MACEKokkos<Precision>::compute_field_H1(
         Kokkos::realloc(H1_pre_field, H1.extent(0), H1.extent(1), H1.extent(2));
     Kokkos::deep_copy(execution_space, H1_pre_field, H1);
 
-    const bool global_field = electric_field.size() == 3;
-    const auto num_channels = this->num_channels;
-    const auto num_LM = this->num_LM;
-    const auto num_entries = this->num_field_angular_entries;
-    const auto H1_pre_field = this->H1_pre_field;
-    const auto H1 = this->H1;
-    const auto entry_input_lm = field_entry_input_lm;
-    const auto entry_component = field_entry_component;
-    const auto entry_output_lm = field_entry_output_lm;
-    const auto entry_path = field_entry_path;
-    const auto entry_coefficient = field_entry_coefficient;
-    const auto path_matrix = field_path_matrix;
-
-    Kokkos::parallel_for(
-        "MACEKokkos::compute_field_H1",
-        Kokkos::MDRangePolicy<
-            Kokkos::Rank<3,Kokkos::Iterate::Right>,
-            Kokkos::IndexType<std::size_t>>(
-            execution_space, {0,0,0}, {num_nodes,num_LM,num_channels}),
-        KOKKOS_LAMBDA (
-            const std::size_t i,
-            const std::size_t output_lm,
-            const std::size_t output) {
-        Precision value = H1_pre_field(i,output_lm,output);
-        const std::size_t field_offset = global_field ? 0 : 3*i;
-        for (int entry=0; entry<num_entries; ++entry) {
-            if (entry_output_lm(entry) != output_lm)
-                continue;
-            const Precision angular_field = entry_coefficient(entry)
-                * static_cast<Precision>(
-                    electric_field(field_offset+entry_component(entry)));
-            const int path = entry_path(entry);
-            for (int input=0; input<num_channels; ++input) {
-                value += angular_field
-                    * H1_pre_field(i,entry_input_lm(entry),input)
-                    * path_matrix(path,input,output);
-            }
-        }
-        H1(i,output_lm,output) = value;
-    });
+    const int channels = num_channels;
+    symmetrix::mace_h1::field_H1_compose<Precision>(
+        execution_space, num_nodes, L_max, channels,
+        symmetrix::mace_h1::H1NodeMajorIndex<Precision>{
+            H1_pre_field.data(), num_LM, channels},
+        symmetrix::mace_h1::H1NodeMajorIndex<Precision>{
+            H1.data(), num_LM, channels},
+        electric_field,
+        symmetrix::mace_h1::FieldCouplingTables<Precision>{
+            .field_entry_input_lm = field_entry_input_lm,
+            .field_entry_component = field_entry_component,
+            .field_entry_output_lm = field_entry_output_lm,
+            .field_entry_path = field_entry_path,
+            .field_component_entry_offsets = field_component_entry_offsets,
+            .field_component_entries = field_component_entries,
+            .field_entry_coefficient = field_entry_coefficient,
+            .num_field_angular_entries = num_field_angular_entries},
+        symmetrix::mace_h1::FieldPathTables<Precision>{
+            .field_path_matrix = field_path_matrix,
+            .field_path_up_matrix = field_path_up_matrix,
+            .num_field_paths = num_field_paths});
     complete_device_stage("MACEKokkos::compute_field_H1");
 }
 
@@ -954,457 +848,83 @@ void MACEKokkos<Precision>::reverse_field_H1(
     if (H1_adj.extent(0) < num_nodes || H1_pre_field.extent(0) < num_nodes)
         throw std::runtime_error("MACEField reverse_field_H1 requires H1_adj and saved pre-field H1 buffers.");
 
-    const auto num_channels = this->num_channels;
-    const auto num_entries = this->num_field_angular_entries;
-    const auto H1_adj = this->H1_adj;
-    const auto H1_pre_field = this->H1_pre_field;
-    const auto entry_input_lm = field_entry_input_lm;
-    const auto entry_component = field_entry_component;
-    const auto entry_output_lm = field_entry_output_lm;
-    const auto entry_path = field_entry_path;
-    const auto component_entry_offsets = field_component_entry_offsets;
-    const auto component_entries = field_component_entries;
-    const auto entry_coefficient = field_entry_coefficient;
-    const auto path_matrix = field_path_matrix;
-
-    const bool global_field = electric_field.size() == 3;
-    const std::int64_t h1_lm = H1_adj.extent(1);
-    const std::int64_t h1_channels = H1_adj.extent(2);
+    const int channels = num_channels;
+    // The node-major index below reproduces H1_adj's LayoutRight addressing, so
+    // its trailing extents must be the model's, not merely large enough.
+    if (H1_adj.extent(1) != static_cast<std::size_t>(num_LM)
+        || H1_adj.extent(2) != static_cast<std::size_t>(channels))
+        throw std::runtime_error(
+            "MACEField reverse_field_H1 requires H1_adj shape (num_nodes, num_LM, num_channels).");
 
     if (this->electric_field_adj.size() != electric_field.size())
         Kokkos::realloc(this->electric_field_adj, electric_field.size());
     auto electric_field_adj = this->electric_field_adj;
 
     if (field_H1_pre_adj.extent(0) < num_nodes
-        || field_H1_pre_adj.extent(1) < h1_lm
-        || field_H1_pre_adj.extent(2) < h1_channels)
-        Kokkos::realloc(field_H1_pre_adj, num_nodes, h1_lm, h1_channels);
+        || field_H1_pre_adj.extent(1) != static_cast<std::size_t>(num_LM)
+        || field_H1_pre_adj.extent(2) != static_cast<std::size_t>(channels))
+        Kokkos::realloc(field_H1_pre_adj, num_nodes, num_LM, channels);
 
     auto H1_pre_adj = this->field_H1_pre_adj;
-    if (global_field) {
+    const bool global_field = electric_field.size() == 3;
+    int persistent_blocks = 0;
+    symmetrix::mace_h1::H1AccumulatorAlias<double> global_partial;
+    Kokkos::View<double***, Kokkos::LayoutRight> scratch;
+    #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
+    if (global_field && use_gpu_field_h1_reverse()) {
         const std::size_t input_count =
-            static_cast<std::size_t>(num_nodes)*h1_lm*h1_channels;
-        #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
-        if (use_gpu_field_h1_reverse()) {
-            constexpr std::size_t wave_size = 32;
-            constexpr std::size_t threads_per_block = 256;
-            const std::size_t required_blocks =
-                (input_count+threads_per_block-1)/threads_per_block;
-            const int persistent_blocks = resolve_execution_persistent_blocks(
-                symmetrix::execution::field_h1_reverse_id,
-                execution_space, required_blocks, "field_h1_reverse");
-            if (persistent_blocks <= 0)
-                throw std::runtime_error(
-                    "MACEField H1 reverse has no compatible GPU launch profile.");
-            const std::size_t worker_count =
-                static_cast<std::size_t>(persistent_blocks)*threads_per_block;
-            const std::size_t partial_count = worker_count/wave_size;
-            if (field_H1_global_partial.extent(0) < partial_count)
-                Kokkos::realloc(
-                    Kokkos::WithoutInitializing,
-                    field_H1_global_partial, partial_count, 3);
-            auto field_partial = field_H1_global_partial;
-            Kokkos::parallel_for(
-                "MACEKokkos::reverse_field_H1_global_features",
-                Kokkos::TeamPolicy<>(
-                    execution_space, persistent_blocks, threads_per_block),
-                KOKKOS_LAMBDA (
-                    const Kokkos::TeamPolicy<>::member_type& team_member) {
-                const std::size_t worker =
-                    static_cast<std::size_t>(team_member.league_rank())
-                        *threads_per_block
-                    +static_cast<std::size_t>(team_member.team_rank());
-                double field_0 = 0.0;
-                double field_1 = 0.0;
-                double field_2 = 0.0;
-                const std::size_t row =
-                    static_cast<std::size_t>(h1_lm)*h1_channels;
-                for (std::size_t index=worker; index<input_count;
-                     index+=worker_count) {
-                    const std::size_t i = index/row;
-                    const int input_lm = static_cast<int>(
-                        (index/static_cast<std::size_t>(h1_channels))%h1_lm);
-                    const int input =
-                        index%static_cast<std::size_t>(h1_channels);
-                    Precision value = H1_adj(i,input_lm,input);
-                    const Precision input_feature =
-                        H1_pre_field(i,input_lm,input);
-                    for (int entry=0; entry<num_entries; ++entry) {
-                        if (entry_input_lm(entry) != input_lm)
-                            continue;
-                        const int component = entry_component(entry);
-                        const int path = entry_path(entry);
-                        Precision transformed_adjoint = Precision(0);
-                        for (int output=0; output<num_channels; ++output) {
-                            transformed_adjoint += path_matrix(path,input,output)
-                                *H1_adj(i,entry_output_lm(entry),output);
-                        }
-                        const Precision contribution =
-                            entry_coefficient(entry)*transformed_adjoint;
-                        value += static_cast<Precision>(electric_field(component))
-                            *contribution;
-                        const double field_contribution = static_cast<double>(
-                            input_feature*contribution);
-                        if (component == 0)
-                            field_0 += field_contribution;
-                        else if (component == 1)
-                            field_1 += field_contribution;
-                        else
-                            field_2 += field_contribution;
-                    }
-                    H1_pre_adj(i,input_lm,input) = value;
-                }
-                field_0 = deterministic_gpu_wave32_sum(field_0);
-                field_1 = deterministic_gpu_wave32_sum(field_1);
-                field_2 = deterministic_gpu_wave32_sum(field_2);
-                if ((worker&(wave_size-1)) == 0) {
-                    const std::size_t partial = worker/wave_size;
-                    field_partial(partial,0) = field_0;
-                    field_partial(partial,1) = field_1;
-                    field_partial(partial,2) = field_2;
-                }
-                });
-            for (int component=0; component<3; ++component) {
-                auto component_adjoint =
-                    Kokkos::subview(electric_field_adj, component);
-                using ComponentMemorySpace =
-                    typename decltype(component_adjoint)::memory_space;
-                Kokkos::parallel_reduce(
-                    "MACEKokkos::reverse_field_H1_global_reduce",
-                    Kokkos::RangePolicy<
-                        Kokkos::DefaultExecutionSpace,
-                        Kokkos::IndexType<std::size_t>>(
-                        execution_space, 0, partial_count),
-                    KOKKOS_LAMBDA (
-                        const std::size_t partial, double& value) {
-                        value += field_partial(partial,component);
-                    },
-                    Kokkos::Sum<double,ComponentMemorySpace>(
-                        component_adjoint));
-            }
-        } else
-        #endif
-        {
-            Kokkos::parallel_reduce(
-                "MACEKokkos::reverse_field_H1_global",
-                Kokkos::RangePolicy<
-                    Kokkos::DefaultExecutionSpace,
-                    Kokkos::IndexType<std::size_t>>(
-                    execution_space, 0, input_count),
-                GlobalFieldH1ReverseReducer<Precision>{
-                    num_channels, static_cast<int>(h1_lm), num_entries,
-                    H1_adj, H1_pre_adj, H1_pre_field,
-                    entry_input_lm, entry_component, entry_output_lm,
-                    entry_path, entry_coefficient, path_matrix,
-                    electric_field, electric_field_adj});
-        }
-    } else {
-        Kokkos::parallel_for(
-            "MACEKokkos::reverse_field_H1_features",
-            Kokkos::MDRangePolicy<
-                Kokkos::Rank<3,Kokkos::Iterate::Right>,
-                Kokkos::IndexType<std::size_t>>(
-                execution_space, {0,0,0}, {num_nodes,h1_lm,h1_channels}),
-            KOKKOS_LAMBDA (
-                const std::size_t i,
-                const std::size_t input_lm,
-                const std::size_t input) {
-                Precision value = H1_adj(i,input_lm,input);
-                const std::size_t field_offset = 3*i;
-                for (int entry=0; entry<num_entries; ++entry) {
-                    if (entry_input_lm(entry) != input_lm)
-                        continue;
-                    const Precision angular_field = entry_coefficient(entry)
-                        *static_cast<Precision>(electric_field(
-                            field_offset+entry_component(entry)));
-                    const int path = entry_path(entry);
-                    for (int output=0; output<num_channels; ++output) {
-                        value += angular_field*path_matrix(path,input,output)
-                            *H1_adj(i,entry_output_lm(entry),output);
-                    }
-                }
-                H1_pre_adj(i,input_lm,input) = value;
-            });
-
-        Kokkos::View<double**,Kokkos::LayoutRight> node_field_adj(
-            "MACEField node field adjoint", num_nodes, 3);
-        Kokkos::parallel_for(
-            "MACEKokkos::reverse_field_H1_field",
-            Kokkos::MDRangePolicy<
-                Kokkos::Rank<2,Kokkos::Iterate::Right>,
-                Kokkos::IndexType<std::size_t>>(
-                execution_space, {0,0}, {num_nodes,3}),
-            KOKKOS_LAMBDA (const std::size_t i, const std::size_t component) {
-                double value = 0.0;
-                for (int entry=0; entry<num_entries; ++entry) {
-                    if (entry_component(entry) != component)
-                        continue;
-                    const int path = entry_path(entry);
-                    for (int input=0; input<num_channels; ++input) {
-                        const Precision input_value =
-                            H1_pre_field(i,entry_input_lm(entry),input);
-                        for (int output=0; output<num_channels; ++output) {
-                            value += static_cast<double>(entry_coefficient(entry)
-                                *path_matrix(path,input,output)*input_value
-                                *H1_adj(i,entry_output_lm(entry),output));
-                        }
-                    }
-                }
-                node_field_adj(i,component) = value;
-            });
-        Kokkos::parallel_for(
-            "MACEKokkos::reverse_field_H1_field_copy",
-            Kokkos::MDRangePolicy<
-                Kokkos::Rank<2,Kokkos::Iterate::Right>,
-                Kokkos::IndexType<std::size_t>>(
-                execution_space, {0,0}, {num_nodes,3}),
-            KOKKOS_LAMBDA (const std::size_t i, const std::size_t component) {
-                electric_field_adj(3*i+component) = node_field_adj(i,component);
-            });
+            static_cast<std::size_t>(num_nodes)*num_LM*channels;
+        const std::size_t required_blocks =
+            (input_count+symmetrix::mace_h1::field_h1_threads_per_block-1)
+            /symmetrix::mace_h1::field_h1_threads_per_block;
+        persistent_blocks = resolve_execution_persistent_blocks(
+            symmetrix::execution::field_h1_reverse_id,
+            execution_space, required_blocks, "field_h1_reverse");
+        if (persistent_blocks <= 0)
+            throw std::runtime_error(
+                "MACEField H1 reverse has no compatible GPU launch profile.");
+        const std::size_t partial_count =
+            static_cast<std::size_t>(persistent_blocks)
+            *symmetrix::mace_h1::field_h1_threads_per_block
+            /symmetrix::mace_h1::field_h1_wave_size;
+        if (field_H1_global_partial.extent(0) < partial_count)
+            Kokkos::realloc(
+                Kokkos::WithoutInitializing,
+                field_H1_global_partial, partial_count, 3);
+        // The persistent partial sums are double and two-dimensional; the kernel
+        // takes an unmanaged rank-3 LayoutRight alias over the same memory.
+        global_partial = symmetrix::mace_h1::H1AccumulatorAlias<double>(
+            field_H1_global_partial.data(), partial_count, 3, 1);
     }
-    Kokkos::parallel_for(
-        "MACEKokkos::reverse_field_H1_copy_out",
-        Kokkos::MDRangePolicy<
-            Kokkos::Rank<3,Kokkos::Iterate::Right>,
-            Kokkos::IndexType<std::size_t>>(
-            execution_space, {0,0,0}, {num_nodes,h1_lm,h1_channels}),
-        KOKKOS_LAMBDA (
-            const std::size_t i,
-            const std::size_t lm,
-            const std::size_t channel) {
-            H1_adj(i,lm,channel) = H1_pre_adj(i,lm,channel);
-        });
+    #endif
+    if (!global_field)
+        scratch = Kokkos::View<double***, Kokkos::LayoutRight>(
+            "MACEField node field adjoint", num_nodes, 3, 1);
+
+    symmetrix::mace_h1::field_H1_reverse<Precision>(
+        execution_space, num_nodes, L_max, channels,
+        symmetrix::mace_h1::H1NodeMajorIndex<Precision>{
+            H1_pre_field.data(), num_LM, channels},
+        symmetrix::mace_h1::H1NodeMajorIndex<Precision>{
+            H1_adj.data(), num_LM, channels},
+        symmetrix::mace_h1::H1NodeMajorIndex<Precision>{
+            H1_pre_adj.data(), num_LM, channels},
+        electric_field,
+        symmetrix::mace_h1::FieldCouplingTables<Precision>{
+            .field_entry_input_lm = field_entry_input_lm,
+            .field_entry_component = field_entry_component,
+            .field_entry_output_lm = field_entry_output_lm,
+            .field_entry_path = field_entry_path,
+            .field_component_entry_offsets = field_component_entry_offsets,
+            .field_component_entries = field_component_entries,
+            .field_entry_coefficient = field_entry_coefficient,
+            .num_field_angular_entries = num_field_angular_entries},
+        symmetrix::mace_h1::FieldPathTables<Precision>{
+            .field_path_matrix = field_path_matrix,
+            .field_path_up_matrix = field_path_up_matrix,
+            .num_field_paths = num_field_paths},
+        electric_field_adj, global_partial, scratch, persistent_blocks);
     complete_device_stage("MACEKokkos::reverse_field_H1");
-}
-
-template <typename Precision>
-void MACEKokkos<Precision>::compute_Phi1(
-    const int num_nodes,
-    Kokkos::View<const int*> num_neigh,
-    Kokkos::View<const int*> neigh_indices)
-{
-    // Compute Phi1_lelm1lm2 (named Phi1r)
-    if (Phi1r.extent(0) < num_nodes)
-        Kokkos::realloc(Phi1r, num_nodes, num_lelm1lm2, num_channels);
-    ensure_mh0_phi1_forward_capacity(num_nodes, num_channels);
-    Kokkos::deep_copy(Phi1r, 0.0);
-    Kokkos::deep_copy(Phi1, 0.0);
-
-    Kokkos::View<int*> first_neigh("first_neigh", num_nodes);
-    Kokkos::parallel_scan("Compute first_neigh",
-        num_nodes,
-        KOKKOS_LAMBDA (const int i, int& update, const bool final) {
-            if (final)
-                first_neigh(i) = update;
-            update += num_neigh(i);
-        });
-
-    const auto num_channels = this->num_channels;
-    const auto num_lm = this->num_lm;
-    const auto num_lelm1lm2 = this->num_lelm1lm2;
-    const auto Phi1_lm1 = this->Phi1_lm1;
-    const auto Phi1_lm2 = this->Phi1_lm2;
-    const auto Phi1_lel1l2 = this->Phi1_lel1l2;
-    const auto Phi1_lme = this->Phi1_lme;
-    const auto Phi1_lelm1lm2 = this->Phi1_lelm1lm2;
-    const auto Phi1_clebsch_gordan = this->Phi1_clebsch_gordan;
-    const auto R1 = this->R1;
-    const auto Y = this->Y;
-    const auto H1 = this->H1;
-    auto Phi1 = this->Phi1;
-    auto Phi1r = this->Phi1r;
-    auto* const phi1_data = Phi1.data();
-    auto* const phi1r_data = Phi1r.data();
-    const std::size_t phi1_channels = Phi1.extent(2);
-    const std::size_t phi1r_channels = Phi1r.extent(2);
-    const std::size_t phi1_row_stride = static_cast<std::size_t>(
-        Phi1.extent(1))*phi1_channels;
-    const std::size_t phi1r_row_stride = static_cast<std::size_t>(
-        Phi1r.extent(1))*phi1r_channels;
-
-    const auto phi1r_scratch_bytes = admitted_team_scratch_bytes<>(
-        "MACEKokkos::compute_Phi1r",
-        {static_cast<std::size_t>(num_channels), sizeof(double)});
-    Kokkos::parallel_for("Compute Phi1r",
-        Kokkos::TeamPolicy<>(num_nodes*num_lelm1lm2, Kokkos::AUTO, 32)
-             .set_scratch_size(0, Kokkos::PerTeam(phi1r_scratch_bytes)),
-        KOKKOS_LAMBDA (Kokkos::TeamPolicy<>::member_type team_member) {
-            const std::size_t node = static_cast<std::size_t>(
-                team_member.league_rank()/num_lelm1lm2);
-            const int lelm1lm2 = team_member.league_rank() % num_lelm1lm2;
-            const int i0 = first_neigh(node);
-            const int lm1 = Phi1_lm1(lelm1lm2);
-            const int lm2 = Phi1_lm2(lelm1lm2);
-            const int lel1l2 = Phi1_lel1l2(lelm1lm2);
-            // initialize Phi1r_i_lelm1lm2 in scratch space
-            auto Phi1r_i_lelm1lm2 = Kokkos::View<double*>(team_member.team_scratch(0), num_channels);
-            Kokkos::parallel_for(
-                Kokkos::TeamVectorRange(team_member, num_channels),
-                [=] (const int k) {
-                    Phi1r_i_lelm1lm2(k) = 0.0;
-                });
-            team_member.team_barrier();
-            // compute Phi1r_i_lelm1lm2
-            for (int j=0; j<num_neigh(node); ++j) {
-                const int ij = i0 + j;
-                const std::size_t edge = static_cast<std::size_t>(ij);
-                Kokkos::parallel_for(
-                    Kokkos::TeamVectorRange(team_member, num_channels),
-                    [=] (const int k) {
-                        Phi1r_i_lelm1lm2(k) += R1(ij,lel1l2*num_channels+k) * Y(edge*num_lm+lm1) * H1(neigh_indices(ij),lm2,k);
-                    });
-            }
-            team_member.team_barrier();
-            // store Phi1r_i_lelm1lm2
-            Kokkos::parallel_for(
-                Kokkos::TeamVectorRange(team_member, num_channels),
-                [=] (const int k) {
-                    phi1r_data[node*phi1r_row_stride
-                        +static_cast<std::size_t>(lelm1lm2)*phi1r_channels
-                        +static_cast<std::size_t>(k)] =
-                        Phi1r_i_lelm1lm2(k);
-                });
-        });
-    Kokkos::fence();
-    // Compute Phi1 using CG coefficients
-    Kokkos::parallel_for("Compute Phi1",
-        Kokkos::TeamPolicy<>(num_nodes, Kokkos::AUTO, 32),
-        KOKKOS_LAMBDA (Kokkos::TeamPolicy<>::member_type team_member) {
-            const std::size_t node = static_cast<std::size_t>(
-                team_member.league_rank());
-            for (int p=0; p<Phi1_clebsch_gordan.size(); ++p) {
-                const double C = Phi1_clebsch_gordan(p);
-                Kokkos::parallel_for(
-                    Kokkos::TeamVectorRange(team_member, num_channels),
-                    [&] (const int k) {
-                        const std::size_t node_offset = node*phi1_row_stride;
-                        phi1_data[node_offset + static_cast<std::size_t>(
-                            Phi1_lme(p))*phi1_channels + static_cast<std::size_t>(k)] +=
-                            C * phi1r_data[node*phi1r_row_stride
-                                +static_cast<std::size_t>(Phi1_lelm1lm2(p))
-                                    *phi1r_channels +static_cast<std::size_t>(k)];
-                    });
-            }
-        });
-    Kokkos::fence();
-}
-
-template <typename Precision>
-void MACEKokkos<Precision>::compute_Phi1_streamed(
-    const int num_nodes,
-    Kokkos::View<const int*> node_types,
-    Kokkos::View<const int*> num_neigh,
-    Kokkos::View<const int*> neigh_indices,
-    Kokkos::View<const int*> neigh_types,
-    Kokkos::View<const double*> r)
-{
-    const bool async_inference = use_factorized_async_inference();
-    const auto execution_space = async_inference
-        ? factorized_execution_space : Kokkos::DefaultExecutionSpace();
-    if (Phi1r.extent(0) < num_nodes)
-        Kokkos::realloc(Phi1r, num_nodes, num_lelm1lm2, num_channels);
-    ensure_mh0_phi1_forward_capacity(num_nodes, num_channels);
-    if (async_inference) {
-        Kokkos::deep_copy(execution_space, Phi1r, Precision(0));
-        Kokkos::deep_copy(execution_space, Phi1, Precision(0));
-    } else {
-        Kokkos::deep_copy(Phi1r, Precision(0));
-        Kokkos::deep_copy(Phi1, Precision(0));
-    }
-
-    const int num_channels = this->num_channels;
-    const int num_lm = this->num_lm;
-    const int num_paths = Phi1_l.extent(0);
-    const int num_types = num_active_types;
-    const auto type_to_active = this->type_to_active;
-    const auto first_neigh = streamed_first_neigh;
-    const auto Phi1_lm1 = this->Phi1_lm1;
-    const auto Phi1_lm2 = this->Phi1_lm2;
-    const auto path_row_offsets = this->Phi1_path_row_offsets;
-    const auto radial_1 = this->radial_1;
-    const auto edge_weights = this->alchemical_edge_weights;
-    const auto Y = this->Y;
-    const auto H1 = this->H1;
-    auto Phi1r = this->Phi1r;
-    auto* const phi1r_data = Phi1r.data();
-    const std::size_t phi1r_channels = Phi1r.extent(2);
-    const std::size_t phi1r_row_stride = static_cast<std::size_t>(
-        Phi1r.extent(1))*phi1r_channels;
-
-#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
-    const Kokkos::TeamPolicy<> streamed_policy(
-        execution_space, num_nodes*num_paths, 1, 32);
-#else
-    const Kokkos::TeamPolicy<> streamed_policy(
-        execution_space, num_nodes*num_paths, Kokkos::AUTO, 32);
-#endif
-    Kokkos::parallel_for(
-        "MACEKokkos::compute_Phi1r_streamed",
-        streamed_policy,
-        KOKKOS_LAMBDA (Kokkos::TeamPolicy<>::member_type team_member) {
-            const std::size_t node = static_cast<std::size_t>(
-                team_member.league_rank()/num_paths);
-            const int path = team_member.league_rank()%num_paths;
-            const int row_begin = path_row_offsets(path);
-            const int row_end = path_row_offsets(path+1);
-            const int type_i = type_to_active(node_types(node));
-            const int i0 = first_neigh(node);
-            for (int j=0; j<num_neigh(node); ++j) {
-                const int ij = i0+j;
-                const std::size_t edge = static_cast<std::size_t>(ij);
-                const int type_j = type_to_active(neigh_types(ij));
-                const int edge_type = (type_i <= type_j)
-                    ? type_i*(2*num_types-type_i-1)/2+type_j
-                    : type_j*(2*num_types-type_j-1)/2+type_i;
-                const auto point = radial_1.evaluation_point(r(ij));
-                const Precision edge_weight = edge_weights.data() == nullptr
-                    ? Precision(1) : static_cast<Precision>(edge_weights(ij));
-                Kokkos::parallel_for(
-                    Kokkos::TeamVectorRange(team_member, num_channels),
-                    [=] (const int k) {
-                        const Precision radial = edge_weight
-                            * radial_1.evaluate_function(
-                                edge_type, point, path*num_channels+k);
-                        for (int row=row_begin; row<row_end; ++row)
-                            phi1r_data[node*phi1r_row_stride
-                                +static_cast<std::size_t>(row)*phi1r_channels
-                                +static_cast<std::size_t>(k)] += radial
-                                *Y(edge*num_lm+Phi1_lm1(row))
-                                *H1(neigh_indices(ij),Phi1_lm2(row),k);
-                    });
-            }
-        });
-
-    const auto Phi1_lme = this->Phi1_lme;
-    const auto Phi1_lelm1lm2 = this->Phi1_lelm1lm2;
-    const auto Phi1_clebsch_gordan = this->Phi1_clebsch_gordan;
-    auto Phi1 = this->Phi1;
-    auto* const phi1_data = Phi1.data();
-    const std::size_t phi1_channels = Phi1.extent(2);
-    const std::size_t phi1_row_stride = static_cast<std::size_t>(
-        Phi1.extent(1))*phi1_channels;
-    Kokkos::parallel_for(
-        "MACEKokkos::compute_Phi1_streamed",
-        Kokkos::TeamPolicy<>(
-            execution_space, num_nodes, Kokkos::AUTO, 32),
-        KOKKOS_LAMBDA (Kokkos::TeamPolicy<>::member_type team_member) {
-            const std::size_t node = static_cast<std::size_t>(
-                team_member.league_rank());
-            for (int p=0; p<Phi1_clebsch_gordan.size(); ++p) {
-                const Precision coefficient = Phi1_clebsch_gordan(p);
-                Kokkos::parallel_for(
-                    Kokkos::TeamVectorRange(team_member, num_channels),
-                    [=] (const int k) {
-                        phi1_data[node*phi1_row_stride
-                            +static_cast<std::size_t>(Phi1_lme(p))*phi1_channels
-                            +static_cast<std::size_t>(k)] += coefficient
-                            *phi1r_data[node*phi1r_row_stride
-                                +static_cast<std::size_t>(Phi1_lelm1lm2(p))
-                                    *phi1r_channels +static_cast<std::size_t>(k)];
-                    });
-            }
-        });
-    complete_device_stage("MACEKokkos::compute_Phi1_streamed");
 }
 
 template <typename Precision>
@@ -1873,527 +1393,6 @@ void MACEKokkos<Precision>::compute_Phi1_streamed_jit(
     throw std::runtime_error(
         "Execution R1 JIT forward requires a loaded plugin.");
 }
-
-template <typename Precision>
-void MACEKokkos<Precision>::reverse_Phi1(
-    const int num_nodes,
-    Kokkos::View<const int*> num_neigh,
-    Kokkos::View<const int*> neigh_indices,
-    Kokkos::View<const double*> xyz,
-    Kokkos::View<const double*> r,
-    bool zero_dxyz,
-    bool zero_H1_adj)
-{
-    if (dPhi1r.extent(0) < Phi1r.extent(0))
-        Kokkos::realloc(dPhi1r, Phi1r.extent(0), Phi1r.extent(1), Phi1r.extent(2));
-    if (node_forces.size() != xyz.size())
-        Kokkos::resize(node_forces, xyz.size());
-    if (H1_adj.extent(0) < H1.extent(0))
-        Kokkos::resize(H1_adj, H1.extent(0), H1.extent(1), H1.extent(2));
-    if (zero_dxyz)
-        Kokkos::deep_copy(node_forces, 0.0);
-    Kokkos::deep_copy(dPhi1r, 0.0);
-    if (zero_H1_adj)
-        Kokkos::deep_copy(H1_adj, 0.0);
-
-    const auto num_lm = this->num_lm;
-    const auto num_channels = this->num_channels;
-    const auto num_lelm1lm2 = this->num_lelm1lm2;
-    const auto Phi1_lm1 = this->Phi1_lm1;
-    const auto Phi1_lm2 = this->Phi1_lm2;
-    const auto Phi1_lel1l2 = this->Phi1_lel1l2;
-    const auto Phi1_lme = this->Phi1_lme;
-    const auto Phi1_lelm1lm2 = this->Phi1_lelm1lm2;
-    const auto Phi1_clebsch_gordan = this->Phi1_clebsch_gordan;
-    const auto R1 = this->R1;
-    const auto R1_deriv = this->R1_deriv;
-    const auto Y = this->Y;
-    const auto Y_grad = this->Y_grad;
-    const auto H1 = this->H1;
-    const auto H1_adj = this->H1_adj;
-    const auto node_forces = this->node_forces;
-    auto dPhi1r = this->dPhi1r;
-    auto dPhi1 = this->dPhi1;
-    auto* const dphi1r_data = dPhi1r.data();
-    const Precision* const dphi1_data = dPhi1.data();
-    const std::size_t dphi1r_channels = dPhi1r.extent(2);
-    const std::size_t dphi1_channels = dPhi1.extent(2);
-    const std::size_t dphi1r_row_stride = static_cast<std::size_t>(
-        dPhi1r.extent(1))*dphi1r_channels;
-    const std::size_t dphi1_row_stride = static_cast<std::size_t>(
-        dPhi1.extent(1))*dphi1_channels;
-
-    // Compute dE/dPhi1 (named dPhi1)
-    Kokkos::parallel_for("Reverse Phi1",
-        Kokkos::TeamPolicy<>(num_nodes, Kokkos::AUTO, 32),
-        KOKKOS_LAMBDA (Kokkos::TeamPolicy<>::member_type team_member) {
-            const std::size_t node = static_cast<std::size_t>(
-                team_member.league_rank());
-            for (int p=0; p<Phi1_clebsch_gordan.size(); ++p) {
-                const double C = Phi1_clebsch_gordan(p);
-                Kokkos::parallel_for(
-                    Kokkos::TeamVectorRange(team_member, num_channels),
-                    [&] (const int k) {
-                        dphi1r_data[node*dphi1r_row_stride
-                            +static_cast<std::size_t>(Phi1_lelm1lm2(p))
-                                *dphi1r_channels +static_cast<std::size_t>(k)] +=
-                            C * dphi1_data[node*dphi1_row_stride
-                                +static_cast<std::size_t>(Phi1_lme(p))
-                                    *dphi1_channels +static_cast<std::size_t>(k)];
-                    });
-            }
-        });
-
-    Kokkos::View<int*> first_neigh("first_neigh", num_nodes);
-    Kokkos::parallel_scan("first_neigh",
-        num_nodes,
-        KOKKOS_LAMBDA (const int i, int& update, const bool final) {
-            const int num_neigh_i = num_neigh(i);
-            if (final)
-                first_neigh(i) = update;
-            update += num_neigh_i;
-        });
-    Kokkos::fence();
-
-    Kokkos::parallel_for("Reverse Phi1r",
-        Kokkos::TeamPolicy<>(num_nodes, Kokkos::AUTO, 32),
-        KOKKOS_LAMBDA (Kokkos::TeamPolicy<>::member_type team_member) {
-            const std::size_t node = static_cast<std::size_t>(
-                team_member.league_rank());
-            const int i0 = first_neigh(node);
-            for (int j=0; j<num_neigh(node); ++j) {
-                const int ij = i0 + j;
-                const std::size_t edge = static_cast<std::size_t>(ij);
-                const std::size_t source = static_cast<std::size_t>(
-                    neigh_indices(ij));
-                double f_x, f_y, f_z;
-                Kokkos::parallel_reduce(
-                    Kokkos::TeamThreadRange(team_member, num_lelm1lm2),
-                    [=] (const int lelm1lm2, double& f_x, double& f_y, double& f_z) {
-                        const int lm1 = Phi1_lm1(lelm1lm2);
-                        const int lm2 = Phi1_lm2(lelm1lm2);
-                        const int lel1l2 = Phi1_lel1l2(lelm1lm2);
-                        double t1, t2;
-                        Kokkos::parallel_reduce(
-                            Kokkos::ThreadVectorRange(team_member, num_channels),
-                            [=] (const int k, double& t1, double& t2) {
-                                const Precision adjoint = dphi1r_data[
-                                    node*dphi1r_row_stride
-                                    +static_cast<std::size_t>(lelm1lm2)
-                                        *dphi1r_channels
-                                    +static_cast<std::size_t>(k)];
-                                t1 += R1_deriv(ij,lel1l2*num_channels+k) * H1(source,lm2,k) * adjoint;
-                                t2 += R1(ij,lel1l2*num_channels+k) * H1(source,lm2,k) * adjoint;
-                                Kokkos::atomic_add(
-                                    &H1_adj(source,lm2,k),
-                                    R1(ij,lel1l2*num_channels+k) * Y(edge*num_lm+lm1) * adjoint);
-                            }, t1, t2);
-                        f_x += t1*xyz(3*edge)/r(ij)*Y(edge*num_lm+lm1) + t2*Y_grad(3*edge*num_lm+lm1);
-                        f_y += t1*xyz(3*edge+1)/r(ij)*Y(edge*num_lm+lm1) + t2*Y_grad((3*edge+1)*num_lm+lm1);
-                        f_z += t1*xyz(3*edge+2)/r(ij)*Y(edge*num_lm+lm1) + t2*Y_grad((3*edge+2)*num_lm+lm1);
-                    }, f_x, f_y, f_z);
-                team_member.team_barrier();
-                Kokkos::single(Kokkos::PerTeam(team_member), [=]() {
-                    node_forces(3*edge)   -= f_x;
-                    node_forces(3*edge+1) -= f_y;
-                    node_forces(3*edge+2) -= f_z;
-                });
-            }
-        });
-    Kokkos::fence();
-}
-
-template <typename Precision>
-void MACEKokkos<Precision>::reverse_Phi1_streamed(
-    const int num_nodes,
-    Kokkos::View<const int*> node_types,
-    Kokkos::View<const int*> num_neigh,
-    Kokkos::View<const int*> neigh_indices,
-    Kokkos::View<const int*> neigh_types,
-    Kokkos::View<const double*> xyz,
-    Kokkos::View<const double*> r,
-    bool zero_dxyz,
-    bool zero_H1_adj)
-{
-    if (dPhi1r.extent(0) < static_cast<std::size_t>(num_nodes))
-        Kokkos::realloc(dPhi1r, num_nodes, num_lelm1lm2, num_channels);
-    if (node_forces.size() != xyz.size())
-        Kokkos::resize(node_forces, xyz.size());
-    if (H1_adj.extent(0) < H1.extent(0))
-        Kokkos::resize(H1_adj, H1.extent(0), H1.extent(1), H1.extent(2));
-    if (zero_dxyz)
-        Kokkos::deep_copy(node_forces, 0.0);
-    Kokkos::deep_copy(dPhi1r, 0.0);
-    if (zero_H1_adj)
-        Kokkos::deep_copy(H1_adj, 0.0);
-
-    const int num_channels = this->num_channels;
-    const int num_lm = this->num_lm;
-    const int source_harmonics = this->num_LM;
-    const int num_paths = Phi1_l.extent(0);
-    const int num_types = num_active_types;
-    const auto Phi1_lme = this->Phi1_lme;
-    const auto Phi1_lelm1lm2 = this->Phi1_lelm1lm2;
-    const auto Phi1_clebsch_gordan = this->Phi1_clebsch_gordan;
-    const auto dPhi1 = this->dPhi1;
-    auto dPhi1r = this->dPhi1r;
-    auto* const dphi1r_data = dPhi1r.data();
-    const Precision* const dphi1_data = dPhi1.data();
-    const std::size_t dphi1r_channels = dPhi1r.extent(2);
-    const std::size_t dphi1_channels = dPhi1.extent(2);
-    const std::size_t dphi1r_row_stride = static_cast<std::size_t>(
-        dPhi1r.extent(1))*dphi1r_channels;
-    const std::size_t dphi1_row_stride = static_cast<std::size_t>(
-        dPhi1.extent(1))*dphi1_channels;
-
-    Kokkos::parallel_for(
-        "MACEKokkos::reverse_Phi1_streamed",
-        Kokkos::TeamPolicy<>(num_nodes, Kokkos::AUTO, 32),
-        KOKKOS_LAMBDA (Kokkos::TeamPolicy<>::member_type team_member) {
-            const std::size_t node = static_cast<std::size_t>(
-                team_member.league_rank());
-            for (int p=0; p<Phi1_clebsch_gordan.size(); ++p) {
-                const Precision coefficient = Phi1_clebsch_gordan(p);
-                Kokkos::parallel_for(
-                    Kokkos::TeamVectorRange(team_member, num_channels),
-                    [=] (const int k) {
-                        dphi1r_data[node*dphi1r_row_stride
-                            +static_cast<std::size_t>(Phi1_lelm1lm2(p))
-                                *dphi1r_channels +static_cast<std::size_t>(k)] +=
-                            coefficient * dphi1_data[node*dphi1_row_stride
-                                +static_cast<std::size_t>(Phi1_lme(p))
-                                    *dphi1_channels +static_cast<std::size_t>(k)];
-                    });
-            }
-        });
-
-    const auto type_to_active = this->type_to_active;
-    const auto first_neigh = streamed_first_neigh;
-    const auto Phi1_lm1 = this->Phi1_lm1;
-    const auto Phi1_lm2 = this->Phi1_lm2;
-    const auto path_row_offsets = this->Phi1_path_row_offsets;
-    const auto radial_1 = this->radial_1;
-    const auto edge_receivers = streamed_edge_receivers;
-    const auto Y = this->Y;
-    const auto Y_grad = this->Y_grad;
-    const auto H1 = this->H1;
-    auto H1_adj = this->H1_adj;
-    Kokkos::View<double***,Kokkos::LayoutRight> source_adjoint;
-    if constexpr (std::is_same_v<Precision,float>) {
-        if (H1_adj_fp64_accumulator.extent(0) != H1_adj.extent(0)
-            || H1_adj_fp64_accumulator.extent(1) != H1_adj.extent(1)
-            || H1_adj_fp64_accumulator.extent(2) != H1_adj.extent(2)) {
-            ++generic_phi1_source_adjoint_allocation_count;
-            Kokkos::realloc(
-                H1_adj_fp64_accumulator,
-                H1_adj.extent(0), H1_adj.extent(1), H1_adj.extent(2));
-        }
-        source_adjoint = H1_adj_fp64_accumulator;
-        const std::size_t entries = H1_adj.size();
-        Kokkos::parallel_for(
-            "MACEKokkos::initialize_Phi1_source_adjoint_fp64",
-            Kokkos::RangePolicy<
-                Kokkos::DefaultExecutionSpace,
-                Kokkos::IndexType<std::size_t>>(0, entries),
-            KOKKOS_LAMBDA (const std::size_t entry) {
-                source_adjoint.data()[entry] = H1_adj.data()[entry];
-            });
-    } else {
-        source_adjoint = H1_adj;
-    }
-    auto node_forces = this->node_forces;
-
-    const auto finalize_source_adjoint = [&] () {
-        if constexpr (std::is_same_v<Precision,float>) {
-            const std::size_t entries = H1_adj.size();
-            Kokkos::parallel_for(
-                "MACEKokkos::finalize_Phi1_source_adjoint_fp32",
-                Kokkos::RangePolicy<
-                    Kokkos::DefaultExecutionSpace,
-                    Kokkos::IndexType<std::size_t>>(0, entries),
-                KOKKOS_LAMBDA (const std::size_t entry) {
-                    H1_adj.data()[entry] = static_cast<float>(
-                        source_adjoint.data()[entry]);
-                });
-        }
-    };
-
-#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
-    const int num_edges = neigh_indices.extent(0);
-    using team_member_type = Kokkos::TeamPolicy<>::member_type;
-    if (supports_fused_streamed_reverse()) {
-        constexpr int edges_per_team = 8;
-        Kokkos::parallel_for(
-            "MACEKokkos::reverse_Phi1r_streamed_fused_atomics",
-            Kokkos::TeamPolicy<>(
-                (num_edges+edges_per_team-1)/edges_per_team,
-                edges_per_team, 32),
-            KOKKOS_LAMBDA (team_member_type team_member) {
-                const int edge_begin = team_member.league_rank()*edges_per_team;
-                const int edge_count = Kokkos::min(
-                    edges_per_team, num_edges-edge_begin);
-                Kokkos::parallel_for(
-                    Kokkos::TeamThreadRange(team_member, edge_count),
-                    [=] (const int edge_offset) {
-                        const int ij = edge_begin+edge_offset;
-                        const std::size_t edge = static_cast<std::size_t>(ij);
-                        const std::size_t receiver = static_cast<std::size_t>(
-                            edge_receivers(ij));
-                        const std::size_t source = static_cast<std::size_t>(
-                            neigh_indices(ij));
-                        const int type_i = type_to_active(node_types(receiver));
-                        const int type_j = type_to_active(neigh_types(ij));
-                        const int edge_type = (type_i <= type_j)
-                            ? type_i*(2*num_types-type_i-1)/2+type_j
-                            : type_j*(2*num_types-type_j-1)/2+type_i;
-                        const auto point = radial_1.evaluation_point(r(ij));
-                        const Precision x_over_r = static_cast<Precision>(
-                            xyz(3*edge)/r(ij));
-                        const Precision y_over_r = static_cast<Precision>(
-                            xyz(3*edge+1)/r(ij));
-                        const Precision z_over_r = static_cast<Precision>(
-                            xyz(3*edge+2)/r(ij));
-                        Precision f_x, f_y, f_z;
-                        Kokkos::parallel_reduce(
-                            Kokkos::ThreadVectorRange(team_member, num_channels),
-                            [=] (const int k,
-                                 Precision& f_x,
-                                 Precision& f_y,
-                                 Precision& f_z) {
-                                Precision h1_contributions[
-                                    streamed_fused_max_num_LM] = {};
-                                for (int path=0; path<num_paths; ++path) {
-                                    Precision radial, radial_derivative;
-                                    radial_1.evaluate_function(
-                                        edge_type, point, path*num_channels+k,
-                                        radial, radial_derivative);
-                                    const int row_begin = path_row_offsets(path);
-                                    const int row_end = path_row_offsets(path+1);
-                                    for (int row=row_begin; row<row_end; ++row) {
-                                        const int lm1 = Phi1_lm1(row);
-                                        const int lm2 = Phi1_lm2(row);
-                                        const Precision adjoint = dphi1r_data[
-                                            receiver*dphi1r_row_stride
-                                            +static_cast<std::size_t>(row)
-                                                *dphi1r_channels
-                                            +static_cast<std::size_t>(k)];
-                                        const Precision neighbor_feature =
-                                            H1(source,lm2,k);
-                                        const Precision radial_force =
-                                            radial_derivative*neighbor_feature*adjoint;
-                                        const Precision angular_force =
-                                            radial*neighbor_feature*adjoint;
-                                        f_x += radial_force*x_over_r
-                                            *Y(edge*num_lm+lm1)
-                                            +angular_force*Y_grad(3*edge*num_lm+lm1);
-                                        f_y += radial_force*y_over_r
-                                            *Y(edge*num_lm+lm1)
-                                            +angular_force*Y_grad(
-                                                (3*edge+1)*num_lm+lm1);
-                                        f_z += radial_force*z_over_r
-                                            *Y(edge*num_lm+lm1)
-                                            +angular_force*Y_grad(
-                                                (3*edge+2)*num_lm+lm1);
-                                        h1_contributions[lm2] += radial
-                                            *Y(edge*num_lm+lm1)*adjoint;
-                                    }
-                                }
-                                for (int lm2=0; lm2<source_harmonics; ++lm2)
-                                    Kokkos::atomic_add(
-                                        &source_adjoint(source,lm2,k),
-                                        static_cast<double>(h1_contributions[lm2]));
-                            }, f_x, f_y, f_z);
-                        Kokkos::single(
-                            Kokkos::PerThread(team_member), [=]() {
-                                node_forces(3*edge) -= f_x;
-                                node_forces(3*edge+1) -= f_y;
-                                node_forces(3*edge+2) -= f_z;
-                            });
-                    });
-            });
-        finalize_source_adjoint();
-        Kokkos::fence();
-        return;
-    }
-    if (num_edges <= streamed_edge_owned_limit) {
-        const auto process_edge = KOKKOS_LAMBDA(
-        const team_member_type& team_member,
-        const int ij, const int i, const int type_i) {
-        const std::size_t edge = static_cast<std::size_t>(ij);
-        const std::size_t receiver = static_cast<std::size_t>(i);
-        const std::size_t source = static_cast<std::size_t>(neigh_indices(ij));
-        const int type_j = type_to_active(neigh_types(ij));
-        const int edge_type = (type_i <= type_j)
-            ? type_i*(2*num_types-type_i-1)/2+type_j
-            : type_j*(2*num_types-type_j-1)/2+type_i;
-        const auto point = radial_1.evaluation_point(r(ij));
-        const double r_inv = 1.0/r(ij);
-        double f_x, f_y, f_z;
-        Kokkos::parallel_reduce(
-            Kokkos::TeamThreadRange(team_member, num_paths),
-            [=] (const int path, double& f_x, double& f_y, double& f_z) {
-                const int row_begin = path_row_offsets(path);
-                const int row_end = path_row_offsets(path+1);
-                double path_fx, path_fy, path_fz;
-                Kokkos::parallel_reduce(
-                    Kokkos::ThreadVectorRange(team_member, num_channels),
-                    [=] (const int k,
-                         double& path_fx,
-                         double& path_fy,
-                         double& path_fz) {
-                        Precision radial, radial_derivative;
-                        radial_1.evaluate_function(
-                            edge_type, point, path*num_channels+k,
-                            radial, radial_derivative);
-                        for (int row=row_begin; row<row_end; ++row) {
-                            const int lm1 = Phi1_lm1(row);
-                            const int lm2 = Phi1_lm2(row);
-                            const Precision adjoint = dphi1r_data[
-                                receiver*dphi1r_row_stride
-                                +static_cast<std::size_t>(row)*dphi1r_channels
-                                +static_cast<std::size_t>(k)];
-                            const Precision neighbor_feature = H1(source,lm2,k);
-                            const Precision radial_force =
-                                radial_derivative*neighbor_feature*adjoint;
-                            const Precision angular_force =
-                                radial*neighbor_feature*adjoint;
-                            path_fx += radial_force*xyz(3*edge)*r_inv
-                                *Y(edge*num_lm+lm1)
-                                +angular_force*Y_grad(3*edge*num_lm+lm1);
-                            path_fy += radial_force*xyz(3*edge+1)*r_inv
-                                *Y(edge*num_lm+lm1)
-                                +angular_force*Y_grad((3*edge+1)*num_lm+lm1);
-                            path_fz += radial_force*xyz(3*edge+2)*r_inv
-                                *Y(edge*num_lm+lm1)
-                                +angular_force*Y_grad((3*edge+2)*num_lm+lm1);
-                            Kokkos::atomic_add(
-                                &source_adjoint(source,lm2,k),
-                                static_cast<double>(
-                                    radial*Y(edge*num_lm+lm1)*adjoint));
-                        }
-                    }, path_fx, path_fy, path_fz);
-                f_x += path_fx;
-                f_y += path_fy;
-                f_z += path_fz;
-            }, f_x, f_y, f_z);
-        Kokkos::single(Kokkos::PerTeam(team_member), [=]() {
-            node_forces(3*edge) -= f_x;
-            node_forces(3*edge+1) -= f_y;
-            node_forces(3*edge+2) -= f_z;
-        });
-    };
-
-        constexpr int edges_per_team = 8;
-        const int team_size = std::max(1, std::min(num_paths, 8));
-        Kokkos::parallel_for(
-            "MACEKokkos::reverse_Phi1r_streamed_edge_owned",
-            Kokkos::TeamPolicy<>(
-                (num_edges+edges_per_team-1)/edges_per_team,
-                team_size, 32),
-            KOKKOS_LAMBDA (team_member_type team_member) {
-                const int edge_begin = team_member.league_rank()*edges_per_team;
-                const int proposed_end = edge_begin+edges_per_team;
-                const int edge_end = proposed_end < num_edges
-                    ? proposed_end : num_edges;
-                for (int ij=edge_begin; ij<edge_end; ++ij) {
-                    const int i = edge_receivers(ij);
-                    const int type_i = type_to_active(node_types(i));
-                    process_edge(team_member, ij, i, type_i);
-                }
-            });
-        finalize_source_adjoint();
-        Kokkos::fence();
-        return;
-    }
-#endif
-
-#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
-    const int team_size = std::max(1, std::min(num_paths, 8));
-    const Kokkos::TeamPolicy<> streamed_policy(
-        num_nodes, team_size, 32);
-#else
-    const Kokkos::TeamPolicy<> streamed_policy(
-        num_nodes, Kokkos::AUTO, 32);
-#endif
-    Kokkos::parallel_for(
-        "MACEKokkos::reverse_Phi1r_streamed",
-        streamed_policy,
-        KOKKOS_LAMBDA (Kokkos::TeamPolicy<>::member_type team_member) {
-            const std::size_t node = static_cast<std::size_t>(
-                team_member.league_rank());
-            const int type_i = type_to_active(node_types(node));
-            const int i0 = first_neigh(node);
-            for (int j=0; j<num_neigh(node); ++j) {
-                const int ij = i0+j;
-                const std::size_t edge = static_cast<std::size_t>(ij);
-                const std::size_t source = static_cast<std::size_t>(
-                    neigh_indices(ij));
-                const int type_j = type_to_active(neigh_types(ij));
-                const int edge_type = (type_i <= type_j)
-                    ? type_i*(2*num_types-type_i-1)/2+type_j
-                    : type_j*(2*num_types-type_j-1)/2+type_i;
-                const auto point = radial_1.evaluation_point(r(ij));
-                const double r_inv = 1.0/r(ij);
-                double f_x, f_y, f_z;
-                Kokkos::parallel_reduce(
-                    Kokkos::TeamThreadRange(team_member, num_paths),
-                    [=] (const int path, double& f_x, double& f_y, double& f_z) {
-                        const int row_begin = path_row_offsets(path);
-                        const int row_end = path_row_offsets(path+1);
-                        double path_fx, path_fy, path_fz;
-                        Kokkos::parallel_reduce(
-                            Kokkos::ThreadVectorRange(team_member, num_channels),
-                            [=] (const int k,
-                                 double& path_fx,
-                                 double& path_fy,
-                                 double& path_fz) {
-                                Precision radial, radial_derivative;
-                                radial_1.evaluate_function(
-                                    edge_type, point, path*num_channels+k,
-                                    radial, radial_derivative);
-                                for (int row=row_begin; row<row_end; ++row) {
-                                    const int lm1 = Phi1_lm1(row);
-                                    const int lm2 = Phi1_lm2(row);
-                                    const Precision adjoint = dphi1r_data[
-                                        node*dphi1r_row_stride
-                                        +static_cast<std::size_t>(row)
-                                            *dphi1r_channels
-                                        +static_cast<std::size_t>(k)];
-                                    const Precision neighbor_feature = H1(source,lm2,k);
-                                    const Precision radial_force =
-                                        radial_derivative*neighbor_feature*adjoint;
-                                    const Precision angular_force =
-                                        radial*neighbor_feature*adjoint;
-                                    path_fx += radial_force*xyz(3*edge)*r_inv
-                                        *Y(edge*num_lm+lm1)
-                                        +angular_force*Y_grad(3*edge*num_lm+lm1);
-                                    path_fy += radial_force*xyz(3*edge+1)*r_inv
-                                        *Y(edge*num_lm+lm1)
-                                        +angular_force*Y_grad((3*edge+1)*num_lm+lm1);
-                                    path_fz += radial_force*xyz(3*edge+2)*r_inv
-                                        *Y(edge*num_lm+lm1)
-                                        +angular_force*Y_grad((3*edge+2)*num_lm+lm1);
-                                    Kokkos::atomic_add(
-                                        &source_adjoint(source,lm2,k),
-                                        static_cast<double>(
-                                            radial*Y(edge*num_lm+lm1)*adjoint));
-                                }
-                            }, path_fx, path_fy, path_fz);
-                        f_x += path_fx;
-                        f_y += path_fy;
-                        f_z += path_fz;
-                    }, f_x, f_y, f_z);
-                Kokkos::single(Kokkos::PerTeam(team_member), [=]() {
-                    node_forces(3*edge) -= f_x;
-                    node_forces(3*edge+1) -= f_y;
-                    node_forces(3*edge+2) -= f_z;
-                });
-            }
-        });
-    finalize_source_adjoint();
-    Kokkos::fence();
-}
-
 
 template class MACEKokkos<float>;
 template class MACEKokkos<double>;

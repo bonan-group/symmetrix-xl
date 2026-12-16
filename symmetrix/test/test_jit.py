@@ -462,7 +462,13 @@ def test_packaged_nvrtc_library_is_exposed_to_native_loader(jit, tmp_path, monke
     library = package / "lib" / "libnvrtc.so.13"
     library.parent.mkdir(parents=True)
     library.write_bytes(b"synthetic NVRTC library")
-    monkeypatch.delenv(jit.NVRTC_LIBRARY_ENVIRONMENT_VARIABLE, raising=False)
+    loaded = []
+    unset_before = os.environ.get(jit.NVRTC_LIBRARY_ENVIRONMENT_VARIABLE)
+    monkeypatch.setattr(
+        jit.ctypes,
+        "CDLL",
+        lambda path, *, mode: loaded.append((path, mode)) or object(),
+    )
     monkeypatch.setattr(
         importlib.util,
         "find_spec",
@@ -476,8 +482,24 @@ def test_packaged_nvrtc_library_is_exposed_to_native_loader(jit, tmp_path, monke
         ),
     )
 
-    assert jit._discover_packaged_nvrtc_library() == str(library.resolve())
-    assert os.environ[jit.NVRTC_LIBRARY_ENVIRONMENT_VARIABLE] == str(library.resolve())
+    with monkeypatch.context() as scope:
+        # The discovery writes its answer into the process environment, and a
+        # `delenv` of a variable that is absent records nothing to restore, so
+        # the write would outlive this test and hand every later NVRTC user
+        # this synthetic file.  Recording the pre-test state first lets the
+        # context's teardown delete the path the discovery sets.
+        scope.setenv(jit.NVRTC_LIBRARY_ENVIRONMENT_VARIABLE, "")
+        scope.delenv(jit.NVRTC_LIBRARY_ENVIRONMENT_VARIABLE)
+        assert jit._discover_packaged_nvrtc_library() == str(library.resolve())
+        assert os.environ[jit.NVRTC_LIBRARY_ENVIRONMENT_VARIABLE] == str(
+            library.resolve()
+        )
+    # The wheel library is loaded globally before any consumer needs it: the
+    # native loader must see a real libnvrtc handle, not the builtins one.
+    assert loaded == [(str(library.resolve()), ctypes.RTLD_GLOBAL)]
+    # The path the discovery exposes names this test's synthetic file, so it
+    # must not outlive the test: a later NVRTC user would load it and fail.
+    assert os.environ.get(jit.NVRTC_LIBRARY_ENVIRONMENT_VARIABLE) == unset_before
 
 
 def test_cuda13_packaged_nvrtc_library_uses_unified_namespace(
@@ -490,7 +512,7 @@ def test_cuda13_packaged_nvrtc_library_uses_unified_namespace(
     library.write_bytes(b"synthetic CUDA 13 NVRTC library")
     builtins.write_bytes(b"synthetic CUDA 13 NVRTC builtins")
     loaded = []
-    monkeypatch.delenv(jit.NVRTC_LIBRARY_ENVIRONMENT_VARIABLE, raising=False)
+    unset_before = os.environ.get(jit.NVRTC_LIBRARY_ENVIRONMENT_VARIABLE)
     monkeypatch.setattr(
         jit.ctypes,
         "CDLL",
@@ -509,9 +531,24 @@ def test_cuda13_packaged_nvrtc_library_uses_unified_namespace(
         ),
     )
 
-    assert jit._discover_packaged_nvrtc_library("cuda13") == str(library.resolve())
-    assert os.environ[jit.NVRTC_LIBRARY_ENVIRONMENT_VARIABLE] == str(library.resolve())
-    assert loaded == [(str(builtins.resolve()), ctypes.RTLD_GLOBAL)]
+    with monkeypatch.context() as scope:
+        # Same contract as the cuda_nvrtc test: record the pre-test state so
+        # this teardown deletes the path the discovery writes.
+        scope.setenv(jit.NVRTC_LIBRARY_ENVIRONMENT_VARIABLE, "")
+        scope.delenv(jit.NVRTC_LIBRARY_ENVIRONMENT_VARIABLE)
+        assert jit._discover_packaged_nvrtc_library("cuda13") == str(library.resolve())
+        assert os.environ[jit.NVRTC_LIBRARY_ENVIRONMENT_VARIABLE] == str(
+            library.resolve()
+        )
+    # libnvrtc is loaded first so gpulite's substring discovery cannot return
+    # the builtins handle for the NVRTC API; the builtins stay globally loaded.
+    assert loaded == [
+        (str(library.resolve()), ctypes.RTLD_GLOBAL),
+        (str(builtins.resolve()), ctypes.RTLD_GLOBAL),
+    ]
+    # Same contract as the cuda_nvrtc test: the exposed path is this test's
+    # synthetic library and must not survive into the rest of the session.
+    assert os.environ.get(jit.NVRTC_LIBRARY_ENVIRONMENT_VARIABLE) == unset_before
 
 
 def test_cache_key_is_canonical_and_covers_all_inputs(jit):
@@ -587,6 +624,20 @@ def test_cache_root_precedence(jit, monkeypatch, tmp_path):
     assert jit.jit_cache_root() == environment
     monkeypatch.delenv(jit.CACHE_ENVIRONMENT_VARIABLE)
     assert jit.jit_cache_root() == xdg / "symmetrix" / "execution-jit"
+    assert jit.default_jit_cache_root() == xdg / "symmetrix" / "execution-jit"
+    # The production root ignores the session override; the session root does
+    # not. One definition of the default backs both.
+    assert jit.default_jit_cache_root() == jit.jit_cache_root()
+
+
+def test_default_cache_root_ignores_the_session_override(jit, monkeypatch, tmp_path):
+    session = tmp_path / "session"
+    monkeypatch.setenv(jit.CACHE_ENVIRONMENT_VARIABLE, str(session))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
+    assert jit.jit_cache_root() == session
+    assert jit.default_jit_cache_root() == (
+        tmp_path / "xdg" / "symmetrix" / "execution-jit"
+    )
 
 
 def test_host_cxx_environment_ignores_ambient_include_paths(jit, monkeypatch):

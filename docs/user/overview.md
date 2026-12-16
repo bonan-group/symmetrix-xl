@@ -49,15 +49,15 @@ and LAMMPS/MPI are unsupported where not stated below; repaired-wheel inclusion
 remains an open gate. Ordinary MACE HIP does not imply Polar HIP support.
 
 Released Polar-M CPU/CUDA FP32/FP64 remains qualified. Polar S/M/L HIP
-`gfx1151` source-build/runtime evidence covers FP32/FP64, `reference` and
-`direct`, single-GPU molecule, slab, and bulk energy/forces/stress. HIP wheels,
+`gfx1151` source-build/runtime evidence covers FP32/FP64 direct execution on
+single-GPU molecule, slab, and bulk energy/forces/stress. HIP wheels,
 other HIP architectures, multi-GPU/distributed execution, PME publication,
 and distributed Polar LAMMPS remain outside this support contract.
 
 MACELES is implemented for one fully periodic or nonperiodic ASE structure on
 CPU/OpenMP, CUDA, and HIP in FP32/FP64. The checkpoint-free qualification
-packet passed on CPU/OpenMP and HIP `gfx1151` for FP32/FP64, reference/direct
-routing, periodic and nonperiodic structures, and energy, forces, stress, and
+packet passed on CPU/OpenMP and HIP `gfx1151` for FP32/FP64 direct execution,
+periodic and nonperiodic structures, and energy, forces, stress, and
 latent charges. Mixed periodicity, batches, fixed workspace, alchemical
 mixing, Metal, multi-GPU/distributed execution, and LAMMPS are excluded. HIP
 remains experimental and source-build/runtime only; HIP wheels and other HIP
@@ -89,10 +89,23 @@ efficiency.
 
 ## Demonstrated Speed
 
-The Symmetrix-XL paper reports the matched performance study, including the
-model, graph policy, hardware, warmup, and measurement protocol. Release
-documentation does not reproduce timings from comparison packages; consult the
-paper when evaluating performance claims.
+![Symmetrix-XL and upstream Symmetrix throughput in million atom-steps per second on RTX 5090 and A100](../figures/symmetrix-xl-release-performance.png)
+
+The release series uses MACE-OMAT-0 medium in FP32 on 40,000 cubic SrTiO₃
+atoms. Points show median throughput over ten complete ASE calls for energy,
+forces, and stress after warm-up. Symmetrix-XL uses a 6.0 Å model cutoff and a
+0.5 Å neighbor skin.
+
+On December 16, 2026, Symmetrix-XL v0.3.0 staged (build `ea530d31`)
+reached 2.225 million atom-steps/s on the RTX 5090 and 0.894 on the A100.
+Upstream Symmetrix v0.3.0 reached 1.437 and 0.867, respectively, using its
+`MACEFoundation` ASE calculator. The upstream builds omitted the NequIP target
+and retained the MACE foundation target. [Upstream release](https://github.com/wcwitt/symmetrix/releases/tag/v0.3.0)
+
+The published `mace-torch` + cuEquivariance reference is 0.0390 million
+atom-steps/s for a separate 5,000-atom RTX 5090 benchmark. That baseline
+builds the exact 6.0 Å graph as part of the complete ASE call.
+[Fu et al., Fig. 2a](https://arxiv.org/html/2610.01036v1#S7.F2)
 
 ## How Execution Is Chosen
 
@@ -109,12 +122,9 @@ capacity mode on CPU and GPU backends. Request `dtype="float64"` explicitly
 when a calculation requires higher numerical precision; JIT artifacts are
 precision-specific.
 
-`non-compiled` is the explicit compiler-free debug path. It is useful when
-diagnosing a direct artifact or checking compatibility, but it is not optimized
-and has no performance guarantee. `generic` is its deprecated compatibility
-alias.
-Historical `materialized` and other compatibility modes remain available only
-where the current support matrix permits them.
+mace-torch is the reference implementation and comparison path. Symmetrix
+serves only the prepared direct route; incompatibilities fail clearly rather
+than silently changing algorithms or falling back to another implementation.
 
 ## What Is Installed
 

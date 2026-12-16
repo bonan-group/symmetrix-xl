@@ -88,6 +88,21 @@ NATIVE_UNPREFIXED = frozenset(
         "cuda_r1_identity.hpp",
         "device_backend.cpp",
         "device_backend.hpp",
+        # Shared Execution JIT substrate: process spawn, host policy, codegen
+        # identities, stage cache, and artifact prepare. No model family owns
+        # these; the family-facing plugins and renderers keep their prefixes.
+        "jit_artifact_prepare.cpp",
+        "jit_artifact_prepare.hpp",
+        "jit_codegen_core.cpp",
+        "jit_codegen_core.hpp",
+        "jit_device_plugin_launch_grid.hpp",
+        "jit_host_policy.cpp",
+        "jit_host_policy.hpp",
+        "jit_process.cpp",
+        "jit_process.hpp",
+        "jit_stage_cache.cpp",
+        "jit_stage_cache.hpp",
+        "residency_launch_grid.hpp",
         "d2_kokkos.cpp",
         "d2_kokkos.hpp",
         "d2_kokkos_impl.tpp",
@@ -125,6 +140,8 @@ NATIVE_UNPREFIXED = frozenset(
         "fourier_d3_storage.hpp",
         "fourier_d3_timing.hpp",
         "host_batched_readout.hpp",
+        "host_blocked_gemm.cpp",
+        "host_blocked_gemm.hpp",
         "host_dense_kernels.hpp",
         "host_worker_blas.hpp",
         "implementation_registry.hpp",
@@ -135,6 +152,7 @@ NATIVE_UNPREFIXED = frozenset(
         "jit_manifest_identity.hpp",
         "jit_nvrtc.cpp",
         "jit_nvrtc.hpp",
+        "foundation_launch_policy.hpp",
         "kernel_launch_profile.hpp",
         "long_range_kernels.cpp",
         "long_range_kernels.hpp",
@@ -176,10 +194,102 @@ NATIVE_UNPREFIXED = frozenset(
         "tools.hpp",
         "tools_kokkos.cpp",
         "tools_kokkos.hpp",
+        # Shared product-tree plan/emission core for the staged M plane.
+        "tree_product_core.hpp",
         "zbl.cpp",
         "zbl.hpp",
         "zbl_kokkos.cpp",
         "zbl_kokkos.hpp",
+        # Source-keyed stage execution: the shared JIT stage substrate. These
+        # units resolve, render, package, and run staged operator artifacts for
+        # every family, so no model family owns them. The stage pipeline is
+        # shared; the family's own evaluator units keep their ``mace_`` prefix.
+        "fast_math_guards.hpp",
+        "foundation_fp16x3_gemm.cpp",
+        "foundation_fp16x3_gemm.hpp",
+        "foundation_pipeline_cursor.cpp",
+        "foundation_pipeline_cursor.hpp",
+        "foundation_pipeline_layout.hpp",
+        "foundation_pipeline_packet.cpp",
+        "foundation_pipeline_packet.hpp",
+        "foundation_pipeline_runtime.cpp",
+        "foundation_pipeline_runtime.hpp",
+        "foundation_stage_access.hpp",
+        "pipeline_state.cpp",
+        "pipeline_state.hpp",
+        "jit_bundle_lookup.cpp",
+        "jit_bundle_lookup.hpp",
+        "jit_codegen_operator_r0.cpp",
+        "jit_codegen_operator_r0.hpp",
+        "jit_codegen_r1_device.cpp",
+        "jit_codegen_r1_device.hpp",
+        "jit_codegen_r1_device_kernels.cpp",
+        "jit_codegen_r1_host.cpp",
+        "jit_codegen_r1_host.hpp",
+        "jit_codegen_r1_kernels.hpp",
+        "jit_mh0_stage_registry.cpp",
+        "jit_mh0_stage_registry.hpp",
+        "jit_mh1_stage_projector.cpp",
+        "jit_mh1_stage_projector.hpp",
+        "jit_prepare_main.cpp",
+        "jit_r0_identity.hpp",
+        "jit_stage_bundle.cpp",
+        "jit_stage_bundle.hpp",
+        "jit_stage_package_report.cpp",
+        "jit_stage_package_report.hpp",
+        "jit_stage_render_common.hpp",
+        "jit_stage_render_m.cpp",
+        "jit_stage_render_m.hpp",
+        "jit_stage_render_mh1.cpp",
+        "jit_stage_render_mh1_c.cpp",
+        "jit_stage_render_mh1_c.hpp",
+        "jit_stage_render_mh1_h.cpp",
+        "jit_stage_render_mh1_h.hpp",
+        "jit_stage_render_mh1_m.cpp",
+        "jit_stage_render_mh1_m.hpp",
+        "jit_stage_render_mh1_r.cpp",
+        "jit_stage_render_mh1_r.hpp",
+        "jit_stage_render_mh1_readout.cpp",
+        "jit_stage_render_mh1_readout.hpp",
+        "jit_stage_render_r0.cpp",
+        "jit_stage_render_r0.hpp",
+        "jit_stage_render_r1.cpp",
+        "jit_stage_render_r1.hpp",
+        "jit_stage_render_readout.cpp",
+        "jit_stage_render_readout.hpp",
+        "jit_stage_set_native.cpp",
+        "jit_stage_set_native.hpp",
+        "jit_stage_source_identity.cpp",
+        "jit_stage_source_identity.hpp",
+        "mh1_batched_gemm.cpp",
+        "mh1_batched_gemm.hpp",
+        "mh1_cublas_phase.cpp",
+        "mh1_cublas_phase.hpp",
+        "mh1_gemm_descriptor.hpp",
+        "mh1_l0_tables.cpp",
+        "mh1_l0_tables.hpp",
+        "mh1_model_reduction.cpp",
+        "mh1_model_reduction.hpp",
+        "mh1_pipeline_compact_graph.cpp",
+        "mh1_pipeline_compact_graph.hpp",
+        "mh1_pipeline_cursor.cpp",
+        "mh1_pipeline_cursor.hpp",
+        "mh1_stage_timing.hpp",
+        "mh1_interlude_seams.hpp",
+        "mh1_pipeline_executor.cpp",
+        "mh1_pipeline_executor.hpp",
+        "mh1_pipeline_forward.cpp",
+        "mh1_pipeline_forward.hpp",
+        "mh1_pipeline_packet.cpp",
+        "mh1_pipeline_packet.hpp",
+        "mh1_pipeline_reverse.cpp",
+        "mh1_pipeline_reverse.hpp",
+        "mh1_pipeline_sequence.cpp",
+        "mh1_pipeline_sequence.hpp",
+        "mh1_pipeline_workspace.cpp",
+        "mh1_pipeline_workspace.hpp",
+        "mh1_pipeline_workspace_binding.hpp",
+        "standard_r0_pair.hpp",
     }
 )
 
@@ -191,6 +301,7 @@ PYTHON_UNPREFIXED = frozenset(
     {
         "__init__.py",
         "backend_loader.py",
+        "batch.py",
         "calculator.py",
         "corrections.py",
         "cufft_library.py",
@@ -213,16 +324,57 @@ PYTHON_UNPREFIXED = frozenset(
         "installed_operator_artifact.py",
         "jit.py",
         "jit_codegen_common.py",
+        # Shared Execution JIT prepare seam: selects the backend and normalizes
+        # the compiler spelling; no model family owns it.
+        "jit_prepare_native.py",
         "kernel_launch_calibrate.py",
         "kernel_launch_tuning.py",
         "metal_codegen.py",
         "neighbor_graph.py",
+        "pipeline_targets.py",
         "polar_long_range_kinds.py",
         "prediction_heads.py",
-        "recompose_mace_json.py",
         "r0_reporting.py",
         "runtime_diagnostics.py",
         "symmetrix.py",
+        # Source-keyed stage execution frontend: the shared prepare CLI, the
+        # execution schemas it publishes, and the MH-0/MH-1 stage pipelines
+        # every family stages through. The family's own frontend modules keep
+        # their ``mace_`` prefix.
+        "execution_schemas.py",
+        "foundation_pipeline_abi.h",
+        "foundation_pipeline_artifact.py",
+        "foundation_pipeline_contract.py",
+        "foundation_pipeline_export.py",
+        "foundation_pipeline_shape.py",
+        "foundation_pipeline_source.py",
+        "foundation_pipeline_stages.py",
+        "mh1_pipeline_abi.h",
+        "mh1_pipeline_artifact.py",
+        "mh1_pipeline_device.py",
+        "mh1_pipeline_native.py",
+        "mh1_pipeline_projection.py",
+        "mh1_pipeline_stages.py",
+        "mh1_pipeline_topology.py",
+        "mh1_pipeline_walk.py",
+        # Upstream `Tables` plan data consumed by the shared product-tree core;
+        # a data file, not a module of either family.
+        "mh1_product_tree_tables.json",
+        "oracle.py",
+        "pipeline.py",
+        "pipeline_artifacts.py",
+        "pipeline_compare.py",
+        "pipeline_target.py",
+        # Shared staged surface: the staged option-table resolver and the
+        # session protocol every staged entry point publishes. Owned by no
+        # declared family.
+        "staged_options.py",
+        "staged_session.py",
+        # and test helpers to admit and load the MH0 bundle. Owned by no
+        # declared family.
+        "staged_bundle.py",
+        "prepare.py",
+        "workload_structure.py",
     }
 )
 
@@ -311,6 +463,18 @@ def test_every_file_is_family_prefixed_or_allowlisted(root, unprefixed, retired)
     assert (
         not mislabelled
     ), f"allowlisted framework files gained a family prefix in {root}: {mislabelled}"
+
+
+@pytest.mark.parametrize(("root", "unprefixed", "_retired"), TREES)
+def test_allowlist_entries_name_existing_files(root, unprefixed, _retired):
+    """An allowlist row cannot outlive a deleted or renamed file."""
+
+    missing = sorted(name for name in unprefixed if not (root / name).is_file())
+
+    assert not missing, (
+        f"allowlisted files are absent from {root}: {missing}. "
+        "Remove the entry or restore the file."
+    )
 
 
 def test_every_declared_family_token_admits_its_own_files():
@@ -456,6 +620,79 @@ SHARED_NEUTRAL_SOURCES = (
     "device_backend.cpp",
 )
 
+# The source-keyed stage-execution units are neutral-named but implement the
+# stage pipeline itself: the ``MH-1``/``mace`` spellings in them name the
+# pipeline sequence, projector, packet, and renderers, not a model family.  A
+# family's own evaluator, contract, and frontend units carry its ``mace_``
+# prefix; these shared units cannot, because every family stages through them.
+STAGE_PIPELINE_FAMILY_TOKENS = (
+    "foundation_pipeline_cursor.cpp",
+    "foundation_pipeline_cursor.hpp",
+    "foundation_pipeline_runtime.cpp",
+    "jit_bundle_lookup.cpp",
+    "jit_codegen_operator_r0.hpp",
+    "jit_codegen_r1_host.hpp",
+    "jit_codegen_r1_kernels.hpp",
+    "jit_mh0_stage_registry.cpp",
+    "jit_mh0_stage_registry.hpp",
+    "jit_mh1_stage_projector.cpp",
+    "jit_mh1_stage_projector.hpp",
+    "jit_prepare_main.cpp",
+    "jit_stage_bundle.cpp",
+    "jit_stage_bundle.hpp",
+    "jit_stage_package_report.cpp",
+    "jit_stage_render_common.hpp",
+    "jit_stage_render_mh1.cpp",
+    "jit_stage_render_mh1_c.cpp",
+    "jit_stage_render_mh1_c.hpp",
+    "jit_stage_render_mh1_h.cpp",
+    "jit_stage_render_mh1_h.hpp",
+    "jit_stage_render_mh1_m.cpp",
+    "jit_stage_render_mh1_m.hpp",
+    "jit_stage_render_mh1_r.cpp",
+    "jit_stage_render_mh1_r.hpp",
+    "jit_stage_render_mh1_readout.cpp",
+    "jit_stage_render_mh1_readout.hpp",
+    "jit_stage_render_r0.cpp",
+    "jit_stage_render_r1.cpp",
+    "jit_stage_set_native.cpp",
+    "jit_stage_set_native.hpp",
+    "mh1_batched_gemm.cpp",
+    "mh1_batched_gemm.hpp",
+    "mh1_cublas_phase.cpp",
+    "mh1_cublas_phase.hpp",
+    "mh1_gemm_descriptor.hpp",
+    "mh1_l0_tables.cpp",
+    "mh1_l0_tables.hpp",
+    "mh1_model_reduction.cpp",
+    "mh1_model_reduction.hpp",
+    "mh1_pipeline_compact_graph.cpp",
+    "mh1_pipeline_compact_graph.hpp",
+    "mh1_pipeline_cursor.cpp",
+    "mh1_pipeline_cursor.hpp",
+    "mh1_stage_timing.hpp",
+    "mh1_interlude_seams.hpp",
+    "mh1_pipeline_executor.cpp",
+    "mh1_pipeline_executor.hpp",
+    "mh1_pipeline_forward.cpp",
+    "mh1_pipeline_forward.hpp",
+    "mh1_pipeline_packet.cpp",
+    "mh1_pipeline_packet.hpp",
+    "mh1_pipeline_reverse.cpp",
+    "mh1_pipeline_reverse.hpp",
+    "mh1_pipeline_sequence.cpp",
+    "mh1_pipeline_sequence.hpp",
+    "mh1_pipeline_workspace.cpp",
+    "mh1_pipeline_workspace.hpp",
+    "mh1_pipeline_workspace_binding.hpp",
+)
+STAGE_PIPELINE_DEFERRAL = (
+    "the shared source-keyed stage-execution subsystem: the MH-1/mace tokens "
+    "name the pipeline sequence, cursor, runtime, projector, packet, and "
+    "renderers it implements, not a model family; the family's own units stay "
+    "mace_-prefixed"
+)
+
 # Neutral-named files that still carry a family token.  Each entry records why
 # the token stays or which owner resolves it; the companion test fails once the
 # file becomes clean, so this list cannot go stale.
@@ -474,6 +711,30 @@ SHARED_FAMILY_DEFERRED = {
         "the serialized model_type values are wire format and stay; the "
         "file's own predicates and declarations are family-neutral"
     ),
+    "jit_codegen_core.cpp": (
+        "the shared codegen leaf primitives the MH1 and operator generators "
+        "compose (mh1_cpp_float and the mh1_jit_codegen leaf functions); the "
+        "tokens name the Python generator that owns the semantics, while the "
+        "identities and emitters here are family-neutral"
+    ),
+    "jit_codegen_core.hpp": (
+        "the shared codegen leaf primitives the MH1 and operator generators "
+        "compose (mh1_cpp_float and the mh1_jit_codegen leaf functions); the "
+        "tokens name the Python generator that owns the semantics, while the "
+        "identities and emitters here are family-neutral"
+    ),
+    "foundation_launch_policy.hpp": (
+        "the shared foundation stage launch-policy override; the mh1 file "
+        "name it cites is provenance for the mirror it follows, while the "
+        "policy declarations themselves are family-neutral"
+    ),
+    "tree_product_core.hpp": (
+        "the shared product-tree plan/emission core; the SYMMETRIX_MH1_TREE_* "
+        "macro spellings are the pinned emitted-body ABI that keeps the host "
+        "and device renders byte-identical, while the plan and statement "
+        "sequence are family-neutral"
+    ),
+    **{name: STAGE_PIPELINE_DEFERRAL for name in STAGE_PIPELINE_FAMILY_TOKENS},
 }
 
 # ``mace``/``mh1`` as a family token, not as a substring of an unrelated word.

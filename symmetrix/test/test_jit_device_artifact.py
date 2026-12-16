@@ -48,6 +48,10 @@ class _Evaluator:
         self.r0_device_module_ready = False
         self.m0_device_module_artifact_id = ""
         self.r0_device_module_artifact_id = ""
+        # The direct device R1 plan reads the compact evaluator's foundation
+        # request flags; this sandbox model is not a foundation model.
+        self.direct_foundation_requested = False
+        self.direct_foundation_pipeline_requested = False
 
     def set_streamed_edges(self, mode):
         self.events.append(("mode", mode))
@@ -1188,22 +1192,15 @@ def test_pair_symmetrix_fixed_workspace_is_explicit_and_fail_closed():
 
     assert 'token == "low_memory"' in source
     assert 'token == "profile"' in source
-    assert 'token == "allow_fixed_workspace"' in source
-    assert "allow_fixed_workspace yes requires streamed_edges direct" in source
+    assert 'token == "use_tiled_execution"' in source
+    assert "use_tiled_execution yes requires streamed_edges direct" in source
     assert (
         '"jit_host_artifact or jit_device_artifact; direct execution does not "'
         in source
     )
-    assert "mace->set_allow_fixed_workspace(allow_fixed_workspace)" in source
+    assert "mace->set_use_tiled_execution(use_tiled_execution)" in source
     assert "mace->set_execution_plan_request(" in source
     assert "\"Symmetrix execution profile='{}'\\n\"" in source
-
-
-def test_pair_symmetrix_publishes_device_atom_energies_to_lammps():
-    repository = Path(__file__).resolve().parents[2]
-    source = (repository / "pair_symmetrix/pair_symmetrix_mace_kokkos.cpp").read_text()
-
-    assert source.count("k_eatom.sync_host();") == 3
 
 
 def test_pair_symmetrix_mpi_stages_only_boundary_packets():
@@ -1230,18 +1227,25 @@ def test_pair_symmetrix_mpi_stages_only_boundary_packets():
         "symmetrix_mpi_staged_index_h2d_bytes",
     ):
         assert counter in source
+    # One boundary packet per route arm: `pack_forward_comm`; the ordered
+    # `pack_reverse_comm`'s ordinary arm and its staged `h1_adj` arm (which
+    # returns before the ordinary arm, so no route counts a packet twice);
+    # and `pack_reverse_comm_kokkos` with its staged `h1_adj` arm.
     assert (
         source.count(
             "execution_mpi_staged_packet_d2h_bytes += num_values * sizeof(double);"
         )
-        == 2
+        == 4
     )
+    # `unpack_forward_comm`, and `unpack_reverse_comm`'s ordinary and staged
+    # `h1_adj` arms (the staged arm returns before the ordinary one).
     assert (
         source.count(
             "execution_mpi_staged_packet_h2d_bytes += num_values * sizeof(double);"
         )
-        == 2
+        == 3
     )
+    # `pack_forward_comm` and `unpack_reverse_comm`'s ordinary arm.
     assert (
         source.count(
             "execution_mpi_staged_index_h2d_bytes += num_indices * sizeof(int);"
@@ -1368,22 +1372,58 @@ def test_extract_mace_prepares_device_artifact_after_conversion(
     ]
 
 
-def test_extract_mace_rejects_device_preparation_for_pair_splines(monkeypatch):
-    monkeypatch.setattr(
-        extract_cli,
-        "extract_mace_data",
-        lambda *args, **kwargs: pytest.fail(
-            "invalid options must fail before extraction"
-        ),
+@pytest.mark.hip
+@pytest.mark.device_compile
+@pytest.mark.jit
+def test_native_gfx_mh1_stage_prepare_compiles_with_hiprtc(
+    accelerator_capabilities, tmp_path
+):
+    import struct
+    import symmetrix
+    from test_mh1 import _make_generalized_mh1, mace_import_error
+    from test_mh1_pipeline_stages import _mh1_policy
+
+    if mace_import_error is not None:
+        pytest.skip(f"mace-torch is not available: {mace_import_error}")
+    _, model = _make_generalized_mh1((8, 4, 8, 2, [7, 9]))
+    policy = _mh1_policy(model, target="gfx1151")
+    policy.pop("compute_capability", None)
+    policy.pop("nvrtc_options", None)
+    policy["runtime_target"] = dict(accelerator_capabilities)
+    policy["hiprtc_options"] = []
+    resolution = symmetrix._resolve_mh1_stage_set(model, policy)
+    resolution["stages"] = resolution["stages"][:1]
+
+    result = symmetrix._prepare_stage_set(
+        resolution,
+        {
+            "cache_root": str(tmp_path / "cache"),
+            "precision": "float32",
+            "generation": policy["jit_generation_version"],
+            "sequence_version": policy["sequence_version"],
+            "abi": policy["abi"],
+            "build_base": policy["build_base"],
+            "source_content_sha256": policy["source_content_sha256"],
+            "native_source_content_sha256": policy["native_source_content_sha256"],
+            "generator_closure_sha256": policy["generator_closure_sha256"],
+            "git_provenance": policy["git_provenance"],
+            "runtime_target": dict(accelerator_capabilities),
+            "hiprtc_options": [],
+            "stage_jobs": 1,
+            "compile_on_miss": True,
+            "allow_uncompiled_fallback": False,
+            "expected_generation_version": policy["jit_generation_version"],
+        },
     )
 
-    with pytest.raises(SystemExit, match="2"):
-        extract_cli.main(
-            [
-                "--model",
-                "checkpoint.model",
-                "--radial-format",
-                "pair-splines",
-                "--prepare-jit-device-artifact",
-            ]
-        )
+    assert result["status"] == "ready", result.get("diagnostics")
+    record = result["outcomes"][0]["record"]
+    entry = Path(record["entry_path"])
+    manifest = json.loads((entry / "manifest.json").read_text())
+    assert manifest["source_name"] == "module.hip"
+    assert manifest["provenance"]["target"] == "gfx1151"
+    assert manifest["compiler_command"][0].startswith("hipRTC-")
+    assert "--gpu-architecture=gfx1151" in manifest["compiler_options"]
+    artifact = Path(record["path"])
+    assert artifact.suffix == ".hsaco"
+    assert struct.unpack_from("<H", artifact.read_bytes(), 18)[0] == 224

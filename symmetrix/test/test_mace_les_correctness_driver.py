@@ -147,7 +147,7 @@ def test_run_enforces_identity_sources_before_evaluation(tmp_path):
             converted_model=tmp_path / "missing.json",
             frame=0,
             precision="float32",
-            mode="reference",
+            mode="direct",
             device="cpu",
         )
         values.update(overrides)

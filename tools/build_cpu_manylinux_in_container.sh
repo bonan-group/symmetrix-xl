@@ -39,11 +39,24 @@ repaired_dir="$work_root/repaired"
 mkdir -p "$raw_dir" "$grafted_dir" "$repaired_dir"
 
 "$build_python" -m pip install auditwheel twine
+operator_args=(--prebuilt-operator-artifacts r0)
+if [[ -n "${MH0_AOT_MODEL:-}" ]]; then
+  if [[ "$CPU_TARGET" != x86-64-v3 || "${MH0_AOT_MODEL##*/}" != mace-mpa-0-medium.json ]]; then
+    echo "error: CPU MH0 AOT requires the canonical MPA-0 medium export and x86-64-v3" >&2
+    exit 1
+  fi
+  "$build_python" tools/_symmetrix_build/prebuilt_operator_artifacts.py model-inputs \
+    --manifest symmetrix/source/symmetrix/foundation_operator_manifest.json \
+    --canonical-json-root "$(dirname "$MH0_AOT_MODEL")" --model mace-mpa-0-medium \
+    --backend host --target "$CPU_TARGET" --precision float32 --output "$work_root/model.json"
+  operator_args=(--prebuilt-operator-artifacts full)
+fi
+
 "$build_python" tools/symmetrix_build.py wheel \
   --backend cpu \
   --cpu-target "$CPU_TARGET" \
   --particle-mesh on \
-  --prebuilt-operator-artifacts r0 \
+  "${operator_args[@]}" \
   --build-root /tmp/build \
   --wheel-dir "$raw_dir" \
   --jobs "${JOBS:-4}"
@@ -81,7 +94,28 @@ case "${repaired_wheels[0]}" in
   *) echo "error: repaired wheel has the wrong platform tag" >&2; exit 1 ;;
 esac
 
-"$build_python" - "${repaired_wheels[0]}" "$CPU_TARGET" <<'PY'
+audit_args=(--require-cpu-runtime)
+if [[ -n "${MH0_AOT_MODEL:-}" ]]; then
+  # Auditwheel rewrites libgomp consumers. Link to the repaired private
+  # runtime directly and keep the producer's hashed stage bytes intact.
+  build_dirs=(/tmp/build/*/CMakeCache.txt)
+  [[ ${#build_dirs[@]} == 1 && -f "${build_dirs[0]}" ]]
+  build_dir="${build_dirs[0]%/*}"
+  cmake --build "$build_dir" --target symmetrix_stage_bundle_prepare -j "${JOBS:-4}"
+  stage_root="$work_root/stages"
+  mkdir -m 700 "$stage_root" "$work_root/producer-cache"
+  output="$work_root/aot/${repaired_wheels[0]##*/}"
+  CXX='c++ -Wl,--as-needed -Wl,--disable-new-dtags,-rpath,$ORIGIN/../../../symmetrix_xl.libs' \
+    "$build_python" tools/symmetrix_build.py stage-package \
+      --build-root "$build_dir" --model "$MH0_AOT_MODEL" --pipeline mh0 \
+      --target host --host-target portable --precision float32 --stage-jobs 2 \
+      --output-root "$stage_root" --cache-root "$work_root/producer-cache" \
+      --wheel "${repaired_wheels[0]}" --output-wheel "$output"
+  repaired_wheels=("$output")
+  audit_args+=(--require-stage-package "$stage_root")
+fi
+
+"$build_python" - "${repaired_wheels[0]}" "$CPU_TARGET" "${MH0_AOT_MODEL:-}" <<'PY'
 import json
 import pathlib
 import re
@@ -103,9 +137,32 @@ with tempfile.TemporaryDirectory() as directory:
         descriptor = json.loads(archive.read(descriptors[0]))
         assert descriptor["architecture"] == cpu_target, descriptor
         archive.extract(modules[0], root)
-    module = root / modules[0]
+        if sys.argv[3]:
+            manifests = [n for n in names if n.startswith("symmetrix/_stage_artifacts/") and n.endswith("/manifest.json")]
+            expected = {f"{stage}_{direction}" for stage in ("r0", "m0", "r1", "m1") for direction in ("forward", "reverse")} | {"readout"}
+            assert len(manifests) == len(expected)
+            import hashlib
+            model_hash = hashlib.sha256(pathlib.Path(sys.argv[3]).read_bytes()).hexdigest()
+            for name in manifests:
+                manifest = json.loads(archive.read(name))
+                provenance = manifest["provenance"]
+                expected.remove(provenance["stage"])
+                assert provenance["model_file_sha256"] == model_hash
+                for field in ("source_content_sha256", "native_source_content_sha256"):
+                    assert provenance[field] == descriptor[field]
+                assert manifest["compiler_options"] == ["-std=c++20", "-O3", "-fPIC", "-shared", "-ffast-math", "-march=x86-64-v3", "-fopenmp"]
+                assert provenance["host_jit_policy"]["selected"] == "portable"
+            catalog = json.loads(archive.read("symmetrix/_operator_artifacts/catalog.json"))
+            assert len(catalog["artifacts"]) == 32
+            for name in names:
+                if name.startswith(("symmetrix/_stage_artifacts/", "symmetrix/_operator_artifacts/")):
+                    data = archive.read(name)
+                    assert b"/tmp/" not in data and b"/home/" not in data and b"/io/" not in data, name
+                    if name.endswith(".so"):
+                        archive.extract(name, root)
+                        modules.append(name)
     disassembly = subprocess.run(
-        ["objdump", "-d", "--no-show-raw-insn", module],
+        ["objdump", "-d", "--no-show-raw-insn", *(root / name for name in modules)],
         check=True,
         capture_output=True,
         text=True,
@@ -115,7 +172,7 @@ print("CPU wheel layout and x86-64-v3 gates passed:", wheel.name)
 PY
 
 "$build_python" -m twine check --strict "${repaired_wheels[0]}"
-"$build_python" tools/check_wheel_contents.py "${repaired_wheels[0]}" --require-cpu-runtime
+"$build_python" tools/check_wheel_contents.py "${repaired_wheels[0]}" "${audit_args[@]}"
 "$build_python" -m auditwheel show "${repaired_wheels[0]}"
 cp "${repaired_wheels[0]}" "$OUTPUT_DIR/"
 (

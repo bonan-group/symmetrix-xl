@@ -4,30 +4,19 @@ Bug reports, documentation improvements, tests, and focused implementation
 changes are welcome. Open an issue before starting a large behavioral or API
 change so its scope and backend impact can be agreed first.
 
-Clone with submodules and create a development environment from the repository
-root:
+Clone with `git clone --recursive`, then read the repository
+[guidance index](AGENTS.md) and the nearest directory-local `AGENTS.md`.
+Use the [build and test guide](docs/developer/build_and_test.md) for the
+canonical editable-development and isolated-qualification environments. Do not
+mix installation routes within one result series.
 
-```bash
-git clone --recursive https://github.com/bonan-group/symmetrix-xl.git
-cd symmetrix-xl
-uv venv
-source .venv/bin/activate
-uv pip install -e "./symmetrix[test,docs]"
-```
-
-Run the focused tests for your change, then the applicable suite:
-
-```bash
-pytest symmetrix/test
-pytest pair_symmetrix/test
-uvx pre-commit run --all-files
-make -C docs html SPHINXOPTS="-W --keep-going"
-```
-
-Accelerator and LAMMPS tests require the corresponding toolchain, hardware, and
-runtime. State what you tested, including backend and precision, in the pull
-request. Performance changes must include reproducible before/after evidence in
-`us/atom` with the workload details required by [AGENTS.md](AGENTS.md).
+Run the focused tests named by the local guidance, then the applicable full
+suite and pre-commit. Documentation changes follow the
+[documentation guidance](docs/AGENTS.md); LAMMPS and accelerator tests require
+their corresponding runtime and hardware. State what you tested, including
+backend and precision, in the pull request. Performance changes must include
+reproducible before/after evidence under the
+[benchmark protocol](benchmarks/AGENTS.md).
 
 Keep commits cohesive and use short, imperative subjects. By contributing, you
 agree that your contribution is licensed under the license governing the files

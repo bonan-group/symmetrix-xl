@@ -3,8 +3,9 @@
 No release identities, asset approvals, exports, environment setup or model load
 at import. A task-owned launcher supplies verified assets/native-first stack,
 retained STO40 geometry, an absolute deadline, and mandatory in-owner route audit.
-Both routes time native graph/geometry lifecycle plus EF materialization, not
-pure preprepared kernels. No ASE result caching or implicit stress path is used.
+The direct route times native graph/geometry lifecycle plus EF materialization,
+not pure preprepared kernels. No ASE result caching or implicit stress path is
+used.
 """
 
 from __future__ import annotations
@@ -314,24 +315,18 @@ def compare_ef(reference, direct, family):
 
 
 def summarize(samples):
-    result = {}
-    for route in ("direct", "reference"):
-        values = samples[route]
-        if len(values) != 3 or not all(math.isfinite(v) and v > 0 for v in values):
-            raise ValueError(
-                "three positive finite measured samples required per route"
-            )
-        result[route] = {
+    values = samples["direct"]
+    if len(values) != 3 or not all(math.isfinite(v) and v > 0 for v in values):
+        raise ValueError("three positive finite measured samples required")
+    return {
+        "direct": {
             "samples_seconds": values,
             "median_us_per_atom": statistics.median(values) * 1e6 / 40,
         }
-    result["symmetrix_reference_over_direct"] = statistics.median(
-        samples["reference"]
-    ) / statistics.median(samples["direct"])
-    return result
+    }
 
 
-def snapshot(evaluator, family, route):
+def snapshot(evaluator, family):
     counters = {
         name: int(getattr(evaluator, name))
         for name in (
@@ -344,48 +339,44 @@ def snapshot(evaluator, family, route):
     counters["factorized_topology_validation_skip_count"] = int(
         evaluator.factorized_topology_validation_skip_count
     )
-    if route == "direct":
-        for name in (
-            (
-                "execution_mh1_generated_forward_launch_count",
-                "execution_mh1_generated_source_reverse_launch_count",
-                "execution_mh1_generated_edge_reverse_launch_count",
-            )
-            if family == "mace-mh-1"
-            else (
-                "factorized_jit_forward_launch_count",
-                "factorized_jit_reverse_launch_count",
-            )
-        ):
-            counters[name] = int(getattr(evaluator, name))
-        work = counters["factorized_prepared_evaluation_count"]
-    else:
-        work = counters["execution_sphericart_launch_count"]
+    for name in (
+        (
+            "execution_mh1_generated_forward_launch_count",
+            "execution_mh1_generated_source_reverse_launch_count",
+            "execution_mh1_generated_edge_reverse_launch_count",
+        )
+        if family == "mace-mh-1"
+        else (
+            "factorized_jit_forward_launch_count",
+            "factorized_jit_reverse_launch_count",
+        )
+    ):
+        counters[name] = int(getattr(evaluator, name))
     generated = {
         key: value
         for key, value in counters.items()
         if "generated" in key or "jit_" in key
     }
     return {
-        "work": work,
+        "work": counters["factorized_prepared_evaluation_count"],
         "fallback": counters["factorized_fallback_evaluation_count"],
         "counters": counters,
         "generated": generated,
-        "graph_policy": "retained" if route == "direct" else "reference-whole",
+        "graph_policy": "retained",
         "graph_generation": counters["factorized_graph_generation"],
         "skip_count": counters["factorized_topology_validation_skip_count"],
     }
 
 
-def require_same_graph(direct, reference):
+def require_same_graph(lhs, rhs):
     for field in (
         "cutoff_A",
         "active_native_input_graph_count",
         "active_native_input_graph_sha256",
     ):
-        if direct[field] != reference[field]:
+        if lhs[field] != rhs[field]:
             raise RuntimeError(
-                f"routes did not retain the same ordered active native graph: {field}"
+                f"captures did not retain the same ordered active native graph: {field}"
             )
 
 
@@ -398,26 +389,28 @@ def graph_identity(values):
 
 
 def route_case(model_path, family, route, atoms, deadline, output, *, audit_route):
-    """Same timed logical work per route; no public calculate/cache/stress path."""
+    """Time the direct route's logical work; no calculate/cache/stress path."""
     import numpy as np
 
     from symmetrix import Symmetrix
 
+    if route != "direct":
+        raise ValueError("only the direct route is benchmarked")
     calc = evaluator = compute = None
     try:
         options = {
             "dtype": "float32",
             "neighbor_skin": 0.5,
-            "streamed_edges": route,
+            "streamed_edges": "direct",
             "execution_profile": "speed",
         }
         if family == "mace-mh-1":
             options["head"] = "omat_pbe"
         calc = Symmetrix(model_path, **options)
         evaluator = calc.evaluator
-        expected_mode = "generic" if route == "reference" else route
+        expected_mode = "direct"
         if evaluator.streamed_edges_mode != expected_mode:
-            raise RuntimeError("requested direct/reference route was not selected")
+            raise RuntimeError("the direct route was not selected")
         if evaluator.scalar_size_bytes != 4:
             raise RuntimeError("MACE native evaluator is not FP32")
         inputs = calc._mace_inputs(
@@ -426,9 +419,8 @@ def route_case(model_path, family, route, atoms, deadline, output, *, audit_rout
         retained_skin_values = [np.asarray(value).tolist() for value in inputs]
         retained_skin_hash = graph_hash(retained_skin_values)
         retained_skin_count = len(inputs[3])
-        # Direct uses a skin-padded/clamped graph; reference filters it.
-        # Supply the SAME active physical graph to both supported native
-        # APIs, excluding only zero-contribution r>=cutoff skin entries.
+        # Supply the active physical graph, excluding only zero-contribution
+        # r>=cutoff skin entries.
         n, types, _, sources, neigh_types, xyz, distances, receivers = inputs
         active = np.asarray(distances) < calc.cutoff
         receivers = np.asarray(receivers)[active]
@@ -456,11 +448,6 @@ def route_case(model_path, family, route, atoms, deadline, output, *, audit_rout
 
         edge_count = len(inputs[3])
         cutoff = float(calc.cutoff)
-        if route == "reference" and (
-            getattr(calc, "jit_artifact_path", None)
-            or getattr(evaluator, "factorized_jit_ready", False)
-        ):
-            raise RuntimeError("reference must be artifact-free")
         if not math.isfinite(cutoff) or cutoff <= 0 or edge_count <= 0:
             raise RuntimeError("invalid actual model cutoff/graph")
         graph_values = [np.asarray(value).tolist() for value in inputs]
@@ -476,21 +463,20 @@ def route_case(model_path, family, route, atoms, deadline, output, *, audit_rout
         for phase, count in (("parity", 1), ("warmup", 3), ("measurement", 3)):
             for index in range(count):
                 row = transaction(
-                    compute, lambda: snapshot(evaluator, family, route), deadline
+                    compute, lambda: snapshot(evaluator, family), deadline
                 )
                 rows.append({"phase": phase, "index": index, **row})
                 journal(
                     output, "transaction", route=route, phase=phase, index=index, **row
                 )
-        if route == "direct":
-            counters = rows[-1]["after"]["counters"]
-            generated = [
-                value
-                for key, value in counters.items()
-                if "generated" in key or "jit_" in key
-            ]
-            if not generated or not all(value > 0 for value in generated):
-                raise RuntimeError("generated forward/reverse work was not observed")
+        counters = rows[-1]["after"]["counters"]
+        generated = [
+            value
+            for key, value in counters.items()
+            if "generated" in key or "jit_" in key
+        ]
+        if not generated or not all(value > 0 for value in generated):
+            raise RuntimeError("generated forward/reverse work was not observed")
         after_graph_values = graph_values
         if (
             hashlib.sha256(

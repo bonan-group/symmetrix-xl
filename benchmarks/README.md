@@ -4,6 +4,9 @@ This directory contains reproducible performance drivers. It does not serve as
 storage for benchmark results, raw profiler captures, generated kernels, model
 files, machine-specific run output, or historical qualification reports.
 
+Contributors should read the [repository guidance](../AGENTS.md) and
+[benchmark guidance](AGENTS.md) before changing drivers, records, or tests.
+
 ## Maintained drivers
 
 Current Python files directly under this directory are the maintained entry

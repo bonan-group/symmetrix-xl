@@ -1,0 +1,174 @@
+{
+  "atoms": 48,
+  "checkpoint": {
+    "checkpoint_id": "symmetrix-test-polar-v0",
+    "checkpoint_url": null,
+    "head": null,
+    "model_type": "MACE_Polar",
+    "sha256": "f7c556e525acaa3ceae51e61f5602c3f5f771b1b572cd382f0ac02b5fcaccacf"
+  },
+  "checkpoint_id": "symmetrix-test-polar-v0",
+  "compact_model_sha256": "331975127461a376e634c45c9901a567bb216f212dd75c1902fdbd0d8eb6e9f0",
+  "cutoff": 4.0,
+  "decomposition_residual": 0.0,
+  "directed_edges": 600,
+  "dtype": "float64",
+  "family": "MACE_Polar",
+  "generation": {
+    "command": "./oracle-work/foundation/venv/bin/python tools/generate_oracle_corpus.py --oracle-mace ./oracle-work/foundation/mace --oracle-graph-electrostatics ./oracle-work/foundation/graph_electrostatics --checkpoint ./oracle-work/foundation/supported-no-cutoff.model --model-output ./oracle-work/foundation/polar-oracle-corpus20g.json --omat0-mh1-checkpoint ./oracle-work/checkpoints/mace-mh-1.model --omat0-mh1-model-output ./oracle-work/foundation/mh1-oracle-corpus20g.json --mpa0-checkpoint ./oracle-work/foundation/mace-mpa-0-medium.model --mpa0-model-output ./oracle-work/foundation/mpa0-oracle-corpus20g.json --output-dir ./oracle-work/foundation/corpus20g",
+    "generation_date": "2026-11-29T03:48:18.180502+00:00",
+    "generation_id": "2026-11-29T03:48:18.180502+00:00",
+    "generator": "tools/generate_oracle_corpus.py",
+    "generator_sha256": "b34e5b363557595fe14ed2cde18cc18141744ce3fabaf3ffa4f935ee39c3beb9",
+    "support_sha256": {
+      "tools/foundation_oracle.py": "a18d1f535246b903830a97654fc723b7fff0f92decfb7b4a64043322f97ff40c"
+    }
+  },
+  "head": null,
+  "interaction_residual": 0.0,
+  "model_sha256": "f7c556e525acaa3ceae51e61f5602c3f5f771b1b572cd382f0ac02b5fcaccacf",
+  "name": "water48_molecule_field_float64",
+  "properties": {
+    "charges": {
+      "array_key": "charges",
+      "atol": 2e-05,
+      "shape": [
+        48
+      ],
+      "units": "e"
+    },
+    "energies": {
+      "array_key": "energies",
+      "atol": 0.0002,
+      "shape": [
+        48
+      ],
+      "units": "eV"
+    },
+    "energy": {
+      "array_key": "energy",
+      "atol": 0.0002,
+      "shape": [],
+      "units": "eV"
+    },
+    "forces": {
+      "array_key": "forces",
+      "atol": 0.0002,
+      "shape": [
+        48,
+        3
+      ],
+      "units": "eV/A"
+    },
+    "node_energies": {
+      "array_key": "node_energies",
+      "atol": 0.0002,
+      "shape": [
+        48
+      ],
+      "units": "eV"
+    },
+    "stress": {
+      "array_key": "stress",
+      "atol": 0.0002,
+      "shape": [
+        3,
+        3
+      ],
+      "units": "eV/A^3"
+    },
+    "total_dipole": {
+      "array_key": "total_dipole",
+      "atol": 2e-05,
+      "shape": [
+        3
+      ],
+      "units": "e*A"
+    }
+  },
+  "schema": "symmetrix.external-oracle-case-v1",
+  "stages": {
+    "density": {
+      "array_key": "stage__density",
+      "atol": 2e-05,
+      "dtype": "float64",
+      "sha256": "b1808764b67c2cfdb277a3d59d3dbe9dc2cec502668914b461563cc2249a1a3f",
+      "shape": [
+        48,
+        8
+      ],
+      "storage": "array",
+      "summary": {
+        "l2_norm": 9.812128731030255,
+        "max": 1.008008352780577,
+        "mean": 3.867469939680332e-05,
+        "min": -2.0101666526908173
+      }
+    },
+    "readout_input": {
+      "array_key": "stage__readout_input",
+      "atol": 0.0002,
+      "dtype": "float64",
+      "sha256": "00bbd931caf24396e060d38008049c7952840ae0c6c49af0a7e96cd4e7507a06",
+      "shape": [
+        2,
+        48,
+        16
+      ],
+      "storage": "array",
+      "summary": {
+        "l2_norm": 10.667318764429968,
+        "max": 0.9493915908759789,
+        "mean": 0.011645731161558386,
+        "min": -0.9212622323571173
+      }
+    },
+    "readout_output": {
+      "array_key": "stage__readout_output",
+      "atol": 0.0002,
+      "dtype": "float64",
+      "sha256": "0f609e79a1836c48797413850f398ea64583f8bf7c0e276b68db489925cf2985",
+      "shape": [
+        48
+      ],
+      "storage": "array",
+      "summary": {
+        "l2_norm": 2.418510731642133,
+        "max": 0.01779572205790328,
+        "mean": -0.19053629454171814,
+        "min": -0.604998981571072
+      }
+    }
+  },
+  "structure": {
+    "cell": [
+      3,
+      3
+    ],
+    "channel": "field",
+    "geometry": "molecule",
+    "input_cell": [
+      3,
+      3
+    ],
+    "numbers": [
+      48
+    ],
+    "pbc": [
+      3
+    ],
+    "positions": [
+      48,
+      3
+    ]
+  },
+  "upstream": {
+    "ase_version": "3.30.0",
+    "graph_electrostatics_commit": "e0eb8945c21e203656f4e0bbece5d1da488b6753",
+    "mace_commit": "22f0809735bd4dd1deba80cf8e16f89913a35ff4",
+    "numpy_version": "2.5.5",
+    "python_version": "3.12.13",
+    "torch_version": "2.8.0+cpu"
+  },
+  "values_sha256": "5c10967f448ed4a96c8800198b6b53761574e61dac56be7ad816bfd73025a427"
+}

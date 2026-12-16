@@ -325,11 +325,6 @@ def _function_source(source, start, end):
 
 def test_graph_entry_points_validate_before_allocation_or_narrowing():
     lifecycle = (SOURCE_ROOT / "mace_kokkos_factorized_lifecycle.cpp").read_text()
-    generic_prepare = _function_source(
-        lifecycle,
-        "std::uint64_t MACEKokkos<Precision>::prepare_all_interactions_graph(",
-        "void MACEKokkos<Precision>::prepare_all_interactions_geometry(",
-    )
     direct_prepare = _function_source(
         lifecycle,
         "std::uint64_t MACEKokkos<Precision>::prepare_factorized_graph(\n"
@@ -343,9 +338,6 @@ def test_graph_entry_points_validate_before_allocation_or_narrowing():
         "void MACEKokkos<Precision>::prepare_factorized_model(",
     )
 
-    assert generic_prepare.index("validate_graph_cardinality(") < generic_prepare.index(
-        "std::vector<int>("
-    )
     assert direct_prepare.index("validate_graph_cardinality(") < direct_prepare.index(
         "std::vector<int>("
     )

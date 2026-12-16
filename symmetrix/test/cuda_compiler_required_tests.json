@@ -5,6 +5,8 @@
     "cuda_environment"
   ],
   "required_nodes": [
-    "test/test_jit_compiler_qualification.py::test_cuda_forced_compiler_produces_expected_artifact[nvrtc]"
+    "test/test_jit_compiler_qualification.py::test_cuda_forced_compiler_produces_expected_artifact[nvrtc]",
+    "test/test_foundation_pipeline_width_matrix.py::test_width_grid_two_layer_matches_whole_module",
+    "test/test_foundation_pipeline_width_matrix.py::test_width_grid_single_layer_matches_whole_module"
   ]
 }

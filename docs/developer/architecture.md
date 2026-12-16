@@ -24,9 +24,9 @@ Execution uses the prepared factorized/streamed-edge path: eligible radial and
 equivariant contractions are specialized for the model contract while graph
 shape and learned weights stay runtime values, and whole-plan candidates are
 family-declared data (`libsymmetrix/source/plan_candidate_space.hpp`). Every
-family declares exactly two routings: `direct` (the generated tier against a
-contract-bound artifact) and `reference` (single-thread execution of the generic
-implementation on the default host execution space, artifact-free). The retained
+family declares exactly one routing: `direct`, the generated tier against a
+contract-bound artifact. mace-torch is the reference implementation and the
+comparison path. The retained
 MACE pipeline inside that framework keeps its radial stages R0/R1, message
 stages M0/M1, dense transforms, readouts, and device force/stress reductions,
 with generated artifacts specializing eligible R0/M0/R1 contracts.

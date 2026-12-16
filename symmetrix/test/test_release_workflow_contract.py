@@ -1,14 +1,19 @@
 from pathlib import Path
 import hashlib
 import json
+import sys
 import zipfile
 
 import pytest
 
-from tools import audit_cuda_release_wheel
+ROOT = Path(__file__).resolve().parents[2]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
-
-ROOT = Path(__file__).parents[2]
+from tools import audit_cuda_release_wheel  # noqa: E402
+from tools._symmetrix_build.prebuilt_operator_artifacts import (  # noqa: E402
+    plan_foundation_operator_artifacts,
+)
 
 
 def test_cuda_release_audits_before_upload_and_publication():
@@ -44,15 +49,35 @@ def test_cuda_release_keeps_declared_matrix_and_metadata_gate():
     assert "publish_pypi" in workflow
 
 
+def test_release_build_arm_does_not_wire_a_cmake_canonical_json_root():
+    for name in ("release-cpu-wheels.yaml", "release-cuda-wheels.yaml"):
+        workflow = (ROOT / ".github/workflows" / name).read_text()
+        assert "SYMMETRIX_PREBUILT_OPERATOR_CANONICAL_JSON_ROOT" not in workflow
+    for name in ("build_cpu_manylinux_wheels.sh", "build_cuda_manylinux_wheels.sh"):
+        script = (ROOT / "tools" / name).read_text()
+        assert "SYMMETRIX_PREBUILT_OPERATOR_CANONICAL_JSON_ROOT" not in script
+        assert "CANONICAL_JSON_ROOT" not in script
+    # The canonical model path is an explicit standalone-CLI input after the
+    # native build, never a CMake configure key.
+    workflow = (ROOT / ".github/workflows/release-backend-wheels.yaml").read_text()
+    assert "stage-package" in workflow
+    assert '--model "${STAGE_PACKAGE_MODEL}"' in workflow
+
+
 def test_cpu_release_compatibility_lane_is_pinned_and_downloads_fail_closed():
     workflow = (ROOT / ".github/workflows/release-cpu-wheels.yaml").read_text()
     assert "Run focused wheel compatibility suite" in workflow
     assert "python -m pytest -q" in workflow
     assert "symmetrix/test/test_polar_end_to_end_fixtures.py" in workflow
-    assert "torch==2.5.*" not in workflow
-    assert "mace-torch==0.3.16" not in workflow
-    assert 'SYMMETRIX_TEST_MODEL_DOWNLOADS: "0"' in workflow
     assert "qualify-full" in workflow
+    # The canonical-model export job owns the pinned torch toolchain; the
+    # wheel build and compatibility lanes must stay torch-free and offline.
+    qualify = workflow[workflow.index("qualify-full") :]
+    build = workflow[workflow.index("\n  build:\n") : workflow.index("\n  test:\n")]
+    for lane in (build, qualify):
+        assert "torch==2.5.*" not in lane
+        assert "mace-torch==0.3.16" not in lane
+    assert 'SYMMETRIX_TEST_MODEL_DOWNLOADS: "0"' in qualify
 
 
 def test_backend_release_passes_explicit_source_commit_to_container_build():
@@ -60,6 +85,18 @@ def test_backend_release_passes_explicit_source_commit_to_container_build():
     build_step = workflow[workflow.index("name: Build the x86-64-v4 add-on wheel") :]
     assert "SYMMETRIX_RELEASE_SOURCE_COMMIT: ${{ github.sha }}" in build_step
     assert "python tools/symmetrix_build.py wheel-matrix" in build_step
+
+
+def test_backend_release_runs_standalone_stage_package_only_after_native_build():
+    workflow = (ROOT / ".github/workflows/release-backend-wheels.yaml").read_text()
+    build = workflow.index("name: Build the x86-64-v4 add-on wheel")
+    stage = workflow.index("name: Build optional standalone stage package")
+    repair = workflow.index("name: Repair the wheel to manylinux")
+    assert build < stage < repair
+    assert "if: ${{ inputs.stage_package_model != '' }}" in workflow
+    assert "tools/symmetrix_build.py stage-package" in workflow
+    assert '--pipeline "${STAGE_PACKAGE_PIPELINE}"' in workflow
+    assert "--build-root /tmp/symmetrix-cpu-addon-build" in workflow
 
 
 def test_backend_release_accepts_catalog_bound_legacy_descriptor():
@@ -208,16 +245,8 @@ def test_cuda_audit_rejects_descriptor_or_provenance_mismatch(tmp_path, mutator)
 
 
 def _planned_cuda_catalog(source_sha256="a" * 64):
-    import sys
-
-    root = Path(__file__).resolve().parents[2]
-    sys.path.insert(0, str(root / "tools"))
-    from _symmetrix_build.prebuilt_operator_artifacts import (
-        plan_foundation_operator_artifacts,
-    )
-
     plan = plan_foundation_operator_artifacts(
-        manifest_path=root
+        manifest_path=ROOT
         / "symmetrix/source/symmetrix/foundation_operator_manifest.json",
         mode="r0",
         backend="cuda",
@@ -297,6 +326,7 @@ def test_qualification_workflows_resolve_required_manifest_node_ids():
             (
                 "test/cuda_compiler_required_tests.json",
                 "test/cuda_runtime_required_tests.json",
+                "test/cuda_staged_required_tests.json",
             ),
         ),
         (hip, ("test/hip_compiler_required_tests.json",)),

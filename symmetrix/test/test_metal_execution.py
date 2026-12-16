@@ -309,7 +309,7 @@ def test_metal_l_max_matches_the_direct_path(l_max, accepted):
 @pytest.mark.parametrize(
     "options",
     [
-        {"allow_fixed_workspace": True},
+        {"use_tiled_execution": True},
         {"_debug_execution_plan": "mh0-single-layer-tiled-v1"},
         {"_debug_execution_plan": "mh0-dual-layer-tiled-v1"},
     ],

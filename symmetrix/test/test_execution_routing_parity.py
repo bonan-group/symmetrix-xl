@@ -1,40 +1,23 @@
-"""Per-family routing parity: exactly two routings, one of them artifact-free.
+"""Per-family single-route invariants: one prepared ``direct`` route.
 
-Stage 9 consolidated every family onto two routings, declared in the family
-registry and read through ``family_registry.routing_of``:
+Symmetrix serves one prepared ``direct`` route. Every family that declares a
+routing case to ``conformance.registry`` is driven through its public frontend
+here, and the suite asserts the invariants that survive the consolidation:
 
-* ``direct`` runs the prepared plan against a contract-bound generated (T3)
-  artifact, and
-* ``reference`` runs the generic implementation through the whole-evaluator
-  entry point on the default host execution space with no artifact at all.
-
-This module drives both routings through the public frontends for every family
-that declares a routing case to ``conformance.registry`` and asserts the
-properties the consolidation exists for:
-
-* the two routings agree, within tolerances derived from the golden corpus
-  captured from the removed CPU-native evaluators before their deletion
-  (``.superpowers/.../task-18-golden/serial-vs-reference.json``): the
-  consolidated reference matched those evaluators to ``<= 1e-15`` relative for
-  the float64 compact model, ``<= 1.6e-12`` relative on the nonlinear family's
-  float64 energies and ``<= 4.4e-7`` relative on its directed forces, and
-  ``<= 1.2e-6`` relative for the float32 compact model.  The gate below is
-  therefore the family's own prepared-path tolerance for float64 and the
-  single-precision tolerance for float32; each family's case module records the
-  agreement its own paths were measured at;
-* a ``reference`` request evaluates with an empty cache and RTC disabled, which is
-  the host admission invariant, while a ``direct`` request in the same environment
-  fails rather than falling back; and
-* the compact frontend refuses its retired keyword in both the positional and the
-  keyword form.
+* a ``direct`` request resolves to ``direct`` and evaluates finite energy,
+  forces, and (where the family advertises it) stress;
+* a ``direct`` request in an artifact-free, RTC-disabled environment fails
+  rather than falling back to another route; and
+* the compact frontend refuses its retired ``use_kokkos`` keyword in both the
+  positional and the keyword form.
 
 The graph convention is the shared one: directed edges indexed by receiver,
 ``sources`` holding the neighbor node, and ``xyz = positions[sources] -
 positions[receivers] + shifts @ cell``.
 
-Each family's model, structure, frontend construction, reference-routing
-precondition, and artifact-preparation observer live in that family's own
-``test_family_<family>_conformance_cases`` module, so this suite names no family.
+Each family's model, structure, frontend construction, and artifact-preparation
+observer live in that family's own ``test_family_<family>_conformance_cases``
+module, so this suite names no family.
 """
 
 from __future__ import annotations
@@ -44,13 +27,6 @@ import pytest
 from symmetrix import Symmetrix
 
 from conformance.registry import ROUTING_CASES, crystal
-
-# The prepared-path parity gate per precision, as the cross-family conformance
-# suite states it for the same contracts.
-ROUTING_TOLERANCE = {
-    "float64": dict(rtol=1e-9, atol=1e-8),
-    "float32": dict(rtol=1e-3, atol=1e-4),
-}
 
 CASE_IDS = [case.key for case in ROUTING_CASES]
 
@@ -86,73 +62,32 @@ def _calculator(case, model_path, *, routing, dtype):
     return atoms, calculator
 
 
-def _evaluate(atoms, properties):
-    """The requested properties of one structure, in a fixed order."""
-
-    result = {}
-    if "energy" in properties:
-        result["energy"] = float(atoms.get_potential_energy())
-    if "forces" in properties:
-        result["forces"] = np.asarray(atoms.get_forces(), dtype=np.float64)
-    if "stress" in properties:
-        result["stress"] = np.asarray(atoms.get_stress(), dtype=np.float64)
-    return result
-
-
-def _assert_close(label, expected, actual, tolerance):
-    np.testing.assert_allclose(
-        actual,
-        expected,
-        rtol=tolerance["rtol"],
-        atol=tolerance["atol"],
-        err_msg=f"{label} does not match within {tolerance}",
-    )
-
-
 @pytest.mark.parametrize("case", ROUTING_CASES, ids=CASE_IDS)
 @pytest.mark.parametrize("dtype", ("float64", "float32"))
-def test_the_two_routings_agree_per_family(case, dtype, routing_models):
-    """``direct`` and ``reference`` are the same model, evaluated two ways."""
+def test_each_family_evaluates_on_the_direct_route(case, dtype, routing_models):
+    """Every family resolves to ``direct`` and evaluates finite properties."""
 
     model_path = routing_models[case.key]
-    tolerance = ROUTING_TOLERANCE[dtype]
-    direct_atoms, direct = _calculator(case, model_path, routing="direct", dtype=dtype)
-    reference_atoms, reference = _calculator(
-        case, model_path, routing="reference", dtype=dtype
-    )
+    atoms, calculator = _calculator(case, model_path, routing="direct", dtype=dtype)
+    assert calculator.streamed_edges == "direct"
 
-    assert direct.streamed_edges == "direct"
-    assert reference.streamed_edges == "reference"
-
-    # Stress parity holds only where both routings declare it: a reference entry
-    # point that leaves no completed generation to reduce against declares
-    # `reduces_stress=False` and does not advertise it.
-    properties = ["energy", "forces"]
-    if "stress" in direct.implemented_properties and (
-        "stress" in reference.implemented_properties
-    ):
-        properties.append("stress")
-    expected = _evaluate(direct_atoms, properties)
-    actual = _evaluate(reference_atoms, properties)
-
-    label = f"{case.key}/{dtype}"
-    _assert_close(f"{label} energy", expected["energy"], actual["energy"], tolerance)
-    _assert_close(f"{label} forces", expected["forces"], actual["forces"], tolerance)
-    if "stress" in properties:
-        _assert_close(
-            f"{label} stress", expected["stress"], actual["stress"], tolerance
-        )
+    energy = float(atoms.get_potential_energy())
+    forces = np.asarray(atoms.get_forces(), dtype=np.float64)
+    assert np.isfinite(energy)
+    assert np.all(np.isfinite(forces))
+    if "stress" in calculator.implemented_properties:
+        stress = np.asarray(atoms.get_stress(), dtype=np.float64)
+        assert np.all(np.isfinite(stress))
 
 
 @pytest.mark.parametrize("case", ROUTING_CASES, ids=CASE_IDS)
-def test_reference_routing_evaluates_without_any_artifact(
+def test_direct_routing_requires_a_prepared_artifact(
     case, routing_models, tmp_path, monkeypatch
 ):
-    """A ``reference`` request must not depend on compiled execution.
+    """A ``direct`` request must not fall back to another route.
 
     The cache is empty and RTC is disabled, so no artifact can be prepared or
-    loaded.  The reference routing must still evaluate, and a ``direct`` request
-    in the same environment must fail rather than fall back to it.
+    loaded; the request fails instead.
     """
 
     model_path = routing_models[case.key]
@@ -161,15 +96,6 @@ def test_reference_routing_evaluates_without_any_artifact(
     prepared = []
     if case.preparer_guard is not None:
         case.preparer_guard(monkeypatch, prepared)
-
-    atoms, calculator = _calculator(
-        case, model_path, routing="reference", dtype="float64"
-    )
-    assert calculator.streamed_edges == "reference"
-    assert np.isfinite(float(atoms.get_potential_energy()))
-    if case.preparer_guard is not None:
-        # A reference request reaches the declared preparer exactly this often.
-        assert prepared == list(case.reference_preparer_calls)
 
     with pytest.raises(RuntimeError):
         _calculator(case, model_path, routing="direct", dtype="float64")

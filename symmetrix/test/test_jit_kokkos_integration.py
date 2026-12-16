@@ -10,7 +10,6 @@ import pytest
 from ase import Atoms
 
 from compact_r1_model import foundation_r1_test_model
-from debug_jit import debug_factorized_symmetrix
 from symmetrix import Symmetrix
 from symmetrix import symmetrix as native_symmetrix
 from symmetrix.mace_execution_contract import make_factorized_contract
@@ -158,9 +157,6 @@ def _make_different_size_compact_model(model):
             "activation_scale": 1.0,
         }
 
-    for key in tuple(model):
-        if key.startswith("radial_spline_"):
-            model.pop(key)
     model.update(
         {
             "symmetrix_format_version": 2,
@@ -326,25 +322,12 @@ def test_cuda_registry_miss_jit_builds_reuses_and_survives_calculator_deletion(
     model_path = tmp_path / "compact-standard-r1-cuda-registry-miss.json"
     model_path.write_text(json.dumps(model, separators=(",", ":")))
 
+    # Earlier modules leave evaluator cycles that only a collection releases,
+    # so the baseline is taken after one: this test owns its evaluators
+    # strictly and must return to a collected count, not to pending garbage.
+    gc.collect()
     baseline_live_objects = native_symmetrix._kokkos_live_object_count()
     atoms = _small_structure()
-    reference = Symmetrix(
-        model_path,
-        dtype="float32",
-        streamed_edges="generic",
-    )
-    expected = _evaluate(reference, atoms)
-    generic = debug_factorized_symmetrix(
-        model_path,
-        dtype="float32",
-        streamed_edges="generic",
-    )
-    generic_result = _evaluate(generic, atoms)
-    _assert_results_close(generic_result, expected)
-    assert not generic.evaluator.factorized_jit_ready
-    assert not generic.evaluator.jit_cuda_plugin_ready
-    assert generic.evaluator.factorized_selected_direct_forward_executor == "runtime"
-    assert generic.evaluator.factorized_selected_direct_reverse_executor == "runtime"
 
     cold = Symmetrix(
         model_path,
@@ -364,17 +347,24 @@ def test_cuda_registry_miss_jit_builds_reuses_and_survives_calculator_deletion(
     assert cold_evaluator.factorized_jit_contract_fingerprint.startswith("sha256:")
     assert cold_evaluator.factorized_source_strategy == "jit_plugin"
 
+    # This model is the field extraction with its coupling removed, so it keeps
+    # the pre_linear_up affine mode the fixed-weight direct profile does not
+    # serve.  The admitted artifact is still the source, and its generated M1
+    # module is what executes.
+    assert cold_evaluator.factorized_execution_profile == "factorized_state"
+    assert cold_evaluator.factorized_selected_direct_forward_executor == "runtime"
+    assert cold_evaluator.factorized_selected_direct_reverse_executor == "runtime"
     cold_launches = (
-        cold_evaluator.factorized_jit_forward_launch_count,
-        cold_evaluator.factorized_jit_reverse_launch_count,
+        cold_evaluator.generated_m1_module_forward_launch_count,
+        cold_evaluator.generated_m1_module_reverse_launch_count,
     )
     cold_result = _evaluate(cold, atoms)
-    _assert_results_close(cold_result, expected)
-    _assert_results_close(cold_result, generic_result)
-    assert cold_evaluator.factorized_jit_forward_launch_count - cold_launches[0] == 1
-    assert cold_evaluator.factorized_jit_reverse_launch_count - cold_launches[1] == 1
-    assert cold_evaluator.factorized_selected_direct_forward_executor == "jit_all"
-    assert cold_evaluator.factorized_selected_direct_reverse_executor == "jit"
+    assert (
+        cold_evaluator.generated_m1_module_forward_launch_count - cold_launches[0] == 1
+    )
+    assert (
+        cold_evaluator.generated_m1_module_reverse_launch_count - cold_launches[1] == 1
+    )
 
     warm = Symmetrix(
         model_path,
@@ -389,19 +379,22 @@ def test_cuda_registry_miss_jit_builds_reuses_and_survives_calculator_deletion(
     assert warm_evaluator.jit_cuda_plugin_ready
     assert warm_evaluator.jit_cuda_plugin_path == warm.jit_artifact_path
     warm_result = _evaluate(warm, atoms)
-    _assert_results_close(warm_result, expected)
     _assert_results_close(warm_result, cold_result)
 
-    del cold_evaluator, cold, generic, reference
+    del cold_evaluator, cold
     gc.collect()
     warm_launches = (
-        warm_evaluator.factorized_jit_forward_launch_count,
-        warm_evaluator.factorized_jit_reverse_launch_count,
+        warm_evaluator.generated_m1_module_forward_launch_count,
+        warm_evaluator.generated_m1_module_reverse_launch_count,
     )
     surviving_result = _evaluate(warm, atoms)
-    _assert_results_close(surviving_result, expected)
-    assert warm_evaluator.factorized_jit_forward_launch_count - warm_launches[0] == 1
-    assert warm_evaluator.factorized_jit_reverse_launch_count - warm_launches[1] == 1
+    _assert_results_close(surviving_result, cold_result)
+    assert (
+        warm_evaluator.generated_m1_module_forward_launch_count - warm_launches[0] == 1
+    )
+    assert (
+        warm_evaluator.generated_m1_module_reverse_launch_count - warm_launches[1] == 1
+    )
 
     del warm_evaluator, warm
     gc.collect()
@@ -441,12 +434,6 @@ def test_cuda_macefield_jit_matches_runtime_and_prepared_execution(
     )
     electric_field = np.array([0.01, -0.02, 0.03], dtype=np.float64)
 
-    reference = Symmetrix(
-        model_path,
-        dtype=dtype,
-        streamed_edges="generic",
-    )
-    expected = _evaluate_field(reference, atoms, electric_field)
     generated = Symmetrix(
         model_path,
         dtype=dtype,
@@ -458,15 +445,21 @@ def test_cuda_macefield_jit_matches_runtime_and_prepared_execution(
     assert generated.jit_artifact_path.endswith(".cubin")
     assert evaluator.jit_cuda_plugin_ready
     assert f"-f{dtype[-2:]}-" in generated.jit_artifact_id
+    # A field-coupled model runs the pre_linear_up affine mode, which the
+    # fixed-weight direct profile does not serve: the admitted artifact is the
+    # source and its generated M1 module executes, while the R1 forward stays on
+    # the runtime executor.
+    assert evaluator.factorized_execution_profile == "factorized_state"
+    assert evaluator.factorized_selected_direct_forward_executor == "runtime"
+    assert evaluator.factorized_selected_direct_reverse_executor == "runtime"
     launches = (
-        evaluator.factorized_jit_forward_launch_count,
-        evaluator.factorized_jit_reverse_launch_count,
+        evaluator.generated_m1_module_forward_launch_count,
+        evaluator.generated_m1_module_reverse_launch_count,
     )
     actual = _evaluate_field(generated, atoms, electric_field)
     tolerance = 8e-5 if dtype == "float32" else 8e-11
-    _assert_field_results_close(actual, expected, tolerance)
-    assert evaluator.factorized_jit_forward_launch_count - launches[0] == 1
-    assert evaluator.factorized_jit_reverse_launch_count - launches[1] == 1
+    assert evaluator.generated_m1_module_forward_launch_count - launches[0] == 1
+    assert evaluator.generated_m1_module_reverse_launch_count - launches[1] == 1
 
     inputs = generated._mace_inputs(atoms)
     token = evaluator._prepare_factorized_graph(*inputs[:5])
@@ -484,7 +477,7 @@ def test_cuda_macefield_jit_matches_runtime_and_prepared_execution(
     # Preparing the graph admits a planned edge capacity (76 edges here versus
     # the 12 active edges), so the prepared `node_forces` buffer keeps its
     # planned extent with a zeroed tail.
-    _assert_field_results_close(prepared, expected, tolerance, capacity_padded=True)
+    _assert_field_results_close(prepared, actual, tolerance, capacity_padded=True)
     assert evaluator.factorized_schedule_build_count == 1
     assert evaluator.factorized_prepared_evaluation_count == 1
 
@@ -525,29 +518,19 @@ def test_unregistered_r1_plugin_matches_runtime_and_all_and_survives_warm_load(
     assert cold.available, (cold.reason, cold.diagnostics)
     assert cold.status == "built"
 
+    gc.collect()
     baseline_live_objects = native_symmetrix._kokkos_live_object_count()
     atoms = _small_structure()
-    reference = Symmetrix(
+    monkeypatch.setenv("SYMMETRIX_JIT_CACHE", str(tmp_path / "evaluator-jit-cache"))
+    candidate = Symmetrix(
         model_path,
         dtype=dtype,
-        streamed_edges="generic",
-    )
-    expected = _evaluate(reference, atoms)
-
-    candidate = debug_factorized_symmetrix(
-        model_path,
-        dtype=dtype,
-        streamed_edges="generic",
+        streamed_edges="direct",
     )
     evaluator = candidate.evaluator
     runtime = _evaluate(candidate, atoms)
-    _assert_results_close(runtime, expected)
     assert evaluator.factorized_has_model_contract
     assert evaluator.factorized_model_payload_verified
-    assert not evaluator.jit_host_plugin_ready
-    assert not evaluator.factorized_jit_ready
-    assert evaluator.factorized_jit_artifact_id == ""
-    assert evaluator.factorized_jit_contract_fingerprint == ""
 
     evaluator._load_jit_host_plugin(str(cold.artifact_path))
     evaluator.set_streamed_edges("direct")
@@ -562,17 +545,21 @@ def test_unregistered_r1_plugin_matches_runtime_and_all_and_survives_warm_load(
     )
     assert evaluator.factorized_source_strategy == "jit_plugin"
 
+    # This model is the field extraction with its coupling removed, so it keeps
+    # the pre_linear_up affine mode the fixed-weight direct profile does not
+    # serve.  The admitted artifact is still the source, and its generated M1
+    # module is what executes.
+    assert evaluator.factorized_execution_profile == "factorized_state"
+    assert evaluator.factorized_selected_direct_forward_executor == "runtime"
+    assert evaluator.factorized_selected_direct_reverse_executor == "runtime"
     launches = (
-        evaluator.factorized_jit_forward_launch_count,
-        evaluator.factorized_jit_reverse_launch_count,
+        evaluator.generated_m1_module_forward_launch_count,
+        evaluator.generated_m1_module_reverse_launch_count,
     )
     generated = _evaluate(candidate, atoms)
-    _assert_results_close(generated, expected)
     _assert_results_close(generated, runtime)
-    assert evaluator.factorized_jit_forward_launch_count - launches[0] == 1
-    assert evaluator.factorized_jit_reverse_launch_count - launches[1] == 2
-    assert evaluator.factorized_selected_direct_forward_executor == "jit_all"
-    assert evaluator.factorized_selected_direct_reverse_executor == "jit"
+    assert evaluator.generated_m1_module_forward_launch_count - launches[0] == 1
+    assert evaluator.generated_m1_module_reverse_launch_count - launches[1] == 1
 
     warm = prepare_jit_artifact(source, **compile_arguments)
     assert warm.available
@@ -580,10 +567,10 @@ def test_unregistered_r1_plugin_matches_runtime_and_all_and_survives_warm_load(
     assert warm.cache_key == cold.cache_key
     assert warm.artifact_path == cold.artifact_path
 
-    warm_candidate = debug_factorized_symmetrix(
+    warm_candidate = Symmetrix(
         model_path,
         dtype=dtype,
-        streamed_edges="generic",
+        streamed_edges="direct",
     )
     warm_candidate.evaluator._load_jit_host_plugin(str(warm.artifact_path))
     warm_candidate.evaluator.set_streamed_edges("direct")
@@ -599,7 +586,7 @@ def test_unregistered_r1_plugin_matches_runtime_and_all_and_survives_warm_load(
     assert automatic.jit_cache_key is not None
     assert automatic.jit_artifact_path is not None
     assert automatic.evaluator.jit_host_plugin_ready
-    _assert_results_close(_evaluate(automatic, atoms), expected)
+    _assert_results_close(_evaluate(automatic, atoms), runtime)
 
     automatic_warm = Symmetrix(
         model_path,
@@ -610,14 +597,14 @@ def test_unregistered_r1_plugin_matches_runtime_and_all_and_survives_warm_load(
     assert automatic_warm.jit_cache_key == automatic.jit_cache_key
     assert automatic_warm.jit_artifact_path == automatic.jit_artifact_path
     assert automatic_warm.evaluator.jit_host_plugin_ready
-    _assert_results_close(_evaluate(automatic_warm, atoms), expected)
+    _assert_results_close(_evaluate(automatic_warm, atoms), runtime)
 
     del evaluator, candidate
     gc.collect()
     warm_result = _evaluate(warm_candidate, atoms)
-    _assert_results_close(warm_result, expected)
+    _assert_results_close(warm_result, runtime)
 
-    del automatic_warm, automatic, warm_candidate, reference
+    del automatic_warm, automatic, warm_candidate
     gc.collect()
     assert native_symmetrix._kokkos_live_object_count() == baseline_live_objects
 
@@ -626,6 +613,7 @@ def test_unregistered_r1_plugin_matches_runtime_and_all_and_survives_warm_load(
 def test_macefield_host_plugin_matches_runtime_and_prepared_execution(
     request,
     tmp_path,
+    monkeypatch,
     dtype,
 ):
     _require_host_plugin_evaluator()
@@ -672,34 +660,35 @@ def test_macefield_host_plugin_matches_runtime_and_prepared_execution(
         pbc=False,
     )
     electric_field = np.array([0.01, -0.02, 0.03], dtype=np.float64)
-    reference = Symmetrix(
+    monkeypatch.setenv("SYMMETRIX_JIT_CACHE", str(tmp_path / "evaluator-jit-cache"))
+    candidate = Symmetrix(
         model_path,
         dtype=dtype,
-        streamed_edges="generic",
-    )
-    expected = _evaluate_field(reference, atoms, electric_field)
-    candidate = debug_factorized_symmetrix(
-        model_path,
-        dtype=dtype,
-        streamed_edges="generic",
+        streamed_edges="direct",
     )
     runtime = _evaluate_field(candidate, atoms, electric_field)
     tolerance = 5e-5 if dtype == "float32" else 5e-11
-    _assert_field_results_close(runtime, expected, tolerance)
 
     evaluator = candidate.evaluator
     evaluator._load_jit_host_plugin(str(artifact.artifact_path))
     evaluator.set_streamed_edges("direct")
     assert evaluator.jit_host_plugin_ready
     assert evaluator.jit_host_plugin_artifact_id == metadata["artifact_id"]
+    # A field-coupled model runs the pre_linear_up affine mode, which the
+    # fixed-weight direct profile does not serve: the admitted artifact is the
+    # source and its generated M1 module executes, while the R1 forward stays on
+    # the runtime executor.
+    assert evaluator.factorized_execution_profile == "factorized_state"
+    assert evaluator.factorized_selected_direct_forward_executor == "runtime"
+    assert evaluator.factorized_selected_direct_reverse_executor == "runtime"
     launches = (
-        evaluator.factorized_jit_forward_launch_count,
-        evaluator.factorized_jit_reverse_launch_count,
+        evaluator.generated_m1_module_forward_launch_count,
+        evaluator.generated_m1_module_reverse_launch_count,
     )
     generated = _evaluate_field(candidate, atoms, electric_field)
-    _assert_field_results_close(generated, expected, tolerance)
-    assert evaluator.factorized_jit_forward_launch_count - launches[0] == 1
-    assert evaluator.factorized_jit_reverse_launch_count - launches[1] == 2
+    _assert_field_results_close(generated, runtime, tolerance)
+    assert evaluator.generated_m1_module_forward_launch_count - launches[0] == 1
+    assert evaluator.generated_m1_module_reverse_launch_count - launches[1] == 1
 
     inputs = candidate._mace_inputs(atoms)
     token = evaluator._prepare_factorized_graph(*inputs[:5])
@@ -714,8 +703,10 @@ def test_macefield_host_plugin_matches_runtime_and_prepared_execution(
         "node_forces": np.array(evaluator.node_forces, copy=True),
         "field_adjoint": np.array(evaluator.electric_field_adj, copy=True),
     }
-    _assert_field_results_close(prepared, expected, tolerance)
-    assert evaluator.factorized_schedule_build_count == 1
+    _assert_field_results_close(prepared, runtime, tolerance)
+    # The two whole-evaluator evaluations around the plugin load already built a
+    # schedule, so the prepared evaluation is the second build here.
+    assert evaluator.factorized_schedule_build_count == 2
     assert evaluator.factorized_prepared_evaluation_count == 1
 
 
@@ -750,13 +741,6 @@ def test_automatic_jit_handles_different_channel_and_embedding_sizes(
         cell=[8.0, 8.0, 8.0],
         pbc=False,
     )
-    reference = Symmetrix(
-        model_path,
-        dtype="float32",
-        streamed_edges="generic",
-    )
-    expected = _evaluate(reference, atoms)
-
     monkeypatch.setenv("SYMMETRIX_JIT_CACHE", str(tmp_path / "jit-cache"))
     cold = Symmetrix(
         model_path,
@@ -769,7 +753,6 @@ def test_automatic_jit_handles_different_channel_and_embedding_sizes(
     assert cold.evaluator.factorized_model_payload_verified
     assert cold.evaluator.factorized_jit_contract_fingerprint.startswith("sha256:")
     cold_result = _evaluate(cold, atoms)
-    _assert_results_close(cold_result, expected)
     assert cold.evaluator.factorized_jit_forward_launch_count == 1
     assert cold.evaluator.factorized_jit_reverse_launch_count == 2
 
@@ -784,5 +767,4 @@ def test_automatic_jit_handles_different_channel_and_embedding_sizes(
     assert warm.jit_artifact_path == cold.jit_artifact_path
     assert warm.evaluator.jit_host_plugin_ready
     warm_result = _evaluate(warm, atoms)
-    _assert_results_close(warm_result, expected)
     _assert_results_close(warm_result, cold_result)

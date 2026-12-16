@@ -14,7 +14,7 @@ def main():
     parser.add_argument("model", type=Path)
     parser.add_argument(
         "--streamed-edges",
-        choices=("all_interactions", "factorized"),
+        choices=("factorized",),
         default="factorized",
     )
     parser.add_argument("--factorized-device-artifact", type=Path)

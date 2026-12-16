@@ -1195,7 +1195,7 @@ def main(argv=None):
     parser.add_argument(
         "--streamed-edges",
         default=None,
-        choices=("reference", "generic", "direct", "direct_streamed"),
+        choices=("direct", "direct_streamed"),
         help=(
             "select the calculator route through the production frontend, so "
             "the record's resolved routing and the evaluator's execution mode "

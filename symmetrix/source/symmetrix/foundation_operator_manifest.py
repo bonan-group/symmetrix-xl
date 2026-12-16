@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Iterable, Mapping
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from .generated_operator_core import (
@@ -103,6 +103,11 @@ _VERIFIED_ALIASES = {
     "mace-omat-0-medium": "mace-mpa-0-medium",
 }
 _VERIFIED_M0_TOPOLOGY_IDS = frozenset({"m0-e3-l0-c3", "m0-e3-l1-c3", "m0-e3-l2-c3"})
+_MODEL_TYPES = frozenset({"MACE"})
+_PIPELINES = frozenset({"mh0"})
+_ARTIFACT_MODES = frozenset({"stage-bundle", "generated-operator"})
+_EXPANSION_MODES = frozenset({"universal"})
+_STAGE_BUNDLE_MODES = frozenset({"standard-l1"})
 
 
 def _exact_fields(value: Any, expected: frozenset[str], name: str) -> Mapping[str, Any]:
@@ -146,6 +151,31 @@ def _fingerprint(value: Any, name: str) -> str:
     if not isinstance(value, str) or _FINGERPRINT.fullmatch(value) is None:
         raise ValueError(f"{name} must be a complete SHA-256 fingerprint")
     return value
+
+
+def _model_json_path(value: Any, name: str) -> str:
+    value = _text(value, name)
+    if "\\" in value:
+        raise ValueError(f"{name} must be a manifest-confined relative .json path")
+    path = PurePosixPath(value)
+    if (
+        path.is_absolute()
+        or not path.parts
+        or path.suffix != ".json"
+        or any(part in ("", ".", "..") for part in path.parts)
+    ):
+        raise ValueError(f"{name} must be a manifest-confined relative .json path")
+    return path.as_posix()
+
+
+def _atomic_numbers(value: Any, name: str) -> list[int]:
+    values = _list(value, name)
+    numbers = [_integer(number, name, minimum=1) for number in values]
+    if not numbers:
+        raise ValueError(f"{name} must not be empty")
+    if numbers != sorted(set(numbers)):
+        raise ValueError(f"{name} must be strictly increasing unique atomic numbers")
+    return numbers
 
 
 def _unique_ids(rows: list[dict[str, Any]], name: str) -> None:
@@ -329,16 +359,72 @@ def _normalize_bundle(value: Any) -> dict[str, Any]:
     }
 
 
-def _normalize_model(value: Any) -> dict[str, str]:
+def _normalize_prebuilt_input(value: Any) -> dict[str, Any]:
     value = _exact_fields(
-        value, frozenset({"id", "provenance", "head", "bundle"}), "model"
+        value,
+        frozenset(
+            {
+                "model_type",
+                "pipeline",
+                "artifact_mode",
+                "model_json",
+                "model_json_sha256",
+                "atomic_numbers",
+                "expansion",
+            }
+        ),
+        "model prebuilt",
     )
+    model_type = _text(value["model_type"], "model prebuilt model_type")
+    if model_type not in _MODEL_TYPES:
+        raise ValueError(f"model prebuilt model_type {model_type!r} is unsupported")
+    pipeline = _text(value["pipeline"], "model prebuilt pipeline")
+    if pipeline not in _PIPELINES:
+        raise ValueError(f"model prebuilt pipeline {pipeline!r} is unsupported")
+    artifact_mode = _text(value["artifact_mode"], "model prebuilt artifact_mode")
+    if artifact_mode != "stage-bundle":
+        raise ValueError(
+            f"model prebuilt artifact_mode {artifact_mode!r} is unsupported"
+        )
+    expansion = _text(value["expansion"], "model prebuilt expansion")
+    if expansion not in _EXPANSION_MODES:
+        raise ValueError(f"model prebuilt expansion {expansion!r} is unsupported")
     return {
+        "model_type": model_type,
+        "pipeline": pipeline,
+        "artifact_mode": artifact_mode,
+        "model_json": _model_json_path(
+            value["model_json"], "model prebuilt model_json"
+        ),
+        "model_json_sha256": _fingerprint(
+            value["model_json_sha256"], "model prebuilt model_json_sha256"
+        ),
+        "atomic_numbers": _atomic_numbers(
+            value["atomic_numbers"], "model prebuilt atomic_numbers"
+        ),
+        "expansion": expansion,
+    }
+
+
+def _normalize_model(value: Any) -> dict[str, Any]:
+    if not isinstance(value, Mapping):
+        raise ValueError("model must be an object")  # noqa: TRY004
+    base_fields = frozenset({"id", "provenance", "head", "bundle"})
+    missing = base_fields - value.keys()
+    if missing:
+        raise ValueError(f"model is missing {', '.join(sorted(missing))}")
+    unexpected = value.keys() - base_fields - {"prebuilt"}
+    if unexpected:
+        raise ValueError(f"model has unexpected {', '.join(sorted(unexpected))}")
+    model = {
         "id": _identifier(value["id"], "model id"),
         "provenance": _text(value["provenance"], "model provenance"),
         "head": _identifier(value["head"], "model head"),
         "bundle": _identifier(value["bundle"], "model bundle"),
     }
+    if value.get("prebuilt") is None:
+        return model
+    return {**model, "prebuilt": _normalize_prebuilt_input(value["prebuilt"])}
 
 
 def _normalize_alias(value: Any) -> dict[str, str]:
@@ -474,11 +560,29 @@ def normalize_foundation_operator_manifest(
             raise ValueError(f"alias {alias['id']!r} does not match verified target")
 
     bundle_by_id = {bundle["id"]: bundle for bundle in bundles}
+    model_json_paths: dict[str, str] = {}
     for model in models:
         if model["bundle"] not in bundle_by_id:
             raise ValueError(f"model references unknown bundle {model['bundle']!r}")
         if model["bundle"] != _VERIFIED_MODELS[model["id"]]:
             raise ValueError(f"model {model['id']!r} does not match verified bundle")
+        stage_admitted = model["bundle"] in _STAGE_BUNDLE_MODES
+        if stage_admitted != ("prebuilt" in model):
+            raise ValueError(
+                f"model {model['id']!r} must "
+                f"{'declare' if stage_admitted else 'not declare'} canonical model "
+                f"JSON inputs for bundle {model['bundle']!r}"
+            )
+        if "prebuilt" not in model:
+            continue
+        previous = model_json_paths.setdefault(
+            model["prebuilt"]["model_json"], model["id"]
+        )
+        if previous != model["id"]:
+            raise ValueError(
+                f"models {previous!r} and {model['id']!r} share canonical model "
+                f"JSON {model['prebuilt']['model_json']!r}"
+            )
     referenced_bundles = {model["bundle"] for model in models}
     if referenced_bundles != set(bundle_by_id):
         unknown = sorted(set(bundle_by_id) - referenced_bundles)

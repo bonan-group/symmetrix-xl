@@ -13,8 +13,12 @@ to its family, every native evaluator class the family admits per precision and
 execution space, the execution-mode vocabulary its frontend accepts, the model
 variants that route differently, and lazy symbols for the family's model
 schema, checkpoint extractor, execution contract, code generators, artifact
-adapters, and native capability queries.  A consumer resolves the family once
-and asks it, instead of branching on the model-type or architecture string.
+adapters, and native capability queries.  An entry that serves a staged
+pipeline additionally states its staged execution surface: the cursor family,
+stage sequence, stage specs, stage-set resolver, artifact preparation entry
+points, per-target records, and option table a shared staged frontend resolves
+through.  A consumer resolves the family once and asks it, instead of branching
+on the model-type or architecture string.
 
 Resolution is ordered: the first entry that admits the requested detection keys
 wins, so detection cannot depend on import order, and an unknown key resolves to
@@ -48,6 +52,8 @@ __all__ = [
     "ModeVocabulary",
     "ROUTING_KEYS",
     "Routing",
+    "StagedDeclaration",
+    "StagedOption",
     "Symbol",
     "Variant",
     "artifact_adapter_of",
@@ -59,6 +65,8 @@ __all__ = [
     "resolve_evaluator_class",
     "resolve_symbol",
     "routing_of",
+    "staged_of",
+    "staged_option",
     "surface_of",
     "supports_surface",
     "variant_of",
@@ -87,14 +95,13 @@ CAPABILITY_KEYS = (
     "device_artifact",
 )
 
-#: The two execution routings every family declares, and the only ones a
+#: The one execution routing every family declares, and the only one a
 #: frontend can resolve a documented mode spelling to.  ``direct`` is the
-#: generated (T3) implementation; ``reference`` is single-thread execution of
-#: the generic implementation on the default host execution space.  A family
-#: that declared a third routing would be reintroducing the per-family debug and
-#: oracle paths this contract exists to remove, so the key set is fixed here and
-#: validated for every entry.
-ROUTING_KEYS = ("direct", "reference")
+#: prepared generated (T3) implementation that runs the family's artifact.
+#: A family that declared a second routing would be reintroducing the
+#: per-family debug and oracle paths this contract exists to remove, so the
+#: key set is fixed here and validated for every entry.
+ROUTING_KEYS = ("direct",)
 
 
 @dataclass(frozen=True)
@@ -207,28 +214,21 @@ class ModeVocabulary:
 # family it serves, so the vocabulary is declared beside the data model every
 # family's entry is written against, and not inside one family's declaration
 # that another family would then have to import.  The table is the single
-# acceptance source for the documented spellings over the declared routing
-# keys: the primary spellings name a routing directly, and the deprecated
-# spellings warn.  A spelling is added or retired here and nowhere else.
-#
-# Every non-direct spelling resolves to the single ``reference`` routing, which
-# is why ``materialized`` is an alias rather than a primary spelling: the
-# materialized edge representation is no longer a routing of its own, and the
-# original Symmetrix pair-spline format that required it is retired.
+# acceptance source for the documented spellings over the one declared routing
+# key: ``auto`` selects the routing from model capability, ``direct`` names it,
+# and the ``factorized``/``direct_streamed`` compatibility aliases preserve the
+# former throughput behavior.  A spelling is added or retired here and nowhere
+# else; every spelling that names a removed execution algorithm is refused by
+# the frontend, which points at the upstream reference implementation.
 COMPACT_MODE_VOCABULARY = ModeVocabulary(
     aliases={
-        "auto": "auto",
+        "auto": "direct",
         "direct": "direct",
-        "reference": "reference",
         "factorized": "direct",
         "direct_streamed": "direct",
-        "materialized": "reference",
-        "generic": "reference",
-        "non-compiled": "reference",
-        "all_interactions": "reference",
     },
-    primary=("auto", "direct", "reference"),
-    deprecated=("generic", "all_interactions"),
+    primary=("auto", "direct"),
+    deprecated=(),
 )
 
 
@@ -301,7 +301,7 @@ class EvaluatorSurface:
 
 @dataclass(frozen=True)
 class Routing:
-    """One of the two execution routings every family declares.
+    """The one execution routing every family declares.
 
     ``key`` is the neutral routing name a frontend resolves a documented mode
     spelling to and reports as the resolved mode, ``native_mode`` is the
@@ -350,6 +350,53 @@ class ArtifactAdapter:
     identity_keyword: str | None = None
 
 
+@dataclass(frozen=True)
+class StagedOption:
+    """One knob a staged surface accepts, and how a requested value is read.
+
+    ``name`` is the canonical keyword a consumer passes, ``default`` the value
+    it gets when it passes none, and ``validate`` the callable that normalizes
+    the requested value or raises ``ValueError`` naming it.  ``alias`` is a
+    retired spelling the frontend still accepts for one release, or ``None``
+    when the canonical name is the only accepted spelling.
+    """
+
+    name: str
+    default: Any
+    validate: Callable[[Any], Any]
+    alias: str | None = None
+
+
+@dataclass(frozen=True)
+class StagedDeclaration:
+    """The staged execution surface one family's entry publishes.
+
+    ``cursor_family`` is the cursor family identity a staged session cursor
+    binds to.  ``stage_sequence`` resolves the ordered stage kinds,
+    ``stage_specs`` the per-stage specification table, and
+    ``resolve_stage_set`` the stage-set resolver that turns a model definition,
+    target, and precision into the prepared stage set.
+    ``prepare_stage_artifact`` prepares one stage's artifact and
+    ``prepare_artifacts`` the whole set for a target.  ``target_records``
+    resolves the per-target identity records that state what each prepared
+    target serves, and ``options`` is the option table a consumer resolves a
+    requested knob through.
+
+    A frontend asks the entry for this declaration before it commits to staged
+    execution, so a family that declares none is not run through the staged
+    pipeline and reports the missing capability instead.
+    """
+
+    cursor_family: str
+    stage_sequence: Symbol
+    stage_specs: Symbol
+    resolve_stage_set: Symbol
+    prepare_stage_artifact: Symbol
+    prepare_artifacts: Symbol
+    target_records: Symbol
+    options: tuple[StagedOption, ...]
+
+
 class MissingCapabilityError(RuntimeError):
     """An evaluator does not implement a capability its family declares.
 
@@ -395,6 +442,13 @@ class FamilyEntry:
     #: then fails at preparation naming the routing and the target instead of
     #: running a different implementation.
     artifacts: tuple[ArtifactAdapter, ...] = ()
+    #: The staged execution surface this family publishes: the cursor family,
+    #: stage sequence, stage specs, stage-set resolver, artifact preparation
+    #: entry points, per-target records, and option table a shared staged
+    #: frontend resolves through.  A family whose frontend runs no staged
+    #: pipeline declares none; a consumer that requires one then fails naming
+    #: the entry instead of running a different implementation.
+    staged: StagedDeclaration | None = None
 
 
 class FamilyRegistry:
@@ -602,9 +656,9 @@ def routing_of(entry: FamilyEntry, key: str) -> Routing | None:
     """Return the routing ``entry`` declares under ``key``, if any.
 
     ``key`` is a resolved routing name, so a caller resolves a documented mode
-    spelling through the family's vocabulary first: ``auto`` and an unknown
-    spelling both resolve to ``None`` here, which is how a frontend keeps its
-    own rejection message in charge.
+    spelling through the family's vocabulary first: an unknown spelling
+    resolves to ``None`` here, which is how a frontend keeps its own rejection
+    message in charge.
     """
 
     for routing in entry.routings:
@@ -630,6 +684,39 @@ def artifact_adapter_of(
         if adapter.routing == routing and adapter.target == target:
             return adapter
     return None
+
+
+def staged_of(entry: FamilyEntry) -> StagedDeclaration:
+    """Return the staged declaration ``entry`` publishes.
+
+    A consumer that has committed to staged execution requires the declaration
+    here, so a family that publishes no staged surface raises
+    :class:`MissingCapabilityError` naming the entry instead of falling back to
+    a different implementation.
+    """
+
+    if entry.staged is None:
+        raise MissingCapabilityError(f"family {entry.key!r} declares no staged surface")
+    return entry.staged
+
+
+def staged_option(declaration: StagedDeclaration, name: str) -> StagedOption:
+    """Return the staged option ``declaration`` publishes under ``name``.
+
+    ``name`` is a canonical option name, so a consumer resolves a requested
+    knob here before it runs: an unknown name raises :class:`ValueError` naming
+    the request and the accepted option table, which keeps a knob belonging to
+    another family's staged surface from being silently ignored.
+    """
+
+    for option in declaration.options:
+        if option.name == name:
+            return option
+    accepted = sorted(option.name for option in declaration.options)
+    raise ValueError(
+        f"staged cursor family {declaration.cursor_family!r} declares no option "
+        f"{name!r}; accepted options are {accepted}"
+    )
 
 
 def supports_surface(entry: FamilyEntry, evaluator: Any, key: str) -> bool:

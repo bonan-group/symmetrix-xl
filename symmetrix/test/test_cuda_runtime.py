@@ -51,17 +51,23 @@ def test_cuda_r1_generated_module_matches_generic(
     monkeypatch.setenv("SYMMETRIX_JIT_CUDA_JIT_BACKEND", "nvrtc")
     monkeypatch.setenv("SYMMETRIX_JIT_CACHE", str(tmp_path / "jit-cache"))
 
+    # The synthetic contract declares no M0 contract, so the low-memory plan the
+    # capacity profile selects is inadmissible for it.
     generic = debug_factorized_symmetrix(
         model_path,
         dtype="float32",
         streamed_edges="factorized",
+        low_memory=False,
     )
     expected_energy, expected_forces = _evaluate(generic, atoms)
+    assert generic.evaluator.factorized_execution_profile == "factorized_state"
+    assert generic.evaluator.factorized_jit_forward_launch_count == 0
 
     module = Symmetrix(
         model_path,
         dtype="float32",
         streamed_edges="factorized",
+        low_memory=False,
     )
     assert module.jit_compiler_backend in ("nvrtc", "prebuilt")
     if module.jit_compiler_backend == "prebuilt":

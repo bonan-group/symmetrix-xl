@@ -88,15 +88,11 @@ def test_nonfinite_or_wrong_shape_results_cannot_earn_parity(adapter, bad):
         )
 
 
-def test_sample_summary_labels_only_same_package_reference(adapter):
-    record = adapter.summarize(
-        {"direct": [0.004, 0.002, 0.003], "reference": [0.009, 0.012, 0.006]}
-    )
+def test_sample_summary_reports_direct_only(adapter):
+    record = adapter.summarize({"direct": [0.004, 0.002, 0.003]})
     assert record["direct"]["median_us_per_atom"] == pytest.approx(75.0)
-    assert record["reference"]["median_us_per_atom"] == pytest.approx(225.0)
-    assert record["symmetrix_reference_over_direct"] == pytest.approx(3.0)
     with pytest.raises(ValueError):
-        adapter.summarize({"direct": [0, 0, 0], "reference": [1, 1, 1]})
+        adapter.summarize({"direct": [0, 0, 0]})
 
 
 def test_supervisor_timeout_retains_partial_evidence_and_reaps_worker(

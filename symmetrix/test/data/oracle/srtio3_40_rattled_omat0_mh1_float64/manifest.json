@@ -1,0 +1,169 @@
+{
+  "atoms": 40,
+  "checkpoint": {
+    "checkpoint_id": "mace-mh-1",
+    "checkpoint_url": "https://github.com/ACEsuit/mace-foundations/releases/download/mace_mh_1/mace-mh-1.model",
+    "head": "omat_pbe",
+    "model_type": "MACE_Nonlinear",
+    "sha256": "a522eb7f59c7879963d41586528f4980baf33e086c94aa92e3eafdeccad3be47"
+  },
+  "checkpoint_id": "mace-mh-1",
+  "compact_model_sha256": "2e8a7af446e6c50ca9ed9f658820bac1190f33272d5a789d9cb00d16434ae48c",
+  "cutoff": 6.0,
+  "decomposition_residual": 0.0,
+  "directed_edges": 2960,
+  "dtype": "float64",
+  "family": "MACE_Nonlinear",
+  "generation": {
+    "command": "python3.12 tools/generate_additional_oracles.py --work-root ./oracle-work/additional --output-dir ./oracle-work/additional/corpus",
+    "generation_date": "2026-11-29T10:53:51.643156+00:00",
+    "generation_id": "2026-11-29T10:53:51.643156+00:00",
+    "generator": "tools/generate_additional_oracles.py",
+    "generator_sha256": "b3668e066b327d449dd38b4efe04f253b5785ce459cf3170f2eb91b04f414f95",
+    "isolated_environment": "mace",
+    "isolated_python": "./oracle-work/additional/mace/venv/bin/python",
+    "support_sha256": {
+      "symmetrix/test/data/oracle/srtio3_40_rattled.extxyz": "edb69f6e5bbb12a256c522d47d4ee04f949a561f66cf1aed7c4b0a07b8e0c981",
+      "tools/foundation_oracle.py": "43fe80b039e639477fafd215e0cc884134c0cc3bc9065b80a6f7178700dca0d3",
+      "tools/generate_oracle_corpus.py": "1098a6dd88bb63ea7857929c78c3515507237349df43e0e3b41cc336af032e60"
+    },
+    "upstream_source": "./oracle-work/additional/mace/source"
+  },
+  "head": "omat_pbe",
+  "model_sha256": "a522eb7f59c7879963d41586528f4980baf33e086c94aa92e3eafdeccad3be47",
+  "name": "srtio3_40_rattled_omat0_mh1_float64",
+  "properties": {
+    "energies": {
+      "array_key": "energies",
+      "atol": 0.0002,
+      "shape": [
+        40
+      ],
+      "units": "eV"
+    },
+    "energy": {
+      "array_key": "energy",
+      "atol": 0.0002,
+      "shape": [],
+      "units": "eV"
+    },
+    "forces": {
+      "array_key": "forces",
+      "atol": 0.0002,
+      "shape": [
+        40,
+        3
+      ],
+      "units": "eV/A"
+    },
+    "node_energies": {
+      "array_key": "node_energies",
+      "atol": 0.0002,
+      "shape": [
+        40
+      ],
+      "units": "eV"
+    },
+    "stress": {
+      "array_key": "stress",
+      "atol": 0.0002,
+      "shape": [
+        3,
+        3
+      ],
+      "units": "eV/A^3"
+    }
+  },
+  "schema": "symmetrix.external-oracle-case-v1",
+  "stages": {
+    "atomic_reference": {
+      "array_key": "stage__atomic_reference",
+      "atol": 0.0002,
+      "dtype": "float64",
+      "sha256": "9d0572d25281a547ab137032d61bd0ed2d440db0db4d43fe0cc608428876439a",
+      "shape": [
+        40
+      ],
+      "storage": "array",
+      "summary": {
+        "l2_norm": 10.976926542138,
+        "max": -0.054799214005470276,
+        "mean": -1.53745394051075,
+        "min": -2.5173959732055664
+      }
+    },
+    "readout_input": {
+      "atol": 0.0002,
+      "dtype": "float64",
+      "sha256": "321e7b321d97d2977c2465f65b3e4c4fd0fbc55c9a5e79706b7cdfa688afb25d",
+      "shape": [
+        40,
+        512
+      ],
+      "storage": "sha256-summary",
+      "summary": {
+        "l2_norm": 147.48180149740404,
+        "max": 4.876018961996651,
+        "mean": -0.00828625469628903,
+        "min": -4.071189323688552
+      }
+    },
+    "readout_output": {
+      "array_key": "stage__readout_output",
+      "atol": 0.0002,
+      "dtype": "float64",
+      "sha256": "de4e38bbdda8f7ba497c8283ba48242f215942f17d50f39600e9670a8eefd96f",
+      "shape": [
+        40
+      ],
+      "storage": "array",
+      "summary": {
+        "l2_norm": 41.274692796321546,
+        "max": -4.27617424689577,
+        "mean": -6.435523604230556,
+        "min": -7.541175490350064
+      }
+    }
+  },
+  "structure": {
+    "cell": [
+      3,
+      3
+    ],
+    "composition": "srtio3",
+    "fixed_prerattled": true,
+    "geometry": "bulk",
+    "geometry_file": "srtio3_40_rattled.extxyz",
+    "geometry_sha256": "edb69f6e5bbb12a256c522d47d4ee04f949a561f66cf1aed7c4b0a07b8e0c981",
+    "input_cell": [
+      3,
+      3
+    ],
+    "lattice_A": 3.905,
+    "numbers": [
+      40
+    ],
+    "pbc": [
+      3
+    ],
+    "positions": [
+      40,
+      3
+    ],
+    "repeat": [
+      2,
+      2,
+      2
+    ]
+  },
+  "upstream": {
+    "ase_version": "3.30.0",
+    "mace_commit": "22f0809735bd4dd1deba80cf8e16f89913a35ff4",
+    "mace_module": "./oracle-work/additional/mace/venv/lib/python3.12/site-packages/mace/__init__.py",
+    "mace_version": "0.3.16",
+    "numpy_version": "2.5.5",
+    "python_version": "3.12.13",
+    "torch_version": "2.8.0+cpu"
+  },
+  "values_sha256": "7018a91aeaa86cb71e895897c46e052aecdbabdd7e25265cbc618f5b7c661a29"
+}

@@ -29,7 +29,7 @@ MH1_CONTRACT_KEY = "MH1_UVU"
 MH1_V4_SCHEMA_VERSION = 4
 MH1_V4_CONTRACT_TAG = f"{MH1_SCHEMA}/{MH1_V4_SCHEMA_VERSION}"
 MH1_NODE_PROGRAM_TAG = "symmetrix.execution.mh1.node-program/1"
-MH1_NODE_RUNTIME_LAYOUT_TAG = "symmetrix.execution.mh1.node-runtime-layout/1"
+MH1_NODE_RUNTIME_LAYOUT_TAG = "symmetrix.execution.mh1.node-runtime-layout/2"
 
 _MH1_LEGACY_SCHEMA_VERSION = 1
 _MH1_LEGACY_CONTRACT_TAG = f"{MH1_SCHEMA}/{_MH1_LEGACY_SCHEMA_VERSION}"
@@ -404,6 +404,87 @@ def _linear_descriptor(definition: Any, name: str) -> dict[str, Any]:
             "parameter_count": weight_count + bias_count + output_mask_count,
         },
     }
+
+
+def _linear_value(item: Any, name: str) -> float:
+    """A mask or bias value; non-finite values are resolved by the caller."""
+
+    if isinstance(item, bool) or not isinstance(item, (int, float)):
+        raise ValueError(f"{name} must be numeric")
+    return float(item)
+
+
+def linear_output_written(definition: Any, name: str) -> list[bool]:
+    """Resolve each e3nn linear output block's mask at generation time.
+
+    One boolean per output block: ``True`` when an instruction writes the
+    block, whose every mask element must then be exactly ``1.0`` (generated
+    code applies no mask); ``False`` when nothing writes it, whose
+    ``bias * mask`` output must be exactly zero so no work is emitted. Any
+    other shape is refused, naming the linear, block, and offending value
+    (steering F: resolve, do not interpret).
+    """
+
+    if not isinstance(definition, Mapping):
+        raise ValueError(f"{name} must be a serialized e3nn linear")
+    _, blocks = _irrep_blocks(definition.get("irreps_out"), f"{name}.irreps_out")
+    instructions = definition.get("instructions")
+    if not isinstance(instructions, list):
+        raise ValueError(f"{name}.instructions must be a list")
+    mask_shape, mask_values = _tensor_values(definition, "output_mask", 1)
+    output_dimension = _irrep_dimension(blocks)
+    if mask_shape != [output_dimension]:
+        raise ValueError(f"{name}.output_mask shape is inconsistent")
+    bias_shape, bias_values = _tensor_values(definition, "bias", 1)
+    scalar_outputs = sum(
+        int(block["multiplicity"]) for block in blocks if int(block["l"]) == 0
+    )
+    if bias_shape not in ([0], [scalar_outputs]):
+        raise ValueError(f"{name}.bias shape is inconsistent")
+    written = [False] * len(blocks)
+    for index, instruction in enumerate(instructions):
+        if not isinstance(instruction, Mapping):
+            raise ValueError(f"{name}.instructions[{index}] must be an object")
+        output_index = instruction.get("i_out")
+        if (
+            isinstance(output_index, bool)
+            or not isinstance(output_index, int)
+            or not 0 <= output_index < len(blocks)
+        ):
+            raise ValueError(f"{name}.instructions[{index}].i_out is invalid")
+        written[output_index] = True
+    resolution = []
+    for index, block in enumerate(blocks):
+        offset = int(block["offset"])
+        multiplicity = int(block["multiplicity"])
+        extent = multiplicity * int(block["components"])
+        for element in range(extent):
+            position = offset + element
+            mask_value = _linear_value(
+                mask_values[position], f"{name}.output_mask[{position}]"
+            )
+            if written[index]:
+                if mask_value != 1.0:
+                    raise ValueError(
+                        f"{name}.output_mask block {index} element {position} is "
+                        f"{mask_value!r}, but an instruction writes that block "
+                        "and generated code applies no mask"
+                    )
+                continue
+            bias_value = 0.0
+            if int(block["l"]) == 0 and bias_shape[0]:
+                bias_value = _linear_value(
+                    bias_values[position], f"{name}.bias[{position}]"
+                )
+            value = bias_value * mask_value
+            if not value == 0.0:
+                raise ValueError(
+                    f"{name}.output_mask block {index} element {position} leaves "
+                    f"an unwritten output at {value!r} (bias {bias_value!r}, "
+                    f"mask {mask_value!r})"
+                )
+        resolution.append(written[index])
+    return resolution
 
 
 def _linear_structure_payload(descriptor: Mapping[str, Any]) -> dict[str, Any]:
@@ -1564,10 +1645,21 @@ def _node_program_descriptor(
         ],
     }
     runtime_layout["fingerprint"] = _fingerprint(runtime_layout)
+    native_stages = (model_data.get("native_tree_stage") or {}).get("stages", {})
+    tree_species = len(
+        model_data.get("model_indices") or model_data.get("atomic_numbers") or ()
+    )
+    for index, layer in enumerate(layers):
+        stage = native_stages.get(f"M{index}") or {}
+        num_m = int(stage.get("num_m", 29 if index == 0 else 13))
+        channels = int(layer["product"]["dimensions"]["channels"])
+        layer["product"]["runtime_tree_species"] = tree_species
+        layer["product"]["runtime_tree_weight_count"] = tree_species * num_m * channels
     program = {
         "tag": MH1_NODE_PROGRAM_TAG,
         "layer_count": len(layers),
         "feature_layout": "ir_mul",
+        "product_tree_species": tree_species,
         "input": {
             "kind": "runtime_type_embedding_table",
             "type_indexing": "model_element_index_per_node",
@@ -2104,7 +2196,40 @@ def make_execution_mh1_v4_contract(
     *,
     retain_last_product_irreps: bool = False,
 ) -> dict[str, Any]:
-    """Build the staged complete-node identity without changing active v3 JIT."""
+    """Build the staged complete-node identity without changing active v3 JIT.
+
+    One construction resolves the same parsed model object through every
+    consumer (the calculator admission, the walk plan, and each stage render
+    payload all share one ``model_data`` identity), and the v4 contract is a
+    pure derivation of that frozen mapping, so a single-entry identity memo
+    turns the roughly fourteen builds per MH-1 construction into one. A
+    different mapping (a second calculator over another model in the same
+    process) replaces the entry and rebuilds. The returned contract is
+    shared: consumers only read it, and none may mutate it.
+    """
+
+    for data, retain, contract in _V4_CONTRACT_MEMO:
+        if data is model_data and retain == retain_last_product_irreps:
+            return contract
+    contract = _build_execution_mh1_v4_contract(
+        model_data, retain_last_product_irreps=retain_last_product_irreps
+    )
+    _V4_CONTRACT_MEMO[:] = [
+        entry for entry in _V4_CONTRACT_MEMO if entry[1] != retain_last_product_irreps
+    ]
+    _V4_CONTRACT_MEMO.append((model_data, retain_last_product_irreps, contract))
+    return contract
+
+
+_V4_CONTRACT_MEMO: list[tuple[Mapping[str, Any], bool, dict[str, Any]]] = []
+
+
+def _build_execution_mh1_v4_contract(
+    model_data: Mapping[str, Any],
+    *,
+    retain_last_product_irreps: bool = False,
+) -> dict[str, Any]:
+    """The unmemoized v4 contract build."""
 
     contract = make_execution_mh1_contract(model_data)
     contract.pop("semantic_fingerprint")

@@ -20,10 +20,6 @@ UPSTREAM_LIMITS = {
     "float32": (2.0e-5, 1.0e-4, 2.5e-6, 1.0e-6),
     "float64": (3.0e-6, 6.0e-5, 2.0e-6, 1.6e-7),
 }
-DIRECT_LIMITS = {
-    "float32": (5.0e-7, 1.0e-5, 2.0e-6, 1.0e-7),
-    "float64": (5.0e-7, 1.0e-5, 2.0e-6, 1.0e-7),
-}
 
 
 class CorrectnessError(ValueError):
@@ -139,7 +135,7 @@ def _validate_document(document, label):
         raise CorrectnessError(f"{label} has an unsupported precision")
     if document.get("implementation") not in {"upstream", "symmetrix"}:
         raise CorrectnessError(f"{label} has an unsupported implementation")
-    if document.get("mode") not in {"upstream", "reference", "direct"}:
+    if document.get("mode") not in {"upstream", "direct"}:
         raise CorrectnessError(f"{label} has an unsupported mode")
     if document.get("backend") not in {"cpu", "cuda", "hip"}:
         raise CorrectnessError(f"{label} has an unsupported backend")
@@ -215,14 +211,7 @@ def validate_documents(reference, candidate):
         candidate["implementation"],
         candidate["mode"],
     )
-    if pairing == ("symmetrix", "reference", "symmetrix", "direct"):
-        if reference["backend"] != candidate["backend"]:
-            raise CorrectnessError("direct/reference backends do not match")
-        if ref[5] != cand[5]:
-            raise CorrectnessError("direct/reference runtime provenance does not match")
-        limits = DIRECT_LIMITS[candidate["precision"]]
-        comparison = "direct-versus-reference"
-    elif pairing == ("upstream", "upstream", "symmetrix", "reference"):
+    if pairing == ("upstream", "upstream", "symmetrix", "direct"):
         limits = UPSTREAM_LIMITS[candidate["precision"]]
         comparison = "symmetrix-versus-upstream"
     else:

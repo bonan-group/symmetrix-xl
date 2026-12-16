@@ -7,11 +7,17 @@ order, and the skin predicate that decides whether a cached graph still covers
 the current geometry.  Families differ in what they do *with* the graph (which
 evaluator consumes it, which device tier builds it), never in how the host
 graph is built, so this module names no family and holds no family value.
+
+The module also owns the neighbor-backend request rules every frontend
+shares: the ``SYMMETRIX_NEIGHBOR_BACKEND`` request, the conditions under which
+the native Kokkos periodic builder may own a graph, and the size-and-space
+rule that decides between that builder and the host builder.
 """
 
 from __future__ import annotations
 
 import logging
+import math
 import os
 from dataclasses import dataclass
 
@@ -29,24 +35,30 @@ neighbor_list = (
 )
 
 __all__ = [
+    "AUTOMATIC_KOKKOS_NEIGHBOR_EXECUTION_SPACES",
+    "AUTOMATIC_KOKKOS_NEIGHBOR_MIN_ATOMS",
     "FixedCellReuseLimit",
     "HostNeighborGraph",
     "INT32_MAX",
+    "NEIGHBOR_BACKENDS",
     "NEIGHBOR_EDGE_ORDERS",
     "NEIGHBOR_EDGE_ORDER_ENVIRONMENT_VARIABLE",
     "NeighborReuseDecision",
     "NeighborTopologyReference",
     "build_host_neighbor_graph",
+    "device_graph_eligible",
     "host_neighbor_list",
     "edge_vectors",
     "fixed_cell_reuse_holds",
     "fixed_cell_reuse_limit",
     "minimum_image_displacements",
+    "neighbor_backend_request",
     "neighbor_list",
     "neighbor_topology_reuse",
     "receiver_major_neighbor_arrays",
     "skin_reuse_holds",
     "validate_graph_cardinality",
+    "use_device_neighbor_graph",
 ]
 
 #: Largest value a 32-bit CSR index can hold.
@@ -58,6 +70,19 @@ NEIGHBOR_EDGE_ORDERS = frozenset(("receiver-major", "canonical"))
 
 #: Fraction of the skin a cached graph may be displaced before it is rebuilt.
 SKIN_REUSE_FRACTION = 0.5
+
+#: Accepted values of ``SYMMETRIX_NEIGHBOR_BACKEND``.
+NEIGHBOR_BACKENDS = frozenset(("automatic", "host", "kokkos"))
+
+#: Under ``automatic``, the native builder owns a graph from this many atoms
+#: and only on these Kokkos execution spaces.
+AUTOMATIC_KOKKOS_NEIGHBOR_MIN_ATOMS = 512
+AUTOMATIC_KOKKOS_NEIGHBOR_EXECUTION_SPACES = frozenset(("Cuda", "HIP"))
+
+#: The MH0 staged route builds every geometry from the graph it prepared, so
+#: the native builder owns its graph at any cell size.  The whole-module
+#: route keeps :data:`AUTOMATIC_KOKKOS_NEIGHBOR_MIN_ATOMS`.
+STAGED_AUTOMATIC_KOKKOS_NEIGHBOR_MIN_ATOMS = 1
 
 
 @dataclass(frozen=True)
@@ -83,6 +108,11 @@ class NeighborReuseDecision:
     topology reference positions otherwise.  It is ``None`` when nothing was
     measured: the check rejected the geometry before measuring, or a
     :class:`FixedCellReuseLimit` certified the reuse without the check.
+    ``displacements`` carries the per-atom minimum-image displacement the
+    decision was made from, so a caller that needs the same array for its
+    geometry update does not repeat an O(N) solve.  It is ``None`` whenever the
+    caller must recompute or rebuild (a rejected topology, a changed cell that
+    moves the reference, or a singular cell).
     """
 
     reusable: bool
@@ -90,6 +120,7 @@ class NeighborReuseDecision:
     maximum_displacement: float | None
     geometry_reference_positions: np.ndarray | None
     inverse_cell: np.ndarray | None
+    displacements: np.ndarray | None = None
 
 
 def minimum_image_displacements(
@@ -106,15 +137,23 @@ def minimum_image_displacements(
     if not np.any(pbc):
         return displacements
     try:
-        fractional = np.linalg.solve(np.asarray(cell).T, displacements.T).T
+        inverse_cell = np.linalg.inv(np.asarray(cell))
     except np.linalg.LinAlgError:
         return None
-    fractional[:, pbc] -= np.rint(fractional[:, pbc])
+    fractional = displacements @ inverse_cell
+    if pbc.all():
+        # One in-place pass; a boolean-mask assignment copies the array twice.
+        np.subtract(fractional, np.rint(fractional), out=fractional)
+    else:
+        fractional[:, pbc] -= np.rint(fractional[:, pbc])
     return fractional @ np.asarray(cell)
 
 
 def _maximum_norm(vectors):
-    return 0.0 if len(vectors) == 0 else float(np.linalg.norm(vectors, axis=1).max())
+    vectors = np.asarray(vectors)
+    if len(vectors) == 0:
+        return 0.0
+    return float(np.sqrt(np.einsum("ij,ij->i", vectors, vectors).max()))
 
 
 def neighbor_topology_reuse(
@@ -126,8 +165,16 @@ def neighbor_topology_reuse(
     pbc,
     cutoff,
     skin,
+    bound_only: bool = False,
 ) -> NeighborReuseDecision:
-    """Decide whether a cached neighbor topology still covers a geometry."""
+    """Decide whether a cached neighbor topology still covers a geometry.
+
+    ``bound_only`` skips the wrapped displacement solve for callers that only
+    need the decision. Wrapping never lengthens a component, so a displacement
+    whose unwrapped maximum satisfies the half-skin rule proves reuse without
+    the solve; the reported ``maximum_displacement`` is then an upper bound
+    rather than the exact value, and ``displacements`` is left unset.
+    """
 
     atomic_numbers = np.asarray(atomic_numbers, dtype=int)
     positions = np.asarray(positions, dtype=float)
@@ -147,12 +194,40 @@ def neighbor_topology_reuse(
     )
     if fully_periodic_fractional:
         topology_fractional = np.asarray(reference.topology_fractional_positions)
+        if not cell_changed:
+            if bound_only:
+                raw = positions - reference.reference_positions
+                bound = float(np.abs(raw).max()) * math.sqrt(3.0) if raw.size else 0.0
+                if float(cutoff) + 2.0 * bound <= float(cutoff) + float(skin):
+                    return NeighborReuseDecision(True, False, bound, None, None)
+            # The topology cell is the current cell, so the deformation is the
+            # identity map and the reuse bound is exactly the half-skin rule
+            # measured from the cached reference.  The caller's geometry update
+            # needs this array, so the decision returns it instead of letting
+            # the caller repeat the O(N) solve.
+            displacements = minimum_image_displacements(
+                positions, reference.reference_positions, cell, pbc
+            )
+            if displacements is None:
+                return NeighborReuseDecision(False, False, None, None, None)
+            maximum_displacement = _maximum_norm(displacements)
+            reusable = float(cutoff) + 2.0 * maximum_displacement <= float(
+                cutoff
+            ) + float(skin)
+            return NeighborReuseDecision(
+                reusable,
+                False,
+                maximum_displacement,
+                None,
+                None,
+                displacements if reusable else None,
+            )
         try:
             non_affine = positions - topology_fractional @ cell
             non_affine_fractional = np.linalg.solve(cell.T, non_affine.T).T
             deformation = np.linalg.solve(cell, reference.topology_cell)
         except np.linalg.LinAlgError:
-            return NeighborReuseDecision(False, cell_changed, None, None, None)
+            return NeighborReuseDecision(False, True, None, None, None)
         non_affine_fractional[:, pbc] -= np.rint(non_affine_fractional[:, pbc])
         non_affine = non_affine_fractional @ cell
         maximum_non_affine_displacement = _maximum_norm(non_affine)
@@ -163,22 +238,18 @@ def neighbor_topology_reuse(
         if not topology_valid:
             return NeighborReuseDecision(
                 False,
-                cell_changed,
+                True,
                 maximum_non_affine_displacement,
                 None,
                 None,
             )
-        if cell_changed:
-            geometry_reference_positions = topology_fractional @ cell + non_affine
-            return NeighborReuseDecision(
-                True,
-                True,
-                maximum_non_affine_displacement,
-                geometry_reference_positions,
-                np.linalg.inv(cell),
-            )
+        geometry_reference_positions = topology_fractional @ cell + non_affine
         return NeighborReuseDecision(
-            True, False, maximum_non_affine_displacement, None, None
+            True,
+            True,
+            maximum_non_affine_displacement,
+            geometry_reference_positions,
+            np.linalg.inv(cell),
         )
 
     if cell_changed:
@@ -189,12 +260,14 @@ def neighbor_topology_reuse(
     if displacements is None:
         return NeighborReuseDecision(False, False, None, None, None)
     maximum_displacement = _maximum_norm(displacements)
+    reusable = skin_reuse_holds(maximum_displacement, skin)
     return NeighborReuseDecision(
-        skin_reuse_holds(maximum_displacement, skin),
+        reusable,
         False,
         maximum_displacement,
         None,
         None,
+        displacements if reusable else None,
     )
 
 
@@ -557,4 +630,71 @@ def build_host_neighbor_graph(atoms, cutoff):
         sources=sources,
         shifts=shifts,
         num_neigh=num_neigh,
+    )
+
+
+def neighbor_backend_request():
+    """Return the validated ``SYMMETRIX_NEIGHBOR_BACKEND`` request."""
+
+    request = os.environ.get("SYMMETRIX_NEIGHBOR_BACKEND", "automatic").strip().lower()
+    if request not in NEIGHBOR_BACKENDS:
+        choices = ", ".join(sorted(NEIGHBOR_BACKENDS))
+        raise ValueError(
+            f"SYMMETRIX_NEIGHBOR_BACKEND must be one of {choices}; got {request!r}."
+        )
+    return request
+
+
+def use_device_neighbor_graph(
+    request,
+    eligible,
+    num_atoms,
+    execution_space,
+    *,
+    minimum_atoms=AUTOMATIC_KOKKOS_NEIGHBOR_MIN_ATOMS,
+):
+    """Decide whether the native builder owns a graph under ``request``.
+
+    ``host`` never does, and an explicit ``kokkos`` request always does when
+    ``eligible``; ``automatic`` takes the native builder only on an accelerator
+    execution space from ``minimum_atoms`` atoms.  The default is the
+    whole-module band :data:`AUTOMATIC_KOKKOS_NEIGHBOR_MIN_ATOMS`; the staged
+    route passes :data:`STAGED_AUTOMATIC_KOKKOS_NEIGHBOR_MIN_ATOMS`, because
+    the native graph serves every size there.
+    """
+
+    if not eligible or request == "host":
+        return False
+    if request == "kokkos":
+        return True
+    return (
+        execution_space in AUTOMATIC_KOKKOS_NEIGHBOR_EXECUTION_SPACES
+        and num_atoms >= minimum_atoms
+    )
+
+
+def device_graph_eligible(
+    *,
+    allow_device_neighbor_graph,
+    native_geometry,
+    fully_periodic,
+    streamed_edges_mode,
+    builder_callable,
+    device_profile_supported,
+) -> bool:
+    """Report whether every condition for the native periodic graph holds.
+
+    The builder serves a caller that allows it, a native-geometry evaluation,
+    a fully periodic cell, the ``direct`` streamed-edge mode, an evaluator
+    that exposes ``_prepare_periodic_factorized_graph``, and an execution
+    profile whose schedule the native builder prepares.
+    """
+
+    return bool(
+        allow_device_neighbor_graph
+        and native_geometry
+        and fully_periodic
+        and streamed_edges_mode == "direct"
+        and builder_callable
+        and device_profile_supported
     )

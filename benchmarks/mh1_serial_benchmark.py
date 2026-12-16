@@ -6,6 +6,7 @@ import csv
 import gc
 import hashlib
 import json
+import math
 import os
 import pathlib
 import platform
@@ -143,11 +144,10 @@ from symmetrix import Symmetrix  # noqa: E402
 from symmetrix import symmetrix as native_symmetrix  # noqa: E402
 
 STREAMED_EDGE_ALIASES = {
-    "all_interactions": "generic",
     "factorized": "direct",
     "direct_streamed": "direct",
 }
-STREAMED_EDGE_MODES = ("materialized", "generic", "direct")
+STREAMED_EDGE_MODES = ("direct",)
 BENCHMARK_PROPERTIES = ("energy", "forces", "stress")
 MH1_PRODUCT_ROUTES = ("standard", "shared", "retained-monolithic-oracle")
 REPLAY_ENVIRONMENT_VARIABLES = (
@@ -359,32 +359,34 @@ def _current_rss_bytes():
     return resident_pages * os.sysconf("SC_PAGE_SIZE")
 
 
-def _samples_summary(samples, atom_count):
-    median_ms = statistics.median(samples)
+def _samples_summary(samples_ms, atom_count):
+    """Convert raw millisecond samples to the only public timing metric."""
+
+    samples_us_per_atom_eval = [1000.0 * value / atom_count for value in samples_ms]
     return {
-        "median_ms": median_ms,
-        "median_ms_per_atom": median_ms / atom_count,
-        "median_us_per_atom": 1000.0 * median_ms / atom_count,
-        "min_ms": min(samples),
-        "min_ms_per_atom": min(samples) / atom_count,
-        "max_ms": max(samples),
-        "max_ms_per_atom": max(samples) / atom_count,
-        "samples_ms": samples,
+        "metric": "us_per_atom_eval",
+        "atoms": atom_count,
+        "evaluations": len(samples_us_per_atom_eval),
+        "median_us_per_atom_eval": statistics.median(samples_us_per_atom_eval),
+        "min_us_per_atom_eval": min(samples_us_per_atom_eval),
+        "max_us_per_atom_eval": max(samples_us_per_atom_eval),
+        "samples_us_per_atom_eval": samples_us_per_atom_eval,
     }
 
 
 def _md_timing_summary(samples_ms, atom_count):
-    median_ms = statistics.median(samples_ms)
+    samples_us_per_atom_step = [1000.0 * value / atom_count for value in samples_ms]
+    median_us_per_atom_step = statistics.median(samples_us_per_atom_step)
     return {
+        "metric": "us_per_atom_per_step",
         "boundary": "one complete ASE VelocityVerlet NVE step",
-        "steps": len(samples_ms),
-        "samples_ms": samples_ms,
-        "total_md_ms": sum(samples_ms),
-        "median_ms": median_ms,
-        "median_us_per_atom_per_step": 1000.0 * median_ms / atom_count,
-        "min_ms": min(samples_ms),
-        "max_ms": max(samples_ms),
-        "atom_steps_per_second": atom_count * 1000.0 / median_ms,
+        "atoms": atom_count,
+        "steps": len(samples_us_per_atom_step),
+        "samples_us_per_atom_per_step": samples_us_per_atom_step,
+        "median_us_per_atom_per_step": median_us_per_atom_step,
+        "min_us_per_atom_per_step": min(samples_us_per_atom_step),
+        "max_us_per_atom_per_step": max(samples_us_per_atom_step),
+        "atom_steps_per_second": 1.0e6 / median_us_per_atom_step,
     }
 
 
@@ -474,7 +476,7 @@ def _configure_mh1_product_route(calculator, route):
     if route == "retained-monolithic-oracle":
         raise RuntimeError(
             "the retained monolithic MH-1 product oracle was retired in JIT "
-            "generation 19; use historical generation-18 benchmark records"
+            "generation 20; use historical generation-19 benchmark records"
         )
     artifact_value = getattr(calculator, "jit_artifact_path", None)
     if not artifact_value:
@@ -488,25 +490,25 @@ def _configure_mh1_product_route(calculator, route):
         raise RuntimeError("generated MH-1 artifact checksum does not match manifest")
     key_inputs = manifest.get("key_inputs")
     if not isinstance(key_inputs, dict):
-        raise RuntimeError("generation-19 release contract lacks manifest key_inputs")
+        raise RuntimeError("generation-20 release contract lacks manifest key_inputs")
     abi = key_inputs.get("abi")
     generation = key_inputs.get("jit_generation_version")
     try:
         original_plan = key_inputs["build"]["request"]["launch_plan"]
     except (KeyError, TypeError) as error:
         raise RuntimeError(
-            "generation-19 release contract lacks a launch plan"
+            "generation-20 release contract lacks a launch plan"
         ) from error
     if not (
         isinstance(abi, dict)
         and abi.get("version") == 5
-        and generation == 19
+        and generation == 20
         and original_plan.get("schema") == "symmetrix.jit.mh1.cuda-launch-plan/7"
         and original_plan.get("version") == 7
         and original_plan.get("split_phase_composition") is True
     ):
         raise RuntimeError(
-            "generated MH-1 artifact does not satisfy the generation-19 release "
+            "generated MH-1 artifact does not satisfy the generation-20 release "
             "contract (device module ABI 5, launch-plan schema/version 6, and "
             "split_phase_composition=true are required)"
         )
@@ -672,11 +674,13 @@ def _parse_product_diagnostic(value):
     return fields
 
 
-def _normalize_product_timings(value, expected_binding=None):
+def _normalize_product_timings(value, atom_count, expected_binding=None):
     if value is None:
         return None
     if not isinstance(value, dict):
         raise ValueError("product timings must be a JSON object")
+    if not isinstance(atom_count, int) or atom_count < 1:
+        raise ValueError("product timings require a positive atom count")
     source = value.get("source")
     if not isinstance(source, str) or not source.strip():
         raise ValueError("product timings require a non-empty source")
@@ -690,6 +694,10 @@ def _normalize_product_timings(value, expected_binding=None):
     binding = value.get("binding")
     if not isinstance(binding, dict):
         raise ValueError("product timings require a record/artifact binding")
+    if binding.get("atoms") != atom_count:
+        raise ValueError(
+            "product timing binding atoms do not match the benchmark system"
+        )
     if expected_binding is not None:
 
         def require_expected(actual, expected, path="binding"):
@@ -769,13 +777,37 @@ def _normalize_product_timings(value, expected_binding=None):
             raise ValueError("product timing layers must be unique and non-negative")
         seen.add(layer)
         normalized = {"layer": layer}
-        for key in ("forward_us", "reverse_us"):
-            timing = item.get(key)
-            if not isinstance(timing, (int, float)) or not np.isfinite(timing):
-                raise ValueError(f"product timing {key} must be finite")
-            if timing < 0:
-                raise ValueError(f"product timing {key} must be non-negative")
-            normalized[key] = float(timing)
+        for direction in ("forward", "reverse"):
+            raw_key = f"{direction}_us"
+            normalized_key = f"{direction}_us_per_atom_eval"
+            raw = item.get(raw_key)
+            normalized_value = item.get(normalized_key)
+            if raw is not None and normalized_value is not None:
+                raise ValueError(
+                    f"product timing {direction} layer declares both a raw "
+                    "microsecond value and a normalized us_per_atom_eval value"
+                )
+            if raw is not None:
+                if not isinstance(raw, (int, float)) or not np.isfinite(raw):
+                    raise ValueError(f"product timing {raw_key} must be finite")
+                if raw < 0:
+                    raise ValueError(f"product timing {raw_key} must be non-negative")
+                normalized[normalized_key] = float(raw) / atom_count
+            elif normalized_value is not None:
+                if not isinstance(normalized_value, (int, float)) or not np.isfinite(
+                    normalized_value
+                ):
+                    raise ValueError(f"product timing {normalized_key} must be finite")
+                if normalized_value < 0:
+                    raise ValueError(
+                        f"product timing {normalized_key} must be non-negative"
+                    )
+                normalized[normalized_key] = float(normalized_value)
+            else:
+                raise ValueError(
+                    f"product timing layer {layer} requires {raw_key} or "
+                    f"{normalized_key}"
+                )
         normalized_layers.append(normalized)
     if statistic.strip() != "median":
         raise ValueError("Nsight product timing reports currently require median")
@@ -821,7 +853,9 @@ def _normalize_product_timings(value, expected_binding=None):
                     "product timing profiler report lacks a bound kernel row"
                 )
             try:
-                derived[f"{direction}_us"] = float(row["Med (ns)"]) / 1000.0
+                derived[f"{direction}_us_per_atom_eval"] = (
+                    float(row["Med (ns)"]) / 1000.0 / atom_count
+                )
             except (TypeError, ValueError) as error:
                 raise ValueError(
                     "product timing profiler report has an invalid median"
@@ -872,6 +906,7 @@ def _normalize_product_timings(value, expected_binding=None):
             "model",
         ),
         (profiled_system.get("system_sha256"), binding.get("system_sha256"), "system"),
+        (profiled_system.get("atoms"), binding.get("atoms"), "atoms"),
         (
             profiled_system.get("timed_properties"),
             binding.get("properties"),
@@ -936,6 +971,8 @@ def _normalize_product_timings(value, expected_binding=None):
         "source": source.strip(),
         "collection_scope": value.get("collection_scope"),
         "statistic": statistic.strip(),
+        "metric": "us_per_atom_eval",
+        "atoms": atom_count,
         "binding": binding,
         "layers": normalized_layers,
         "instrumentation": "external-profile",
@@ -951,6 +988,7 @@ def _require_product_timing_system_binding(product_timings, metadata, record):
         return
     binding = product_timings["binding"]
     expected = {
+        "atoms": record["atoms"],
         "model_sha256": metadata["model"]["sha256"],
         "system_sha256": record["system_sha256"],
         "properties": record["timed_properties"],
@@ -961,6 +999,233 @@ def _require_product_timing_system_binding(product_timings, metadata, record):
             raise RuntimeError(
                 f"product timing {field} does not match the benchmark record"
             )
+
+
+_HOST_PLUGIN_ABI_TAG = "symmetrix.jit.mh1.host-plugin/7"
+_HOST_PLUGIN_ABI_VERSION = 7
+_HOST_NODE_METADATA_TAG = "symmetrix.execution.mh1.node-metadata/1"
+_HOST_PRODUCT_ABIS = {
+    "M0": ("symmetrix.jit.m0-host-plugin/2", 2),
+    "M1": ("symmetrix.jit.m1-host-plugin/2", 2),
+    "R0": ("symmetrix.jit.r0-host-plugin/2", 2),
+    "R1": ("symmetrix.jit.host-plugin/4", 4),
+}
+_HOST_PLUGIN_IDENTITY_FIELDS = (
+    "generation_fingerprint",
+    "semantic_fingerprint",
+    "structure_fingerprint",
+    "runtime_layout_fingerprint",
+)
+
+
+def _identity_string(value, label):
+    if (
+        not isinstance(value, str)
+        or not value.startswith("sha256:")
+        or len(value) != 71
+        or any(character not in "0123456789abcdef" for character in value[7:])
+    ):
+        raise RuntimeError(f"MH-1 host contract {label} is not a SHA-256 identity")
+    return value
+
+
+def _host_phase_composition(layers, layer_count):
+    if not isinstance(layers, list):
+        raise RuntimeError("MH-1 host contract layers must be a list")
+    if len(layers) != layer_count:
+        raise RuntimeError(
+            f"MH-1 host contract layer count {len(layers)} does not match the "
+            f"runtime layer count {layer_count}"
+        )
+    normalized = []
+    for position, layer in enumerate(layers):
+        if not isinstance(layer, dict):
+            raise RuntimeError(f"MH-1 host contract layer {position} is not an object")
+        if layer.get("index") != position:
+            raise RuntimeError(
+                f"MH-1 host contract layer {position} has index {layer.get('index')!r}"
+            )
+        entry = {"index": position}
+        for side in ("forward_phases", "reverse_phases"):
+            phases = layer.get(side)
+            if not isinstance(phases, list) or not phases:
+                raise RuntimeError(f"MH-1 host contract layer {position} lacks {side}")
+            normalized_phases = []
+            for phase in phases:
+                if not isinstance(phase, dict):
+                    raise RuntimeError(
+                        f"MH-1 host contract layer {position} {side} entry is "
+                        "not an object"
+                    )
+                for field in ("phase", "enabled", "owners_per_node"):
+                    if field not in phase:
+                        raise RuntimeError(
+                            f"MH-1 host contract layer {position} {side} lacks {field}"
+                        )
+                if (
+                    isinstance(phase["phase"], bool)
+                    or not isinstance(phase["phase"], int)
+                    or phase["phase"] < 0
+                ):
+                    raise RuntimeError(
+                        f"MH-1 host contract layer {position} {side} phase is invalid"
+                    )
+                if not isinstance(phase["enabled"], bool):
+                    raise RuntimeError(
+                        f"MH-1 host contract layer {position} {side} enabled is "
+                        "not boolean"
+                    )
+                owners = phase["owners_per_node"]
+                if (
+                    isinstance(owners, bool)
+                    or not isinstance(owners, int)
+                    or owners < 0
+                ):
+                    raise RuntimeError(
+                        f"MH-1 host contract layer {position} {side} "
+                        "owners_per_node is invalid"
+                    )
+                normalized_phases.append(
+                    {
+                        "phase": phase["phase"],
+                        "enabled": phase["enabled"],
+                        "owners_per_node": owners,
+                    }
+                )
+            entry[side] = normalized_phases
+        normalized.append(entry)
+    return normalized
+
+
+def _host_full_plugin(
+    calculator, plugin_path, plugin_inputs, plugin_build, abi, layer_count
+):
+    contract = plugin_build.get("contract")
+    if not isinstance(contract, dict):
+        raise RuntimeError("MH-1 host full-plugin manifest lacks build.contract")
+    required = {
+        "abi": abi.get("tag"),
+        "abi_version": abi.get("version"),
+        "artifact_id": contract.get("artifact_id"),
+        "backend": contract.get("backend"),
+        "tag": contract.get("tag"),
+        **{field: contract.get(field) for field in _HOST_PLUGIN_IDENTITY_FIELDS},
+    }
+    missing = [name for name, value in required.items() if value is None]
+    if missing:
+        raise RuntimeError(
+            "MH-1 host full-plugin evidence lacks required fields: "
+            + ", ".join(missing)
+        )
+    if (
+        contract.get("abi") != abi.get("tag")
+        or contract.get("abi") != _HOST_PLUGIN_ABI_TAG
+    ):
+        raise RuntimeError(
+            "MH-1 host full-plugin contract abi does not match the outer ABI"
+        )
+    if (
+        contract.get("abi_version") != abi.get("version")
+        or contract.get("abi_version") != _HOST_PLUGIN_ABI_VERSION
+    ):
+        raise RuntimeError(
+            "MH-1 host full-plugin contract abi_version does not match the outer ABI"
+        )
+    if contract.get("tag") != _HOST_NODE_METADATA_TAG:
+        raise RuntimeError(
+            "MH-1 host full-plugin contract tag is not "
+            "symmetrix.execution.mh1.node-metadata/1"
+        )
+    if required["backend"] != "host":
+        raise RuntimeError("MH-1 host full-plugin contract backend is not host")
+    if required["artifact_id"] != getattr(calculator, "jit_artifact_id", None):
+        raise RuntimeError(
+            "MH-1 host full-plugin artifact_id does not match the loaded artifact"
+        )
+    for field in _HOST_PLUGIN_IDENTITY_FIELDS:
+        _identity_string(contract.get(field), field)
+    generation = plugin_inputs.get("jit_generation_version")
+    if generation is None:
+        generation = plugin_build.get("jit_generation_version")
+    if (
+        isinstance(generation, bool)
+        or not isinstance(generation, int)
+        or generation < 1
+    ):
+        raise RuntimeError("MH-1 host full-plugin jit_generation_version is invalid")
+    normalized_contract = dict(contract)
+    normalized_contract["layers"] = _host_phase_composition(
+        contract.get("layers"), layer_count
+    )
+    return {
+        "origin": getattr(calculator, "jit_origin", None),
+        "backend": "host",
+        "artifact_id": contract["artifact_id"],
+        "artifact_path": plugin_path,
+        "artifact_sha256": (
+            _sha256(pathlib.Path(plugin_path))
+            if plugin_path and pathlib.Path(plugin_path).is_file()
+            else None
+        ),
+        "manifest_sha256": (
+            _sha256(pathlib.Path(plugin_path).with_name("manifest.json"))
+            if plugin_path
+            and pathlib.Path(plugin_path).with_name("manifest.json").is_file()
+            else None
+        ),
+        "abi": dict(abi),
+        "jit_generation_version": generation,
+        "host_contract": normalized_contract,
+        "prebuilt": getattr(calculator, "jit_origin", None) == "prebuilt",
+    }
+
+
+def _device_full_plugin(calculator, plugin_path, plugin_inputs, plugin_build):
+    plugin_request = plugin_build.get("request", {})
+    plugin_plan = plugin_request.get("launch_plan", {})
+    required_plugin_values = {
+        "artifact_id": getattr(calculator, "jit_artifact_id", None),
+        "artifact_path": plugin_path,
+        "abi": plugin_inputs.get("abi"),
+        "jit_generation_version": plugin_inputs.get("jit_generation_version"),
+        "module_identity": plugin_plan.get("module_identity"),
+        "launch_plan_schema": plugin_plan.get("schema"),
+        "launch_plan_version": plugin_plan.get("version"),
+        "split_phase_composition": plugin_plan.get("split_phase_composition"),
+    }
+    missing_plugin = [
+        key for key, value in required_plugin_values.items() if value is None
+    ]
+    if missing_plugin:
+        raise RuntimeError(
+            "MH-1 full-plugin evidence lacks required fields: "
+            + ", ".join(missing_plugin)
+        )
+    return {
+        "origin": getattr(calculator, "jit_origin", None),
+        "artifact_id": getattr(calculator, "jit_artifact_id", None),
+        "artifact_path": plugin_path,
+        "artifact_sha256": (
+            _sha256(pathlib.Path(plugin_path))
+            if plugin_path and pathlib.Path(plugin_path).is_file()
+            else None
+        ),
+        "manifest_sha256": (
+            _sha256(pathlib.Path(plugin_path).with_name("manifest.json"))
+            if plugin_path
+            and pathlib.Path(plugin_path).with_name("manifest.json").is_file()
+            else None
+        ),
+        "abi": plugin_inputs.get("abi"),
+        "jit_generation_version": plugin_inputs.get(
+            "jit_generation_version", plugin_build.get("jit_generation_version")
+        ),
+        "module_identity": plugin_plan.get("module_identity"),
+        "launch_plan_schema": plugin_plan.get("schema"),
+        "launch_plan_version": plugin_plan.get("version"),
+        "split_phase_composition": plugin_plan.get("split_phase_composition"),
+        "prebuilt": getattr(calculator, "jit_origin", None) == "prebuilt",
+    }
 
 
 def _mh1_product_runtime(
@@ -1033,9 +1298,19 @@ def _mh1_product_runtime(
             )
         abi = provenance["abi"]
         generation = provenance["jit_generation_version"]
-        if not isinstance(abi, dict) or abi.get("version") != 3 or generation != 19:
+        if module.get("backend") == "host":
+            expected_abi = _HOST_PRODUCT_ABIS.get(module.get("operator"))
+            actual_abi = (
+                (abi.get("tag"), abi.get("version")) if isinstance(abi, dict) else None
+            )
+            if expected_abi is None or actual_abi != expected_abi or generation != 20:
+                raise RuntimeError(
+                    f"MH-1 host product layer {layer} manifest is not the "
+                    f"generation-20 host operator ABI"
+                )
+        elif not isinstance(abi, dict) or abi.get("version") != 3 or generation != 20:
             raise RuntimeError(
-                f"MH-1 product layer {layer} manifest is not ABI 3 generation 19"
+                f"MH-1 product layer {layer} manifest is not ABI 3 generation 20"
             )
         counters = (
             launch_counter_window.get(layer)
@@ -1140,52 +1415,22 @@ def _mh1_product_runtime(
     if not isinstance(plugin_inputs, dict):
         raise RuntimeError("MH-1 full-plugin manifest lacks key_inputs")
     plugin_build = plugin_inputs.get("build", {})
-    plugin_request = plugin_build.get("request", {})
-    plugin_plan = plugin_request.get("launch_plan", {})
-    required_plugin_values = {
-        "artifact_id": getattr(calculator, "jit_artifact_id", None),
-        "artifact_path": plugin_path,
-        "abi": plugin_inputs.get("abi"),
-        "jit_generation_version": plugin_inputs.get("jit_generation_version"),
-        "module_identity": plugin_plan.get("module_identity"),
-        "launch_plan_schema": plugin_plan.get("schema"),
-        "launch_plan_version": plugin_plan.get("version"),
-        "split_phase_composition": plugin_plan.get("split_phase_composition"),
-    }
-    missing_plugin = [
-        key for key, value in required_plugin_values.items() if value is None
-    ]
-    if missing_plugin:
-        raise RuntimeError(
-            "MH-1 full-plugin evidence lacks required fields: "
-            + ", ".join(missing_plugin)
+    plugin_abi = plugin_inputs.get("abi")
+    if isinstance(plugin_abi, dict) and plugin_abi.get("tag") == _HOST_PLUGIN_ABI_TAG:
+        full_plugin = _host_full_plugin(
+            calculator,
+            plugin_path,
+            plugin_inputs,
+            plugin_build,
+            plugin_abi,
+            layer_count,
+        )
+    else:
+        full_plugin = _device_full_plugin(
+            calculator, plugin_path, plugin_inputs, plugin_build
         )
     return {
-        "full_plugin": {
-            "origin": getattr(calculator, "jit_origin", None),
-            "artifact_id": getattr(calculator, "jit_artifact_id", None),
-            "artifact_path": plugin_path,
-            "artifact_sha256": (
-                _sha256(pathlib.Path(plugin_path))
-                if plugin_path and pathlib.Path(plugin_path).is_file()
-                else None
-            ),
-            "manifest_sha256": (
-                _sha256(pathlib.Path(plugin_path).with_name("manifest.json"))
-                if plugin_path
-                and pathlib.Path(plugin_path).with_name("manifest.json").is_file()
-                else None
-            ),
-            "abi": plugin_inputs.get("abi"),
-            "jit_generation_version": plugin_inputs.get(
-                "jit_generation_version", plugin_build.get("jit_generation_version")
-            ),
-            "module_identity": plugin_plan.get("module_identity"),
-            "launch_plan_schema": plugin_plan.get("schema"),
-            "launch_plan_version": plugin_plan.get("version"),
-            "split_phase_composition": plugin_plan.get("split_phase_composition"),
-            "prebuilt": getattr(calculator, "jit_origin", None) == "prebuilt",
-        },
+        "full_plugin": full_plugin,
         "layers": [layer_record(layer) for layer in range(layer_count)],
         "diagnostics": diagnostics,
         "fallback_count": getattr(
@@ -1195,7 +1440,7 @@ def _mh1_product_runtime(
     }
 
 
-def _product_timing_binding(calculator, layer_count, extension_path):
+def _product_timing_binding(calculator, layer_count, extension_path, atom_count):
     evidence = _mh1_product_runtime(calculator, layer_count)
     build_info = getattr(native_symmetrix, "_backend_build_info", lambda: {})()
     command = shlex.join(sys.argv)
@@ -1204,6 +1449,7 @@ def _product_timing_binding(calculator, layer_count, extension_path):
         "source_content_sha256": build_info.get("source_content_sha256"),
         "native_source_content_sha256": build_info.get("native_source_content_sha256"),
         "native_extension_sha256": _sha256(extension_path),
+        "atoms": atom_count,
         "attachment_command": command,
         "attachment_command_sha256": _text_sha256(command),
         "full_plugin": {
@@ -1234,7 +1480,59 @@ def _product_timing_binding(calculator, layer_count, extension_path):
     }
 
 
-def _benchmark(calculator, atoms, warmups, repeats, include_ase, *, properties):
+def _timed_samples(
+    call,
+    synchronize,
+    *,
+    repeats,
+    time_budget_seconds,
+    clock=time.perf_counter,
+):
+    """Collect complete measured calls under a fixed count or wall-time budget.
+
+    A time-budgeted protocol never interrupts a call: it keeps starting whole
+    evaluations until the measured wall time reaches the requested budget.
+    """
+
+    samples = []
+    result = None
+    started = clock()
+    if time_budget_seconds is None:
+        for _ in range(repeats):
+            synchronize()
+            start = clock()
+            result = call()
+            synchronize()
+            samples.append(1000.0 * (clock() - start))
+        sampling = {"mode": "fixed-count", "sample_count": len(samples)}
+    else:
+        while True:
+            synchronize()
+            start = clock()
+            result = call()
+            synchronize()
+            samples.append(1000.0 * (clock() - start))
+            if clock() - started >= time_budget_seconds:
+                break
+        sampling = {
+            "mode": "time-budget",
+            "requested_time_budget_seconds": float(time_budget_seconds),
+            "measured_elapsed_seconds": clock() - started,
+            "sample_count": len(samples),
+        }
+    return samples, result, sampling
+
+
+def _benchmark(
+    calculator,
+    atoms,
+    warmups,
+    repeats,
+    include_ase,
+    *,
+    properties,
+    time_budget_seconds=None,
+):
     inputs = calculator._mace_inputs(atoms)
     native_args = (*inputs[:5], inputs[5].flatten(), inputs[6])
     prepare_graph = getattr(calculator.evaluator, "_prepare_factorized_graph", None)
@@ -1265,12 +1563,7 @@ def _benchmark(calculator, atoms, warmups, repeats, include_ase, *, properties):
             return calculator._collect_mace_results(atoms, inputs, properties)
 
     rss_before = _current_rss_bytes()
-    # The reference routing executes single-thread on the host, so only the
-    # remaining routings can run on a device execution space.
-    cuda = (
-        calculator.streamed_edges != "reference"
-        and native_symmetrix._kokkos_default_execution_space() == "Cuda"
-    )
+    cuda = native_symmetrix._kokkos_default_execution_space() == "Cuda"
     gpu_memory_before = _gpu_process_memory_mib() if cuda else None
     synchronize = getattr(calculator.evaluator, "fence", lambda: None)
     product_layers = sorted(
@@ -1298,21 +1591,19 @@ def _benchmark(calculator, atoms, warmups, repeats, include_ase, *, properties):
         evaluate_native()
         synchronize()
     counters_after_warmups = product_counters()
-    evaluator_samples = []
-    evaluator_results = None
-    for _ in range(repeats):
-        synchronize()
-        start = time.perf_counter()
-        evaluator_results = evaluate_native()
-        synchronize()
-        evaluator_samples.append(1000.0 * (time.perf_counter() - start))
+    evaluator_samples, evaluator_results, timing_sampling = _timed_samples(
+        evaluate_native,
+        synchronize,
+        repeats=repeats,
+        time_budget_seconds=time_budget_seconds,
+    )
     assert evaluator_results is not None
     counters_after_samples = product_counters()
     product_launch_counter_window = {
         layer: {
             "scope": "benchmark-warmups-and-timed-samples",
             "warmups": warmups,
-            "samples": repeats,
+            "samples": len(evaluator_samples),
             "warmup_forward_launch_count": (
                 counters_after_warmups[layer]["forward"]
                 - counters_before[layer]["forward"]
@@ -1342,17 +1633,18 @@ def _benchmark(calculator, atoms, warmups, repeats, include_ase, *, properties):
     }
 
     ase_samples = []
+    ase_timing_sampling = None
     if include_ase:
         for _ in range(warmups):
             synchronize()
             calculator.calculate(atoms.copy(), properties=list(properties))
             synchronize()
-        for _ in range(repeats):
-            synchronize()
-            start = time.perf_counter()
-            calculator.calculate(atoms.copy(), properties=list(properties))
-            synchronize()
-            ase_samples.append(1000.0 * (time.perf_counter() - start))
+        ase_samples, _, ase_timing_sampling = _timed_samples(
+            lambda: calculator.calculate(atoms.copy(), properties=list(properties)),
+            synchronize,
+            repeats=repeats,
+            time_budget_seconds=time_budget_seconds,
+        )
 
     edge_workspace_bytes = getattr(calculator.evaluator, "edge_workspace_bytes", None)
     selected_e3_linear_backend = getattr(
@@ -1518,8 +1810,10 @@ def _benchmark(calculator, atoms, warmups, repeats, include_ase, *, properties):
             retained_output_dimensions_unavailable
         ),
         "evaluator": _samples_summary(evaluator_samples, len(atoms)),
+        "timing_sampling": timing_sampling,
         "_product_launch_counter_window": product_launch_counter_window,
         "ase": _samples_summary(ase_samples, len(atoms)) if ase_samples else None,
+        "ase_timing_sampling": ase_timing_sampling,
         "rss_before_mib": rss_before / 2**20,
         "rss_after_mib": _current_rss_bytes() / 2**20,
         "peak_rss_mib": (
@@ -1725,7 +2019,9 @@ def _benchmark_md(
     initial_forces = np.asarray(atoms.get_forces(), dtype=float).copy()
     initial_energy = float(atoms.get_potential_energy())
     synchronize()
-    initial_evaluation_ms = 1000.0 * (time.perf_counter() - initial_start)
+    initial_evaluation_us_per_atom_eval = (
+        1e6 * (time.perf_counter() - initial_start) / len(atoms)
+    )
     initial_total_energy = initial_energy + float(atoms.get_kinetic_energy())
     runtime_after_initial = _md_runtime_snapshot(calculator)
 
@@ -1800,7 +2096,7 @@ def _benchmark_md(
         },
         "timing": {
             **_md_timing_summary(samples_ms, len(atoms)),
-            "initial_evaluation_ms": initial_evaluation_ms,
+            "initial_evaluation_us_per_atom_eval": initial_evaluation_us_per_atom_eval,
             "initial_evaluation_included": False,
         },
         "runtime_after_initial_evaluation": runtime_after_initial,
@@ -1831,6 +2127,23 @@ def _benchmark_md(
     }
 
 
+def _add_timing_protocol_arguments(parser):
+    timing_protocol = parser.add_mutually_exclusive_group()
+    timing_protocol.add_argument(
+        "--repeats",
+        type=int,
+        help="fixed measured-call count (default 5 when no time budget is given)",
+    )
+    timing_protocol.add_argument(
+        "--time-budget-seconds",
+        type=float,
+        help=(
+            "measure complete calls until the measured window reaches this many "
+            "seconds; mutually exclusive with --repeats"
+        ),
+    )
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument(
@@ -1838,12 +2151,9 @@ def main():
     )
     parser.add_argument(
         "--backend",
-        choices=("serial", "kokkos"),
-        default="serial",
-        help=(
-            "legacy stack selector; the retired 'serial' spelling measures the "
-            "artifact-free reference routing"
-        ),
+        choices=("kokkos",),
+        default="kokkos",
+        help="Kokkos execution backend",
     )
     parser.add_argument("--dtype", choices=("float32", "float64"), default="float64")
     parser.add_argument(
@@ -1854,10 +2164,7 @@ def main():
         "--reference-streamed-edges",
         choices=(
             "auto",
-            "materialized",
-            "generic",
             "direct",
-            "all_interactions",
             "factorized",
             "direct_streamed",
         ),
@@ -1886,14 +2193,11 @@ def main():
     parser.add_argument(
         "--streamed-edges",
         choices=(
-            "materialized",
-            "generic",
             "direct",
-            "all_interactions",
             "factorized",
             "direct_streamed",
         ),
-        default="generic",
+        default="direct",
     )
     parser.add_argument(
         "--mh1-edge-executor",
@@ -1926,7 +2230,7 @@ def main():
         ),
     )
     parser.add_argument("--warmups", type=int, default=3)
-    parser.add_argument("--repeats", type=int, default=5)
+    _add_timing_protocol_arguments(parser)
     parser.add_argument(
         "--properties",
         default="energy,forces",
@@ -1946,7 +2250,9 @@ def main():
         type=pathlib.Path,
         help=(
             "External profiler summary with source, collection_scope, and per-layer "
-            "forward_us/reverse_us; does not instrument the timed evaluator"
+            "forward_us/reverse_us or forward_us_per_atom_eval/reverse_us_per_atom_eval; "
+            "raw microseconds are normalized to us_per_atom_eval at the boundary and "
+            "the profiler does not instrument the timed evaluator"
         ),
     )
     parser.add_argument(
@@ -2034,8 +2340,16 @@ def main():
     args.reference_streamed_edges = STREAMED_EDGE_ALIASES.get(
         args.reference_streamed_edges, args.reference_streamed_edges
     )
-    if args.warmups < 0 or args.repeats < 1:
-        parser.error("--warmups must be nonnegative and --repeats must be positive")
+    if args.repeats is None and args.time_budget_seconds is None:
+        args.repeats = 5
+    if args.warmups < 0:
+        parser.error("--warmups must be nonnegative")
+    if args.repeats is not None and args.repeats < 1:
+        parser.error("--repeats must be positive")
+    if args.time_budget_seconds is not None and (
+        not math.isfinite(args.time_budget_seconds) or args.time_budget_seconds <= 0.0
+    ):
+        parser.error("--time-budget-seconds must be a positive finite number")
     if args.md_steps not in (0, 20):
         parser.error("--md-steps must be 20 when the MD protocol is enabled")
     if args.md_steps:
@@ -2056,14 +2370,13 @@ def main():
         if args.lifecycle_sizes is not None:
             parser.error("--md-steps is incompatible with --lifecycle-sizes")
     if args.mh1_product_route != "standard" and (
-        args.backend != "kokkos"
-        or args.streamed_edges not in ("direct", "factorized", "direct_streamed")
+        args.streamed_edges not in ("direct", "factorized", "direct_streamed")
         or args.md_steps
         or args.reference_model is not None
     ):
         parser.error(
-            "explicit MH-1 product routes require --backend kokkos, "
-            "--streamed-edges direct, static evaluation, and no reference model"
+            "explicit MH-1 product routes require --streamed-edges direct, "
+            "static evaluation, and no reference model"
         )
     if args.mh1_node_arena_tile_rows is not None and args.mh1_node_arena_tile_rows < 1:
         parser.error("--mh1-node-arena-tile-rows must be positive")
@@ -2087,23 +2400,13 @@ def main():
     ):
         parser.error("--factorized-mh1-scratch-budget-bytes must be nonnegative")
     if args.execution_mh1_scratch_budget_bytes is not None and (
-        args.backend != "kokkos" or args.streamed_edges != "direct"
+        args.streamed_edges != "direct"
     ):
         parser.error(
-            "--factorized-mh1-scratch-budget-bytes requires --backend kokkos "
-            "and --streamed-edges direct"
+            "--factorized-mh1-scratch-budget-bytes requires --streamed-edges direct"
         )
     if args.cpu is not None and args.cpus is not None:
         parser.error("--cpu and --cpus are mutually exclusive")
-    if args.backend != "kokkos" and (
-        args.fused_gate_normalization_reverse != "auto"
-        or args.direct_node_tensor_reverse != "auto"
-    ):
-        parser.error("fused reverse controls require --backend kokkos")
-    if args.direct_node_tensor_reverse == "on" and args.streamed_edges != "generic":
-        parser.error(
-            "--direct-node-tensor-reverse on requires --streamed-edges generic"
-        )
     if hasattr(os, "sched_getaffinity"):
         available_cpus = os.sched_getaffinity(0)
         requested_cpus = None
@@ -2134,10 +2437,8 @@ def main():
             )
 
     kokkos = args.backend == "kokkos"
-    # The retired serial evaluator is the family's artifact-free ``reference``
-    # routing, which is what the legacy non-Kokkos backend spelling measures.
-    streamed_edges = args.streamed_edges if kokkos else "reference"
-    reference_streamed_edges = args.reference_streamed_edges if kokkos else "reference"
+    streamed_edges = args.streamed_edges
+    reference_streamed_edges = args.reference_streamed_edges
     jit = args.jit
     if jit is None:
         jit = "required" if streamed_edges == "direct" else "auto"
@@ -2211,18 +2512,6 @@ def main():
     )
 
     extension_path = pathlib.Path(native_symmetrix.__file__).resolve()
-    if raw_product_timings is not None:
-        try:
-            expected_binding = _product_timing_binding(
-                calculator,
-                len(product_route["shared_product_modules"]),
-                extension_path,
-            )
-            product_timings = _normalize_product_timings(
-                raw_product_timings, expected_binding
-            )
-        except (OSError, RuntimeError, ValueError) as error:
-            parser.error(f"invalid --product-timings-json: {error}")
     device_environment = getattr(
         calculator.evaluator, "execution_device_execution_environment", None
     )
@@ -2325,6 +2614,7 @@ def main():
         ),
         "warmups": args.warmups,
         "repeats": args.repeats,
+        "time_budget_seconds": args.time_budget_seconds,
         "timed_properties": list(properties),
         "exact_command_argv": list(sys.argv),
         "exact_command": shlex.join(sys.argv),
@@ -2401,6 +2691,7 @@ def main():
                 args.repeats,
                 not args.evaluator_only,
                 properties=properties,
+                time_budget_seconds=args.time_budget_seconds,
             )
             product_module_keys = sorted(
                 key
@@ -2408,6 +2699,23 @@ def main():
                 if key.startswith("product_")
             )
             if product_route is not None or product_module_keys:
+                if raw_product_timings is not None:
+                    try:
+                        expected_binding = _product_timing_binding(
+                            calculator,
+                            (
+                                len(product_route["shared_product_modules"])
+                                if product_route is not None
+                                else len(product_module_keys)
+                            ),
+                            extension_path,
+                            len(atoms),
+                        )
+                        product_timings = _normalize_product_timings(
+                            raw_product_timings, len(atoms), expected_binding
+                        )
+                    except (OSError, RuntimeError, ValueError) as error:
+                        parser.error(f"invalid --product-timings-json: {error}")
                 _require_product_timing_system_binding(
                     product_timings, metadata, record
                 )
@@ -2432,14 +2740,16 @@ def main():
                 args.repeats,
                 not args.evaluator_only,
                 properties=properties,
+                time_budget_seconds=args.time_budget_seconds,
             )
             record["reference"] = reference_record
             record["evaluator_reference_ratio"] = (
-                record["evaluator"]["median_ms"]
-                / reference_record["evaluator"]["median_ms"]
+                record["evaluator"]["median_us_per_atom_eval"]
+                / reference_record["evaluator"]["median_us_per_atom_eval"]
             )
             record["ase_reference_ratio"] = (
-                record["ase"]["median_ms"] / reference_record["ase"]["median_ms"]
+                record["ase"]["median_us_per_atom_eval"]
+                / reference_record["ase"]["median_us_per_atom_eval"]
                 if record["ase"] is not None
                 else None
             )

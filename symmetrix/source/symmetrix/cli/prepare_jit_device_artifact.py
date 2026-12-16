@@ -6,10 +6,8 @@ import sys
 from argparse import ArgumentParser
 
 from .. import symmetrix as native_symmetrix
-from ..mace_jit_device_artifact import (
-    JitDeviceArtifactError,
-    prepare_jit_device_artifact,
-)
+from ..mace_jit_device_artifact import JitDeviceArtifactError
+from ..prepare import prepare_legacy_device_artifact as prepare_jit_device_artifact
 
 
 def _finalize_owned_kokkos(initialized_before):
@@ -160,7 +158,7 @@ def main(argv=None):
                     include_low_memory_operators=not args.path_only,
                 )
             )
-    except JitDeviceArtifactError as caught:
+    except (JitDeviceArtifactError, ValueError) as caught:
         error = caught
     try:
         _finalize_owned_kokkos(initialized_before)
@@ -174,9 +172,9 @@ def main(argv=None):
         payload = {
             "status": "error",
             "available": False,
-            "cache_key": error.cache_key,
+            "cache_key": getattr(error, "cache_key", None),
             "reason": str(error),
-            "diagnostics": list(error.diagnostics),
+            "diagnostics": list(getattr(error, "diagnostics", ())),
         }
         print(json.dumps(payload, sort_keys=True, indent=2), file=sys.stderr)
         return 1

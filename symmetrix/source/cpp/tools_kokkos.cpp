@@ -16,6 +16,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <type_traits>
 #include <vector>
 
 #if defined(__unix__) || defined(__APPLE__)
@@ -34,6 +35,7 @@
 #include "device_environment.hpp"
 #include "dispersion_parameter_provenance.hpp"
 #include "dispersion_parameters.hpp"
+#include "host_blocked_gemm.hpp"
 #include "host_dense_kernels.hpp"
 #include "host_worker_blas.hpp"
 #include "neighbor_graph_kokkos.hpp"
@@ -138,6 +140,24 @@ py::dict host_blas_runtime_info_dict()
         symmetrix::host_dense_backend_requested_policy());
     result["dense_selected_backend"] = std::string(
         symmetrix::host_dense_backend_selected_backend());
+    // The staged foundation GEMM policy the blocked-kernel knob requests, and
+    // whether the worker rule selects it at the initialized host execution
+    // space's concurrency (the double-precision walk never requests a blocked
+    // selection regardless of this flag). The worker count is only known once
+    // Kokkos is initialized, so nothing is guessed before that.
+    result["foundation_gemm_blocked_policy"] = std::string(
+        symmetrix::host_blocked_gemm_requested_policy());
+    if constexpr (std::is_same_v<
+            Kokkos::DefaultExecutionSpace::memory_space, Kokkos::HostSpace>) {
+        if (Kokkos::is_initialized())
+            result["foundation_gemm_blocked_selected"] =
+                symmetrix::host_blocked_gemm_selected(
+                    Kokkos::DefaultExecutionSpace().concurrency());
+        else
+            result["foundation_gemm_blocked_selected"] = py::none();
+    } else {
+        result["foundation_gemm_blocked_selected"] = py::none();
+    }
 #if defined(__unix__) || defined(__APPLE__)
     const auto library_path = symmetrix_blas_cblas_library_path();
     if (library_path.empty())

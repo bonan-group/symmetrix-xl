@@ -1,0 +1,53 @@
+{
+  "cases": {
+    "nacl2_mh1_float64": {
+      "atoms": 2,
+      "directed_edges": 28,
+      "dtype": "float64",
+      "manifest_sha256": "4f294c1b342462830cb2b15191fca90cae06f82aa948649e1a0132febe31b2f7",
+      "model_sha256": "a522eb7f59c7879963d41586528f4980baf33e086c94aa92e3eafdeccad3be47",
+      "values_sha256": "1ad96b32c7708820a4a47e6caaed79a90429183d257daf9f6eb9253937e9f6cd"
+    },
+    "nacl2_omat0_float64": {
+      "atoms": 2,
+      "directed_edges": 28,
+      "dtype": "float64",
+      "manifest_sha256": "46d60487ce984caff9787c4213bc80accfc5cd0ea73d5f55ac49a288d98d891f",
+      "model_sha256": "d4b14be9afa294eebdbe31a0280b26a0fa29715771e978cbfd3ca24e0d90307a",
+      "values_sha256": "e11ed1367c90997ebdfa71da23e6a808c5cd5577ad6a4e40da2c0b0502fe0bc8"
+    },
+    "water_dimer_mh1_float64": {
+      "atoms": 6,
+      "directed_edges": 30,
+      "dtype": "float64",
+      "manifest_sha256": "e09351ea1919d80439283feecaa28a61ba774587481e4e6858bb5cb7272b79d2",
+      "model_sha256": "a522eb7f59c7879963d41586528f4980baf33e086c94aa92e3eafdeccad3be47",
+      "values_sha256": "088c304836d7e59f76d3f824c31e0a4f7f41df43000aed57bf620b20a26f1e94"
+    },
+    "water_dimer_off24_float64": {
+      "atoms": 6,
+      "directed_edges": 30,
+      "dtype": "float64",
+      "manifest_sha256": "04cea1bea981438a322ee1b40bd8f4460cb055f9d15bae728b549e7560789f07",
+      "model_sha256": "e5ccf5837f685899811a68754e7c994393bfd1a81720393b03c643b46c70bc69",
+      "values_sha256": "65bc1b2e7041de3038965fa9fcb2ed779a60cec8e4e32dd2b185625b8cf90b6b"
+    }
+  },
+  "generation": {
+    "command": "./oracle-work/math/venv/bin/python tools/generate_math_oracle.py --model mh1 --checkpoint ./oracle-work/checkpoints/mace-mh-1.model --structure nacl2 --case-name nacl2_mh1_float64 --output-dir symmetrix/test/data/math_oracle --mace-field ./oracle-work/mace-field-1.1.0 --head omat_pbe",
+    "generation_date": "2026-12-07T06:05:12.125403+00:00",
+    "generator": "tools/generate_math_oracle.py",
+    "generator_sha256": "f5231d2d20f32b06f9d50fd044bfde116e72332257722458017fc2543a290f21",
+    "harness_sha256": "574a8390bdbdfc0a0c931a76a7f7a5511f75dd73da596710e5ebbfc984f05bc7",
+    "upstream": {
+      "ase_version": "3.30.0",
+      "mace_field_commit": "2c4270697483e21bb5ba745bf3302a64e3ecca07",
+      "mace_field_direct_url": "file:///path/to/oracle-work/mace-field-1.1.0",
+      "mace_field_version": "1.1.0",
+      "numpy_version": "2.5.5",
+      "python_version": "3.12.13",
+      "torch_version": "2.15.0+cpu"
+    }
+  },
+  "schema": "symmetrix.math-oracle-regeneration-v1"
+}

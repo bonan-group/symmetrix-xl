@@ -1,3 +1,7 @@
+import json
+import sys
+from pathlib import Path
+
 import pytest
 
 import numpy as np
@@ -29,16 +33,41 @@ from ase.calculators.lammpslib import LAMMPSlib
 KOKKOS_CMD_ARGS = ["-k", "on", "t", "1", "-sf", "kk"]
 
 
-def test_lammpslib_map(generated_standard_mace_zbl_model):
-    calc_symmetrix = Symmetrix(generated_standard_mace_zbl_model)
+@pytest.fixture(scope="module")
+def single_layer_model(tmp_path_factory):
+    """A one-interaction model, the shape direct admits with no artifact.
+
+    The former two-interaction zbl fixture needs ``jit_host_artifact`` on the
+    pair line now that ``auto`` resolves to ``direct`` unconditionally; this
+    file exercises the LAMMPSlib map and header plumbing, not artifact
+    admission.
+    """
+
+    test_directory = Path(__file__).resolve().parent
+    if str(test_directory) not in sys.path:
+        sys.path.insert(0, str(test_directory))
+    try:
+        from compact_r1_model import add_standard_base_contracts
+        from test_single_layer_foundation_pipeline import (
+            _executable_single_layer_model,
+        )
+    except Exception as error:
+        pytest.skip(f"the single-layer model builder is unavailable: {error}")
+    model = add_standard_base_contracts(_executable_single_layer_model())
+    path = tmp_path_factory.mktemp("single-layer") / "model.json"
+    path.write_text(json.dumps(model, separators=(",", ":")))
+    return str(path)
+
+
+def test_lammpslib_map(single_layer_model):
+    calc_symmetrix = Symmetrix(single_layer_model, streamed_edges="direct")
     species = ["H", "O"]
 
     for map_type in [None, "yes", "array", "hash"]:
         lammpslib_kwargs = dict(
             lmpcmds=[
-                "pair_style    symmetrix/mace/kk",
-                f"pair_coeff    * * {generated_standard_mace_zbl_model}     "
-                + " ".join(species),
+                "pair_style    symmetrix/mace/kk profile speed",
+                f"pair_coeff    * * {single_layer_model}     " + " ".join(species),
             ],
             atom_types={sp: sp_i + 1 for sp_i, sp in enumerate(species)},
             lammps_header=["units metal", "atom_style atomic", "atom_modify sort 0 0"],
@@ -59,16 +88,15 @@ def test_lammpslib_map(generated_standard_mace_zbl_model):
         compare_lammpslib_symmetrix(calc_symmetrix, lammpslib_kwargs)
 
 
-def test_lammpslib_default_header(generated_standard_mace_zbl_model):
-    calc_symmetrix = Symmetrix(generated_standard_mace_zbl_model)
+def test_lammpslib_default_header(single_layer_model):
+    calc_symmetrix = Symmetrix(single_layer_model, streamed_edges="direct")
     species = ["H", "O"]
 
     # use default lammps_header, should do "atom_modify map array sort 0 0"
     lammpslib_kwargs = dict(
         lmpcmds=[
-            "pair_style    symmetrix/mace/kk",
-            f"pair_coeff    * * {generated_standard_mace_zbl_model}     "
-            + " ".join(species),
+            "pair_style    symmetrix/mace/kk profile speed",
+            f"pair_coeff    * * {single_layer_model}     " + " ".join(species),
         ],
         atom_types={sp: sp_i + 1 for sp_i, sp in enumerate(species)},
         extra_cmd_args=KOKKOS_CMD_ARGS,
@@ -79,9 +107,8 @@ def test_lammpslib_default_header(generated_standard_mace_zbl_model):
     # confirm that without "atom_modify sort 0 0" it fails
     lammpslib_kwargs = dict(
         lmpcmds=[
-            "pair_style    symmetrix/mace/kk",
-            f"pair_coeff    * * {generated_standard_mace_zbl_model}     "
-            + " ".join(species),
+            "pair_style    symmetrix/mace/kk profile speed",
+            f"pair_coeff    * * {single_layer_model}     " + " ".join(species),
         ],
         atom_types={sp: sp_i + 1 for sp_i, sp in enumerate(species)},
         lammps_header=["units metal", "atom_style atomic", "atom_modify map yes"],

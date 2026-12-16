@@ -1,9 +1,19 @@
 #include <cmath>
 #include <stdexcept>
+#include <type_traits>
 
 #include "tools_kokkos.hpp"
 
 #include "zbl_kokkos.hpp"
+
+// The raw warp kernels below are compiled only for the accelerator
+// backends; keep their runtime headers equally guarded.
+#if defined(KOKKOS_ENABLE_CUDA)
+#include <cuda_runtime.h>
+#endif
+#if defined(KOKKOS_ENABLE_HIP)
+#include <hip/hip_runtime.h>
+#endif
 
 ZBLKokkos::ZBLKokkos()
 {
@@ -122,6 +132,69 @@ ZBLKokkos::ValueGradient ZBLKokkos::compute_value_gradient(
     return {
         0.5*bare_value*envelope,
         0.5*(bare_value*envelope_gradient + bare_gradient*envelope)};
+}
+
+KOKKOS_FUNCTION
+ZBLKokkos::ValueGradientF32 ZBLKokkos::compute_value_gradient_f32(
+    const int Z_u, const int Z_v, const float r) const
+{
+    const std::size_t pair = static_cast<std::size_t>(Z_u)*pair_dimension + Z_v;
+    float inverse_a;
+    float bare_prefactor;
+    float r_max;
+    KOKKOS_IF_ON_DEVICE((
+        inverse_a = static_cast<float>(pair_inverse_a(pair));
+        bare_prefactor = static_cast<float>(pair_prefactor(pair));
+        r_max = static_cast<float>(pair_cutoff(pair));
+    ))
+    KOKKOS_IF_ON_HOST((
+        inverse_a = static_cast<float>(host_pair_inverse_a(pair));
+        bare_prefactor = static_cast<float>(host_pair_prefactor(pair));
+        r_max = static_cast<float>(host_pair_cutoff(pair));
+    ))
+    if (r >= r_max)
+        return {0.0f, 0.0f};
+
+    const float c_0f = static_cast<float>(c_0);
+    const float c_1f = static_cast<float>(c_1);
+    const float c_2f = static_cast<float>(c_2);
+    const float c_3f = static_cast<float>(c_3);
+    const float c_exps_0f = static_cast<float>(c_exps_0);
+    const float c_exps_1f = static_cast<float>(c_exps_1);
+    const float c_exps_2f = static_cast<float>(c_exps_2);
+    const float c_exps_3f = static_cast<float>(c_exps_3);
+    const float envelope_coefficient_0f = static_cast<float>(envelope_coefficient_0);
+    const float envelope_coefficient_1f = static_cast<float>(envelope_coefficient_1);
+    const float envelope_coefficient_2f = static_cast<float>(envelope_coefficient_2);
+    const float p_f = static_cast<float>(p);
+    const float r_over_a = r*inverse_a;
+    const float e_0 = c_0f*Kokkos::exp(c_exps_0f*r_over_a);
+    const float e_1 = c_1f*Kokkos::exp(c_exps_1f*r_over_a);
+    const float e_2 = c_2f*Kokkos::exp(c_exps_2f*r_over_a);
+    const float e_3 = c_3f*Kokkos::exp(c_exps_3f*r_over_a);
+    const float phi = (e_0 + e_1) + (e_2 + e_3);
+    const float d_phi__d_r = inverse_a*(
+        (c_exps_0f*e_0 + c_exps_1f*e_1)
+            + (c_exps_2f*e_2 + c_exps_3f*e_3));
+    const float inverse_r = 1.0f/r;
+    const float bare_value = bare_prefactor*inverse_r*phi;
+    const float bare_gradient = bare_prefactor*inverse_r*inverse_r
+        *(r*d_phi__d_r - phi);
+    const float x = r/r_max;
+    const float x_p_minus_1 = Kokkos::pow(x, p_f - 1.0f);
+    const float x_p = x_p_minus_1*x;
+    const float x_p_plus_1 = x_p*x;
+    const float x_p_plus_2 = x_p_plus_1*x;
+    const float envelope = 1.0f - envelope_coefficient_0f*x_p
+        + envelope_coefficient_1f*x_p_plus_1
+        - envelope_coefficient_2f*x_p_plus_2;
+    const float envelope_gradient = (
+        - envelope_coefficient_0f*p_f*x_p_minus_1
+        + envelope_coefficient_1f*(p_f + 1.0f)*x_p
+        - envelope_coefficient_2f*(p_f + 2.0f)*x_p_plus_1)/r_max;
+    return {
+        0.5f*bare_value*envelope,
+        0.5f*(bare_value*envelope_gradient + bare_gradient*envelope)};
 }
 
 KOKKOS_FUNCTION
@@ -301,3 +374,360 @@ void ZBLKokkos::compute_ZBL(
             });
         });
 }
+
+namespace {
+
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
+
+// Upstream k_zbl's launch geometry: one 32-lane warp per receiver row, four
+// warps per 128-thread block, zero dynamic shared memory. Each lane walks
+// the row's compact edges lane-strided, so every edge's directed force is
+// written by its own lane with no cross-lane traffic, and the row's energy
+// partial is reduced in a fixed lane order. A row's result depends only on
+// that row's edge range, never on which rows share the launch, so the tiled
+// walk (one launch per tile) and the untiled walk agree bitwise.
+constexpr int zbl_foundation_rows_per_block = 4;
+constexpr int zbl_foundation_block_threads =
+    32*zbl_foundation_rows_per_block;
+
+template <typename Precision, bool Weighted>
+__global__ void zbl_foundation_warp_kernel(
+    const ZBLKokkos zbl,
+    const int* row_to_node,
+    const int* node_types,
+    // The unweighted route reads source types by feature node (ghost
+    // sources live beyond the receivers); the weighted route reads node
+    // types. The pointer the route does not use is never dereferenced.
+    const int* source_types,
+    const int* atomic_numbers,
+    const int* receiver_offsets,
+    const int* neigh_indices,
+    const Precision* geometry,
+    const double* edge_weights,
+    const double* node_weights,
+    Precision* directed_forces,
+    double* node_energies,
+    const int num_rows,
+    const bool zbl_enabled)
+{
+    const int row = (blockIdx.x*blockDim.x + threadIdx.x) >> 5;
+    const int lane = threadIdx.x & 31;
+    int node = 0;
+    double energy = 0.0;
+    if (row < num_rows) {
+        node = row_to_node[row];
+        const int Z_receiver = atomic_numbers[node_types[node]];
+        // Whole-module rule: the ZBL energy takes the edge weight only;
+        // the force takes node weight times edge weight.
+        double node_weight = 1.0;
+        if constexpr (Weighted)
+            node_weight = node_weights[row];
+        const int begin = receiver_offsets[row];
+        const int end = receiver_offsets[row+1];
+        for (int edge=begin+lane; edge<end; edge+=32) {
+            Precision force = 0;
+            if (zbl_enabled) {
+                const int source = neigh_indices[edge];
+                int Z_source;
+                if constexpr (Weighted)
+                    Z_source = atomic_numbers[node_types[source]];
+                else
+                    Z_source = atomic_numbers[source_types[source]];
+                // The distance is read before the precision branch to keep
+                // the load order the Kokkos body relies on.
+                const Precision distance = geometry[4*edge+3];
+                if constexpr (std::is_same_v<Precision, float>) {
+                    const auto result = zbl.compute_value_gradient_f32(
+                        Z_receiver, Z_source, distance);
+                    if constexpr (Weighted) {
+                        const double edge_weight = edge_weights[edge];
+                        energy += edge_weight
+                            *static_cast<double>(result.value);
+                        force = -result.gradient
+                            *static_cast<float>(node_weight*edge_weight);
+                    } else {
+                        energy += static_cast<double>(result.value);
+                        force = -result.gradient;
+                    }
+                } else {
+                    const auto result = zbl.compute_value_gradient(
+                        Z_receiver, Z_source,
+                        static_cast<double>(distance));
+                    if constexpr (Weighted) {
+                        const double edge_weight = edge_weights[edge];
+                        energy += edge_weight*result.value;
+                        force = static_cast<Precision>(
+                            -result.gradient*node_weight*edge_weight);
+                    } else {
+                        energy += result.value;
+                        force = static_cast<Precision>(-result.gradient);
+                    }
+                }
+            }
+            directed_forces[3*edge] = force*geometry[4*edge];
+            directed_forces[3*edge+1] = force*geometry[4*edge+1];
+            directed_forces[3*edge+2] = force*geometry[4*edge+2];
+        }
+    }
+#if defined(KOKKOS_ENABLE_CUDA)
+    // Upstream k_zbl's warp_sum: a fixed butterfly that leaves the row total
+    // on every lane. No lane leaves before the shuffle, so the full-lane
+    // mask stays valid in the last partial block.
+    for (int offset=16; offset>0; offset>>=1)
+        energy += __shfl_xor_sync(0xffffffffu, energy, offset);
+    if (row < num_rows && lane == 0)
+        node_energies[node] = energy;
+#else
+    // HIP wavefronts are 32 or 64 lanes, so the row reduction stages the
+    // lane partials in shared memory instead of relying on warp-intrinsic
+    // width semantics; every thread reaches the barrier, which keeps the
+    // last partial block divergence-free. Lane 0 sums the row's slots in
+    // lane order.
+    __shared__ double lane_partials[zbl_foundation_block_threads];
+    lane_partials[threadIdx.x] = energy;
+    __syncthreads();
+    if (row < num_rows && lane == 0) {
+        double total = 0.0;
+        for (int offset=0; offset<32; ++offset)
+            total += lane_partials[(threadIdx.x & ~31)+offset];
+        node_energies[node] = total;
+    }
+#endif
+}
+
+// Raw-launch dispatch for the accelerator default execution spaces. Returns
+// whether the route handled the call; every other space (Serial, OpenMP)
+// keeps the Kokkos RangePolicy body, where one thread per row is already
+// the right shape and thread reductions would only add overhead.
+template <typename ExecutionSpace, typename Precision, bool Weighted>
+bool zbl_foundation_launch_warp(
+    const ExecutionSpace& execution_space,
+    const ZBLKokkos& zbl,
+    const int num_rows,
+    const int* row_to_node,
+    const int* node_types,
+    const int* source_types,
+    const int* atomic_numbers,
+    const int* receiver_offsets,
+    const int* neigh_indices,
+    const Precision* geometry,
+    const double* edge_weights,
+    const double* node_weights,
+    Precision* directed_forces,
+    double* node_energies,
+    const bool zbl_enabled)
+{
+    if (num_rows <= 0)
+        return true;
+    const unsigned blocks = (static_cast<unsigned>(num_rows)
+        +zbl_foundation_rows_per_block-1)/zbl_foundation_rows_per_block;
+#if defined(KOKKOS_ENABLE_CUDA)
+    if constexpr (std::is_same_v<ExecutionSpace, Kokkos::Cuda>) {
+        zbl_foundation_warp_kernel<Precision, Weighted><<<
+            blocks, zbl_foundation_block_threads, 0,
+            execution_space.cuda_stream()>>>(
+            zbl, row_to_node, node_types, source_types, atomic_numbers,
+            receiver_offsets, neigh_indices, geometry, edge_weights,
+            node_weights, directed_forces, node_energies, num_rows,
+            zbl_enabled);
+        const cudaError_t status = cudaGetLastError();
+        if (status != cudaSuccess)
+            throw std::runtime_error(
+                "ZBLKokkos foundation warp CUDA launch failed: "
+                +std::string(cudaGetErrorString(status)));
+        return true;
+    }
+#endif
+#if defined(KOKKOS_ENABLE_HIP)
+    if constexpr (std::is_same_v<ExecutionSpace, Kokkos::HIP>) {
+        zbl_foundation_warp_kernel<Precision, Weighted><<<
+            blocks, zbl_foundation_block_threads, 0,
+            execution_space.hip_stream()>>>(
+            zbl, row_to_node, node_types, source_types, atomic_numbers,
+            receiver_offsets, neigh_indices, geometry, edge_weights,
+            node_weights, directed_forces, node_energies, num_rows,
+            zbl_enabled);
+        const hipError_t status = hipGetLastError();
+        if (status != hipSuccess)
+            throw std::runtime_error(
+                "ZBLKokkos foundation warp HIP launch failed: "
+                +std::string(hipGetErrorString(status)));
+        return true;
+    }
+#endif
+    return false;
+}
+
+#endif  // KOKKOS_ENABLE_CUDA || KOKKOS_ENABLE_HIP
+
+}  // namespace
+
+template <typename Precision>
+void ZBLKokkos::compute_ZBL_foundation(
+    const Kokkos::DefaultExecutionSpace& execution_space,
+    const int num_rows,
+    Kokkos::View<const int*> row_to_node,
+    Kokkos::View<const int*> node_types,
+    Kokkos::View<const int*> source_types,
+    Kokkos::View<const int*> atomic_numbers,
+    Kokkos::View<const int*> receiver_offsets,
+    Kokkos::View<const int*> neigh_indices,
+    Kokkos::View<const Precision*> geometry,
+    Kokkos::View<Precision*> directed_forces,
+    Kokkos::View<double*> node_energies,
+    const bool zbl_enabled)
+{
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
+    if (zbl_foundation_launch_warp<Kokkos::DefaultExecutionSpace, Precision,
+            false>(
+        execution_space, *this, num_rows, row_to_node.data(),
+        node_types.data(), source_types.data(), atomic_numbers.data(),
+        receiver_offsets.data(), neigh_indices.data(), geometry.data(),
+        nullptr, nullptr, directed_forces.data(), node_energies.data(),
+        zbl_enabled))
+        return;
+#endif
+    Kokkos::parallel_for(
+        "ZBLKokkos::compute_ZBL_foundation",
+        Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(
+            execution_space, 0, num_rows),
+        KOKKOS_CLASS_LAMBDA (const int row) {
+            const int node = row_to_node(row);
+            const int Z_receiver = atomic_numbers(node_types(node));
+            double energy = 0.0;
+            const int begin = receiver_offsets(row);
+            const int end = receiver_offsets(row+1);
+            for (int edge=begin; edge<end; ++edge) {
+                Precision force = 0;
+                if (zbl_enabled) {
+                    const int source = neigh_indices(edge);
+                    const int Z_source = atomic_numbers(source_types(source));
+                    // nvcc: an extended __host__ __device__ lambda cannot
+                    // first-capture a view inside a constexpr-if branch, so
+                    // the distance is read before the branch.
+                    const Precision distance = geometry(4*edge+3);
+                    if constexpr (std::is_same_v<Precision,float>) {
+                        const auto result = compute_value_gradient_f32(
+                            Z_receiver, Z_source, distance);
+                        energy += static_cast<double>(result.value);
+                        force = -result.gradient;
+                    } else {
+                        const auto result = compute_value_gradient(
+                            Z_receiver, Z_source,
+                            static_cast<double>(distance));
+                        energy += result.value;
+                        force = static_cast<Precision>(-result.gradient);
+                    }
+                }
+                directed_forces(3*edge) = force*geometry(4*edge);
+                directed_forces(3*edge+1) = force*geometry(4*edge+1);
+                directed_forces(3*edge+2) = force*geometry(4*edge+2);
+            }
+            node_energies(node) = energy;
+        });
+}
+
+template <typename Precision>
+void ZBLKokkos::compute_ZBL_foundation_weighted(
+    const Kokkos::DefaultExecutionSpace& execution_space,
+    const int num_rows,
+    Kokkos::View<const int*> row_to_node,
+    Kokkos::View<const int*> node_types,
+    Kokkos::View<const int*> atomic_numbers,
+    Kokkos::View<const int*> receiver_offsets,
+    Kokkos::View<const int*> neigh_indices,
+    Kokkos::View<const Precision*> geometry,
+    Kokkos::View<const double*> edge_weights,
+    Kokkos::View<const double*> node_weights,
+    Kokkos::View<Precision*> directed_forces,
+    Kokkos::View<double*> node_energies,
+    const bool zbl_enabled)
+{
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
+    // The weighted route reads the source's node type, so node_types stands
+    // in for the unused source_types pointer.
+    if (zbl_foundation_launch_warp<Kokkos::DefaultExecutionSpace, Precision,
+            true>(
+        execution_space, *this, num_rows, row_to_node.data(),
+        node_types.data(), node_types.data(), atomic_numbers.data(),
+        receiver_offsets.data(), neigh_indices.data(), geometry.data(),
+        edge_weights.data(), node_weights.data(), directed_forces.data(),
+        node_energies.data(), zbl_enabled))
+        return;
+#endif
+    Kokkos::parallel_for(
+        "ZBLKokkos::compute_ZBL_foundation_weighted",
+        Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(
+            execution_space, 0, num_rows),
+        KOKKOS_CLASS_LAMBDA (const int row) {
+            const int node = row_to_node(row);
+            const int Z_receiver = atomic_numbers(node_types(node));
+            // Whole-module rule: the ZBL energy takes the edge weight only;
+            // the force takes node weight times edge weight.
+            const double node_weight = node_weights(row);
+            double energy = 0.0;
+            const int begin = receiver_offsets(row);
+            const int end = receiver_offsets(row+1);
+            for (int edge=begin; edge<end; ++edge) {
+                Precision force = 0;
+                if (zbl_enabled) {
+                    const int source = neigh_indices(edge);
+                    const int Z_source = atomic_numbers(node_types(source));
+                    const double edge_weight = edge_weights(edge);
+                    // nvcc: an extended __host__ __device__ lambda cannot
+                    // first-capture a view inside a constexpr-if branch, so
+                    // the distance is read before the branch.
+                    const Precision distance = geometry(4*edge+3);
+                    if constexpr (std::is_same_v<Precision,float>) {
+                        const auto result = compute_value_gradient_f32(
+                            Z_receiver, Z_source, distance);
+                        energy += edge_weight
+                            *static_cast<double>(result.value);
+                        force = -result.gradient
+                            *static_cast<float>(node_weight*edge_weight);
+                    } else {
+                        const auto result = compute_value_gradient(
+                            Z_receiver, Z_source,
+                            static_cast<double>(distance));
+                        energy += edge_weight*result.value;
+                        force = static_cast<Precision>(
+                            -result.gradient*node_weight*edge_weight);
+                    }
+                }
+                directed_forces(3*edge) = force*geometry(4*edge);
+                directed_forces(3*edge+1) = force*geometry(4*edge+1);
+                directed_forces(3*edge+2) = force*geometry(4*edge+2);
+            }
+            node_energies(node) = energy;
+        });
+}
+
+// The staged MH0 evaluator is built twice; keep its ZBL legs beside it.
+template void ZBLKokkos::compute_ZBL_foundation<float>(
+    const Kokkos::DefaultExecutionSpace&, int,
+    Kokkos::View<const int*>, Kokkos::View<const int*>,
+    Kokkos::View<const int*>, Kokkos::View<const int*>,
+    Kokkos::View<const int*>, Kokkos::View<const int*>,
+    Kokkos::View<const float*>, Kokkos::View<float*>,
+    Kokkos::View<double*>, bool);
+template void ZBLKokkos::compute_ZBL_foundation<double>(
+    const Kokkos::DefaultExecutionSpace&, int,
+    Kokkos::View<const int*>, Kokkos::View<const int*>,
+    Kokkos::View<const int*>, Kokkos::View<const int*>,
+    Kokkos::View<const int*>, Kokkos::View<const int*>,
+    Kokkos::View<const double*>, Kokkos::View<double*>,
+    Kokkos::View<double*>, bool);
+template void ZBLKokkos::compute_ZBL_foundation_weighted<float>(
+    const Kokkos::DefaultExecutionSpace&, int,
+    Kokkos::View<const int*>, Kokkos::View<const int*>,
+    Kokkos::View<const int*>, Kokkos::View<const int*>,
+    Kokkos::View<const int*>, Kokkos::View<const float*>,
+    Kokkos::View<const double*>, Kokkos::View<const double*>,
+    Kokkos::View<float*>, Kokkos::View<double*>, bool);
+template void ZBLKokkos::compute_ZBL_foundation_weighted<double>(
+    const Kokkos::DefaultExecutionSpace&, int,
+    Kokkos::View<const int*>, Kokkos::View<const int*>,
+    Kokkos::View<const int*>, Kokkos::View<const int*>,
+    Kokkos::View<const int*>, Kokkos::View<const double*>,
+    Kokkos::View<const double*>, Kokkos::View<const double*>,
+    Kokkos::View<double*>, Kokkos::View<double*>, bool);

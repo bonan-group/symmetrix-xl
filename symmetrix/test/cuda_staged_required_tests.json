@@ -1,0 +1,27 @@
+{
+  "schema": "symmetrix.cuda-staged-required-tests",
+  "version": 1,
+  "required_capabilities": [
+    "cuda_environment",
+    "cuda_sm120"
+  ],
+  "required_nodes": [
+    "test/test_mh0_staged_route.py::test_evaluate_matches_pipeline_session[two_layer]",
+    "test/test_mh0_staged_route.py::test_evaluate_matches_pipeline_session[macefield]",
+    "test/test_mh0_staged_route.py::test_session_evaluate_matches_the_tiled_route",
+    "test/test_mh1_pipeline_flip.py::test_mh1_staged_on_device_matches_whole_module",
+    "test/test_batch_parity.py::test_joined_periodic_images_match_fresh[float32-staged]",
+    "test/test_batch_parity.py::test_joined_periodic_images_match_fresh[float64-staged]",
+    "test/test_batch_parity.py::test_joined_topology_change_matches_fresh[float32-staged]",
+    "test/test_batch_parity.py::test_joined_topology_change_matches_fresh[float64-staged]",
+    "test/test_batch_parity.py::test_staged_mh1_one_joined_walk[float32]",
+    "test/test_batch_parity.py::test_staged_mh1_one_joined_walk[float64]",
+    "test/test_batch_parity.py::test_staged_mh1_retained_images_and_membership[float32]",
+    "test/test_batch_parity.py::test_staged_mh1_retained_images_and_membership[float64]",
+    "test/test_batch_parity.py::test_staged_mh1_recompacts_candidates[float32]",
+    "test/test_batch_parity.py::test_staged_mh1_recompacts_candidates[float64]",
+    "test/test_polar_staged_pipeline.py::test_staged_polar_direct_matches_the_non_staged_route[float32]",
+    "test/test_polar_staged_pipeline.py::test_staged_polar_direct_forces_and_stress_match_the_non_staged_route[float32]",
+    "test/test_staged_les_calculator.py::test_staged_les_matches_whole_module_when_les_is_not_negligible"
+  ]
+}

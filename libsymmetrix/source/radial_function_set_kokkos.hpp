@@ -146,6 +146,32 @@ public:
     }
 
     KOKKOS_INLINE_FUNCTION
+    void evaluate_function_float(
+        int edge_type,
+        const CachedEvaluationPoint& point,
+        int function,
+        float& value,
+        float& derivative) const
+    {
+        if (point.interval < 0) {
+            value = 0.0f;
+            derivative = 0.0f;
+            return;
+        }
+        const float c0 = static_cast<float>(
+            coefficients(edge_type,point.interval,0,function));
+        const float c1 = static_cast<float>(
+            coefficients(edge_type,point.interval,1,function));
+        const float c2 = static_cast<float>(
+            coefficients(edge_type,point.interval,2,function));
+        const float c3 = static_cast<float>(
+            coefficients(edge_type,point.interval,3,function));
+        const float x = static_cast<float>(point.x);
+        value = c0+x*(c1+x*(c2+x*c3));
+        derivative = c1+x*(2.0f*c2+3.0f*x*c3);
+    }
+
+    KOKKOS_INLINE_FUNCTION
     void evaluate_function(
         int edge_type,
         double radius,

@@ -79,7 +79,10 @@ def test_reused_evaluator_matches_fresh_after_growth(growth_model_path):
     # runtime M0 executor runs the polynomial kernels that read the handles.
     def calculator():
         calc = Symmetrix(
-            growth_model_path, dtype="float64", streamed_edges="non-compiled"
+            growth_model_path,
+            dtype="float64",
+            streamed_edges="direct",
+            execution_profile="speed",
         )
         calc.evaluator._set_standard_m0_executor("runtime")
         return calc

@@ -40,7 +40,7 @@ os.environ.setdefault("OMP_PLACES", "cores")
 SCHEMA = "symmetrix.les-particle-mesh-benchmark/2"
 ALGORITHMS = ("explicit_sum", "particle_mesh")
 PRECISIONS = ("float32", "float64")
-STREAMED_EDGE_MODES = ("reference", "direct")
+STREAMED_EDGE_MODES = ("direct",)
 EXECUTION_SPACES_BY_BACKEND = {
     "cpu": frozenset(("OpenMP", "Serial")),
     "cuda": frozenset(("Cuda",)),

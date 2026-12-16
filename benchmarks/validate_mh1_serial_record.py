@@ -5,7 +5,9 @@ import argparse
 import csv
 import hashlib
 import json
+import math
 import re
+import statistics
 from pathlib import Path
 
 
@@ -16,6 +18,82 @@ class ValidationError(ValueError):
 def _require(condition, message):
     if not condition:
         raise ValidationError(message)
+
+
+_LEGACY_MILLISECOND_TIMING_FIELDS = (
+    "median_ms",
+    "median_ms_per_atom",
+    "median_us_per_atom",
+    "samples_ms",
+    "min_ms",
+    "max_ms",
+    "min_ms_per_atom",
+    "max_ms_per_atom",
+)
+
+
+def _require_us_per_atom_eval_number(value, label):
+    _require(
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+        and value >= 0.0,
+        f"{label} must be a finite non-negative number",
+    )
+    return float(value)
+
+
+def _validate_us_per_atom_eval_timing(timing, label, atoms, expected_samples):
+    """Require the normalized evaluator timing schema and nothing else."""
+
+    _require(isinstance(timing, dict), f"{label} timing is missing")
+    for field in _LEGACY_MILLISECOND_TIMING_FIELDS:
+        _require(
+            field not in timing,
+            f"{label} timing must use us_per_atom_eval, not {field}",
+        )
+    _require(
+        timing.get("metric") == "us_per_atom_eval",
+        f"{label} timing metric must be us_per_atom_eval",
+    )
+    _require(
+        timing.get("atoms") == atoms,
+        f"{label} atoms do not match the system",
+    )
+    samples = timing.get("samples_us_per_atom_eval")
+    _require(
+        isinstance(samples, list) and len(samples) == expected_samples,
+        f"{label} samples do not match",
+    )
+    for index, sample in enumerate(samples):
+        _require_us_per_atom_eval_number(sample, f"{label} sample {index}")
+    _require(
+        timing.get("evaluations") == expected_samples,
+        f"{label} evaluations do not match",
+    )
+    for field in (
+        "median_us_per_atom_eval",
+        "min_us_per_atom_eval",
+        "max_us_per_atom_eval",
+    ):
+        _require_us_per_atom_eval_number(timing.get(field), f"{label} {field}")
+    _require(
+        math.isclose(
+            timing["median_us_per_atom_eval"],
+            statistics.median(samples),
+            rel_tol=1e-9,
+            abs_tol=1e-12,
+        ),
+        f"{label} median_us_per_atom_eval does not match the samples",
+    )
+    _require(
+        timing["min_us_per_atom_eval"] == min(samples),
+        f"{label} min_us_per_atom_eval does not match the samples",
+    )
+    _require(
+        timing["max_us_per_atom_eval"] == max(samples),
+        f"{label} max_us_per_atom_eval does not match the samples",
+    )
 
 
 def _sha256(value, label):
@@ -83,6 +161,7 @@ def _validate_product_timings(
         "source_content_sha256",
         "native_source_content_sha256",
         "native_extension_sha256",
+        "atoms",
         "profiled_command",
         "profiled_command_sha256",
         "attachment_command",
@@ -110,8 +189,16 @@ def _validate_product_timings(
         bool(timings.get("statistic")) and timings.get("statistic") != "unspecified",
         "product timing statistic is missing",
     )
+    _require(
+        timings.get("metric") == "us_per_atom_eval",
+        "product timing metric must be us_per_atom_eval",
+    )
     binding = timings.get("binding")
     _require(isinstance(binding, dict), "product timing binding is missing")
+    _require(
+        binding.get("atoms") == system.get("atoms"),
+        "product timing atoms do not match the system",
+    )
     for command in ("profiled_command", "attachment_command", "profile_command"):
         _require(bool(binding.get(command)), f"product timing {command} is missing")
         _require(
@@ -310,18 +397,29 @@ def _validate_product_timings(
         "product timing profiler report has duplicate kernel rows",
     )
     for item, bound_layer in zip(declared, binding.get("layers", []), strict=True):
+        for legacy in ("forward_us", "reverse_us"):
+            _require(
+                legacy not in item,
+                f"product timing layers must use us_per_atom_eval, not {legacy}",
+            )
         kernels = bound_layer.get("profile_kernels", {})
         for direction in ("forward", "reverse"):
+            field = f"{direction}_us_per_atom_eval"
+            declared_us_per_atom_eval = _require_us_per_atom_eval_number(
+                item.get(field), f"product timing layer {field}"
+            )
             row = rows_by_name.get(kernels.get(direction))
             _require(row is not None, "product timing profiler report lacks kernel row")
             try:
-                measured = float(row["Med (ns)"]) / 1000.0
-            except (TypeError, ValueError) as error:
+                measured = float(row["Med (ns)"]) / 1000.0 / float(system["atoms"])
+            except (TypeError, ValueError, KeyError) as error:
                 raise ValidationError(
                     "product timing profiler report median is invalid"
                 ) from error
             _require(
-                measured == float(item[f"{direction}_us"]),
+                math.isclose(
+                    measured, declared_us_per_atom_eval, rel_tol=1e-9, abs_tol=1e-12
+                ),
                 "product timing profiler report does not match declared timing",
             )
 
@@ -453,10 +551,8 @@ def validate_record(
             actual_hash == expected_hash,
             f"{property_name} output hash does not match expectation",
         )
-    samples = system.get("evaluator", {}).get("samples_ms")
-    _require(
-        isinstance(samples, list) and len(samples) == expected_samples,
-        "evaluator samples do not match",
+    _validate_us_per_atom_eval_timing(
+        system.get("evaluator"), "evaluator", expected_atoms, expected_samples
     )
     _require(
         system.get("factorized_fallback_evaluation_count") == 0,
@@ -468,7 +564,7 @@ def validate_record(
     plugin = runtime.get("full_plugin")
     _require(isinstance(plugin, dict), "full-plugin evidence is missing")
     _require(plugin.get("abi", {}).get("version") == 5, "device module ABI is not 5")
-    _require(plugin.get("jit_generation_version") == 19, "JIT generation is not 19")
+    _require(plugin.get("jit_generation_version") == 20, "JIT generation is not 20")
     _require(
         plugin.get("launch_plan_schema") == "symmetrix.jit.mh1.cuda-launch-plan/7",
         "launch-plan schema is not /7",
@@ -539,7 +635,7 @@ def validate_record(
         _require(layer.get("schedule") == "chunk32", f"{label} schedule is not chunk32")
         _require(layer.get("abi", {}).get("version") == 3, f"{label} ABI is not 3")
         _require(
-            layer.get("jit_generation_version") == 19, f"{label} generation is not 19"
+            layer.get("jit_generation_version") == 20, f"{label} generation is not 20"
         )
         _require(
             layer.get("forward_launch_count") == expected_samples,

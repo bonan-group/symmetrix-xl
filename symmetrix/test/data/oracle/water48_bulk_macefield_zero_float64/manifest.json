@@ -1,0 +1,163 @@
+{
+  "atoms": 48,
+  "checkpoint": {
+    "checkpoint_id": "MACEField-MH-0-omat-dielectric",
+    "checkpoint_url": "https://github.com/mdi-group/mace-field/releases/download/1.0.2/MACEField-MH-0-omat-dielectric.model",
+    "head": "mp-dielectric",
+    "model_type": "MACEField",
+    "sha256": "f92e043aaf2cd8879919db8452503553fe7b608cb749d8d169dd96d4aa094aa2"
+  },
+  "checkpoint_id": "MACEField-MH-0-omat-dielectric",
+  "compact_model_sha256": "4cdd88b4bc851050b94b14d25d5291731dcc7ac4768cbc9ffec053e68f526304",
+  "cutoff": 6.0,
+  "decomposition_residual": 0.0,
+  "directed_edges": 2598,
+  "dtype": "float64",
+  "family": "MACEField",
+  "generation": {
+    "command": "./oracle-work/foundation/venv/bin/python tools/generate_macefield_oracle.py --oracle-mace-field ./oracle-work/mace-field --checkpoint ./oracle-work/mace-field/MACEField-MH-0-omat-dielectric.model --model-output ./oracle-work/foundation/macefield-oracle-corpus22a.json --output-dir ./oracle-work/foundation/macefield-corpus22a",
+    "generation_date": "2026-11-29T07:57:10.312146+00:00",
+    "generation_id": "2026-11-29T07:57:10.312146+00:00",
+    "generator": "tools/generate_macefield_oracle.py",
+    "generator_sha256": "e3928ee69046d5147f3c05a4377c0c6beebdf428cb1b762f58b166bf5cb3628d",
+    "support_sha256": {
+      "tools/foundation_oracle.py": "b39bde2dea49edda5d7bb277c98083e2ac1b48aa81424297eee2c00781826028",
+      "tools/generate_oracle_corpus.py": "b34e5b363557595fe14ed2cde18cc18141744ce3fabaf3ffa4f935ee39c3beb9"
+    }
+  },
+  "head": "mp-dielectric",
+  "model_sha256": "f92e043aaf2cd8879919db8452503553fe7b608cb749d8d169dd96d4aa094aa2",
+  "name": "water48_bulk_macefield_zero_float64",
+  "properties": {
+    "becs": {
+      "array_key": "becs",
+      "atol": 0.05,
+      "shape": [
+        48,
+        9
+      ],
+      "units": "e"
+    },
+    "energies": {
+      "array_key": "energies",
+      "atol": 0.0002,
+      "shape": [
+        48
+      ],
+      "units": "eV"
+    },
+    "energy": {
+      "array_key": "energy",
+      "atol": 0.0002,
+      "shape": [],
+      "units": "eV"
+    },
+    "forces": {
+      "array_key": "forces",
+      "atol": 0.0002,
+      "shape": [
+        48,
+        3
+      ],
+      "units": "eV/A"
+    },
+    "node_energies": {
+      "array_key": "node_energies",
+      "atol": 0.0002,
+      "shape": [
+        48
+      ],
+      "units": "eV"
+    },
+    "polarizability": {
+      "array_key": "polarizability",
+      "atol": 0.005,
+      "shape": [
+        9
+      ],
+      "units": "dimensionless (vacuum-permittivity units)"
+    },
+    "polarization": {
+      "array_key": "polarization",
+      "atol": 1e-05,
+      "shape": [
+        3
+      ],
+      "units": "e/A^2"
+    },
+    "stress": {
+      "array_key": "stress",
+      "atol": 0.0002,
+      "shape": [
+        3,
+        3
+      ],
+      "units": "eV/A^3"
+    }
+  },
+  "schema": "symmetrix.external-oracle-case-v1",
+  "stages": {
+    "atomic_reference": {
+      "array_key": "stage__atomic_reference",
+      "atol": 0.0002,
+      "dtype": "float64",
+      "sha256": "a23ad00d13da51e0c9c9d12792d15431add4b210e79930b6387b9572d1030047",
+      "shape": [
+        48
+      ],
+      "storage": "array",
+      "summary": {
+        "l2_norm": 8.999480859652559,
+        "max": -1.0548864603042603,
+        "mean": -1.2646393775939941,
+        "min": -1.684145212173462
+      }
+    },
+    "readout_output": {
+      "array_key": "stage__readout_output",
+      "atol": 0.0002,
+      "dtype": "float64",
+      "sha256": "a956d075607c726822c80ffd76ebdbe86a51dd27a7281078012b80604c665d05",
+      "shape": [
+        48
+      ],
+      "storage": "array",
+      "summary": {
+        "l2_norm": 48.95755751264433,
+        "max": 26.590348922481862,
+        "mean": -1.1975332243162387,
+        "min": -5.2708632911058135
+      }
+    }
+  },
+  "structure": {
+    "cell": [
+      3,
+      3
+    ],
+    "geometry": "bulk",
+    "input_cell": [
+      3,
+      3
+    ],
+    "numbers": [
+      48
+    ],
+    "pbc": [
+      3
+    ],
+    "positions": [
+      48,
+      3
+    ]
+  },
+  "upstream": {
+    "ase_version": "3.30.0",
+    "mace_field_commit": "136e4ef040d7c51a5b051a7a609ffb1f29307478",
+    "mace_field_version": "0.3.15",
+    "numpy_version": "2.5.5",
+    "python_version": "3.12.13",
+    "torch_version": "2.8.0+cpu"
+  },
+  "values_sha256": "8f5460242875fe3af908564fd89482cddf4f47823e9e61ccfea0831274fa8391"
+}

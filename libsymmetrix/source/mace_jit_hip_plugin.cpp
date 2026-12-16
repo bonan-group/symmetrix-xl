@@ -14,13 +14,16 @@
 #endif
 
 #include <fstream>
+#include <algorithm>
 #include <cstddef>
 #include <cmath>
 #include <limits>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 static_assert(std::is_standard_layout_v<SymmetrixJitHipRadialSplineV1>);
 static_assert(std::is_standard_layout_v<SymmetrixJitHipR1ForwardArgsV1>);
@@ -78,6 +81,11 @@ struct HipModuleState {
     int projected_threads_per_block = 0;
     int projected_shared_memory_bytes = 0;
     int edge_logical_subgroup_width = 1;
+    // Driver occupancy answers for the R1 stage kernels, keyed by the complete
+    // launch identity. Guarded because launches may run from more than one
+    // stream.
+    std::mutex residency_mutex;
+    std::vector<symmetrix::execution::ResidencyCacheEntry> residency_cache;
     std::string abi_tag;
     std::string artifact_id;
     std::string contract_fingerprint;
@@ -91,6 +99,144 @@ struct HipModuleState {
 namespace {
 
 using detail::launch_blocks;
+
+// One R1 stage kernel as the residency decision sees it: the launch identity
+// the driver answers occupancy for, the records one block-iteration retires,
+// and the block size.
+struct R1KernelIdentity {
+    void* function = nullptr;
+    std::int32_t owners_per_block = 0;
+    std::int32_t threads_per_block = 0;
+    std::uint32_t dynamic_shared_bytes = 0;
+};
+
+// Driver occupancy answer for one launch identity, memoized on the loaded
+// module. 0 means the driver could not answer.
+std::int32_t resident_blocks_per_sm_query(
+    HipModuleState& state, const R1KernelIdentity& kernel)
+{
+    if (kernel.function == nullptr || kernel.threads_per_block <= 0)
+        return 0;
+    const symmetrix::execution::ResidencyQuery query{
+        kernel.function, kernel.threads_per_block,
+        kernel.dynamic_shared_bytes};
+    {
+        const std::lock_guard<std::mutex> lock(state.residency_mutex);
+        if (const auto* cached =
+                symmetrix::execution::find_residency_cache_entry(
+                    state.residency_cache, query))
+            return cached->resident_blocks_per_sm;
+    }
+    std::int32_t resident = 0;
+#if defined(KOKKOS_ENABLE_HIP)
+    if (hipModuleOccupancyMaxActiveBlocksPerMultiprocessor(
+            &resident, reinterpret_cast<hipFunction_t>(kernel.function),
+            kernel.threads_per_block, kernel.dynamic_shared_bytes)
+        != hipSuccess) {
+        static_cast<void>(hipGetLastError());
+        resident = 0;
+    }
+#endif
+    if (resident < 0)
+        resident = 0;
+    {
+        const std::lock_guard<std::mutex> lock(state.residency_mutex);
+        symmetrix::execution::store_residency_cache_entry(
+            state.residency_cache, query, resident);
+    }
+    return resident;
+}
+
+// The kernels one R1 stage launches with its single block count. `count` is at
+// most two: the split coordinate reverse launches the source and edge kernels
+// back to back with the one value the host supplies. HIP renders no prepared
+// reverse stage.
+struct R1StageKernels {
+    R1KernelIdentity kernels[2];
+    int count = 0;
+};
+
+R1StageKernels r1_stage_kernels(
+    const HipModuleState& state,
+    const symmetrix::execution::R1LaunchStage stage)
+{
+    using symmetrix::execution::R1LaunchStage;
+    R1StageKernels result;
+    switch (stage) {
+    case R1LaunchStage::forward:
+        result.kernels[0] = {
+            state.forward,
+            state.descriptor.forward_threads_per_block,
+            state.descriptor.forward_threads_per_block, 0u};
+        result.count = 1;
+        break;
+    case R1LaunchStage::coordinate_reverse:
+        if (state.reverse_fused != nullptr) {
+            // The fused kernel retires one source per block-iteration whatever
+            // the block size.
+            result.kernels[0] = {
+                state.reverse_fused, 1, state.reverse_threads_per_block, 0u};
+            result.count = 1;
+        } else {
+            result.kernels[0] = {
+                state.source,
+                state.descriptor.source_threads_per_block,
+                state.descriptor.source_threads_per_block, 0u};
+            result.kernels[1] = {
+                state.edge,
+                state.descriptor.edge_threads_per_block,
+                state.descriptor.edge_threads_per_block, 0u};
+            result.count = 2;
+        }
+        break;
+    case R1LaunchStage::tiled_forward:
+        result.kernels[0] = {
+            state.tiled_forward, state.tiled_forward_threads_per_block,
+            state.tiled_forward_threads_per_block, 0u};
+        result.count = 1;
+        break;
+    case R1LaunchStage::tiled_reverse:
+        result.kernels[0] = {
+            state.tiled_reverse, 1, state.tiled_reverse_threads_per_block, 0u};
+        result.count = 1;
+        break;
+    case R1LaunchStage::projected_forward:
+        result.kernels[0] = {
+            state.projected_forward, state.projected_threads_per_block,
+            state.projected_threads_per_block,
+            static_cast<std::uint32_t>(state.projected_shared_memory_bytes)};
+        result.count = 1;
+        break;
+    case R1LaunchStage::projected_reverse:
+        result.kernels[0] = {
+            state.projected_reverse, state.projected_threads_per_block,
+            state.projected_threads_per_block,
+            static_cast<std::uint32_t>(state.projected_shared_memory_bytes)};
+        result.count = 1;
+        break;
+    case R1LaunchStage::prepared_reverse:
+        break;
+    }
+    return result;
+}
+
+// Warm every R1 residency the launch path can ask for, so the first launch of
+// a stage does not pay a driver call.
+void warm_r1_residency_cache(HipModuleState& state)
+{
+    for (const auto stage : {
+            symmetrix::execution::R1LaunchStage::forward,
+            symmetrix::execution::R1LaunchStage::coordinate_reverse,
+            symmetrix::execution::R1LaunchStage::tiled_forward,
+            symmetrix::execution::R1LaunchStage::tiled_reverse,
+            symmetrix::execution::R1LaunchStage::projected_forward,
+            symmetrix::execution::R1LaunchStage::projected_reverse}) {
+        const auto kernels = r1_stage_kernels(state, stage);
+        for (int index = 0; index < kernels.count; ++index)
+            static_cast<void>(resident_blocks_per_sm_query(
+                state, kernels.kernels[index]));
+    }
+}
 
 std::runtime_error plugin_error(
     const std::string& path, const std::string& message)
@@ -394,7 +540,9 @@ HipPlugin HipPlugin::load_module(
                 || tiled_forward_threads > expectation.max_threads_per_block
                 || tiled_reverse_threads > expectation.max_threads_per_block)
                 throw plugin_error(path, "tiled module launch policy is invalid");
-        } else if (tiled_lookup != hipErrorNotFound) {
+        } else if (tiled_lookup == hipErrorNotFound) {
+            (void)hipGetLastError();
+        } else {
             check_hip(tiled_lookup, "hipModuleGetFunction(tiled forward)");
         }
         const auto projected_lookup = hipModuleGetFunction(
@@ -415,7 +563,9 @@ HipPlugin HipPlugin::load_module(
             if (projected_threads <= 0 || projected_shared_memory <= 0
                 || projected_threads > expectation.max_threads_per_block)
                 throw plugin_error(path, "projected module launch policy is invalid");
-        } else if (projected_lookup != hipErrorNotFound) {
+        } else if (projected_lookup == hipErrorNotFound) {
+            (void)hipGetLastError();
+        } else {
             check_hip(projected_lookup, "hipModuleGetFunction(projected forward)");
         }
         validate_function_block_size(path, forward, 256);
@@ -489,6 +639,7 @@ HipPlugin HipPlugin::load_module(
             nullptr,
             nullptr,
         };
+        warm_r1_residency_cache(state);
         return result;
     } catch (...) {
         (void)hipModuleUnload(module);
@@ -600,6 +751,61 @@ std::int32_t HipPlugin::r1_reverse_physical_launch_count() const noexcept
     const auto capabilities = descriptor_ == nullptr ? 0u : descriptor_->capabilities;
     return (capabilities&SYMMETRIX_JIT_HIP_R1_FUSED_REVERSE_LAUNCH_V1)
         == 0 ? 2 : 1;
+}
+
+
+std::int32_t HipPlugin::r1_resident_blocks_per_compute_unit(
+    const R1LaunchStage stage) const
+{
+    if (module_state_ == nullptr)
+        return 0;
+    const auto kernels = r1_stage_kernels(*module_state_, stage);
+    std::int32_t resident = 0;
+    for (int index = 0; index < kernels.count; ++index) {
+        const auto answer = resident_blocks_per_sm_query(
+            *module_state_, kernels.kernels[index]);
+        if (answer <= 0)
+            return 0;
+        if (resident == 0 || answer < resident)
+            resident = answer;
+    }
+    return resident;
+}
+
+R0GridPolicyResult HipPlugin::resolve_r1_launch_grid(
+    const R1LaunchStage stage, const std::int64_t work_items,
+    const std::int32_t static_blocks, const std::int32_t compute_units,
+    const std::int32_t calibration_override_blocks_per_sm,
+    const bool static_policy) const
+{
+    if (module_state_ == nullptr) {
+        R0GridPolicyResult result;
+        result.blocks = static_blocks;
+        result.rejection_reason = "residency query unavailable";
+        return result;
+    }
+    const auto kernels = r1_stage_kernels(*module_state_, stage);
+    R1LaunchStageGeometry geometry;
+    geometry.available = kernels.count > 0;
+    for (int index = 0; geometry.available && index < kernels.count; ++index) {
+        const auto& kernel = kernels.kernels[index];
+        if (kernel.function == nullptr) {
+            geometry.available = false;
+            break;
+        }
+        geometry.owners_per_block = geometry.owners_per_block == 0
+            ? kernel.owners_per_block
+            : std::min(geometry.owners_per_block, kernel.owners_per_block);
+        geometry.threads_per_block = std::max(
+            geometry.threads_per_block, kernel.threads_per_block);
+    }
+    // The static policy and an admitted override do not consult the driver.
+    if (!static_policy && calibration_override_blocks_per_sm == 0)
+        geometry.resident_blocks_per_sm =
+            r1_resident_blocks_per_compute_unit(stage);
+    return resolve_r1_stage_launch_grid(
+        geometry, work_items, static_blocks, compute_units,
+        calibration_override_blocks_per_sm, static_policy);
 }
 
 bool HipPlugin::supports_tiled_r1() const noexcept

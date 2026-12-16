@@ -1,11 +1,15 @@
-"""Measure joined small-structure direct batches with a prepared segment group.
+"""Measure joined small-structure batches through Symmetrix's batch API.
 
-The benchmark intentionally exercises ``atombatch.GraphBatcher`` rather than
-calling the calculator in a loop.  That is the production shape in which a
-joined direct graph used to rebuild its topology-specialized schedule every
-step. Every trajectory carries an atombatch ``Source``. Symmetrix combines
-those trajectory skin graphs into one prepared group and streams concatenated
-positions, so edge geometry and cutoff masking stay on the device. ASE
+The benchmark exercises ``symmetrix.JoinedBatchEvaluator`` rather than
+calling the calculator in a loop. Every trajectory carries a Symmetrix
+``Source`` identity, so each structure keeps its own candidate neighbor
+topology at the joined skin while the batch is combined into one joined
+evaluation. ``--execution-pipeline`` selects the whole-module joined route
+(the prepared segment group with device-streamed geometry) or the staged
+foundation route (one retained cursor per joined candidate graph, with
+device-streamed geometry and device segmented reductions);
+``--evaluation-mode per-structure`` disables joining and evaluates each
+structure through the calculator's own surface, the overhead baseline. ASE
 Langevin at 300 K is the qualification workload. The restrained process is
 retained only as a bounded-motion smoke test and must not be used for reported
 throughput results.
@@ -14,9 +18,7 @@ throughput results.
 that exercises the changing-cell and segmented-stress path used by NPT
 integrators. It is a performance and parity probe, not a pressure barostat.
 
-The v0.2 calculator exports the compatibility hooks required by atombatch
-0.1.x, so no runtime shims are needed. ``atombatch`` is an optional benchmark
-dependency.
+The driver runs on Symmetrix alone: it imports no other batch package.
 """
 
 from __future__ import annotations
@@ -82,6 +84,27 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--position-rms", type=float, default=0.15)
     parser.add_argument("--neighbor-skin", type=float, default=0.5)
     parser.add_argument(
+        "--execution-pipeline",
+        choices=("whole-module", "staged"),
+        default="whole-module",
+        help="Execution route of the batched calculator.",
+    )
+    parser.add_argument(
+        "--evaluation-mode",
+        choices=("joined", "per-structure"),
+        default="joined",
+        help="Join the structures into one evaluation or loop the calculator.",
+    )
+    parser.add_argument(
+        "--native-atoms",
+        type=int,
+        default=1000,
+        help=(
+            "Structures at or above this atom count skip the joined graph and "
+            "run on the calculator's own prepared path."
+        ),
+    )
+    parser.add_argument(
         "--stress",
         action="store_true",
         help="Request per-structure stress from the joined prepared graph.",
@@ -141,8 +164,8 @@ def _load_structures(
     if not candidates:
         raise SystemExit("provide structure paths or --glob")
     loaded = [read(path, index=frame_index) for path in candidates]
-    if any(len(atoms) < 54 or len(atoms) > 320 for atoms in loaded):
-        raise SystemExit("all benchmark structures must contain 54-320 atoms")
+    if any(len(atoms) < 2 or len(atoms) > 320 for atoms in loaded):
+        raise SystemExit("all benchmark structures must contain 2-320 atoms")
     return [loaded[index % len(loaded)].copy() for index in range(tasks)]
 
 
@@ -252,11 +275,24 @@ def _apply_cell_strain(structures, reference_cells, step, amplitude, period):
         atoms.set_cell(reference_cell * scale, scale_atoms=True)
 
 
-def run(args: argparse.Namespace) -> dict:
-    from atombatch.backends.base import SOURCE_KEY, Source
-    from atombatch.backends.symmetrix import GraphBatcher
+def _per_structure(calculator, structures, properties):
+    """Evaluate each structure through the calculator's own ASE surface."""
 
+    results = []
+    for atoms in structures:
+        atoms.calc = calculator
+        energy = float(atoms.get_potential_energy())
+        forces = np.array(atoms.get_forces(), copy=True)
+        entry = {"energy": energy, "free_energy": energy, "forces": forces}
+        if "stress" in properties:
+            entry["stress"] = np.array(atoms.get_stress(), copy=True)
+        results.append(entry)
+    return results
+
+
+def run(args: argparse.Namespace) -> dict:
     from symmetrix import Symmetrix, load_backend
+    from symmetrix.batch import SOURCE_KEY, JoinedBatchEvaluator, Source
 
     if args.cell_strain_amplitude < 0.0:
         raise SystemExit("--cell-strain-amplitude must be non-negative")
@@ -268,6 +304,8 @@ def run(args: argparse.Namespace) -> dict:
         raise SystemExit(
             "--tasks and --steps must be positive; --warmup cannot be negative"
         )
+    if args.native_atoms <= 0:
+        raise SystemExit("--native-atoms must be positive")
 
     structures = _load_structures(
         args.structures, args.structure_glob, args.tasks, args.frame_index
@@ -282,31 +320,39 @@ def run(args: argparse.Namespace) -> dict:
     for atoms, source in zip(structures, sources):
         atoms.info[SOURCE_KEY] = source
 
+    # The staged route resolves the whole-module plan space with the
+    # capacity profile; a speed request is refused by the foundation
+    # pipeline once a joined graph's workspace estimates resolve the
+    # low-memory policy.
     calculator = Symmetrix(
         args.model,
         dtype="float32",
         streamed_edges="direct",
-        execution_profile="speed",
+        execution_profile=(
+            "speed" if args.execution_pipeline == "whole-module" else "capacity"
+        ),
         neighbor_skin=args.neighbor_skin,
+        execution_pipeline=args.execution_pipeline,
     )
-    batcher = GraphBatcher(calculator, native_atoms=1000)
+    evaluator = calculator.evaluator
     layer_seconds = {
-        "neighbors": 0.0,
+        "topology": 0.0,
         "cached_neighbor_geometry": 0.0,
-        "atombatch_edge_geometry": 0.0,
         "compute_mace": 0.0,
     }
+    batcher = None
+    if args.evaluation_mode == "joined":
+        batcher = JoinedBatchEvaluator(calculator, native_atoms=args.native_atoms)
+        original_topology = batcher._topology
 
-    original_neighbors = batcher._neighbors
+        def timed_topology(atoms):
+            start = time.perf_counter()
+            try:
+                return original_topology(atoms)
+            finally:
+                layer_seconds["topology"] += time.perf_counter() - start
 
-    def timed_neighbors(atoms):
-        start = time.perf_counter()
-        try:
-            return original_neighbors(atoms)
-        finally:
-            layer_seconds["neighbors"] += time.perf_counter() - start
-
-    batcher._neighbors = timed_neighbors
+        batcher._topology = timed_topology
     original_cached_neighbor_geometry = calculator._cached_neighbor_geometry
 
     def timed_cached_neighbor_geometry(*neighbor_args, **neighbor_kwargs):
@@ -317,16 +363,6 @@ def run(args: argparse.Namespace) -> dict:
             layer_seconds["cached_neighbor_geometry"] += time.perf_counter() - start
 
     calculator._cached_neighbor_geometry = timed_cached_neighbor_geometry
-    original_edge_geometry = batcher._edge_geometry
-
-    def timed_edge_geometry(*edge_args, **edge_kwargs):
-        start = time.perf_counter()
-        try:
-            return original_edge_geometry(*edge_args, **edge_kwargs)
-        finally:
-            layer_seconds["atombatch_edge_geometry"] += time.perf_counter() - start
-
-    batcher._edge_geometry = timed_edge_geometry
     original_compute_mace = calculator._compute_mace
 
     def timed_compute_mace(mace_inputs, atoms=None):
@@ -345,6 +381,12 @@ def run(args: argparse.Namespace) -> dict:
             "forces",
         )
     )
+
+    def evaluate_structures():
+        if args.evaluation_mode == "joined":
+            return batcher.evaluate(structures, properties)
+        return _per_structure(calculator, structures, properties)
+
     rng = np.random.default_rng(args.seed)
     references = [atoms.positions.copy() for atoms in structures]
     reference_cells = [
@@ -352,7 +394,7 @@ def run(args: argparse.Namespace) -> dict:
     ]
     if args.dynamics == "ase-langevin":
         _initialize_velocities(structures, args.temperature, rng)
-    results = batcher.evaluate(structures, properties)
+    results = evaluate_structures()
 
     for warmup_step in range(1, args.warmup + 1):
         if args.dynamics == "ase-langevin":
@@ -383,7 +425,7 @@ def run(args: argparse.Namespace) -> dict:
             args.cell_strain_amplitude,
             args.cell_strain_period,
         )
-        results = batcher.evaluate(structures, properties)
+        results = evaluate_structures()
         if args.dynamics == "ase-langevin":
             _langevin_end(
                 structures,
@@ -392,7 +434,6 @@ def run(args: argparse.Namespace) -> dict:
             )
     _synchronize()
 
-    evaluator = calculator.evaluator
     for name in layer_seconds:
         layer_seconds[name] = 0.0
     before = {
@@ -448,7 +489,7 @@ def run(args: argparse.Namespace) -> dict:
         )
         md_begin_seconds += time.perf_counter() - phase_start
         phase_start = time.perf_counter()
-        results = batcher.evaluate(structures, properties)
+        results = evaluate_structures()
         evaluation_seconds += time.perf_counter() - phase_start
         phase_start = time.perf_counter()
         if args.dynamics == "ase-langevin":
@@ -476,6 +517,15 @@ def run(args: argparse.Namespace) -> dict:
     execution_space = getattr(native, "_kokkos_default_execution_space", lambda: None)()
     properties_record = list(properties)
     directed_edges = _metric(evaluator, "factorized_schedule_entries")
+    if (
+        directed_edges <= 0
+        and batcher is not None
+        and batcher._joined_graph is not None
+    ):
+        directed_edges = int(batcher._joined_graph.edge_count)
+    if directed_edges <= 0:
+        session = getattr(calculator, "_mh0_staged_session", None)
+        directed_edges = int(getattr(session, "graph_edges", 0) or 0)
     memory_metrics = {
         name: _metric(evaluator, name)
         for name in (
@@ -506,6 +556,12 @@ def run(args: argparse.Namespace) -> dict:
         "native_build": backend_build_info,
         "jit_artifact_path": calculator.jit_artifact_path,
         "jit_artifact_id": calculator.jit_artifact_id,
+        "execution_pipeline": args.execution_pipeline,
+        "evaluation_mode": args.evaluation_mode,
+        "native_atoms": args.native_atoms,
+        "joined_graph_prepares": (
+            batcher.joined_graph_prepare_count if batcher is not None else None
+        ),
         "tasks": len(structures),
         "frame_index": args.frame_index,
         "atoms": [len(atoms) for atoms in structures],
@@ -531,6 +587,7 @@ def run(args: argparse.Namespace) -> dict:
         "trajectory_neighbor_caches": len(calculator._trajectory_neighbor_caches),
         "elapsed_s": elapsed,
         "us_per_atom_step": elapsed * 1.0e6 / (atom_count * args.steps),
+        "us_per_structure_step": (elapsed * 1.0e6 / (len(structures) * args.steps)),
         "atom_steps_per_s": atom_count * args.steps / elapsed,
         "memory_bytes": memory_metrics,
         "counters_before": before,
@@ -560,8 +617,11 @@ def run(args: argparse.Namespace) -> dict:
             args.model,
             dtype="float32",
             streamed_edges="direct",
-            execution_profile="speed",
+            execution_profile=(
+                "speed" if args.execution_pipeline == "whole-module" else "capacity"
+            ),
             neighbor_skin=args.neighbor_skin,
+            execution_pipeline=args.execution_pipeline,
         )
         maximum_energy_error = 0.0
         maximum_force_error = 0.0

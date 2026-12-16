@@ -64,12 +64,36 @@ raw_dir="$work_root/raw"
 repaired_dir="$work_root/repaired"
 mkdir -p "$raw_dir" "$repaired_dir"
 
+operator_args=(--prebuilt-operator-artifacts r0)
+if [[ -n "${MH0_AOT_MODEL:-}" ]]; then
+  if [[ "$CUDA_MAJOR:$CUDA_TARGET" != 13:sm120 ||
+        "$MH0_AOT_MODEL" != canonical-model-json/mace-mpa-0-medium.json ]]; then
+    echo "error: CUDA MH0 AOT requires CUDA 13 sm120 and the canonical MPA-0 medium export" >&2
+    exit 1
+  fi
+  # The helper links the driver SONAME even when it only calls NVRTC.
+  # Satisfy that dependency privately, without installing or shipping a driver.
+  driver_stub="$CUDA_HOME/lib64/stubs/libcuda.so"
+  if [[ ! -s "$driver_stub" ]]; then
+    echo "error: missing offline CUDA driver stub: $driver_stub" >&2
+    exit 1
+  fi
+  mkdir "$work_root/stubs"
+  ln -s "$driver_stub" "$work_root/stubs/libcuda.so.1"
+  manifest=symmetrix/source/symmetrix/foundation_operator_manifest.json
+  "$build_python" tools/_symmetrix_build/prebuilt_operator_artifacts.py model-inputs \
+    --manifest "$manifest" --model mace-mpa-0-medium \
+    --canonical-json-root canonical-model-json --backend cuda --target sm_120 \
+    --precision float32 --output "$work_root/input.json"
+  operator_args=(--prebuilt-operator-artifacts full)
+fi
+
 "$build_python" -m pip install auditwheel twine
 "$build_python" tools/symmetrix_build.py wheel-matrix \
   --target "cuda:${CUDA_MAJOR}:${CUDA_TARGET}" \
   --cuda-root /usr/local/cuda \
   --accelerator-blas-root /opt/symmetrix-openblas \
-  --prebuilt-operator-artifacts r0 \
+  "${operator_args[@]}" \
   --build-root /tmp/build \
   --wheel-dir "$raw_dir" \
   --jobs "${JOBS:-4}"
@@ -126,8 +150,19 @@ with tempfile.TemporaryDirectory() as directory:
 print("raw CUDA ELF gates passed:", wheel.name)
 PY
 
-"$build_python" -m auditwheel show "${raw_wheels[0]}"
-"$build_python" -m auditwheel repair "${raw_wheels[0]}" \
+repair_input="${raw_wheels[0]}"
+if [[ -n "${MH0_AOT_MODEL:-}" ]]; then
+  mkdir "$work_root/injected"
+  repair_input="$work_root/injected/${raw_wheels[0]##*/}"
+  LD_LIBRARY_PATH="$work_root/stubs:$LD_LIBRARY_PATH" \
+    "$build_python" tools/symmetrix_build.py stage-package \
+      --pipeline mh0 --model "$MH0_AOT_MODEL" --target sm_120 --precision float32 \
+      --build-root /tmp/build --stage-jobs 2 --cache-root "$work_root/stage-cache" \
+      --output-root "$work_root/stages" --wheel "${raw_wheels[0]}" --output-wheel "$repair_input"
+fi
+
+"$build_python" -m auditwheel show "$repair_input"
+"$build_python" -m auditwheel repair "$repair_input" \
   --wheel-dir "$repaired_dir" \
   --only-plat \
   --plat manylinux_2_28_x86_64 \
@@ -149,7 +184,16 @@ case "${repaired_wheels[0]}" in
 esac
 
 "$build_python" -m twine check --strict "${repaired_wheels[0]}"
-"$build_python" tools/check_wheel_contents.py "${repaired_wheels[0]}"
+if [[ -n "${MH0_AOT_MODEL:-}" ]]; then
+  "$build_python" tools/check_wheel_contents.py "${repaired_wheels[0]}" \
+    --require-stage-package "$work_root/stages"
+  "$build_python" tools/audit_cuda_release_wheel.py "${repaired_wheels[0]}" \
+    --cuda-major 13 --target sm120 --foundation-manifest "$manifest" \
+    --prebuilt-mode full --require-mh0-aot --raw-wheel "${raw_wheels[0]}" \
+    > "$OUTPUT_DIR/mh0-inventory.json"
+else
+  "$build_python" tools/check_wheel_contents.py "${repaired_wheels[0]}"
+fi
 "$build_python" -m auditwheel show "${repaired_wheels[0]}"
 cp "${repaired_wheels[0]}" "$OUTPUT_DIR/"
 (

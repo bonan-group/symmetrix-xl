@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Convert a format-1/2 MACE JSON to format 4 (no inverse of linear_up) without the checkpoint.
+"""Convert a format-2 compact MACE JSON to format 4 (no inverse of linear_up) without the checkpoint.
 
-Covers every old standard-MACE kind: compact (v2) and pair-splines (v1), plain
-two-interaction models (h1_affine_mode m0_composite), first-interaction residual
-and MACEField models (pre_linear_up), single-layer models and multi-head JSON.
-MACE_Nonlinear (format 3) needs no conversion.  Writes a NEW file; never
-overwrites an existing path.
+Covers the format-2 compact standard-MACE kinds: plain two-interaction models
+(h1_affine_mode m0_composite), first-interaction residual and MACEField models
+(pre_linear_up), single-layer models and multi-head JSON.  Pair-spline payloads
+(format 1) are refused; re-export them.  MACE_Nonlinear (format 3) needs no
+conversion.  Writes a NEW file; never overwrites an existing path.
 
   symmetrix_recompose_mace_json --input old.json --output new.json [--receipt new.recompose.json]
   symmetrix_recompose_mace_json --validate-only file.json [file.json ...]

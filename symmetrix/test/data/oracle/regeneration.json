@@ -1,0 +1,327 @@
+{
+  "cases": {
+    "srtio3_40_rattled_macefield_field0p1_float64": {
+      "atoms": 40,
+      "compact_model_sha256": "a529ff816b22d39f97df2def1306a60f844bcf8135a065cc3f966510f0aa33d7",
+      "directed_edges": 2960,
+      "dtype": "float64",
+      "family": "macefield",
+      "head": "mp-dielectric",
+      "manifest_sha256": "7d85a931f126c3123c32b1574f065aa017a682ec5da79d8ba7570d46c0e9592a",
+      "model_sha256": "f92e043aaf2cd8879919db8452503553fe7b608cb749d8d169dd96d4aa094aa2",
+      "values_sha256": "898e4e71ccc7c5271f1a025a3625107a7271ad7fdbe48db3ebaae6410d7bd6d0"
+    },
+    "srtio3_40_rattled_omat0_mh1_float64": {
+      "atoms": 40,
+      "compact_model_sha256": "2e8a7af446e6c50ca9ed9f658820bac1190f33272d5a789d9cb00d16434ae48c",
+      "directed_edges": 2960,
+      "dtype": "float64",
+      "family": "omat0_mh1",
+      "head": "omat_pbe",
+      "manifest_sha256": "a072b82f2e2d05ac647c37ffdeebdb39d89e603a6e1db5f439037448d4859385",
+      "model_sha256": "a522eb7f59c7879963d41586528f4980baf33e086c94aa92e3eafdeccad3be47",
+      "values_sha256": "7018a91aeaa86cb71e895897c46e052aecdbabdd7e25265cbc618f5b7c661a29"
+    },
+    "water48_bulk_mace_off_float64": {
+      "atoms": 48,
+      "compact_model_sha256": "e02637788f696af30af3dc47120b49d9395d63b495f484081c3443d9fd323611",
+      "directed_edges": 1960,
+      "dtype": "float64",
+      "family": "mace_off",
+      "head": null,
+      "manifest_sha256": "92bcaac462d007c013f988eb1e5240205c9f5be9e21312bfd558d614e894898c",
+      "model_sha256": "165cce4cfec5a34b9c64d4ebf95de15d71106bb584b7291c8470f0749977c46f",
+      "values_sha256": "c107fd5661356a368950df31b9bb254afd4ac1971cdffda9acac388b58578228"
+    },
+    "water48_bulk_macefield_field0p1_float64": {
+      "atoms": 48,
+      "compact_model_sha256": "4cdd88b4bc851050b94b14d25d5291731dcc7ac4768cbc9ffec053e68f526304",
+      "directed_edges": 2598,
+      "dtype": "float64",
+      "family": "macefield",
+      "head": "mp-dielectric",
+      "manifest_sha256": "30efc28742c0f3a828deecd84f5b5bd5e5dda07682dbe68da1afc67c5cc52634",
+      "model_sha256": "f92e043aaf2cd8879919db8452503553fe7b608cb749d8d169dd96d4aa094aa2",
+      "values_sha256": "81c92d02c815abeda1c96b8ef6bc58070f6df420a0ebf335dfd77c7a7ec4f58f"
+    },
+    "water48_bulk_macefield_zero_float64": {
+      "atoms": 48,
+      "compact_model_sha256": "4cdd88b4bc851050b94b14d25d5291731dcc7ac4768cbc9ffec053e68f526304",
+      "directed_edges": 2598,
+      "dtype": "float64",
+      "family": "macefield",
+      "head": "mp-dielectric",
+      "manifest_sha256": "ef2056ffb8d9fddd387615c0271ef84a39a4141c7175fee4bcc9fe6bd535e298",
+      "model_sha256": "f92e043aaf2cd8879919db8452503553fe7b608cb749d8d169dd96d4aa094aa2",
+      "values_sha256": "8f5460242875fe3af908564fd89482cddf4f47823e9e61ccfea0831274fa8391"
+    },
+    "water48_bulk_mpa0_float64": {
+      "atoms": 48,
+      "compact_model_sha256": "85c60f9f4bc303183f719c0361486bebb3fc36dad1d849c6e68f5814b7b374bc",
+      "directed_edges": 2598,
+      "dtype": "float64",
+      "family": "mpa0",
+      "head": null,
+      "manifest_sha256": "e42797b462197178821955c9afd5413dc2744911c5b39b1366a8114131af0ea3",
+      "model_sha256": "75428afe3a1d7d8062e19bcaabd5c433623cabf308242ec9fb493e38604fb638",
+      "values_sha256": "ffc630f83e39c69a6a4b36ea467b816594de5888919650f19220b89aa7483ba7"
+    },
+    "water48_bulk_omat0_mh1_float64": {
+      "atoms": 48,
+      "compact_model_sha256": "940cca814778fef3f8a21a380e77f5a3eabea6bd63fdcbd85698ee1131b50093",
+      "directed_edges": 2598,
+      "dtype": "float64",
+      "family": "omat0_mh1",
+      "head": "omat_pbe",
+      "manifest_sha256": "e09b3c8f7d17d8c5f4eed0d40e157afd6b1fdd3201b0bd555e3599c1fa364a87",
+      "model_sha256": "a522eb7f59c7879963d41586528f4980baf33e086c94aa92e3eafdeccad3be47",
+      "values_sha256": "128ba1465e898db4992fe758b77247f5cac7665aca63e1b2672293b1ece09747"
+    },
+    "water48_bulk_singlet_float32": {
+      "atoms": 48,
+      "compact_model_sha256": "331975127461a376e634c45c9901a567bb216f212dd75c1902fdbd0d8eb6e9f0",
+      "directed_edges": 624,
+      "dtype": "float32",
+      "manifest_sha256": "a1250063d82e4a6beb26952be11a23c3777ee92ca3b3340557b5ef44081f0913",
+      "model_sha256": "f7c556e525acaa3ceae51e61f5602c3f5f771b1b572cd382f0ac02b5fcaccacf",
+      "values_sha256": "79fd8391e18e8e204fb2c4e66350558bfa47b8a7de5d469c0af7aaab6cfcff8e"
+    },
+    "water48_bulk_singlet_float64": {
+      "atoms": 48,
+      "compact_model_sha256": "331975127461a376e634c45c9901a567bb216f212dd75c1902fdbd0d8eb6e9f0",
+      "directed_edges": 624,
+      "dtype": "float64",
+      "manifest_sha256": "caba70727560bd23ec7d09aa43f0e66c1dba5750ef4fbfc315878f160cb15b9f",
+      "model_sha256": "f7c556e525acaa3ceae51e61f5602c3f5f771b1b572cd382f0ac02b5fcaccacf",
+      "values_sha256": "3ef115fd4aa94790f2c2a71e1375bb3eccc557eff14378935eb834e9122cba52"
+    },
+    "water48_molecule_charged_triplet_float32": {
+      "atoms": 48,
+      "compact_model_sha256": "331975127461a376e634c45c9901a567bb216f212dd75c1902fdbd0d8eb6e9f0",
+      "directed_edges": 600,
+      "dtype": "float32",
+      "manifest_sha256": "d5aaa3b964461bb0f93cb62a1bf9cd000a465c2c317e8000027085af6a5a9a08",
+      "model_sha256": "f7c556e525acaa3ceae51e61f5602c3f5f771b1b572cd382f0ac02b5fcaccacf",
+      "values_sha256": "42c1947afa5bed2fddcbb88acce76ef479597b42de21b248016e911667c317fd"
+    },
+    "water48_molecule_charged_triplet_float64": {
+      "atoms": 48,
+      "compact_model_sha256": "331975127461a376e634c45c9901a567bb216f212dd75c1902fdbd0d8eb6e9f0",
+      "directed_edges": 600,
+      "dtype": "float64",
+      "manifest_sha256": "0931bf5f6cdcecb140eeda18e3581e1e56f71bada05878143e0be40635d6c24c",
+      "model_sha256": "f7c556e525acaa3ceae51e61f5602c3f5f771b1b572cd382f0ac02b5fcaccacf",
+      "values_sha256": "ad92e135b431b62d798367981976ae77c496e92be7ac189b373a04141b2ddef7"
+    },
+    "water48_molecule_field_float32": {
+      "atoms": 48,
+      "compact_model_sha256": "331975127461a376e634c45c9901a567bb216f212dd75c1902fdbd0d8eb6e9f0",
+      "directed_edges": 600,
+      "dtype": "float32",
+      "manifest_sha256": "1b03b624b801bcdbd9d8068de33c9548f500bcda222761b4ffeec59f88704eec",
+      "model_sha256": "f7c556e525acaa3ceae51e61f5602c3f5f771b1b572cd382f0ac02b5fcaccacf",
+      "values_sha256": "fd8b90bc14253658bff794bf204d1a5d7ece7fac66e8fa5a3277a4ee7a9c79ae"
+    },
+    "water48_molecule_field_float64": {
+      "atoms": 48,
+      "compact_model_sha256": "331975127461a376e634c45c9901a567bb216f212dd75c1902fdbd0d8eb6e9f0",
+      "directed_edges": 600,
+      "dtype": "float64",
+      "manifest_sha256": "4a3de9b88d4266a52bbfeeea7db2c5925dfd752628d68801711054dd0c723ebb",
+      "model_sha256": "f7c556e525acaa3ceae51e61f5602c3f5f771b1b572cd382f0ac02b5fcaccacf",
+      "values_sha256": "5c10967f448ed4a96c8800198b6b53761574e61dac56be7ad816bfd73025a427"
+    },
+    "water48_molecule_singlet_float32": {
+      "atoms": 48,
+      "compact_model_sha256": "331975127461a376e634c45c9901a567bb216f212dd75c1902fdbd0d8eb6e9f0",
+      "directed_edges": 600,
+      "dtype": "float32",
+      "manifest_sha256": "2bbfa8bf4483f27733a809c393111f50a11d18014c35502da88e42b5853dec2b",
+      "model_sha256": "f7c556e525acaa3ceae51e61f5602c3f5f771b1b572cd382f0ac02b5fcaccacf",
+      "values_sha256": "fec29ee4f8bd2d43ffd8fd4a917c6a1711ea07ae61bcc2f5ff7460bc6ee382c3"
+    },
+    "water48_molecule_singlet_float64": {
+      "atoms": 48,
+      "compact_model_sha256": "331975127461a376e634c45c9901a567bb216f212dd75c1902fdbd0d8eb6e9f0",
+      "directed_edges": 600,
+      "dtype": "float64",
+      "manifest_sha256": "8169d9fce4d1c5591a62a5092afab1c6a2e3381977e4006c5e34c12dcee55724",
+      "model_sha256": "f7c556e525acaa3ceae51e61f5602c3f5f771b1b572cd382f0ac02b5fcaccacf",
+      "values_sha256": "b2d6c295369140068d34d133d656117e78c7ebc9d0b9cda9ac49663a36217feb"
+    },
+    "water48_slab_singlet_float32": {
+      "atoms": 48,
+      "compact_model_sha256": "331975127461a376e634c45c9901a567bb216f212dd75c1902fdbd0d8eb6e9f0",
+      "directed_edges": 484,
+      "dtype": "float32",
+      "manifest_sha256": "4febaef55fabe4726db564d1d7147a4e63dbcbb6b0c0ecf546606f60d72a914b",
+      "model_sha256": "f7c556e525acaa3ceae51e61f5602c3f5f771b1b572cd382f0ac02b5fcaccacf",
+      "values_sha256": "a8e48487ca763af41f75f3d2b55298530fa9cf8459789a227ff240d668599885"
+    },
+    "water48_slab_singlet_float64": {
+      "atoms": 48,
+      "compact_model_sha256": "331975127461a376e634c45c9901a567bb216f212dd75c1902fdbd0d8eb6e9f0",
+      "directed_edges": 484,
+      "dtype": "float64",
+      "manifest_sha256": "ecd3157cb2d73b59c7cd69a10d04152c4e9c89f72359bcbbcd30ec48acd49bba",
+      "model_sha256": "f7c556e525acaa3ceae51e61f5602c3f5f771b1b572cd382f0ac02b5fcaccacf",
+      "values_sha256": "77059fc93f89e03a914317242b193f03ffb36ccdab8348ca55938f58b2d212aa"
+    }
+  },
+  "generation": {
+    "command": "./oracle-work/foundation/venv/bin/python tools/generate_oracle_corpus.py --oracle-mace ./oracle-work/foundation/mace --oracle-graph-electrostatics ./oracle-work/foundation/graph_electrostatics --checkpoint ./oracle-work/foundation/supported-no-cutoff.model --model-output ./oracle-work/foundation/polar-oracle-corpus20g.json --omat0-mh1-checkpoint ./oracle-work/checkpoints/mace-mh-1.model --omat0-mh1-model-output ./oracle-work/foundation/mh1-oracle-corpus20g.json --mpa0-checkpoint ./oracle-work/foundation/mace-mpa-0-medium.model --mpa0-model-output ./oracle-work/foundation/mpa0-oracle-corpus20g.json --output-dir ./oracle-work/foundation/corpus20g",
+    "generation_date": "2026-11-29T03:48:18.180502+00:00",
+    "generation_id": "2026-11-29T03:48:18.180502+00:00",
+    "generator": "tools/generate_oracle_corpus.py",
+    "generator_sha256": "b34e5b363557595fe14ed2cde18cc18141744ce3fabaf3ffa4f935ee39c3beb9",
+    "support_sha256": {
+      "tools/foundation_oracle.py": "a18d1f535246b903830a97654fc723b7fff0f92decfb7b4a64043322f97ff40c"
+    }
+  },
+  "models": {
+    "mace_off": {
+      "checkpoint_id": "MACE-OFF23_small",
+      "checkpoint_url": "https://raw.githubusercontent.com/ACEsuit/mace-off/91a78c5a9c300d1104700d9352c8bfe449227737/mace_off23/MACE-OFF23_small.model",
+      "compact_model_sha256": "e02637788f696af30af3dc47120b49d9395d63b495f484081c3443d9fd323611",
+      "export_options": {
+        "num_spline_points": 4096,
+        "species": [
+          1,
+          8
+        ]
+      },
+      "family": "mace_off",
+      "head": null,
+      "model_sha256": "165cce4cfec5a34b9c64d4ebf95de15d71106bb584b7291c8470f0749977c46f",
+      "model_type": "MACE"
+    },
+    "macefield_srtio3": {
+      "checkpoint_id": "MACEField-MH-0-omat-dielectric",
+      "checkpoint_url": "https://github.com/mdi-group/mace-field/releases/download/1.0.2/MACEField-MH-0-omat-dielectric.model",
+      "compact_model_sha256": "a529ff816b22d39f97df2def1306a60f844bcf8135a065cc3f966510f0aa33d7",
+      "export_options": {
+        "head": "mp-dielectric",
+        "num_spline_points": 4096,
+        "species": [
+          8,
+          22,
+          38
+        ]
+      },
+      "family": "macefield",
+      "head": "mp-dielectric",
+      "model_sha256": "f92e043aaf2cd8879919db8452503553fe7b608cb749d8d169dd96d4aa094aa2",
+      "model_type": "MACEField"
+    },
+    "omat0_mh1_srtio3": {
+      "checkpoint_id": "mace-mh-1",
+      "checkpoint_url": "https://github.com/ACEsuit/mace-foundations/releases/download/mace_mh_1/mace-mh-1.model",
+      "compact_model_sha256": "2e8a7af446e6c50ca9ed9f658820bac1190f33272d5a789d9cb00d16434ae48c",
+      "export_options": {
+        "head": "omat_pbe",
+        "num_spline_points": 4096
+      },
+      "family": "omat0_mh1",
+      "head": "omat_pbe",
+      "model_sha256": "a522eb7f59c7879963d41586528f4980baf33e086c94aa92e3eafdeccad3be47",
+      "model_type": "MACE_Nonlinear"
+    },
+    "macefield": {
+      "checkpoint_id": "MACEField-MH-0-omat-dielectric",
+      "checkpoint_url": "https://github.com/mdi-group/mace-field/releases/download/1.0.2/MACEField-MH-0-omat-dielectric.model",
+      "compact_model_sha256": "4cdd88b4bc851050b94b14d25d5291731dcc7ac4768cbc9ffec053e68f526304",
+      "export_options": {
+        "head": "mp-dielectric",
+        "num_spline_points": 4096,
+        "species": [
+          1,
+          8
+        ]
+      },
+      "family": "macefield",
+      "head": "mp-dielectric",
+      "model_sha256": "f92e043aaf2cd8879919db8452503553fe7b608cb749d8d169dd96d4aa094aa2",
+      "model_type": "MACEField"
+    },
+    "mpa0": {
+      "checkpoint_id": "mace-mpa-0-medium",
+      "checkpoint_url": "https://github.com/ACEsuit/mace-mp/releases/download/mace_mpa_0/mace-mpa-0-medium.model",
+      "compact_model_sha256": "85c60f9f4bc303183f719c0361486bebb3fc36dad1d849c6e68f5814b7b374bc",
+      "export_options": {
+        "num_spline_points": 4096,
+        "r1_num_spline_points": 4096,
+        "species": [
+          1,
+          8
+        ]
+      },
+      "family": "mpa0",
+      "head": null,
+      "model_sha256": "75428afe3a1d7d8062e19bcaabd5c433623cabf308242ec9fb493e38604fb638",
+      "model_type": "MACE"
+    },
+    "omat0_mh1": {
+      "checkpoint_id": "mace-mh-1",
+      "checkpoint_url": "https://github.com/ACEsuit/mace-foundations/releases/download/mace_mh_1/mace-mh-1.model",
+      "compact_model_sha256": "940cca814778fef3f8a21a380e77f5a3eabea6bd63fdcbd85698ee1131b50093",
+      "export_options": {
+        "head": "omat_pbe",
+        "num_spline_points": 4096
+      },
+      "family": "omat0_mh1",
+      "head": "omat_pbe",
+      "model_sha256": "a522eb7f59c7879963d41586528f4980baf33e086c94aa92e3eafdeccad3be47",
+      "model_type": "MACE_Nonlinear"
+    },
+    "polar": {
+      "checkpoint_id": "symmetrix-test-polar-v0",
+      "checkpoint_url": null,
+      "compact_model_sha256": "331975127461a376e634c45c9901a567bb216f212dd75c1902fdbd0d8eb6e9f0",
+      "export_options": {
+        "num_spline_points": 4096
+      },
+      "model_sha256": "f7c556e525acaa3ceae51e61f5602c3f5f771b1b572cd382f0ac02b5fcaccacf"
+    }
+  },
+  "schema": "symmetrix.external-oracle-regeneration-v1",
+  "setup_commands": [
+    "git clone https://github.com/ACEsuit/mace.git ./oracle-work/foundation/mace",
+    "git -C ./oracle-work/foundation/mace checkout 22f0809735bd4dd1deba80cf8e16f89913a35ff4",
+    "git clone https://github.com/Hanseung2/graph_electrostatics.git ./oracle-work/foundation/graph_electrostatics",
+    "git -C ./oracle-work/foundation/graph_electrostatics checkout e0eb8945c21e203656f4e0bbece5d1da488b6753",
+    "uv venv --python 3.12 ./oracle-work/foundation/venv",
+    "uv pip install --python ./oracle-work/foundation/venv/bin/python torch==2.8.0 --index-url https://download.pytorch.org/whl/cpu",
+    "uv pip install --python ./oracle-work/foundation/venv/bin/python numpy==2.4.3 ase==3.30.0",
+    "git clone https://github.com/mdi-group/mace-field.git ./oracle-work/mace-field",
+    "git -C ./oracle-work/mace-field checkout 136e4ef040d7c51a5b051a7a609ffb1f29307478",
+    "uv pip install --python ./oracle-work/foundation/venv/bin/python e3nn==0.4.4 matscipy torch-ema",
+    "export PYTHONPATH=./oracle-work/mace-field",
+    "export TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1",
+    "curl --fail --location --retry 5 --retry-all-errors --continue-at - --connect-timeout 30 --max-time 300 --retry-max-time 900 https://github.com/ACEsuit/mace-foundations/releases/download/mace_mh_1/mace-mh-1.model --output ./oracle-work/additional/checkpoints/omat0_mh1.model.part",
+    "curl --fail --location --retry 5 --retry-all-errors --continue-at - --connect-timeout 30 --max-time 300 --retry-max-time 900 https://raw.githubusercontent.com/ACEsuit/mace-off/91a78c5a9c300d1104700d9352c8bfe449227737/mace_off23/MACE-OFF23_small.model --output ./oracle-work/additional/checkpoints/mace_off.model.part",
+    "curl --fail --location --retry 5 --retry-all-errors --continue-at - --connect-timeout 30 --max-time 300 --retry-max-time 900 https://github.com/mdi-group/mace-field/releases/download/1.0.2/MACEField-MH-0-omat-dielectric.model --output ./oracle-work/additional/checkpoints/macefield.model.part",
+    "git clone --no-checkout https://github.com/ACEsuit/mace.git ./oracle-work/additional/mace/source",
+    "git -C ./oracle-work/additional/mace/source checkout --detach 22f0809735bd4dd1deba80cf8e16f89913a35ff4",
+    "uv venv --python 3.12 ./oracle-work/additional/mace/venv",
+    "uv pip install --python ./oracle-work/additional/mace/venv/bin/python torch==2.8.0 --index-url https://download.pytorch.org/whl/cpu",
+    "uv pip install --python ./oracle-work/additional/mace/venv/bin/python numpy==2.5.5 ase==3.30.0 ./oracle-work/additional/mace/source",
+    "./oracle-work/additional/mace/venv/bin/python tools/generate_additional_oracles.py --worker --environment mace --source ./oracle-work/additional/mace/source --checkpoint-dir ./oracle-work/additional/checkpoints --output-dir ./oracle-work/additional/corpus --model-dir ./oracle-work/additional/models --result ./oracle-work/additional/mace-result.json --generation-id 2026-11-29T10:53:51.643156+00:00 --generation-command 'python3.12 tools/generate_additional_oracles.py --work-root ./oracle-work/additional --output-dir ./oracle-work/additional/corpus'",
+    "git clone --no-checkout https://github.com/mdi-group/mace-field.git ./oracle-work/additional/mace-field/source",
+    "git -C ./oracle-work/additional/mace-field/source checkout --detach 136e4ef040d7c51a5b051a7a609ffb1f29307478",
+    "uv venv --python 3.12 ./oracle-work/additional/mace-field/venv",
+    "uv pip install --python ./oracle-work/additional/mace-field/venv/bin/python torch==2.8.0 --index-url https://download.pytorch.org/whl/cpu",
+    "uv pip install --python ./oracle-work/additional/mace-field/venv/bin/python numpy==2.5.5 ase==3.30.0 ./oracle-work/additional/mace-field/source",
+    "./oracle-work/additional/mace-field/venv/bin/python tools/generate_additional_oracles.py --worker --environment mace-field --source ./oracle-work/additional/mace-field/source --checkpoint-dir ./oracle-work/additional/checkpoints --output-dir ./oracle-work/additional/corpus --model-dir ./oracle-work/additional/models --result ./oracle-work/additional/mace-field-result.json --generation-id 2026-11-29T10:53:51.643156+00:00 --generation-command 'python3.12 tools/generate_additional_oracles.py --work-root ./oracle-work/additional --output-dir ./oracle-work/additional/corpus'"
+  ],
+  "upstream": {
+    "ase_version": "3.30.0",
+    "graph_electrostatics_commit": "e0eb8945c21e203656f4e0bbece5d1da488b6753",
+    "mace_commit": "22f0809735bd4dd1deba80cf8e16f89913a35ff4",
+    "mace_field_commit": "136e4ef040d7c51a5b051a7a609ffb1f29307478",
+    "mace_field_version": "0.3.15",
+    "mace_version": "0.3.16",
+    "numpy_version": "2.5.5",
+    "python_version": "3.12.13",
+    "torch_version": "2.8.0+cpu"
+  }
+}

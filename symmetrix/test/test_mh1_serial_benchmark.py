@@ -1,3 +1,4 @@
+import argparse
 import hashlib
 import importlib.util
 import json
@@ -242,7 +243,7 @@ def test_product_route_uses_common_module(monkeypatch, tmp_path):
         "artifact_sha256": artifact_sha256,
         "key_inputs": {
             "abi": {"tag": "symmetrix.jit.mh1.cuda-module/5", "version": 5},
-            "jit_generation_version": 19,
+            "jit_generation_version": 20,
             "build": {"request": {"launch_plan": launch_plan}},
         },
     }
@@ -278,34 +279,39 @@ def test_product_route_uses_common_module(monkeypatch, tmp_path):
     assert record["split_phase_composition"] is True
     assert record["plan_schema"] == "symmetrix.jit.mh1.cuda-launch-plan/7"
     assert record["device_module_abi"]["version"] == 5
-    assert record["jit_generation_version"] == 19
+    assert record["jit_generation_version"] == 20
     assert record["node_state_policy"] == "full-retention-v1"
     assert record["module_sha256"] == artifact_sha256
     assert evaluator.loads == []
     assert evaluator.clears == 0
 
 
-def test_retained_product_oracle_fails_clearly_after_generation_18(monkeypatch):
+def test_retained_product_oracle_fails_clearly_after_generation_19(monkeypatch):
     benchmark = _load_benchmark(monkeypatch)
-    with pytest.raises(RuntimeError, match="retired.*generation 19"):
+    with pytest.raises(RuntimeError, match="retired.*generation 20"):
         benchmark._configure_mh1_product_route(None, "retained-monolithic-oracle")
 
 
-def test_release_product_route_rejects_generation_18_compatibility(
+def test_release_product_route_rejects_generation_19_compatibility(
     monkeypatch, tmp_path
 ):
+    """A generation-19 artifact is historical: the current admission is 20."""
+
     benchmark = _load_benchmark(monkeypatch)
     artifact = tmp_path / "execution.cubin"
-    artifact.write_bytes(b"legacy-module")
+    artifact.write_bytes(b"historical-generation-19-module")
     manifest = {
         "artifact_sha256": hashlib.sha256(artifact.read_bytes()).hexdigest(),
         "key_inputs": {
-            "abi": {"tag": "symmetrix.jit.mh1.cuda-module/4", "version": 4},
-            "jit_generation_version": 18,
+            "abi": {"tag": "symmetrix.jit.mh1.cuda-module/5", "version": 5},
+            "jit_generation_version": 19,
             "build": {
                 "request": {
                     "launch_plan": {
+                        "schema": "symmetrix.jit.mh1.cuda-launch-plan/7",
+                        "version": 7,
                         "external_product": True,
+                        "split_phase_composition": True,
                         "node_state_policy": "full-retention-v1",
                         "module_identity": "sha256:legacy",
                         "nodes": [{}, {}],
@@ -320,7 +326,7 @@ def test_release_product_route_rejects_generation_18_compatibility(
         execution_mh1_node_state_policy="full-retention-v1",
     )
 
-    with pytest.raises(RuntimeError, match="generation-19 release contract"):
+    with pytest.raises(RuntimeError, match="generation-20 release contract"):
         benchmark._configure_mh1_product_route(calculator, "shared")
 
 
@@ -329,7 +335,7 @@ def test_evaluator_timing_collects_all_requested_properties_each_call(monkeypatc
     properties_seen = []
 
     class Evaluator:
-        streamed_edges_mode = "reference"
+        streamed_edges_mode = "direct"
 
         def __init__(self):
             self.forward_count = 7
@@ -350,7 +356,7 @@ def test_evaluator_timing_collects_all_requested_properties_each_call(monkeypatc
             return self.reverse_count
 
     class Calculator:
-        streamed_edges = "reference"
+        streamed_edges = "direct"
         cutoff = 4.0
         neighbor_skin = 0.5
         evaluator = Evaluator()
@@ -400,7 +406,21 @@ def test_evaluator_timing_collects_all_requested_properties_each_call(monkeypatc
     assert record["stress_eV_per_A3"] == [0.0, 1.0, 2.0, 3.0, 4.0, 5.0]
     assert len(record["forces_sha256"]) == 64
     assert len(record["stress_sha256"]) == 64
-    assert record["evaluator"]["median_us_per_atom"] >= 0.0
+    assert record["evaluator"]["metric"] == "us_per_atom_eval"
+    assert record["evaluator"]["median_us_per_atom_eval"] >= 0.0
+    assert record["evaluator"]["atoms"] == 4
+    assert len(record["evaluator"]["samples_us_per_atom_eval"]) == 3
+    for legacy in (
+        "median_ms",
+        "median_ms_per_atom",
+        "median_us_per_atom",
+        "samples_ms",
+        "min_ms",
+        "max_ms",
+        "min_ms_per_atom",
+        "max_ms_per_atom",
+    ):
+        assert legacy not in record["evaluator"]
     assert record["graph_dimensions"] == {
         "atoms": 4,
         "directed_edges": 2,
@@ -423,6 +443,115 @@ def test_evaluator_timing_collects_all_requested_properties_each_call(monkeypatc
     }
 
 
+def test_timing_summary_reports_only_us_per_atom_eval(monkeypatch):
+    benchmark = _load_benchmark(monkeypatch)
+
+    summary = benchmark._samples_summary([2.0, 4.0, 6.0], 4)
+
+    assert summary == {
+        "metric": "us_per_atom_eval",
+        "atoms": 4,
+        "evaluations": 3,
+        "median_us_per_atom_eval": 1000.0,
+        "min_us_per_atom_eval": 500.0,
+        "max_us_per_atom_eval": 1500.0,
+        "samples_us_per_atom_eval": [500.0, 1000.0, 1500.0],
+    }
+
+
+def test_md_timing_summary_reports_only_us_per_atom_step(monkeypatch):
+    benchmark = _load_benchmark(monkeypatch)
+
+    summary = benchmark._md_timing_summary([2.0, 4.0, 6.0], 4)
+
+    assert summary["metric"] == "us_per_atom_per_step"
+    assert summary["median_us_per_atom_per_step"] == 1000.0
+    assert summary["min_us_per_atom_per_step"] == 500.0
+    assert summary["max_us_per_atom_per_step"] == 1500.0
+    assert summary["samples_us_per_atom_per_step"] == [500.0, 1000.0, 1500.0]
+    assert summary["atom_steps_per_second"] == 1000.0
+    assert not [key for key in summary if key.endswith("_ms")]
+
+
+class _MDAtoms:
+    def __init__(self, atom_count):
+        self.positions = np.zeros((atom_count, 3))
+        self.calc = None
+
+    def __len__(self):
+        return len(self.positions)
+
+    def get_temperature(self):
+        return 300.0
+
+    def get_forces(self):
+        return np.ones((len(self.positions), 3))
+
+    def get_potential_energy(self):
+        return -10.0
+
+    def get_kinetic_energy(self):
+        return 1.0
+
+
+class _MDCalculator:
+    def __init__(self, atom_count, steps):
+        self.cutoff = 4.0
+        self.neighbor_skin = 0.5
+        self.neighbor_cache_build_count = 1
+        self.neighbor_cache_reuse_count = steps
+        self.neighbor_cache_geometry_update_count = steps
+        self._neighbor_cache = None
+        self.results = {"forces": np.ones((atom_count, 3)), "energy": -9.0}
+        self.evaluator = types.SimpleNamespace(
+            fence=lambda: None,
+            execution_active_edge_count=8,
+            factorized_prepared_graph_count=1,
+            factorized_prepared_evaluation_count=steps + 1,
+            factorized_fallback_evaluation_count=0,
+        )
+
+
+def test_md_initial_evaluation_converts_seconds_to_us_per_atom(monkeypatch):
+    benchmark = _load_benchmark(monkeypatch)
+    atoms = _MDAtoms(4)
+    calculator = _MDCalculator(4, steps=1)
+    dynamics = types.ModuleType("ase.md.verlet")
+
+    class _VelocityVerlet:
+        def __init__(self, system, *, timestep, logfile=None):
+            self.system = system
+
+        def run(self, steps):
+            self.system.positions[0, 0] += 0.1
+
+    dynamics.VelocityVerlet = _VelocityVerlet
+    monkeypatch.setitem(sys.modules, "ase.md", types.ModuleType("ase.md"))
+    monkeypatch.setitem(sys.modules, "ase.md.verlet", dynamics)
+    monkeypatch.setattr(
+        sys.modules["ase"], "units", types.SimpleNamespace(fs=1.0), raising=False
+    )
+
+    # Initial evaluation spans exactly one second; the single timed MD step
+    # spans half a second.
+    ticks = iter([0.0, 1.0, 1.0, 1.5])
+    monkeypatch.setattr(benchmark.time, "perf_counter", lambda: next(ticks))
+
+    record = benchmark._benchmark_md(
+        calculator,
+        atoms,
+        steps=1,
+        timestep_fs=0.5,
+        seed=17,
+        requested_temperature_K=300.0,
+        position_noise_std_A=0.01,
+    )
+
+    assert record["timing"]["initial_evaluation_us_per_atom_eval"] == 250000.0
+    assert record["timing"]["median_us_per_atom_per_step"] == 125000.0
+    assert record["timing"]["initial_evaluation_included"] is False
+
+
 def test_product_evidence_keeps_full_plugin_origin_independent(monkeypatch, tmp_path):
     """A prebuilt common M0 must not relabel a runtime MH-1 plugin prebuilt."""
     benchmark = _load_benchmark(monkeypatch)
@@ -442,7 +571,7 @@ def test_product_evidence_keeps_full_plugin_origin_independent(monkeypatch, tmp_
                         "tag": "symmetrix.jit.mh1.cuda-module/5",
                         "version": 5,
                     },
-                    "jit_generation_version": 19,
+                    "jit_generation_version": 20,
                     "build": {
                         "request": {
                             "launch_plan": {
@@ -519,7 +648,7 @@ def test_product_evidence_keeps_full_plugin_origin_independent(monkeypatch, tmp_
 
     catalog_entry = {
         "operator": "M0",
-        "identity": {"artifact_id": "jit-m0", "generation_revision": 19},
+        "identity": {"artifact_id": "jit-m0", "generation_revision": 20},
         "abi": {"tag": "symmetrix.jit.operator-module/1", "version": 3},
         "installed_relative_path": module.name,
     }
@@ -556,7 +685,7 @@ def test_product_evidence_keeps_full_plugin_origin_independent(monkeypatch, tmp_
     layer = evidence["layers"][0]
     assert layer["origin"] == "prebuilt"
     assert layer["abi"]["version"] == 3
-    assert layer["jit_generation_version"] == 19
+    assert layer["jit_generation_version"] == 20
     assert layer["contract_dimensions"]["coefficient_count"] == 5632
     assert layer["realized_geometry"]["forward_realized_blocks"] == 128
     assert layer["realized_geometry"]["reverse_realized_blocks"] == 128
@@ -605,6 +734,7 @@ def test_external_product_timings_require_complete_binding(monkeypatch, tmp_path
                 },
                 "systems": [
                     {
+                        "atoms": 250,
                         "system_sha256": "6" * 64,
                         "timed_properties": ["energy", "forces", "stress"],
                         "mh1_product_runtime": {
@@ -641,7 +771,8 @@ def test_external_product_timings_require_complete_binding(monkeypatch, tmp_path
 
     with pytest.raises(ValueError, match="source"):
         benchmark._normalize_product_timings(
-            {"layers": [{"layer": 0, "forward_us": 2.0, "reverse_us": 3.0}]}
+            {"layers": [{"layer": 0, "forward_us": 2.0, "reverse_us": 3.0}]},
+            250,
         )
 
     value = {
@@ -653,6 +784,7 @@ def test_external_product_timings_require_complete_binding(monkeypatch, tmp_path
             "source_content_sha256": "b" * 64,
             "native_source_content_sha256": "c" * 64,
             "native_extension_sha256": "d" * 64,
+            "atoms": 250,
             "profiled_command": profiled_command,
             "profiled_command_sha256": hashlib.sha256(
                 profiled_command.encode()
@@ -722,32 +854,66 @@ def test_external_product_timings_require_complete_binding(monkeypatch, tmp_path
             "layers",
         )
     }
-    timings = benchmark._normalize_product_timings(value, expected_attachment)
+    timings = benchmark._normalize_product_timings(value, 250, expected_attachment)
+    assert timings["metric"] == "us_per_atom_eval"
+    assert timings["atoms"] == 250
+    assert timings["layers"] == [
+        {
+            "layer": 0,
+            "forward_us_per_atom_eval": 2.0 / 250.0,
+            "reverse_us_per_atom_eval": 3.0 / 250.0,
+        }
+    ]
     assert timings["instrumentation"] == "external-profile"
     assert timings["evaluator_samples_include_product_work"] is True
     assert timings["profile_timings_derived_from_evaluator_samples"] is False
     assert timings["intrusive_timed_instrumentation"] is False
     assert timings["collected_by_benchmark"] is False
+    normalized_input = json.loads(json.dumps(value))
+    normalized_input["layers"] = [
+        {
+            "layer": 0,
+            "forward_us_per_atom_eval": 2.0 / 250.0,
+            "reverse_us_per_atom_eval": 3.0 / 250.0,
+        }
+    ]
+    assert (
+        benchmark._normalize_product_timings(normalized_input, 250)["layers"]
+        == timings["layers"]
+    )
+    mixed_input = json.loads(json.dumps(value))
+    mixed_input["layers"] = [
+        {
+            "layer": 0,
+            "forward_us": 2.0,
+            "forward_us_per_atom_eval": 2.0 / 250.0,
+            "reverse_us": 3.0,
+        }
+    ]
+    with pytest.raises(ValueError, match="both"):
+        benchmark._normalize_product_timings(mixed_input, 250)
+    with pytest.raises(ValueError, match="atoms"):
+        benchmark._normalize_product_timings(normalized_input, 251)
     with pytest.raises(ValueError, match="statistic"):
         benchmark._normalize_product_timings(
-            {**value, "statistic": "unspecified"}, value["binding"]
+            {**value, "statistic": "unspecified"}, 250, value["binding"]
         )
     missing_command = json.loads(json.dumps(value))
     del missing_command["binding"]["profiled_command"]
     with pytest.raises(ValueError, match="profiled_command"):
-        benchmark._normalize_product_timings(missing_command)
+        benchmark._normalize_product_timings(missing_command, 250)
     mismatched_command = json.loads(json.dumps(value))
     mismatched_command["binding"]["profiled_command_sha256"] = "e" * 64
     with pytest.raises(ValueError, match="profiled command hash"):
-        benchmark._normalize_product_timings(mismatched_command)
+        benchmark._normalize_product_timings(mismatched_command, 250)
     mismatched = json.loads(json.dumps(value))
     mismatched["binding"]["full_plugin"]["artifact_id"] = "wrong"
     with pytest.raises(ValueError, match="binding"):
-        benchmark._normalize_product_timings(mismatched, value["binding"])
+        benchmark._normalize_product_timings(mismatched, 250, value["binding"])
     bad_hash = json.loads(json.dumps(value))
     bad_hash["binding"]["profile_sha256"] = "f" * 64
     with pytest.raises(ValueError, match="profile hash"):
-        benchmark._normalize_product_timings(bad_hash, bad_hash["binding"])
+        benchmark._normalize_product_timings(bad_hash, 250, bad_hash["binding"])
     forged_rows = json.loads(json.dumps(value))
     report.write_text(
         '"Time (%)","Total Time (ns)","Instances","Avg (ns)","Med (ns)",'
@@ -761,7 +927,7 @@ def test_external_product_timings_require_complete_binding(monkeypatch, tmp_path
         report.read_bytes()
     ).hexdigest()
     with pytest.raises(ValueError, match="profiler report"):
-        benchmark._normalize_product_timings(forged_rows, forged_rows["binding"])
+        benchmark._normalize_product_timings(forged_rows, 250, forged_rows["binding"])
 
 
 def test_replay_provenance_records_interpreter_launcher_affinity_and_allowlist(
@@ -793,7 +959,7 @@ def test_product_evidence_rejects_invalid_coefficient_count(monkeypatch, tmp_pat
                 "artifact_sha256": hashlib.sha256(module.read_bytes()).hexdigest(),
                 "key_inputs": {
                     "abi": {"tag": "symmetrix.jit.operator-module/1", "version": 3},
-                    "jit_generation_version": 19,
+                    "jit_generation_version": 20,
                     "build": {},
                 },
             }
@@ -808,7 +974,7 @@ def test_product_evidence_rejects_invalid_coefficient_count(monkeypatch, tmp_pat
             {
                 "key_inputs": {
                     "abi": {"version": 5},
-                    "jit_generation_version": 19,
+                    "jit_generation_version": 20,
                     "build": {
                         "request": {
                             "launch_plan": {
@@ -862,3 +1028,356 @@ def test_product_evidence_rejects_invalid_coefficient_count(monkeypatch, tmp_pat
 
     with pytest.raises(RuntimeError, match="coefficient_count"):
         benchmark._mh1_product_runtime(calculator, 1)
+
+
+def _host_contract(layers):
+    return {
+        "abi": "symmetrix.jit.mh1.host-plugin/7",
+        "abi_version": 7,
+        "artifact_id": "jit-mh1-host",
+        "backend": "host",
+        "element_indexing": "model_element_index_per_node",
+        "feature_layout": "ir_mul",
+        "generation_fingerprint": "sha256:" + "a" * 64,
+        "node_state_policy": "full-retention-v1",
+        "runtime_layout_fingerprint": "sha256:" + "b" * 64,
+        "semantic_fingerprint": "sha256:" + "c" * 64,
+        "structure_fingerprint": "sha256:" + "d" * 64,
+        "tag": "symmetrix.execution.mh1.node-metadata/1",
+        "layers": layers,
+    }
+
+
+def _host_plugin(tmp_path, *, contract):
+    directory = tmp_path / "plugin"
+    directory.mkdir(exist_ok=True)
+    plugin = directory / "mh1-host.so"
+    plugin.write_bytes(b"host-plugin")
+    plugin.with_name("manifest.json").write_text(
+        json.dumps(
+            {
+                "key_inputs": {
+                    "abi": {
+                        "tag": "symmetrix.jit.mh1.host-plugin/7",
+                        "version": 7,
+                    },
+                    "jit_generation_version": 20,
+                    "build": {
+                        "contract": contract,
+                        "jit_generation_version": 20,
+                        "precision": "float64",
+                    },
+                }
+            }
+        )
+    )
+    return plugin
+
+
+def _host_product_module(tmp_path):
+    module = tmp_path / "product-0.so"
+    module.write_bytes(b"host-product")
+    module.with_name("manifest.json").write_text(
+        json.dumps(
+            {
+                "artifact_sha256": hashlib.sha256(module.read_bytes()).hexdigest(),
+                "key_inputs": {
+                    "abi": {
+                        "tag": "symmetrix.jit.m0-host-plugin/2",
+                        "version": 2,
+                    },
+                    "jit_generation_version": 20,
+                },
+            }
+        )
+    )
+    return {
+        "operator": "M0",
+        "origin": "runtime",
+        "artifact_id": "jit-m0",
+        "artifact_path": str(module),
+        "schedule": "chunk32",
+        "backend": "host",
+        "target": "host",
+        "precision": "float64",
+        "generation_fingerprint": "sha256:g",
+        "semantic_fingerprint": "sha256:s",
+        "structure_fingerprint": "sha256:t",
+        "channels": 8,
+        "type_count": 1,
+        "input_components": 4,
+        "output_components": 1,
+        "correlation": 3,
+        "term_count": 7,
+        "coefficient_count": 56,
+    }
+
+
+def _host_evaluator():
+    return types.SimpleNamespace(
+        execution_mh1_product_module_diagnostics=[],
+        factorized_fallback_evaluation_count=0,
+        _execution_mh1_product_module_ready=lambda _layer: True,
+        _execution_mh1_product_module_artifact_id=lambda _layer: "jit-m0",
+        _execution_mh1_product_module_forward_launch_count=lambda _layer: 3,
+        _execution_mh1_product_module_reverse_launch_count=lambda _layer: 3,
+    )
+
+
+def test_host_plugin_evidence_uses_the_host_contract(monkeypatch, tmp_path):
+    benchmark = _load_benchmark(monkeypatch)
+    plugin = _host_plugin(tmp_path, contract=_host_contract([]))
+    calculator = types.SimpleNamespace(
+        jit_origin="runtime",
+        jit_artifact_id="jit-mh1-host",
+        jit_artifact_path=str(plugin),
+        jit_operator_modules={},
+        evaluator=_host_evaluator(),
+    )
+
+    evidence = benchmark._mh1_product_runtime(calculator, 0)
+
+    full_plugin = evidence["full_plugin"]
+    assert full_plugin["backend"] == "host"
+    assert full_plugin["abi"] == {
+        "tag": "symmetrix.jit.mh1.host-plugin/7",
+        "version": 7,
+    }
+    assert full_plugin["artifact_id"] == "jit-mh1-host"
+    assert full_plugin["jit_generation_version"] == 20
+    assert full_plugin["host_contract"] == _host_contract([])
+    assert "module_identity" not in full_plugin
+    assert "launch_plan_schema" not in full_plugin
+    assert "launch_plan_version" not in full_plugin
+    assert "split_phase_composition" not in full_plugin
+
+
+def test_host_plugin_evidence_preserves_layer_phase_composition(monkeypatch, tmp_path):
+    benchmark = _load_benchmark(monkeypatch)
+    phase_composition = [
+        {
+            "index": 0,
+            "forward_phases": [
+                {"phase": 0, "enabled": True, "owners_per_node": 1},
+                {"phase": 1, "enabled": True, "owners_per_node": 1},
+            ],
+            "reverse_phases": [
+                {"phase": 0, "enabled": True, "owners_per_node": 1},
+                {"phase": 1, "enabled": False, "owners_per_node": 0},
+            ],
+        }
+    ]
+    plugin = _host_plugin(tmp_path, contract=_host_contract(phase_composition))
+    calculator = types.SimpleNamespace(
+        jit_origin="runtime",
+        jit_artifact_id="jit-mh1-host",
+        jit_artifact_path=str(plugin),
+        jit_operator_modules={"product_0": _host_product_module(tmp_path)},
+        evaluator=_host_evaluator(),
+    )
+
+    evidence = benchmark._mh1_product_runtime(calculator, 1)
+
+    assert evidence["layers"][0]["backend"] == "host"
+    assert evidence["layers"][0]["abi"] == {
+        "tag": "symmetrix.jit.m0-host-plugin/2",
+        "version": 2,
+    }
+    assert evidence["full_plugin"]["host_contract"]["layers"] == phase_composition
+
+
+def test_host_product_evidence_requires_the_host_operator_abi(monkeypatch, tmp_path):
+    benchmark = _load_benchmark(monkeypatch)
+    product = _host_product_module(tmp_path)
+    product_manifest = pathlib.Path(product["artifact_path"]).with_name("manifest.json")
+    manifest = json.loads(product_manifest.read_text())
+    manifest["key_inputs"]["abi"] = {
+        "tag": "symmetrix.jit.operator-module/1",
+        "version": 3,
+    }
+    product_manifest.write_text(json.dumps(manifest))
+    plugin = _host_plugin(
+        tmp_path,
+        contract=_host_contract(
+            [
+                {
+                    "index": 0,
+                    "forward_phases": [
+                        {"phase": 0, "enabled": True, "owners_per_node": 1}
+                    ],
+                    "reverse_phases": [
+                        {"phase": 0, "enabled": True, "owners_per_node": 1}
+                    ],
+                }
+            ]
+        ),
+    )
+    calculator = types.SimpleNamespace(
+        jit_origin="runtime",
+        jit_artifact_id="jit-mh1-host",
+        jit_artifact_path=str(plugin),
+        jit_operator_modules={"product_0": product},
+        evaluator=_host_evaluator(),
+    )
+    with pytest.raises(RuntimeError, match="ABI"):
+        benchmark._mh1_product_runtime(calculator, 1)
+
+
+def test_host_plugin_evidence_rejects_incomplete_contract(monkeypatch, tmp_path):
+    benchmark = _load_benchmark(monkeypatch)
+    broken = _host_contract([])
+    del broken["semantic_fingerprint"]
+    plugin = _host_plugin(tmp_path, contract=broken)
+    calculator = types.SimpleNamespace(
+        jit_origin="runtime",
+        jit_artifact_id="jit-mh1-host",
+        jit_artifact_path=str(plugin),
+        jit_operator_modules={},
+        evaluator=_host_evaluator(),
+    )
+    with pytest.raises(RuntimeError, match="semantic_fingerprint"):
+        benchmark._mh1_product_runtime(calculator, 0)
+
+    plugin = _host_plugin(tmp_path, contract=_host_contract([{}]))
+    calculator.jit_artifact_path = str(plugin)
+    with pytest.raises(RuntimeError, match="layer"):
+        benchmark._mh1_product_runtime(calculator, 0)
+
+
+def test_device_plugin_evidence_still_requires_a_launch_plan(monkeypatch, tmp_path):
+    benchmark = _load_benchmark(monkeypatch)
+    directory = tmp_path / "plugin"
+    directory.mkdir()
+    plugin = directory / "mh1.cubin"
+    plugin.write_bytes(b"cuda-plugin")
+    plugin.with_name("manifest.json").write_text(
+        json.dumps(
+            {
+                "key_inputs": {
+                    "abi": {
+                        "tag": "symmetrix.jit.mh1.cuda-module/5",
+                        "version": 5,
+                    },
+                    "jit_generation_version": 20,
+                    "build": {"contract": _host_contract([])},
+                }
+            }
+        )
+    )
+    calculator = types.SimpleNamespace(
+        jit_origin="runtime",
+        jit_artifact_id="jit-mh1-host",
+        jit_artifact_path=str(plugin),
+        jit_operator_modules={},
+        evaluator=_host_evaluator(),
+    )
+    with pytest.raises(RuntimeError, match="launch_plan"):
+        benchmark._mh1_product_runtime(calculator, 0)
+
+
+def test_timed_samples_fixed_count_is_unchanged(monkeypatch):
+    benchmark = _load_benchmark(monkeypatch)
+    ticks = iter(range(0, 100))
+    calls = []
+
+    def call():
+        calls.append(1)
+        return "result"
+
+    samples, result, sampling = benchmark._timed_samples(
+        call,
+        lambda: None,
+        repeats=3,
+        time_budget_seconds=None,
+        clock=lambda: next(ticks),
+    )
+
+    assert result == "result"
+    assert len(samples) == 3
+    assert len(calls) == 3
+    assert sampling == {"mode": "fixed-count", "sample_count": 3}
+
+
+def test_timed_samples_runs_complete_calls_until_the_budget_is_reached(monkeypatch):
+    benchmark = _load_benchmark(monkeypatch)
+    ticks = iter([0.0, 0.0, 10.0, 15.0, 15.0, 25.0, 30.0, 30.0, 40.0, 60.0, 60.0])
+    calls = []
+
+    def call():
+        calls.append(1)
+        return "result"
+
+    samples, result, sampling = benchmark._timed_samples(
+        call,
+        lambda: None,
+        repeats=None,
+        time_budget_seconds=60.0,
+        clock=lambda: next(ticks),
+    )
+
+    # The third call is completed even though the window passes 60 s inside it.
+    assert len(calls) == 3
+    assert len(samples) == 3
+    assert result == "result"
+    assert sampling == {
+        "mode": "time-budget",
+        "requested_time_budget_seconds": 60.0,
+        "measured_elapsed_seconds": 60.0,
+        "sample_count": 3,
+    }
+
+
+def test_timed_samples_budget_records_at_least_one_complete_sample(monkeypatch):
+    benchmark = _load_benchmark(monkeypatch)
+    ticks = iter([0.0, 0.0, 90.0, 90.0, 90.0])
+    calls = []
+
+    samples, _, sampling = benchmark._timed_samples(
+        lambda: calls.append(1),
+        lambda: None,
+        repeats=None,
+        time_budget_seconds=60.0,
+        clock=lambda: next(ticks),
+    )
+
+    assert len(calls) == 1
+    assert len(samples) == 1
+    assert sampling["sample_count"] == 1
+    assert sampling["measured_elapsed_seconds"] == 90.0
+
+
+def test_time_budget_and_repeats_are_mutually_exclusive(monkeypatch):
+    benchmark = _load_benchmark(monkeypatch)
+    parser = argparse.ArgumentParser()
+    benchmark._add_timing_protocol_arguments(parser)
+    assert parser.parse_args(["--time-budget-seconds", "60"]).repeats is None
+    assert parser.parse_args(["--repeats", "30"]).time_budget_seconds is None
+    with pytest.raises(SystemExit) as raised:
+        parser.parse_args(["--repeats", "3", "--time-budget-seconds", "60"])
+    assert raised.value.code == 2
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "match"),
+    [
+        ("abi", "symmetrix.jit.mh1.host-plugin/6", "contract abi"),
+        ("abi_version", 6, "abi_version"),
+        ("tag", "symmetrix.execution.mh1.node-metadata/2", "contract tag"),
+    ],
+)
+def test_host_plugin_contract_abi_identity_must_match(
+    monkeypatch, tmp_path, field, value, match
+):
+    benchmark = _load_benchmark(monkeypatch)
+    contract = _host_contract([])
+    contract[field] = value
+    plugin = _host_plugin(tmp_path, contract=contract)
+    calculator = types.SimpleNamespace(
+        jit_origin="runtime",
+        jit_artifact_id="jit-mh1-host",
+        jit_artifact_path=str(plugin),
+        jit_operator_modules={},
+        evaluator=_host_evaluator(),
+    )
+    with pytest.raises(RuntimeError, match=match):
+        benchmark._mh1_product_runtime(calculator, 0)

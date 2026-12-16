@@ -66,17 +66,457 @@ class CapabilityRow:
     limits: str
 
 
+@dataclass(frozen=True)
+class PreparationRoute:
+    """One documented artifact-preparation lifecycle.
+
+    ``pipeline`` is a selection-policy pipeline token, so the route table
+    cannot omit a pipeline the policy can select.
+    """
+
+    pipeline: str
+    label: str
+    entry_point: str
+    lifecycle: str
+    compilation: str
+    writes: str
+
+
+@dataclass(frozen=True)
+class StageRecordRow:
+    """One stage record kind and the admission rule that gates it."""
+
+    element: str
+    contents: str
+    admission: str
+
+
+@dataclass(frozen=True)
+class LammpsStagedCell:
+    """One family's LAMMPS staged execution space."""
+
+    family: str
+    model_types: tuple[str, ...]
+    pipeline: str
+    host: str
+    sm120: str
+    hip: str
+    other_cuda: str
+    default: str
+
+
+@dataclass(frozen=True)
+class RemovedInterfaceRow:
+    """One stage interface this design removed, with its replacement."""
+
+    interface: str
+    replacement: str
+
+
+@dataclass(frozen=True)
+class ExplicitStageCell:
+    """One model type's explicit stage-bundle admission across backends.
+
+    Mirrors ``EXPLICIT_STAGE_RECIPES`` in the selection policy: the cells name
+    the recipe an explicit ``stages=True`` preparation compiles, and a backend
+    without an admitting cell refuses the request by name with no fallback.
+    """
+
+    model_type: str
+    recipe: str
+    host: str
+    sm120: str
+    hip: str
+    other_cuda: str
+    notes: str
+
+
+@dataclass(frozen=True)
+class BatchFamilyRow:
+    """One family's public multi-structure batch-evaluation admission.
+
+    Admission is capability-based at runtime, so ``qualified_backend`` records
+    the qualification evidence, not the admission rule; the table must not
+    claim a device qualification that has not been recorded.
+    """
+
+    family: str
+    dtypes: str
+    qualified_backend: str
+    parity: str
+
+
+#: Every artifact-preparation lifecycle the selection policy can select. The
+#: set of ``pipeline`` values is validated against the policy's recipes.
+PREPARATION_ROUTES: tuple[PreparationRoute, ...] = (
+    PreparationRoute(
+        pipeline="bundle",
+        label="Runtime JIT (primary)",
+        entry_point=(
+            "`Symmetrix(..., execution_pipeline='staged')`, "
+            "`prepare_model(..., stages=True)`, and the "
+            "MH1 `resolve_mh1_stage_set_bundle` flow"
+        ),
+        lifecycle=(
+            "Cold preparation renders the model's stage sources once, probes "
+            "each stage key independently, and compiles only the missing "
+            "stages. Warm preparation reuses validated entries; no stage is "
+            "reparsed or rerendered per lookup arm."
+        ),
+        compilation=(
+            "At most four workers compile distinct missing stages "
+            "concurrently by default. A positive override bounds the pool, "
+            "and `stage_jobs=1` compiles sequentially. Cache and package hits "
+            "do not consume a worker; worker count is scheduling policy and "
+            "never enters identity."
+        ),
+        writes=(
+            "Compilation publishes only to the user stage cache; installed "
+            "package roots are read-only."
+        ),
+    ),
+    PreparationRoute(
+        pipeline="bundle",
+        label="Standalone native prebuild",
+        entry_point=(
+            "`python tools/symmetrix_build.py stage-package --model ... "
+            "--pipeline mh0|mh1 "
+            "--target host|sm_120|gfx<arch> --output-root ...`, which runs the "
+            "native `symmetrix-stage-bundle-prepare` executable"
+        ),
+        lifecycle=(
+            "Runs only after a native build produced the prepare executable "
+            "and invokes the same native registry, resolver, source hashing, "
+            "scheduler, and loader as runtime. Identical stage keys hit "
+            "existing artifacts and compile nothing. It has no "
+            "configure-time or build-time dependency."
+        ),
+        compilation=(
+            "The same four-worker default and explicit `--stage-jobs` "
+            "override as runtime preparation."
+        ),
+        writes=(
+            "Writes hash-addressed per-stage entries under `--output-root`; "
+            "`--wheel/--output-wheel` injects a validated source-free root "
+            "into a new wheel and never edits a wheel in place."
+        ),
+    ),
+    PreparationRoute(
+        pipeline="whole-module",
+        label="Whole-module plugin (retained default)",
+        entry_point="Default `direct` execution for `MACE_Nonlinear`; no stage set is loaded.",
+        lifecycle=(
+            "Loads one whole-module host or device plugin. The staged and "
+            "whole-module owners never fall back to each other."
+        ),
+        compilation=(
+            "The whole-module plugin uses its own JIT path; the stage "
+            "scheduler is not used."
+        ),
+        writes="User cache only.",
+    ),
+    PreparationRoute(
+        pipeline="whole-module",
+        label="Direct R1 whole-module (retained default)",
+        entry_point="Default `direct` execution for `MACE`/`MACEField`.",
+        lifecycle=(
+            "Resolves the matching R1 specialization. Admitted single-layer "
+            "models use prepared M0/R0 execution without an R1 stage."
+        ),
+        compilation=("Generated-operator resolution, not the per-stage scheduler."),
+        writes="User cache only.",
+    ),
+)
+
+#: The per-stage records and what each one admits. Local entries retain
+#: generated source and recompute the identity; installed entries carry only
+#: the artifact and manifest and trust the release's recorded source hash.
+STAGE_RECORDS: tuple[StageRecordRow, ...] = (
+    StageRecordRow(
+        element="Stage key",
+        contents=(
+            "SHA-256 of the semantic generated source: the exact source "
+            "bytes with exactly one delimited query-only metadata block "
+            "removed."
+        ),
+        admission=(
+            "Recomputed from stored source on every user-cache hit. No bundle "
+            "key, request key, model-file key, or path participates; a "
+            "metadata-only difference never recompiles."
+        ),
+    ),
+    StageRecordRow(
+        element="User cache entry",
+        contents="Generated source, compiled artifact, and a per-stage manifest.",
+        admission=(
+            "Re-hashes the stored source, checks the stage-key directory "
+            "name, artifact size, and SHA-256, then admits the entry."
+        ),
+    ),
+    StageRecordRow(
+        element="Installed package entry",
+        contents=(
+            "Installed package entries contain only the artifact and its "
+            "per-stage manifest; there is no generated-source payload."
+        ),
+        admission=(
+            "Admitted from the hash-addressed location, manifest, artifact "
+            "digest and size, and generic module structure. The recorded "
+            "source hash is trusted release provenance and cannot be "
+            "recomputed locally."
+        ),
+    ),
+    StageRecordRow(
+        element="Write boundary",
+        contents=(
+            "Installed package roots are read-only and are never a write target."
+        ),
+        admission=(
+            "Compilation writes only to the user stage cache. A cache root "
+            "equal to or inside a package root is refused before any probe "
+            "or compiler runs."
+        ),
+    ),
+)
+
+#: LAMMPS staged execution spaces. ``host``, ``sm120``, and the qualified HIP
+#: ``gfx1151`` target are implemented and qualified; every other device cell
+#: is an explicit unsupported outcome with no fallback. ``MACE_Polar`` has no
+#: staged pipeline; ``MACELES`` has no LAMMPS pair-style route despite its
+#: native MH0 bundle recipe.
+LAMMPS_STAGED_CELLS: tuple[LammpsStagedCell, ...] = (
+    LammpsStagedCell(
+        family="MACE",
+        model_types=("MACE",),
+        pipeline="mh0",
+        host="supported",
+        sm120=(
+            "supported, including the staged tiled plan "
+            "(`use_tiled_execution yes`) on one rank and on two ranks on one "
+            "GPU under `mpi_message_passing`"
+        ),
+        hip="supported: the stage target derives from the loaded device (gfx1151 qualified)",
+        other_cuda="supported: the stage target derives from the loaded device",
+        default="Native monolith direct (R1); staged is an explicit opt-in",
+    ),
+    LammpsStagedCell(
+        family="MACE",
+        model_types=("MACEField",),
+        pipeline="mh0",
+        host="supported",
+        sm120="supported",
+        hip="supported: the stage target derives from the loaded device (gfx1151 qualified)",
+        other_cuda="supported: the stage target derives from the loaded device",
+        default="Native monolith direct (R1); staged is an explicit opt-in",
+    ),
+    LammpsStagedCell(
+        family="MACE",
+        model_types=("MACELES",),
+        pipeline="none",
+        host="unsupported: no MACELES LAMMPS pair style",
+        sm120="unsupported: no MACELES LAMMPS pair style",
+        hip="unsupported: no MACELES LAMMPS pair style",
+        other_cuda="unsupported: no MACELES LAMMPS pair style",
+        default="Not supported in LAMMPS; native generated R1 remains the default",
+    ),
+    LammpsStagedCell(
+        family="MACE_Nonlinear",
+        model_types=("MACE_Nonlinear",),
+        pipeline="mh1",
+        host="supported",
+        sm120="supported",
+        hip="supported: the stage target derives from the loaded device (gfx1151 qualified)",
+        other_cuda="supported: the stage target derives from the loaded device",
+        default="Whole-module plugin; staged is an explicit opt-in",
+    ),
+    LammpsStagedCell(
+        family="MACE_Polar",
+        model_types=("MACE_Polar",),
+        pipeline="none",
+        host="not a staged request",
+        sm120="not a staged request",
+        hip="not a staged request",
+        other_cuda="not a staged request",
+        default=(
+            "Native whole-model pair style; exactly one MPI rank owns the "
+            "complete system"
+        ),
+    ),
+)
+
+#: Explicit stage-bundle admission by model type, mirroring the policy's
+#: ``EXPLICIT_STAGE_RECIPES`` table. A backend column states ``supported``
+#: exactly when the policy admits that ``(model_type, backend)`` cell; every
+#: non-admitting backend is an explicit by-name refusal with no fallback.
+#: ``MACEField`` and ``MACELES`` are FP32-only: the staged contract refuses an
+#: FP64 request before any compile. The standard ``MACE`` cell serves FP64 on
+#: the host and CUDA ``sm_120`` targets, as an availability route, and
+#: refuses an FP64 request on the HIP device targets or on the single-layer
+#: route by name.
+EXPLICIT_STAGE_CELLS: tuple[ExplicitStageCell, ...] = (
+    ExplicitStageCell(
+        model_type="MACE",
+        recipe="mh0-foundation-bundle",
+        host="supported",
+        sm120="supported",
+        hip="supported: the stage target derives from the loaded device (gfx1151 qualified)",
+        other_cuda="supported: the stage target derives from the loaded device",
+        notes=(
+            "Retained default is the generated R1 direct route; "
+            "`stages=True` is explicit opt-in; shapes derive from the model "
+            "(channels 32..128 in steps of 32, edge l_max 1..3, hidden "
+            "L_max 1..2; the qualified width grid is R0 hidden 32, 64, 128, "
+            "or 256 by readout hidden 8, 16, 32, 64, or 128 on host and CUDA "
+            "`sm_120`; other admitted widths up to 256 are a feasibility "
+            "bound, not a qualification claim); FP64 (`dtype='float64'`) is "
+            "served on the host and CUDA `sm_120` targets as an availability "
+            "route — staged matches whole-module `MACEKokkos<double>` "
+            "within `rtol` 1e-9 / `atol` 1e-10 on the default shape and the "
+            "default-profile width grid, with no performance claim — while "
+            "an FP64 request on the HIP device targets or on the "
+            "single-layer route refuses by name; on CUDA `sm_80`, the opt-in "
+            "`SYMMETRIX_STAGED_FUSED_FP16_GEMM=1` serves the staged MH-0 "
+            "float whole-product GEMMs through the fused 3xFP16 kernel (see "
+            "the opt-in section below)"
+        ),
+    ),
+    ExplicitStageCell(
+        model_type="MACEField",
+        recipe="macefield-foundation-bundle",
+        host="supported",
+        sm120="supported",
+        hip="supported: the stage target derives from the loaded device (gfx1151 qualified)",
+        other_cuda="supported: the stage target derives from the loaded device",
+        notes=(
+            "Two-layer field models only; single-layer field coupling has no "
+            "staged route and refuses by name. FP32-only: an FP64 request "
+            "refuses by name before any compile. `polarizability` and `becs` are "
+            "served by central field differences of the staged `polarization` "
+            "and forces at six perturbed electric fields with one step (six "
+            "further staged evaluations, shared when both are requested) and "
+            "meet the oracle tolerances; the native response entries keep "
+            "their refusals. Qualified on host and CUDA `sm_120`; the "
+            "difference runs over the selected stage set (`staged_target`), "
+            "which the device tests assert. Retained default is the generated "
+            "R1 direct route; `stages=True` is explicit opt-in"
+        ),
+    ),
+    ExplicitStageCell(
+        model_type="MACELES",
+        recipe="mh0-les-foundation-bundle",
+        host="supported",
+        sm120="supported",
+        hip="supported: the stage target derives from the loaded device (gfx1151 qualified)",
+        other_cuda="supported: the stage target derives from the loaded device",
+        notes=(
+            "FP32-only: an FP64 request refuses by name before any compile. "
+            "Retained default is the generated R1 route; the pipeline-session "
+            "route refuses MACELES by name, so parity evidence comes from the "
+            "calculator route"
+        ),
+    ),
+    ExplicitStageCell(
+        model_type="MACE_Nonlinear",
+        recipe="mh1-host-bundle",
+        host="supported",
+        sm120="supported",
+        hip="supported: the stage target derives from the loaded device (gfx1151 qualified)",
+        other_cuda="supported: the stage target derives from the loaded device",
+        notes=(
+            "Retained default is the whole-module plugin; `stages=True` is "
+            "explicit opt-in. The stage target follows the loaded CUDA "
+            "device, so a staged artifact builds and loads on any qualified "
+            "`sm_<arch>`; `sm_120` is the runtime-qualified reference and "
+            "another CUDA architecture is a separate cross-architecture gate"
+        ),
+    ),
+    ExplicitStageCell(
+        model_type="MACE_Polar",
+        recipe="polar-mh1-backbone-bundle",
+        host="supported",
+        sm120="supported",
+        hip="supported: the stage target derives from the loaded device (gfx1151 qualified)",
+        other_cuda="supported: the stage target derives from the loaded device",
+        notes=(
+            "Admitted through the shared MH-1 backbone cells: the polar model "
+            "projects through the MH-1 node program while the family's global "
+            "half stays native, so the stage target follows the loaded device "
+            "exactly as `MACE_Nonlinear`'s does, with `sm_120` the "
+            "runtime-qualified reference. Retained default is the native "
+            "whole-model polar route"
+        ),
+    ),
+)
+
+#: Interfaces this lifecycle removed. They are listed as removed rather than
+#: described as available paths.
+REMOVED_STAGE_INTERFACES: tuple[RemovedInterfaceRow, ...] = (
+    RemovedInterfaceRow(
+        interface="CMake stage-prebuild planner and targets",
+        replacement=(
+            "Removed. Stage packaging is the standalone `stage-package` "
+            "command after a native build, with no configure-time or "
+            "build-time dependency."
+        ),
+    ),
+    RemovedInterfaceRow(
+        interface=(
+            "LAMMPS pair keywords `execution_mh1_pipeline`, `mh1_bundle`, "
+            "`mh1_prepare_request`, `mh1_package_bundles`, and "
+            "`mh1_compile_on_miss`"
+        ),
+        replacement=(
+            "Removed without aliases. The current pair keywords are "
+            "`execution_stage_pipeline`, `stage_prepare_request`, "
+            "`stage_package_root`, `stage_compile_on_miss`, and `mh1_walk`."
+        ),
+    ),
+    RemovedInterfaceRow(
+        interface="Bundle manifest and request-keyed stage transport",
+        replacement=(
+            "Removed. Each entry is resolved independently by its semantic "
+            "source key; an ordered stage set is assembled without another "
+            "identity."
+        ),
+    ),
+)
+
+
+#: The public multi-structure batch-evaluation surface. Admission is
+#: capability-based at runtime -- any backend whose evaluator exposes the
+#: batch surfaces is admitted, and a backend that does not refuses by name --
+#: so ``qualified_backend`` records the qualification evidence, not the
+#: admission rule. Qualification varies by family and route.
+BATCH_FAMILIES: tuple[BatchFamilyRow, ...] = (
+    BatchFamilyRow(
+        family="`MACE` (MH-0)",
+        dtypes="`float32`, `float64`",
+        qualified_backend="host CPU/OpenMP, CUDA `sm_120`, HIP `gfx1151`",
+        parity=(
+            "whole-module `dE 4.3e-07 eV`, `dF 8.7e-13 eV/A`, "
+            "`dS 1.1e-14` (float32), `dF 3.6e-15 eV/A` (float64); staged "
+            "bit-exact energy, `dF 7.9e-18 eV/A`, `dS 2.2e-19` (float32), "
+            "`dF 2.6e-26 eV/A` (float64)"
+        ),
+    ),
+    BatchFamilyRow(
+        family="`MACE_Nonlinear` (MH-1)",
+        dtypes="`float32`, `float64`",
+        qualified_backend="host CPU/OpenMP, CUDA `sm_120`",
+        parity=(
+            "whole-module bit-exact energy and forces, `dS 1.4e-20` (float32); "
+            "`dF 1.4e-17 eV/A`, `dS 5.1e-20` (float64). Staged batch tests "
+            "compare energy, per-atom energies, forces and stress with absolute "
+            "tolerances of `1e-5` (float32) and `1e-12` (float64)"
+        ),
+    ),
+)
+
+
 #: The requests each family publishes, keyed by the family entry's key.  The
 #: ``mode`` of every row is a canonical mode of that family's declaration.
 FAMILY_REQUESTS: Mapping[str, tuple[RequestRow, ...]] = {
     "MACE_Nonlinear": (
-        RequestRow(
-            mode="auto",
-            label="`auto`",
-            admitted=True,
-            artifact="As resolved below",
-            lammps="Not supported",
-        ),
         RequestRow(
             mode="direct",
             label="`direct`",
@@ -87,32 +527,16 @@ FAMILY_REQUESTS: Mapping[str, tuple[RequestRow, ...]] = {
             ),
             lammps="MACE-MH-1 is not supported",
         ),
-        RequestRow(
-            mode="reference",
-            label="`reference`",
-            admitted=True,
-            artifact="None",
-            lammps="MACE-MH-1 is not supported",
-        ),
     ),
     "MACE": (
-        RequestRow(
-            mode="auto",
-            label="`auto`",
-            admitted=True,
-            artifact="As resolved below. MACELES evaluates its LES term in both routings",
-            lammps=(
-                "Format-aware compatibility default for standard "
-                "MACE/MACEField; MACELES is not supported in LAMMPS"
-            ),
-        ),
         RequestRow(
             mode="direct",
             label="`direct`",
             admitted=True,
             artifact=(
                 "Two-interaction MACE, MACEField, and MACELES require an R1 "
-                "artifact. MACELES does not support fixed-workspace plans; "
+                "artifact; MACELES evaluates its LES term in the direct "
+                "routing. MACELES does not support fixed-workspace plans; "
                 "single-layer standard MACE runs without R1 specialization, "
                 "but capacity may specialize M0/R0"
             ),
@@ -122,56 +546,20 @@ FAMILY_REQUESTS: Mapping[str, tuple[RequestRow, ...]] = {
                 "MACELES is not supported in LAMMPS"
             ),
         ),
-        RequestRow(
-            mode="reference",
-            label="`reference`",
-            admitted=True,
-            artifact="None",
-            lammps=(
-                "Format-v4 pair-spline radial data is materialized-only; "
-                "compact radial data supplies the streamed compatibility path"
-            ),
-        ),
     ),
     "MACE_Polar": (
-        RequestRow(
-            mode="auto",
-            label="`auto`",
-            admitted=True,
-            artifact="As resolved below",
-            lammps=(
-                "`symmetrix/mace/polar/kk`; no artifact uses the portable "
-                "`pair_spline_v1` backbone and one optional artifact selects "
-                "the generated/direct backbone; the qualified deployment uses "
-                "exactly one MPI rank owning the complete system and rejects "
-                "domain decomposition"
-            ),
-        ),
         RequestRow(
             mode="direct",
             label="`direct`",
             admitted=True,
             artifact=(
-                "The generated MH-1 backbone subprogram; a host or device "
-                "plugin artifact is required, while the long-range polar "
-                "program remains native"
+                "None; the whole-model direct route needs no generated "
+                "artifact, while the long-range polar program remains native"
             ),
-            lammps=(
-                "`symmetrix/mace/polar/kk` with one matching generated/direct "
-                "artifact for the host or device target; exactly one MPI rank "
-                "must own the complete system, and domain decomposition is "
-                "rejected"
-            ),
-        ),
-        RequestRow(
-            mode="reference",
-            label="`reference`",
-            admitted=True,
-            artifact="None",
             lammps=(
                 "`symmetrix/mace/polar/kk` uses the artifact-free portable "
-                "`pair_spline_v1` backbone with the same one MPI rank, complete "
-                "system admission boundary and rejects domain decomposition"
+                "`pair_spline_v1` backbone with exactly one MPI rank owning "
+                "the complete system, and domain decomposition is rejected"
             ),
         ),
     ),
@@ -191,13 +579,13 @@ FAMILY_CAPABILITIES: Mapping[str, tuple[CapabilityRow, ...]] = {
         CapabilityRow(
             "reference",
             "qualified",
-            "single-thread generic execution",
-            "host builds only",
+            "host-build prepared execution",
+            "mace-torch remains the reference implementation",
         ),
         CapabilityRow(
             "portable",
             "qualified",
-            "the generic Kokkos prepared path",
+            "the prepared Kokkos path without an artifact",
             "no artifact required",
         ),
         CapabilityRow(
@@ -223,7 +611,15 @@ FAMILY_CAPABILITIES: Mapping[str, tuple[CapabilityRow, ...]] = {
             "device_artifact",
             "build-dependent",
             "device execution spaces",
-            "a CUDA-capable build is required",
+            "an accelerator-capable build is required: CUDA, or HIP on a gfx "
+            "target where the family route is qualified (gfx1151 for the "
+            "non-radial MH1 routes today); other HIP architectures remain "
+            "unqualified. The staged MH1 radial set after the R1 merge passes "
+            "`grid.y` and a wavefront-width shuffle mask on HIP, but is "
+            "excluded from that gfx1151 claim until its runtime qualification "
+            "is recorded; the factored r0 forward/reverse bodies keep "
+            "upstream's 32-lane `__syncwarp` staging and are refused by name "
+            "on a HIP build (the legacy unfactored r0 entry is the HIP route)",
         ),
     ),
     "MACE": (
@@ -237,13 +633,13 @@ FAMILY_CAPABILITIES: Mapping[str, tuple[CapabilityRow, ...]] = {
         CapabilityRow(
             "reference",
             "qualified",
-            "single-thread generic execution",
-            "host builds only",
+            "host-build prepared execution",
+            "mace-torch remains the reference implementation",
         ),
         CapabilityRow(
             "portable",
             "qualified",
-            "the generic Kokkos prepared path",
+            "the prepared Kokkos path without an artifact",
             "no artifact required",
         ),
         CapabilityRow(
@@ -262,14 +658,26 @@ FAMILY_CAPABILITIES: Mapping[str, tuple[CapabilityRow, ...]] = {
             "ordinary MACE declares no field coupling",
         ),
         CapabilityRow(
-            "parameter_gradients", "qualified", "the prepared factorized path", "none"
+            "parameter_gradients",
+            "qualified",
+            "the prepared factorized path and the staged foundation walk",
+            "the staged route serves the thirteen groups H0_weights, "
+            "A0_weights.l*, A1_weights.l*, compact_radial.R0.weights.* and "
+            "compact_radial.R1.weights.* (the R1 and A1 groups only when "
+            "the model has an R1) and refuses the compact density families "
+            "compact_radial.A0.weights.* and compact_radial.A1.weights.* by "
+            "name — the staged replay does not chain the density networks, "
+            "and whole-module computes them from the density adjoints; a "
+            "name the model does not carry is refused by name there",
         ),
         CapabilityRow("host_artifact", "qualified", "every build", "none"),
         CapabilityRow(
             "device_artifact",
             "build-dependent",
             "device execution spaces",
-            "a CUDA-capable build is required",
+            "an accelerator-capable build is required: CUDA, or HIP with the "
+            "qualified gfx1151 target; other HIP architectures remain "
+            "unqualified",
         ),
     ),
     "MACE_Polar": (
@@ -302,7 +710,7 @@ FAMILY_CAPABILITIES: Mapping[str, tuple[CapabilityRow, ...]] = {
             "stress",
             "qualified",
             "released M FP32/FP64 EFS: exact-zero isolated stress and composed periodic stress",
-            "CPU and CUDA sm120; HIP gfx1151 source-build/runtime evidence covers Polar S/M/L FP32/FP64 reference/direct molecule, slab, and bulk energy/forces/stress; HIP wheels, other HIP architectures, multi-GPU/distributed execution, PME publication, and distributed Polar LAMMPS are excluded",
+            "CPU and CUDA sm120; HIP gfx1151 source-build/runtime evidence covers Polar S/M/L FP32/FP64 direct molecule, slab, and bulk energy/forces/stress; HIP wheels, other HIP architectures, multi-GPU/distributed execution, PME publication, and distributed Polar LAMMPS are excluded",
         ),
         CapabilityRow(
             "field",
@@ -318,7 +726,9 @@ FAMILY_CAPABILITIES: Mapping[str, tuple[CapabilityRow, ...]] = {
             "device_artifact",
             "build-dependent",
             "device execution spaces",
-            "a CUDA-capable build is required",
+            "an accelerator-capable build is required: CUDA or HIP; HIP "
+            "gfx1151 is runtime-qualified from source builds only, and other "
+            "HIP architectures remain unqualified",
         ),
     ),
 }
@@ -328,6 +738,12 @@ def _registry():
     from symmetrix import family_registry
 
     return family_registry
+
+
+def _policy():
+    from symmetrix.policy import load_policy_tables
+
+    return load_policy_tables()
 
 
 def _boundary(entry) -> str:
@@ -444,6 +860,114 @@ def _capability_table(entries: Sequence) -> list[str]:
     return lines
 
 
+def _explicit_stage_table() -> list[str]:
+    lines = [
+        "| Model type | Stage recipe | Host CPU | CUDA `sm_120` | HIP | Other CUDA architectures | Contract notes |",
+        "|---|---|---|---|---|---|---|",
+    ]
+    for cell in EXPLICIT_STAGE_CELLS:
+        lines.append(
+            "| "
+            + " | ".join(
+                (
+                    f"`{cell.model_type}`",
+                    f"`{cell.recipe}`",
+                    cell.host,
+                    cell.sm120,
+                    cell.hip,
+                    cell.other_cuda,
+                    cell.notes,
+                )
+            )
+            + " |"
+        )
+    return lines
+
+
+def _preparation_table() -> list[str]:
+    lines = [
+        "| Route | Policy pipeline | Public entry point | Preparation lifecycle | Compilation and workers | Writes |",
+        "|---|---|---|---|---|---|",
+    ]
+    for route in PREPARATION_ROUTES:
+        lines.append(
+            "| "
+            + " | ".join(
+                (
+                    route.label,
+                    f"`{route.pipeline}`",
+                    route.entry_point,
+                    route.lifecycle,
+                    route.compilation,
+                    route.writes,
+                )
+            )
+            + " |"
+        )
+    return lines
+
+
+def _stage_record_table() -> list[str]:
+    lines = [
+        "| Record | Contents | Admission |",
+        "|---|---|---|",
+    ]
+    for row in STAGE_RECORDS:
+        lines.append(
+            "| " + " | ".join((row.element, row.contents, row.admission)) + " |"
+        )
+    return lines
+
+
+def _lammps_staged_table() -> list[str]:
+    lines = [
+        "| Family | Model types | Staged pipeline | Host CPU | CUDA `sm_120` | HIP | Other CUDA architectures | Retained default without staged |",
+        "|---|---|---|---|---|---|---|---|",
+    ]
+    for cell in LAMMPS_STAGED_CELLS:
+        lines.append(
+            "| "
+            + " | ".join(
+                (
+                    f"`{cell.family}`",
+                    ", ".join(f"`{model_type}`" for model_type in cell.model_types),
+                    f"`{cell.pipeline}`" if cell.pipeline != "none" else "none",
+                    cell.host,
+                    cell.sm120,
+                    cell.hip,
+                    cell.other_cuda,
+                    cell.default,
+                )
+            )
+            + " |"
+        )
+    return lines
+
+
+def _removed_interface_table() -> list[str]:
+    lines = [
+        "| Removed interface | Status and replacement |",
+        "|---|---|",
+    ]
+    for row in REMOVED_STAGE_INTERFACES:
+        lines.append(f"| {row.interface} | {row.replacement} |")
+    return lines
+
+
+def _batch_table() -> list[str]:
+    lines = [
+        "| Family | Dtypes | Qualified backend | Joined-versus-single parity (host) |",
+        "|---|---|---|---|",
+    ]
+    for row in BATCH_FAMILIES:
+        lines.append(
+            "| "
+            + " | ".join((row.family, row.dtypes, row.qualified_backend, row.parity))
+            + " |"
+        )
+    return lines
+
+
 def render_matrix(entries: Sequence | None = None) -> str:
     """Return the generated block for the declared families."""
 
@@ -452,7 +976,7 @@ def render_matrix(entries: Sequence | None = None) -> str:
     validate(entries)
     lines = [
         BEGIN_MARKER,
-        "Generated from the declared family registry by",
+        "Generated from the declared family registry and selection policy by",
         "`tools/generate_execution_support_matrix.py`; regenerate it instead of",
         "editing this block.",
         "",
@@ -463,6 +987,440 @@ def render_matrix(entries: Sequence | None = None) -> str:
         "## Declared evaluator capabilities",
         "",
         *_capability_table(entries),
+        "",
+        "## Multi-structure batch evaluation",
+        "",
+        (
+            '`Symmetrix.evaluate_batch(structures, properties=("energy", '
+            '"forces"))` and `JoinedBatchEvaluator(calculator, *, '
+            "native_atoms=None, neighbor_cache_size=64)` evaluate a sequence "
+            "of `ase.Atoms` as one joined, disconnected neighbor graph and "
+            "return one `dict` per input structure, index-aligned with the "
+            "input sequence -- that is the ordering guarantee. Each dict "
+            "carries `energy` (the FP64 sum of that structure's node "
+            "energies), `free_energy` (the same float), `energies` (per-atom, "
+            "shape `(n,)`), and `forces` (shape `(n, 3)`); `stress` (ASE "
+            'Voigt 6) is present only when `"stress"` is requested. '
+            "Unrequested keys are absent. The whole-module direct route "
+            "serves the standard `MACE` (MH-0) and `MACE_Nonlinear` (MH-1) "
+            "families. Staged execution uses the MH-0 foundation cursor "
+            "(`foundation-cursor`) or the MH-1 bundle (`mh1-bundle`). "
+            "Admission requires the evaluator's batch surfaces and the "
+            "requested precision on the selected target. There is no backend "
+            "fallback."
+        ),
+        "",
+        (
+            "Staged MH-1 requires an untiled native walk "
+            '(`mh1_pipeline_walk="native"`) and host-built neighbor lists '
+            "(`SYMMETRIX_NEIGHBOR_BACKEND=automatic` or `host`). One retained "
+            "cursor evaluates the joined graph in `float32` or `float64` "
+            "where admitted. Each structure keeps its own periodic images, "
+            "cell and stress normalization."
+        ),
+        "",
+        *_batch_table(),
+        "",
+        (
+            "Refused by name, each a `ValueError` naming the limit and the "
+            "remedy: an inactive MH-1 bundle, a staged MH-1 Python reference "
+            "walk or an explicit `SYMMETRIX_NEIGHBOR_BACKEND=kokkos` request "
+            "on staged MH-1; any other staged family; an execution mode that "
+            "is not a prepared direct mode; the alchemical route; an "
+            "electric-field coupled (MACEField) model; the MACE_Polar "
+            "family; MACELES; a configured dispersion correction; a selected "
+            "fixed-workspace tiled plan (`use_tiled_execution=True`); a "
+            "missing evaluator batch surface (the message names the missing "
+            "surface); a structure carrying `atoms.info` keys "
+            "`total_charge`, `total_spin`, or `electric_field`; stress "
+            "requested while a structure has no three-dimensional cell; an "
+            "atomic number the model does not support; a non-invertible cell "
+            "on the whole-module arm or a periodic zero lattice vector on "
+            "the staged arm; and the joined segment-group branch not being "
+            "taken (a defensive refusal rather than a silent fallback)."
+        ),
+        "",
+        (
+            "An empty sequence returns `[]`; fewer than two structures in "
+            "the joined set refuses by name (the joined path requires at "
+            "least two segments). Head selection is load-time, so a batch "
+            "cannot mix heads. Caller `Atoms` are never mutated and never "
+            "retain batch state. `JoinedBatchEvaluator` keeps one neighbor "
+            "cache per trajectory (a `Source` token in "
+            '`Atoms.info["atombatch_source"]`) and the joined graph across '
+            "calls, so a molecular-dynamics loop pays for neighbor lists and "
+            "the joined schedule once per topology change; `native_atoms` "
+            "optionally routes structures at or above that atom count "
+            "through the calculator's own single-structure path. The "
+            "atombatch 0.1.x compatibility surface is unchanged."
+        ),
+        "",
+        "## Preparation routes",
+        "",
+        *_preparation_table(),
+        "",
+        "## Stage identity and package/cache behavior",
+        "",
+        *_stage_record_table(),
+        "",
+        "## Explicit staged preparation",
+        "",
+        (
+            "`prepare_model(..., stages=True)` and the calculator's explicit "
+            "stage request select a named bundle recipe, never a cell's "
+            "execution profile or a registry default. A backend without an "
+            "admitting cell refuses the request by name; there is no host, "
+            "whole-module, or other-device fallback. The staged MACELES "
+            "and MACEField contracts are FP32-only: an FP64 request refuses "
+            "before any compile, on every backend. The standard MACE "
+            "contract serves FP64 on the host and CUDA `sm_120` targets as "
+            "an availability route (staged matches whole-module "
+            "MACEKokkos<double> within rtol 1e-9 / atol 1e-10 on the "
+            "default shape and the default-profile width grid; no "
+            "performance claim), and an FP64 request on the HIP device "
+            "targets or on the single-layer route refuses by name."
+        ),
+        (
+            "`Symmetrix(..., execution_pipeline='staged', "
+            "use_tiled_execution=True)` (with `streamed_edges='direct'` "
+            "and `execution_profile='capacity'`, the option's own "
+            "requirements) is the explicit request for the staged tiled "
+            "plan `foundation-pipeline-v3-tiled` (the "
+            "`_debug_execution_plan` spelling of that id translates to "
+            "it): the route runs the staged walk tile by tile at the "
+            "workspace receiver limit on a device backend, for one- and "
+            "two-layer field-free standard MACE with "
+            "`full-retention-v1`, and the plan's report carries its "
+            "workspace estimate beside the accounted peak in exact bytes: "
+            "both count the tile's row slabs (`workspace_nodes`, the "
+            "tile's row count) and the largest tile's compact active "
+            "stream (`workspace_edges`), plus the graph-sized terms -- "
+            "the receiver offsets, the per-species neighbour offsets and "
+            "active counts, the four density rows (dots and inverses), "
+            "the row/node maps, and, for two layers, the whole-graph "
+            "`h1` and `h1_adj` plus the skip-seed carry (one graph-sized "
+            "scalar row per node: pass B's readout writes each tile's "
+            "`m0_scalar_adj` rows, pass C's `m0_reverse` reads them "
+            "back). A two-layer walk makes three passes over "
+            "the tiles (ZBL and the first layer's forward; the second "
+            "layer's forward and reverse over the whole-graph "
+            "`h1`/`h1_adj`; the first layer's reverse from the complete "
+            "`h1_adj` after recomputing the tile's own first-layer "
+            "primals and restoring its skip seed), with two named "
+            "execution-space fences between the passes (`Dual-layer tiled "
+            "walk H1 boundary`, `Dual-layer tiled walk H1 adjoint "
+            "boundary`) "
+            "and a once-only `h1_adj` zero, and its counters are "
+            "`stage_launch_count == 12*tiles` and `launch_count == "
+            "20*tiles + 1`. The tile size is the evaluator's "
+            "`single_layer_workspace_receiver_limit`; no public calculator "
+            "parameter sets it, and the walk refuses a tile size that "
+            "differs from it. Refused by name: a host backend, field "
+            "coupling, MACELES, alchemical weights, execution parameter "
+            "gradients, a bound execution observer, adjoint reuse, "
+            '`execution_staged={"deterministic": True}`, and a three-interaction '
+            "model (by the model-level interaction count). The allocated "
+            "bytes exceed `logical_workspace_bytes` by 32 B per candidate "
+            "edge (the cursor's geometry staging: on the untiled staged "
+            "route 125,152 against 124,960 at the three-node water "
+            "fixture). No session exercises the deterministic kernels "
+            "under a tile window (the windowed folds accumulate through "
+            "atomics), and the calculator refuses the combination by "
+            "name: the ordered folds composed with the tiled walk (the "
+            "design's D6) are not delivered. An automatic capacity "
+            "request never selects a tiled plan. Qualified on CUDA "
+            "`sm_120`: the single-layer tiled walk matches the untiled "
+            "staged route at receiver limits 2, 4, and 8, and the "
+            "estimate and the accounted peak are the native accounting "
+            "(sums of allocated extents, computed outside the walk), not "
+            "an allocation measurement, agreeing in exact bytes at every "
+            "swept limit. The two-layer arm is qualified on the same device "
+            "by `test_foundation_pipeline_cuda.py` at receiver limits 2, 4 "
+            "and 8: inside the cell's `rtol 2e-4` and `atol 5e-4`, the "
+            "six-row dimer's energy difference is 0.000e+00, forces agree "
+            "to 1.1e-08 of 10.47 eV/A (1e-9 relative), and the compared "
+            "stress is the ZBL-dominated one (6.6e-03), the learned stress "
+            "(8.8e-12 without ZBL) sitting below the device's float32 "
+            "cancellation floor for this model family (1.6e-12 without "
+            "defect); the real-scale stress agreement is the README-case "
+            "acceptance (largest difference 1.4e-08 of 0.33 at nine tile "
+            "limits on `cuda13-sm120`)."
+        ),
+        "",
+        *(_explicit_stage_table()),
+        "",
+        "## Staged MH0 fused FP16x3 GEMM opt-in",
+        "",
+        (
+            "CUDA `sm_80` (A100) supports the opt-in "
+            "`SYMMETRIX_STAGED_FUSED_FP16_GEMM=1` for FP32 MH0 staged "
+            "whole-product GEMMs. The fused kernel uses three FP16 "
+            "tensor-core products and checks each served operand. The "
+            "staged finalizer raises a named error before publishing "
+            "results when a fused operand is non-finite or has magnitude "
+            "at least 65504. FP32 cuBLAS remains the default and handles "
+            "shapes the fused kernel does not admit. The option is refused "
+            "by name on CPU, HIP, and CUDA builds or devices outside "
+            "`sm_80`."
+        ),
+        "",
+        "## Staged execution observers",
+        "",
+        (
+            "Execution observers are admitted on the staged MH-0 `MACE` and "
+            "`MACEField` routes. `_set_factorized_observer` copies the cursor's retained "
+            "fields (`phi0`, `a0`, `m0`, `h1`, `phi1`, `a1`, `m1` and their "
+            "adjoints) into evaluator-owned host storage bounded by its "
+            "`max_bytes`, exposes them through "
+            "`evaluator.foundation_pipeline_observer`, and the calculator "
+            "publishes the same mapping under `factorized_observer`. Enabling "
+            "it pins `full-retention-v1`, and enabling it while that policy "
+            "is pinned refuses by name. Per-l R1 tile states and force "
+            "deltas are not published on the staged route, and the staged "
+            "`MACELES` foundation-in-evaluator route and the staged tiled "
+            "request refuse the observer by name."
+        ),
+        "",
+        "## Staged parameter gradients",
+        "",
+        (
+            "Parameter gradients are admitted on the staged MH-0 `MACE` and "
+            "`MACEField` routes for whole-module's parameter-gradient groups "
+            "minus the two compact density-network families: `H0_weights`, "
+            "`A0_weights.l*`, `A1_weights.l*`, "
+            "`compact_radial.R0.weights.*` and `compact_radial.R1.weights.*`, "
+            "thirteen groups on the two-layer model, the `R1` and `A1` "
+            "groups only when the model has an `R1`, while "
+            "`compact_radial.A0.weights.*` and `compact_radial.A1.weights.*` "
+            "are refused by name on a model that carries the networks (the "
+            "staged replay does not chain the density networks; whole-module "
+            "computes both families from the density adjoints). A "
+            "single-layer staged model serves its `R0` group with `H0` and "
+            "`A0`, while whole-module refuses gradients for models without "
+            "an R1 compact network. `set_execution_parameter_gradients` "
+            "publishes them after the walk under the same "
+            "`symmetrix.execution.parameter-gradients` schema as "
+            "whole-module (version 1, dtype float64, names, layouts, "
+            "shapes; the staged result declares the "
+            "`staged-table-fold-v1` parameterization, the "
+            "`staged-reverse-pass-replay` coverage and the "
+            "`source_checkpoint_mapping` "
+            "`R0-A0-H0-A1-R1-staged-table-fold`), as a replay over "
+            "the retained forward and adjoint slabs chained through the "
+            "transposes of the staged table folds, the a1 forward GEMM "
+            "and the chain's `projection · dQ` and `A0 · dQ^T` products, "
+            "within the recorded tolerance `rtol=1e-3, atol=1e-14` of the "
+            "whole-module FP64 replay on host and on the device (measured "
+            "two-layer maxima on host: 7.5e-15 absolute, 1.9e-4 relative); "
+            "single-layer models have no whole-module reference and are "
+            "covered by the finite difference. Every group runs on `sm_120` "
+            "(measured on one NVIDIA GeForce RTX 5090, driver 610.43.02, "
+            "compute capability 12.0: against whole-module on the same "
+            "backend 1.2e-14 absolute and 9.5e-4 relative, against the host "
+            "staged route 4.6e-15 absolute and 1.1e-3 relative, gated in "
+            "the device test at `rtol=1.0e-2, atol=1.0e-13`; one-model "
+            "measurements, no speed claim). "
+            "`execution_parameter_gradient_group(name)` refuses a name the "
+            "model does not carry by name, naming the staged route and the "
+            "served groups. An evaluation admitted through the distributed "
+            "staged entries is refused before anything is published when "
+            "gradients are on: 'Foundation pipeline parameter gradients "
+            "are not gathered across ranks on a distributed staged walk.' "
+            "Enabling gradients pins `full-retention-v1`, enabling them "
+            "while that policy is pinned is refused by name, and the "
+            "staged `MACELES` foundation-in-evaluator route refuses them "
+            "by name. The replay mode is selected with "
+            "`set_execution_parameter_gradient_replay` (`host` or "
+            "`kokkos`, read back through the "
+            "`execution_parameter_gradient_replay` property, any other "
+            "value refused by name; `host` stays the default, the exact "
+            "reference): `host` mirrors the walk's per-node and per-edge "
+            "slabs to the host and runs the folds as host loops and the "
+            "chain's products through the host BLAS path, while `kokkos` "
+            "runs the two "
+            "per-edge folds as a fixed-order two-phase reduce on the "
+            "execution space in chunks of 16 compact edges (phase one: "
+            "one work item per chunk and table function writes a "
+            "partials entry it alone sums in compact edge order; phase "
+            "two: one work item per cell, cubic order and function "
+            "combines the cell's chunks in ascending order and writes "
+            "the table entry once; no atomics, so a replay is bitwise "
+            "repeatable), and the node-slab products as double GEMMs "
+            "over double copies of the retained slabs, downloading the "
+            "small results once and scattering them on the host. The "
+            "summation order differs from the host fold's, so the "
+            "`compact_radial.*` groups agree with `host` within "
+            "`rtol=1e-10` and `atol=1e-12*max(abs(host group))`; every "
+            "other group keeps its comparison. After the folds both "
+            "modes run one chain, which `host` shares: the "
+            "`A0_weights.l*` group is the neighbour sum of `H0` times "
+            "the `projection · dQ` product, computed as two products "
+            "through the same GEMM path (device GEMMs, or the host BLAS "
+            "path on the host backend) with the old nest's reduction "
+            "index as the GEMM's `k` index, and the `H0_weights` and "
+            "projection-adjoint groups are the elementwise kernels over "
+            "those products; the operands, products and deltas are "
+            "evaluator-owned views that keep capacity across replays, "
+            "and the chain reads evaluator-owned caches rebuilt when "
+            "their key changes (the Phi1 host mirrors by the Phi1 "
+            "tables' data-pointer identity; the per-pair factorized "
+            "`R0` tables by the species pair and the compact model's "
+            "identity; the network forward activations by (network, "
+            "species pair), their model identity and the reverse "
+            "extent; and the `R1` term table by the node count and the "
+            "per-`l` path counts). The `A0` groups moved in the last "
+            "bit when their products became GEMMs — a maximum relative "
+            "difference around `1e-13` on the two-layer capture, every "
+            "other group bitwise equal — within contract A. On the "
+            "record `kokkos` "
+            "is the faster mode at every measured size (7.7 against "
+            "979.4 us/atom of gradient cost at 1,029 atoms, below "
+            "eleven us/atom and below ten times the walk), so it is "
+            "selected for a cell the `host` admission refuses on its "
+            "host-bytes budget, and the refusal names it. The folds' "
+            "chunk partials (per fold, the per-cell sum of "
+            "`ceil(cell_edges/16)` entries of `4*functions` "
+            "doubles; 264,192 and 5,283,840 bytes for R0 and "
+            "R1 at 1,029 atoms, 1,024,000 and 20,480,000 bytes at "
+            "3,993 atoms) are summed with the coefficient tables, so on "
+            "every backend they count against the host-bytes budget. "
+            "The scratch budget bounds host bytes only: in `kokkos` "
+            "mode the execution-space double copies (about 360 MB at "
+            "the 3,993-atom cell) are allocated outside the budget, so "
+            "the budget does not bound device memory, and on a device "
+            "too small for them the failure is the CUDA allocation "
+            "error, not the named refusal; on the host backend the "
+            "retained chain views and the double copies are host bytes "
+            "outside that admission (on a device backend they are "
+            "execution-space memory), so the admission's sums do not "
+            "change and the `host` estimate-against-measured gap widens "
+            "by the retained capacity. Parameter gradients are not "
+            "served on the Kokkos device graph; the neighbor graph "
+            "falls back to the host builder when they are enabled."
+        ),
+        "",
+        "## Staged deterministic execution",
+        "",
+        (
+            'The `deterministic` staged option (`execution_staged={"deterministic": True}`) '
+            "defaults to `False` and is the opt-in beside `execution_pipeline='staged'` "
+            "that selects the `deterministic` variant of every reverse radial stage the "
+            "model's stage order declares (`r0_reverse`, and `r1_reverse` "
+            "for a two-layer model), on top of the admitted stage recipe; "
+            "the recipe's other variants stay, and a single-layer model "
+            "names no `r1_reverse`. The selection takes the ordered "
+            "finalize and the ordered stress fold, so energy, forces and "
+            "stress are bitwise equal across repeated evaluations of the "
+            "same atoms on the same graph and target, on host and CUDA "
+            "`sm_120`, for the single-layer and two-layer `MACE` staged "
+            "routes with alchemical weights; the FP64 host and CUDA "
+            "`sm_120` targets render the same deterministic variants. The "
+            "LAMMPS spelling is the "
+            "pair-style keyword `execution_deterministic yes`, which sets "
+            "the native stage-set request's `deterministic` flag; the "
+            "resolver applies the same overlay where the model's stage "
+            "order is known. In LAMMPS the keyword is qualified on host "
+            "CPU on one rank; the device arm runs the same resolver and "
+            "the same stage kernels as the calculator route, whose CUDA "
+            "`sm_120` qualification is the calculator's evidence, and no "
+            "LAMMPS device run is part of it. No "
+            "`SYMMETRIX_*` environment variable selects it. Refused by "
+            "name, those messages naming `execution_deterministic`: "
+            "whole-module; an MH1 model (`MACE_Nonlinear`, `MACE_Polar`); "
+            "`MACEField` and `MACELES` until their deterministic bodies "
+            "are qualified; the tiled plan (`use_tiled_execution=True` "
+            "or a fixed-workspace `_debug_execution_plan`: "
+            "`mh0-single-layer-tiled-v1`, `mh0-dual-layer-tiled-v1`, "
+            "`foundation-pipeline-v3-tiled`); and a "
+            "multi-rank staged distributed walk: refused in the calculator "
+            "at the staged distributed begin, and in LAMMPS at the "
+            "`execution_deterministic` keyword (one rank is required). "
+            "A target without a deterministic body fails through the check "
+            "that owns it, naming the variant or the precision rather than "
+            "the switch: the R0 deterministic body specialises hidden "
+            "widths 32 and 64 only, and FP64 on a device target the FP64 "
+            "staged route does not serve — every HIP target — is refused by "
+            "the route's own named precision refusal. "
+            "The default changes nothing: without the switch every "
+            "selected variant, recorded number, pin and message is as "
+            "without it."
+        ),
+        "",
+        "## LAMMPS staged execution",
+        "",
+        (
+            "`execution_stage_pipeline staged` is admitted on host CPU, HIP, "
+            "and CUDA builds for MH0 and MH1, with the device stage target "
+            "derived from the loaded device's architecture. Development and "
+            "qualification happen on `sm_120`, `sm_80`, and `gfx1151`; those "
+            "are the architectures with recorded evidence, not an admission "
+            "list. Any other CUDA or HIP architecture is not refused by name — "
+            "the stage target derives from the loaded device and any build or "
+            "run failure surfaces; there is no host, whole-module, or "
+            "other-device fallback. MH0 retains the nine-stage "
+            "two-interaction set and uses five stages for admitted "
+            "one-interaction standard MACE. Without `execution_stage_pipeline "
+            "staged`, MH1 executes the whole-module plugin and MH0 executes "
+            "the native monolith direct route; staged is explicit opt-in for "
+            "both one- and two-interaction models. On host CPU a staged "
+            "single-layer model is also served under `mpi_message_passing` on "
+            "one rank and on two, and a staged two-layer model on one rank "
+            "(the serial path) and on two ranks (the staged distributed "
+            "entries), where the two-rank run matches one-rank staged and "
+            "whole-module two-rank energies, forces, and virials over repeated "
+            "re-neighbored steps. Multi-rank staged execution on a device "
+            "backend is not yet qualified. A staged MACEField model is refused "
+            "by name under `mpi_message_passing` at every rank count, and the "
+            "native distributed entries refuse alchemical weights and a "
+            "non-identity receiver map by name."
+        ),
+        "",
+        (
+            "The staged MH-0 pair styles run the staged adjoint-reuse "
+            "default: an active staged route with an unpinned "
+            "`execution_mh0_state_policy` resolves to `reuse-adjoints-v1` "
+            "through the native predicate whenever the admission conditions "
+            "hold, except on a graph whose receivers are a subset of its "
+            "feature nodes (a rank under `mpi_message_passing`), where the "
+            "default is `full-retention-v1` and a pinned `reuse-adjoints-v1` "
+            "is refused by name. The staged "
+            "MACELES calculator route is the exception: it refuses reuse and "
+            "stays on `full-retention-v1` because its charge readout is not "
+            "reuse-safe; MACELES has no LAMMPS pair style."
+        ),
+        "",
+        (
+            "On CUDA (`sm_120` is the qualified reference), "
+            "`use_tiled_execution yes` beside "
+            "`execution_stage_pipeline staged` requests the staged tiled plan "
+            "`foundation-pipeline-v3-tiled` in FP32: on one rank under "
+            "`no_domain_decomposition`, and on two ranks on one GPU under "
+            "`mpi_message_passing` with `-k on g 1`. The plan prepares the "
+            "reduced graph its walk reads, prints `Symmetrix staged tiled "
+            "plan:` with the workspace numbers, and leaves the untiled staged "
+            "plan `foundation-pipeline-v2-active-csr` unchanged without the "
+            "option. A host build, HIP, "
+            "`execution_deterministic yes`, a field-coupled or MACELES model, "
+            "and a model the walk does not serve refuse the request by name; "
+            "four ranks on one GPU are not qualified. The tile size is the "
+            "plan's `single_layer_workspace_receiver_limit`, and no "
+            "pair-style keyword sets it."
+        ),
+        "",
+        (
+            "Current pair keywords: `execution_stage_pipeline staged|whole-module`, "
+            "`execution_deterministic yes|no`, "
+            "`use_tiled_execution yes|no`, "
+            "`stage_prepare_request <path>`, `stage_package_root <dir>`, "
+            "`stage_compile_on_miss yes|no|package-only`, and "
+            "`mh1_walk auto|native|whole-module`."
+        ),
+        "",
+        *_lammps_staged_table(),
+        "",
+        "## Removed stage interfaces",
+        "",
+        *_removed_interface_table(),
         END_MARKER,
     ]
     return "\n".join(lines) + "\n"
@@ -515,6 +1473,135 @@ def validate(entries: Sequence | None = None) -> None:
     missing = sorted(set(registry.CAPABILITY_KEYS) - documented)
     if missing:
         raise ValueError(f"the capability table omits the declared keys {missing}")
+    _validate_explicit_stage_cells(declared_families=keys)
+    _validate_preparation_routes(keys)
+
+
+def _validate_explicit_stage_cells(declared_families: set[str]) -> None:
+    """Reject an explicit stage cell the policy does not admit."""
+
+    policy = _policy()
+    admitted = dict(policy.explicit_stage_recipes)
+    documented = {cell.model_type for cell in EXPLICIT_STAGE_CELLS}
+    if documented != {model_type for model_type, _ in admitted}:
+        raise ValueError(
+            "the explicit stage table documents "
+            f"{sorted(documented)} but the selection policy admits "
+            f"{sorted({model_type for model_type, _ in admitted})}"
+        )
+    for cell in EXPLICIT_STAGE_CELLS:
+        expected = admitted.get((cell.model_type, "host"))
+        if expected is None or expected != cell.recipe:
+            raise ValueError(
+                f"the {cell.model_type} explicit stage cell must state the "
+                f"host recipe the policy selects ({expected!r})"
+            )
+        for backend, column in (
+            ("host", cell.host),
+            ("cuda", cell.sm120),
+            ("hip", cell.hip),
+        ):
+            is_admitted = (cell.model_type, backend) in admitted
+            states_supported = column.startswith("supported")
+            if is_admitted != states_supported:
+                raise ValueError(
+                    f"the {cell.model_type} explicit stage cell {backend} "
+                    f"column states {column!r} but the policy "
+                    + ("admits" if is_admitted else "refuses")
+                    + " that cell"
+                )
+        if not (
+            cell.other_cuda.startswith("unsupported")
+            or cell.other_cuda.startswith(
+                "supported: the stage target derives from the loaded device"
+            )
+        ):
+            raise ValueError(
+                f"the {cell.model_type} explicit stage cell must state the "
+                "non-SM120 outcome: the by-name refusal, or the "
+                "device-derived admission MH0 serves"
+            )
+        family = _family_for_model_type(cell.model_type, declared_families)
+        if family is None:
+            raise ValueError(
+                f"the explicit stage table names model type "
+                f"{cell.model_type!r} with no declared family"
+            )
+
+
+def _family_for_model_type(model_type: str, declared_families: set[str]) -> str | None:
+    """Return the declared family a model type resolves to, if any."""
+
+    entry = _registry().declared_registry().detect(model_type=model_type)
+    if entry is None or entry.key not in declared_families:
+        return None
+    return entry.key
+
+
+def _validate_preparation_routes(declared_families: set[str]) -> None:
+    """Reject a policy pipeline or staged cell the tables cannot describe."""
+
+    recipes = tuple(_policy().artifact_recipes.values())
+    documented = {route.pipeline for route in PREPARATION_ROUTES}
+    pipelines = {recipe.pipeline for recipe in recipes}
+    if documented != pipelines:
+        raise ValueError(
+            "the preparation routes document "
+            f"{sorted(documented)} but the selection policy declares "
+            f"{sorted(pipelines)}"
+        )
+    bundle_model_types = {
+        recipe.model_type for recipe in recipes if recipe.pipeline == "bundle"
+    }
+    staged_model_types: set[str] = set()
+    for cell in LAMMPS_STAGED_CELLS:
+        if cell.family not in declared_families:
+            raise ValueError(
+                f"the LAMMPS staged table names undeclared family {cell.family!r}"
+            )
+        if cell.pipeline not in ("mh0", "mh1", "none"):
+            raise ValueError(
+                f"the LAMMPS staged table names unknown pipeline {cell.pipeline!r}"
+            )
+        if cell.pipeline in ("mh0", "mh1"):
+            if cell.host != "supported" or not cell.sm120.startswith("supported"):
+                raise ValueError(
+                    f"the {cell.family} staged cell must state host and sm_120 support"
+                )
+            if not cell.hip.startswith(
+                "supported: the stage target derives from the loaded device"
+            ):
+                raise ValueError(
+                    f"the {cell.family} staged cell must state device-derived "
+                    "HIP stage-target admission"
+                )
+            if not (
+                cell.other_cuda.startswith("unsupported")
+                or cell.other_cuda.startswith(
+                    "supported: the stage target derives from the loaded device"
+                )
+            ):
+                raise ValueError(
+                    f"the {cell.family} staged cell must state the explicit "
+                    "non-SM120 outcome: the by-name refusal, or the "
+                    "device-derived admission the mh0 pipeline serves"
+                )
+            for model_type in cell.model_types:
+                if model_type not in bundle_model_types:
+                    raise ValueError(
+                        f"the {cell.family} staged cell names model type "
+                        f"{model_type!r}, which the selection policy exposes "
+                        "through no bundle recipe"
+                    )
+        else:
+            if cell.default == "":
+                raise ValueError(
+                    f"the {cell.family} non-staged cell must state its retained default"
+                )
+        staged_model_types.update(cell.model_types)
+    missing = sorted(bundle_model_types - staged_model_types)
+    if missing:
+        raise ValueError(f"the LAMMPS staged table omits bundle model types {missing}")
 
 
 def apply(document: str, generated: str) -> str:

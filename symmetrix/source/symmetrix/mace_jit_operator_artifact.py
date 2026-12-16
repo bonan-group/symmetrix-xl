@@ -318,6 +318,27 @@ def _r0_loader_implementation(evaluator) -> str:
     )
 
 
+def _r0_prepared_csr_admitted(
+    evaluator,
+    contract: Mapping[str, Any],
+    *,
+    backend: str,
+    precision: str,
+    apply_edge_weights: bool,
+) -> bool:
+    """The generation twin of the native prepared-R0 loading predicate."""
+
+    return (
+        backend == "cuda"
+        and precision == "float32"
+        and getattr(evaluator, "direct_foundation_requested", False)
+        and not getattr(evaluator, "direct_foundation_pipeline_requested", False)
+        and not apply_edge_weights
+        and contract.get("channels") == 128
+        and contract.get("edge_harmonics", {}).get("l_max") == 3
+    )
+
+
 def _r0_profile(backend: str, persistent_blocks: int) -> str:
     return "owner-batched" if backend == "host" else f"persistent-{persistent_blocks}"
 
@@ -627,6 +648,13 @@ def _plan_low_memory_operator_modules(
             schedule = (
                 "host-owner" if backend == "host" else resolve_r0_device_schedule()
             )
+            prepared_csr = _r0_prepared_csr_admitted(
+                evaluator,
+                contract,
+                backend=backend,
+                precision=precision,
+                apply_edge_weights=apply_edge_weights,
+            )
             try:
                 if backend == "host":
                     source, metadata = render_jit_r0_host_plugin(
@@ -647,6 +675,7 @@ def _plan_low_memory_operator_modules(
                             else "strict"
                         ),
                         apply_edge_weights=apply_edge_weights,
+                        prepared_csr=prepared_csr,
                     )
             except (RuntimeError, ValueError) as exc:
                 raise RuntimeError(

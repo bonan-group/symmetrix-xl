@@ -268,11 +268,19 @@ def upstream_alchemical_model_path(tmp_path_factory):
             radial_type="bessel",
             atomic_inter_shift=0.0,
             atomic_inter_scale=1.0,
+            # The frozen oracle was generated with the full e3nn
+            # Clebsch-Gordan product basis on this model. mace defaults to
+            # ``use_reduced_cg=True``, which silently switches to the
+            # CUEquivariance reduced basis whenever that optional package is
+            # importable: the contraction path count changes (8 instead of 23
+            # three-body paths), every later parameter draw shifts, and the
+            # rebuilt foundation is no longer the frozen one. Pin the
+            # published basis so the reconstruction does not depend on an
+            # optional acceleration package.
+            use_reduced_cg=False,
         )
         model.eval()
-        data = _extract_single_head_data(
-            model, radial_format="compact", num_spline_points=64
-        )
+        data = _extract_single_head_data(model, num_spline_points=64)
     finally:
         torch.set_default_dtype(previous_dtype)
 
@@ -1068,18 +1076,28 @@ def test_mixed_coordinate_and_strain_derivatives(
 
 
 @pytest.mark.parametrize(
-    "options",
+    "options,match",
     [
-        {"streamed_edges": "reference"},
-        {"streamed_edges": "non-compiled"},
-        {"allow_fixed_workspace": True},
-        {"metal": True},
+        # The retired spellings are refused by the mode vocabulary before the
+        # alchemical admission runs.
+        (
+            {"streamed_edges": "reference"},
+            "streamed_edges='reference' is not supported",
+        ),
+        (
+            {"streamed_edges": "non-compiled"},
+            "streamed_edges='non-compiled' is not supported",
+        ),
+        ({"use_tiled_execution": True}, "Alchemical execution"),
+        ({"metal": True}, "Alchemical execution"),
     ],
 )
-def test_alchemical_execution_rejects_unsupported_paths(alchemical_model_path, options):
+def test_alchemical_execution_rejects_unsupported_paths(
+    alchemical_model_path, options, match
+):
     from symmetrix import Symmetrix
 
-    with pytest.raises(ValueError, match="Alchemical execution"):
+    with pytest.raises(ValueError, match=match):
         Symmetrix(alchemical_model_path, alchemical=_config([0.3, 0.7]), **options)
 
 
@@ -1168,3 +1186,461 @@ def test_invalid_native_coefficients_preserve_weighted_evaluation(
         np.testing.assert_allclose(
             evaluator.node_energies, expected, rtol=0, atol=2e-14
         )
+
+
+# --- Staged route (execution_pipeline="staged") --------------------------------
+
+
+def _staged_water():
+    from foundation_stage_test_utils import _water_atoms
+
+    return _water_atoms()
+
+
+def _staged_config(weights=(0.35, 0.65)):
+    """Atom 0 is an O/H mixture with one slot per species."""
+
+    return AlchemicalConfig(groups=[[(0, 8)], [(0, 1)]], weights=weights)
+
+
+@pytest.fixture(scope="module")
+def staged_capture_path(tmp_path_factory):
+    """The pipeline capture model every staged-admissible variant is cut from."""
+
+    import json
+
+    from foundation_stage_test_utils import _pipeline_capture_model
+
+    path = tmp_path_factory.mktemp("staged-alchemical-source") / "capture.json"
+    path.write_text(json.dumps(_pipeline_capture_model(), separators=(",", ":")))
+    return path
+
+
+@pytest.fixture(scope="module")
+def alchemical_staged_model_path(staged_capture_path, tmp_path_factory):
+    """The staged-admissible two-interaction model the native weight suite uses."""
+
+    from test_staged_alchemical_native import _strong_model
+
+    return _strong_model(
+        staged_capture_path,
+        tmp_path_factory.mktemp("staged-alchemical-model") / "strong.json",
+    )
+
+
+def _whole_module_alchemical_graph(model_path, atoms, config):
+    """The expanded graph and topology whole-module's ``_alchemical_inputs`` builds."""
+
+    from symmetrix import Symmetrix
+    from symmetrix.pipeline_artifacts import AlchemicalGraph
+
+    donor = Symmetrix(
+        str(model_path),
+        dtype="float32",
+        streamed_edges="direct",
+        alchemical=config,
+        _defer_direct_jit=True,
+    )
+    try:
+        return AlchemicalGraph(
+            inputs=donor._alchemical_inputs(atoms),
+            topology=donor._alchemical_topology,
+            slot_weights=tuple(config.weights),
+            version=config.version,
+        )
+    finally:
+        donor.evaluator = None
+
+
+def test_staged_prepare_graph_expands_alchemical_nodes(alchemical_staged_model_path):
+    from symmetrix import pipeline_artifacts as artifacts
+    from test_mh0_staged_route import _admitted_handle, _backend_key
+
+    atoms = _staged_water()
+    config = _staged_config()
+    expanded = _whole_module_alchemical_graph(
+        alchemical_staged_model_path, atoms, config
+    )
+    topology = expanded.topology
+    # Atom 0 keeps one node per slot: one node more than the physical atoms.
+    assert len(topology.node_atomic_numbers) == len(atoms) + 1
+    with _admitted_handle(alchemical_staged_model_path, backend_key=_backend_key()) as (
+        handle,
+        info,
+        model_data,
+    ):
+        graph = artifacts.prepare_graph(
+            handle, model_data, info, atoms, alchemical=expanded
+        )
+        assert graph.payload["node_types"].shape[0] == len(topology.node_atomic_numbers)
+        assert graph.payload["sources"].shape[0] == len(topology.edge_sources)
+        np.testing.assert_array_equal(graph.payload["node_types"], expanded.inputs[1])
+        np.testing.assert_array_equal(graph.payload["radius"], expanded.inputs[6])
+        assert graph.candidate_edges == len(topology.edge_sources)
+        assert graph.generation == handle.evaluator.factorized_graph_generation
+        assert graph.generation != 0
+        assert graph.alchemical_version == config.version
+
+
+def test_staged_route_uploads_weights_once_per_generation(
+    alchemical_staged_model_path, monkeypatch
+):
+    from test_mh0_staged_route import _admitted_session, _backend_key
+
+    atoms = _staged_water()
+    config = _staged_config()
+    with _admitted_session(
+        alchemical_staged_model_path, atoms, backend_key=_backend_key()
+    ) as (
+        route,
+        _info,
+        _model_data,
+    ):
+        evaluator = route._handle.evaluator
+        uploads = []
+        native_setter = type(evaluator).__dict__["_set_alchemical_weights"]
+
+        def recording(self, graph_generation, node_weights, edge_weights):
+            uploads.append(
+                (int(graph_generation), node_weights.tolist(), edge_weights.tolist())
+            )
+            return native_setter(self, graph_generation, node_weights, edge_weights)
+
+        monkeypatch.setattr(type(evaluator), "_set_alchemical_weights", recording)
+        expanded = _whole_module_alchemical_graph(
+            alchemical_staged_model_path, atoms, config
+        )
+        prepared_before = evaluator.factorized_prepared_graph_count
+        first = route.evaluate(atoms, alchemical=expanded)
+        second = route.evaluate(atoms, alchemical=expanded)
+        config.set_weights((0.4, 0.6))
+        updated = _whole_module_alchemical_graph(
+            alchemical_staged_model_path, atoms, config
+        )
+        third = route.evaluate(atoms, alchemical=updated)
+        generation = evaluator.factorized_graph_generation
+        prepared = evaluator.factorized_prepared_graph_count
+    # One upload per (prepared-graph generation, weight version): the repeated
+    # evaluation uploads nothing and the weight update uploads once, on the
+    # same prepared graph.
+    assert [entry[0] for entry in uploads] == [generation, generation]
+    # Node order is the O slot, the H slot, then the two physical H atoms.
+    assert [entry[1] for entry in uploads] == [
+        [0.35, 0.65, 1.0, 1.0],
+        [0.4, 0.6, 1.0, 1.0],
+    ]
+    assert len(uploads[0][2]) == len(expanded.topology.edge_sources)
+    assert prepared - prepared_before == 1
+    np.testing.assert_array_equal(second["node_energies"], first["node_energies"])
+    assert not np.array_equal(third["node_energies"], first["node_energies"])
+
+
+# --- Calculator parity of both routes on the staged-admissible model ----------
+
+
+def _mode_calculator(model_path, mode, **kwargs):
+    """One calculator of the requested route on a staged-admissible model."""
+
+    from symmetrix import Symmetrix
+
+    return Symmetrix(
+        str(model_path), dtype="float32", execution_pipeline=mode, **kwargs
+    )
+
+
+def _release(*calculators):
+    for calculator in calculators:
+        if calculator is not None:
+            calculator.evaluator = None
+
+
+@pytest.mark.parametrize("mode", ["whole-module", "staged"])
+def test_staged_alchemical_endpoints_equal_pure_calculators(
+    alchemical_staged_model_path, mode
+):
+    """At an endpoint the mixture keeps exactly the pure species' observables."""
+
+    config = _staged_config([1.0, 0.0])
+    mixed = _staged_water()
+    mixed.calc = _mode_calculator(alchemical_staged_model_path, mode, alchemical=config)
+    pure = _staged_water()
+    pure.calc = None
+    try:
+        for weights, atomic_number in [([1.0, 0.0], 8), ([0.0, 1.0], 1)]:
+            config.set_weights(weights)
+            _release(pure.calc)
+            pure = _staged_water()
+            pure.numbers[0] = atomic_number
+            pure.calc = _mode_calculator(alchemical_staged_model_path, mode)
+            _assert_observables_match(mixed, pure, atol=1e-4)
+    finally:
+        _release(mixed.calc, pure.calc)
+
+
+@pytest.mark.parametrize("mode", ["whole-module", "staged"])
+def test_staged_alchemical_weight_update_preserves_the_graph(
+    alchemical_staged_model_path, mode
+):
+    """A weight update reuses the prepared graph and equals a fresh calculator."""
+
+    config = _staged_config([1.0, 0.0])
+    mixed = _staged_water()
+    mixed.calc = _mode_calculator(alchemical_staged_model_path, mode, alchemical=config)
+    fresh = _staged_water()
+    fresh.calc = _mode_calculator(
+        alchemical_staged_model_path,
+        mode,
+        alchemical=_staged_config([0.35, 0.65]),
+    )
+    try:
+        previous = mixed.get_potential_energy()
+        evaluator = mixed.calc.evaluator
+        graph_count = evaluator.factorized_prepared_graph_count
+        config.set_weights([0.35, 0.65])
+        updated = mixed.get_potential_energy()
+        assert updated == pytest.approx(fresh.get_potential_energy(), abs=1e-4)
+        assert abs(updated - previous) > 1e-3
+        assert evaluator.factorized_prepared_graph_count == graph_count
+        assert evaluator.factorized_fallback_evaluation_count == 0
+        assert evaluator.alchemical_weights_active
+    finally:
+        _release(mixed.calc, fresh.calc)
+
+
+def test_staged_alchemical_weights_follow_active_edges_under_a_skin(
+    alchemical_staged_model_path,
+):
+    """A neighbor skin adds inactive candidates behind the active edges.
+
+    The weights follow the expanded candidate order the native route gathers
+    compact active edges from, so the skinned graph gives the zero-skin result.
+    """
+
+    from foundation_stage_test_utils import _wide_dimer_atoms
+
+    calculators = []
+    results = {}
+    expanded_edges = {}
+    try:
+        for mode, skin in (("whole-module", 0.0), ("staged", 0.0), ("staged", 0.4)):
+            dimer = _wide_dimer_atoms()
+            dimer.calc = _mode_calculator(
+                alchemical_staged_model_path,
+                mode,
+                alchemical=_staged_config(),
+                neighbor_skin=skin,
+            )
+            calculators.append(dimer.calc)
+            results[mode, skin] = (
+                dimer.get_potential_energy(),
+                dimer.get_forces().copy(),
+                dimer.get_stress().copy(),
+            )
+            expanded_edges[mode, skin] = len(
+                dimer.calc._alchemical_topology.edge_sources
+            )
+        assert expanded_edges["staged", 0.4] > expanded_edges["staged", 0.0]
+        reference = results["whole-module", 0.0]
+        for key in (("staged", 0.0), ("staged", 0.4)):
+            energy, forces, stress = results[key]
+            assert energy == pytest.approx(reference[0], abs=1e-6)
+            np.testing.assert_allclose(forces, reference[1], rtol=0, atol=1e-6)
+            np.testing.assert_allclose(stress, reference[2], rtol=0, atol=1e-8)
+    finally:
+        _release(*calculators)
+
+
+@pytest.mark.parametrize("mode", ["whole-module", "staged"])
+def test_staged_alchemical_mixed_coordinate_and_strain_derivatives(
+    alchemical_staged_model_path, mode
+):
+    """Forces and stress stay the exact derivatives under the weights."""
+
+    from test_staged_alchemical_native import (
+        _assert_mixed_coordinate_and_strain_derivatives as assert_fp32_derivatives,
+    )
+
+    atoms = _staged_water()
+    atoms.calc = _mode_calculator(
+        alchemical_staged_model_path, mode, alchemical=_staged_config()
+    )
+    try:
+        assert np.abs(atoms.get_forces()).max() > 0.1
+        assert_fp32_derivatives(atoms, force_atol=4e-5, stress_atol=3e-8)
+    finally:
+        _release(atoms.calc)
+
+
+@pytest.mark.parametrize("mode", ["whole-module", "staged"])
+def test_staged_alchemical_isolated_mixed_atoms_have_weighted_atomic_energies(
+    alchemical_staged_model_path, tmp_path, mode
+):
+    """Far apart, the mixture atom weighs its two atomic energies."""
+
+    import json
+
+    model = json.loads(alchemical_staged_model_path.read_text())
+    # atomic_numbers are (1, 8): H then O.
+    model["atomic_energies"] = [0.03, -0.6]
+    model_path = tmp_path / "staged-atomic.json"
+    model_path.write_text(json.dumps(model, separators=(",", ":")))
+    atoms = _staged_water()
+    atoms.set_cell([40.0, 40.0, 40.0])
+    atoms.positions[:] = [[0.0, 0.0, 0.0], [20.0, 0.0, 0.0], [0.0, 20.0, 0.0]]
+    atoms.calc = _mode_calculator(model_path, mode, alchemical=_staged_config())
+    try:
+        np.testing.assert_allclose(
+            atoms.get_potential_energies(),
+            [0.35 * -0.6 + 0.65 * 0.03, 0.03, 0.03],
+            atol=1e-6,
+        )
+        np.testing.assert_allclose(atoms.get_forces(), np.zeros((3, 3)), atol=1e-12)
+        np.testing.assert_allclose(atoms.get_stress(), np.zeros(6), atol=1e-12)
+    finally:
+        _release(atoms.calc)
+
+
+@pytest.mark.parametrize("mode", ["whole-module", "staged"])
+def test_staged_alchemical_zbl_counts_weighted_concrete_edges(
+    staged_capture_path, tmp_path, mode
+):
+    """ZBL scales the energy by the edge weight: the endpoints equal pure species."""
+
+    from test_staged_alchemical_native import _zbl_only_model
+
+    model_path = _zbl_only_model(staged_capture_path, tmp_path / "staged-zbl-only.json")
+    apart = _staged_water()
+    apart.positions[:] = [[0.0, 0.0, 0.0], [3.0, 0.0, 0.0], [0.0, 3.0, 0.0]]
+    apart.calc = _mode_calculator(model_path, mode)
+    config = _staged_config([1.0, 0.0])
+    mixed = _staged_water()
+    mixed.calc = _mode_calculator(model_path, mode, alchemical=config)
+    pure = _staged_water()
+    pure.calc = None
+    try:
+        # Beyond the 2.0 A ZBL range and inside the 4.5 A MACE cutoff: the
+        # readoutless model has no energy without ZBL edges.
+        assert apart.get_potential_energy() == pytest.approx(0.0, abs=1e-6)
+        for weights, atomic_number in [([1.0, 0.0], 8), ([0.0, 1.0], 1)]:
+            config.set_weights(weights)
+            _release(pure.calc)
+            pure = _staged_water()
+            pure.numbers[0] = atomic_number
+            pure.calc = _mode_calculator(model_path, mode)
+            _assert_observables_match(mixed, pure, atol=1e-4)
+    finally:
+        _release(apart.calc, mixed.calc, pure.calc)
+
+
+def test_staged_alchemical_with_device_neighbor_backend_matches_host(
+    alchemical_staged_model_path, monkeypatch
+):
+    """A kokkos neighbor-backend request cannot change the alchemical result.
+
+    On the alchemical path the request is inert: the expanded alchemical
+    topology forces host geometry, so both arms build the identical host
+    graph.  The structural arm below asserts that inertness on every
+    backend; the result arm is bitwise on the host backend and, on a device
+    backend, bounded by the staged route's reproducibility gap.
+    """
+
+    from test_mh0_staged_route import _backend_key
+    from test_staged_device_reproducibility import (
+        STAGED_DEVICE_FORCE_REPRODUCIBILITY_BOUND,
+        STAGED_DEVICE_STRESS_REPRODUCIBILITY_BOUND,
+    )
+
+    monkeypatch.delenv("SYMMETRIX_NEIGHBOR_BACKEND", raising=False)
+    calculators = {
+        mode: _mode_calculator(
+            alchemical_staged_model_path, mode, alchemical=_staged_config()
+        )
+        for mode in ("whole-module", "staged")
+    }
+
+    def edge_state(calculator):
+        """The edge arrays the alchemical route consumes, with labels."""
+
+        cache = calculator._neighbor_cache
+        topology = calculator._alchemical_topology
+        state = [
+            ("host receivers", np.asarray(cache.receivers)),
+            ("host sources", np.asarray(cache.sources)),
+            ("host shifts", np.asarray(cache.shifts)),
+            ("expanded receivers", np.asarray(topology.edge_receivers)),
+            ("expanded sources", np.asarray(topology.edge_sources)),
+            ("expanded edge map", np.asarray(topology.edge_to_original_edge)),
+        ]
+        session = getattr(calculator, "_mh0_staged_session", None)
+        if session is not None:
+            state.append(("route graph backend", session.graph_backend))
+            state.append(("route graph edges", session.graph_edges))
+        return state
+
+    def assert_same_edges(expected, observed):
+        assert [label for label, _ in observed] == [label for label, _ in expected]
+        for (label, default), (_, requested_value) in zip(expected, observed):
+            if isinstance(default, np.ndarray):
+                np.testing.assert_array_equal(requested_value, default, err_msg=label)
+            else:
+                assert requested_value == default, label
+
+    try:
+
+        def observe():
+            # calculate() always recomputes; the ASE cache would serve the
+            # first pass again.
+            observed = {}
+            for mode, calculator in calculators.items():
+                calculator.calculate(
+                    _staged_water(), properties=["energy", "forces", "stress"]
+                )
+                observed[mode] = (
+                    calculator.results["energy"],
+                    np.array(calculator.results["forces"], copy=True),
+                    np.array(calculator.results["stress"], copy=True),
+                )
+            return observed
+
+        host = observe()
+        host_edges = {mode: edge_state(c) for mode, c in calculators.items()}
+        monkeypatch.setenv("SYMMETRIX_NEIGHBOR_BACKEND", "kokkos")
+        requested = observe()
+        requested_edges = {mode: edge_state(c) for mode, c in calculators.items()}
+
+        # The request is inert on the alchemical path: every backend keeps
+        # the host graph, and the edge arrays the route consumes are the
+        # default arm's, unchanged.
+        for mode, calculator in calculators.items():
+            assert calculator.neighbor_graph_backend == "host"
+            assert_same_edges(host_edges[mode], requested_edges[mode])
+
+        if _backend_key() == "host":
+            for mode, (energy, forces, stress) in requested.items():
+                assert energy == pytest.approx(host[mode][0], abs=1e-9)
+                np.testing.assert_allclose(forces, host[mode][1], rtol=0, atol=1e-9)
+                np.testing.assert_allclose(stress, host[mode][2], rtol=0, atol=1e-9)
+        else:
+            for mode, (energy, forces, stress) in requested.items():
+                assert energy == host[mode][0]
+                # The staged device reproducibility gap — the unordered fp32
+                # atomics of jit_stage_render_r0.cpp:471-475 and
+                # jit_stage_render_r1.cpp:2007-2016, plus the fp64 finalize
+                # scatter of mace_kokkos_foundation_pipeline.cpp:994-996 —
+                # makes two samples of one drifting evaluation agree only
+                # within the recorded bound; the documenting test is
+                # test_staged_device_reproducibility.py.
+                np.testing.assert_allclose(
+                    forces,
+                    host[mode][1],
+                    rtol=0,
+                    atol=STAGED_DEVICE_FORCE_REPRODUCIBILITY_BOUND,
+                )
+                np.testing.assert_allclose(
+                    stress,
+                    host[mode][2],
+                    rtol=0,
+                    atol=STAGED_DEVICE_STRESS_REPRODUCIBILITY_BOUND,
+                )
+    finally:
+        _release(*calculators.values())

@@ -899,9 +899,85 @@ void MACEKokkos<Precision>::reverse_factorized_direct(
                         neigh_indices.extent(0)),
                     "r1_reverse");
             int persistent_blocks = base_persistent_blocks;
-            if (jit_device_plugin->r1_reverse_physical_launch_count() == 1)
+            // The sources-per-block heuristic only applies to the contract
+            // grid: a residency-derived (or calibrated) grid is already one
+            // resident wave and must not be enlarged past it.
+            bool contract_grid = true;
+            if (const auto recorded =
+                    kernel_launch_profile_diagnostic_records.find("r1_reverse");
+                recorded != kernel_launch_profile_diagnostic_records.end())
+                contract_grid =
+                    recorded->second.selection_source == "static"
+                    || recorded->second.selection_source == "static_fallback";
+            if (contract_grid
+                && jit_device_plugin->r1_reverse_physical_launch_count() == 1)
                 persistent_blocks = resolve_r1_reverse_grid_blocks(
                     num_feature_nodes, base_persistent_blocks);
+#ifdef KOKKOS_ENABLE_CUDA
+            if (compact_geometry && edge_weights.extent(0) == 0
+                && jit_device_plugin->supports_prepared_r1_reverse()
+                && execution_direct_source_offsets.data()!=nullptr
+                && execution_prepared_neighbor_offsets.data()!=nullptr
+                && (num_edges==0
+                    || (execution_direct_source_edges.data()!=nullptr
+                        && execution_edge_receivers.data()!=nullptr
+                        && execution_prepared_neighbor_edges.data()!=nullptr))) {
+                require_execution_device_packet(
+                    execution_prepared_r1_active.extent(0)
+                            >= static_cast<std::size_t>(num_edges)
+                        && execution_prepared_r1_pair_types.extent(0)
+                            >= static_cast<std::size_t>(num_edges)
+                        && execution_prepared_r1_spline_intervals.extent(0)
+                            >= static_cast<std::size_t>(num_edges)
+                        && execution_prepared_r1_local_coordinates.extent(0)
+                            >= static_cast<std::size_t>(num_edges)
+                        && execution_prepared_neighbor_offsets.extent(0)
+                            >= static_cast<std::size_t>(num_nodes)
+                                *(static_cast<std::size_t>(num_active_types)+1)
+                        && execution_prepared_neighbor_edges.extent(0)
+                            >= static_cast<std::size_t>(num_edges),
+                    "prepared R1 reverse metadata extent is too small");
+                const SymmetrixJitCudaR1PreparedReverseArgsV3 prepared_args {
+                    sizeof(SymmetrixJitCudaR1PreparedReverseArgsV3),
+                    SYMMETRIX_JIT_CUDA_PREPARED_EDGE_STAGED_REVERSE_V3,
+                    32u, 4u,
+                    static_cast<std::uint32_t>(num_active_types),
+                    static_cast<std::uint32_t>(sizeof(Precision)), 1u,
+                    recompute_harmonic_gradients
+                        ? SYMMETRIX_JIT_CUDA_PREPARED_REVERSE_RECOMPUTE_GRADIENTS_V3
+                        : SYMMETRIX_JIT_CUDA_PREPARED_REVERSE_SUPPLIED_GRADIENTS_V3,
+                    num_nodes, num_edges, radial, r.data(),
+                    execution_direct_source_offsets.data(),
+                    execution_direct_source_edges.data(),
+                    execution_edge_receivers.data(),
+                    execution_prepared_r1_active.data(),
+                    execution_prepared_r1_pair_types.data(),
+                    execution_prepared_r1_spline_intervals.data(),
+                    execution_prepared_r1_local_coordinates.data(),
+                    unit_direction.data(), Y.data(), Y_grad.data(),
+                    H1.data(), H1_adj.data(), dPhi1.data(), node_forces.data(),
+                    neigh_indices.data(),
+                    execution_prepared_neighbor_offsets.data(),
+                    execution_prepared_neighbor_edges.data(),
+                    jit_device_plugin->contract_fingerprint().data(),
+                    jit_device_plugin->artifact_id().data()};
+                ExecutionDeviceBackend::DeviceGuard device_guard(
+                    ExecutionDeviceBackend::device_ordinal(execution_space));
+                ExecutionDeviceBackend::check_status(
+                    jit_device_plugin->launch_r1_prepared_reverse(
+                        &prepared_args,
+                        reinterpret_cast<void*>(
+                            ExecutionDeviceBackend::native_stream(execution_space)),
+                        persistent_blocks),
+                    "Launching the Execution prepared R1 reverse plugin");
+                factorized_jit_prepared_r1_reverse_launch_count += 1;
+                if (num_edges > 0) {
+                    factorized_jit_launch_count += 1;
+                    factorized_jit_reverse_launch_count += 1;
+                }
+                return;
+            }
+#endif
             ExecutionDeviceBackend::DeviceGuard device_guard(
                 ExecutionDeviceBackend::device_ordinal(execution_space));
             ExecutionDeviceBackend::check_status(

@@ -30,14 +30,14 @@ i.e. the checkpoint's own maps on the scalar block of the pre-linear_up features
 second interaction.  The old ``readout_1_weights`` / ``H2_weights_for_H1`` keys
 are omitted so that no reader can interpret them in the wrong basis.  Both
 bases cover multi-head JSON (each head payload carries the basis' readout key)
-and both radial representations (compact and pair-splines).
+with the compact radial representation.
 
-Format-1/2 files are still evaluated with the old arithmetic; the native
+Format-2 compact files are still evaluated with the old arithmetic; the native
 loaders print a warning with ``legacy_cancellation`` (computed from the file)
-and recommend re-export.  ``recompose_legacy_payload`` converts every
-format-1/2 kind without the checkpoint: the products C r, C S_z (or U0 r,
+and recommend re-export.  ``recompose_legacy_payload`` converts a format-2
+compact payload without the checkpoint: the products C r, C S_z (or U0 r,
 U0 S_z) undo the exporter's inverse up to the rounding already present in the
-old file.
+old file.  Pair-spline payloads are refused; re-export them.
 """
 
 from __future__ import annotations
@@ -239,12 +239,31 @@ def _check_head_payloads(data: dict, readout_key: str) -> None:
         _finite_array(payload[readout_key], f"{name}.{readout_key}", K)
 
 
+def _refuse_pair_splines(data: dict) -> None:
+    """Refuse a pair-spline payload before any other check names its remedy.
+
+    Format 1 defaults to the pair-spline representation; a format-4 payload
+    states it explicitly.  Both are rejected: the tables are no longer
+    produced, and a format-4 pair-spline file would otherwise fail the schema
+    with a generic radial message.
+    """
+    version = int(data.get("symmetrix_format_version", 1))
+    radial = data.get("radial_representation", "pair-splines" if version == 1 else None)
+    if radial == "pair-splines":
+        raise H1AffineError(
+            "the standard-MACE pair-spline radial representation (export format "
+            "v1) is no longer supported; re-export the checkpoint with "
+            "symmetrix_extract_mace"
+        )
+
+
 def h1_affine_mode_of(data: dict) -> str:
     """Strict format-4 check (mirror of libsymmetrix mace_h1_affine_schema.hpp).
 
-    Returns the basis, or "legacy" for a format-1/2 payload (loaded with a
-    warning by the native loaders); nonlinear payloads are not standard MACE.
+    Returns the basis, or "legacy" for a compact format-2 payload (loaded with
+    a warning by the native loaders); nonlinear payloads are not standard MACE.
     """
+    _refuse_pair_splines(data)
     if data.get("model_type") == "MACE_Nonlinear":
         raise H1AffineError(
             "MACE_Nonlinear (format 3) keeps linear_up as its own layer and has no "
@@ -287,10 +306,10 @@ def h1_affine_mode_of(data: dict) -> str:
         raise H1AffineError(
             f"model_type {data.get('model_type')!r} is not standard MACE"
         )
-    if data.get("radial_representation") not in ("compact", "pair-splines"):
+    if data.get("radial_representation") != "compact":
         raise H1AffineError(
-            "format version 4 requires radial_representation 'compact' or "
-            f"'pair-splines', got {data.get('radial_representation')!r}"
+            "format version 4 requires radial_representation 'compact', got "
+            f"{data.get('radial_representation')!r}"
         )
     needed = basis_for(data)
     if mode == H1_AFFINE_MODE_M0_COMPOSITE and needed != mode:
@@ -316,7 +335,7 @@ def h1_affine_mode_of(data: dict) -> str:
 
 
 def validate_payload(data: dict) -> dict:
-    """Strict validation; returns a small summary (format 1/2: the warning and
+    """Strict validation; returns a small summary (format 2: the warning and
     its cancellation estimate)."""
     mode = h1_affine_mode_of(data)
     K, L_max, num_elements = _dims(data)
@@ -423,16 +442,16 @@ def identity_check(
 def recompose_legacy_payload(
     data: dict, *, source_sha256: str, source_bytes: int, source_path: str | None = None
 ) -> tuple[dict, dict]:
-    """Convert a format-1/2 standard MACE / MACEField payload to format 4.
+    """Convert a format-2 compact standard MACE / MACEField payload to format 4.
 
-    Covers every old kind: compact (v2) and pair-splines (v1) radial data,
-    two-interaction models (m0_composite: q = C r, T_z = C S_z; residual-first
-    and MACEField: pre_linear_up with r0 s = U0 r, S0_z = U0 S_z), single-layer
-    models (zero maps) and multi-head JSON (every head's readout_1_weights is
-    converted with the same map).  Only the readout/skip keys and the version
-    header change; the inverse-rounding error of the source export is kept,
-    nothing else is changed.
+    Covers every format-2 compact kind: two-interaction models (m0_composite:
+    q = C r, T_z = C S_z; residual-first and MACEField: pre_linear_up with
+    r0 s = U0 r, S0_z = U0 S_z), single-layer models (zero maps) and multi-head
+    JSON (every head's readout_1_weights is converted with the same map).  Only
+    the readout/skip keys and the version header change; the inverse-rounding
+    error of the source export is kept, nothing else is changed.
     """
+    _refuse_pair_splines(data)
     if data.get("model_type") == "MACE_Nonlinear":
         raise H1AffineError(
             "MACE_Nonlinear (format 3) stores linear_up as its own layer (no inverse); "
@@ -449,7 +468,6 @@ def recompose_legacy_payload(
         raise H1AffineError(
             f"format version {version} must not declare h1_affine fields"
         )
-    radial = "compact" if version == 2 else "pair-splines"
     if version == 2 and data.get("radial_representation") != "compact":
         raise H1AffineError("format version 2 requires radial_representation 'compact'")
     mode = basis_for(data)
@@ -491,7 +509,6 @@ def recompose_legacy_payload(
     out["symmetrix_format_version"] = FORMAT_VERSION
     out["h1_affine_mode"] = mode
     out["h1_affine_version"] = H1_AFFINE_VERSION
-    out["radial_representation"] = radial
     out[readout_key] = q.tolist()
     out[skip_key] = [T[z].reshape(-1).tolist() for z in range(T.shape[0])]
     section = data.get("prediction_heads")

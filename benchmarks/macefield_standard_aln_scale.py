@@ -3,7 +3,6 @@
 
 import argparse
 import gc
-import hashlib
 import importlib.util
 import json
 import os
@@ -152,15 +151,11 @@ def _timing_scope(response, response_routing):
 
 def _configure_policy(evaluator, backend, kind, policy, m1_tile_channels=32):
     if backend == "openmp":
-        if policy == "all_interactions":
-            return
         if policy == "optimized":
             evaluator._set_standard_m0_executor("automatic")
             evaluator._set_standard_r0_executor("automatic")
             return
-        raise ValueError(
-            "OpenMP benchmark policy must be all_interactions or optimized"
-        )
+        raise ValueError("OpenMP benchmark policy must be optimized")
     if policy == "retained":
         evaluator._set_standard_m0_executor("runtime")
         evaluator._set_standard_r0_executor("v1")
@@ -207,11 +202,7 @@ def _worker(args):
     if execution_space != expected_space:
         raise RuntimeError(f"expected Kokkos {expected_space}, got {execution_space}")
 
-    streamed_edges = (
-        "generic"
-        if args.backend == "openmp" and args.policy == "all_interactions"
-        else "direct"
-    )
+    streamed_edges = "direct"
     calculator = Symmetrix(
         args.model,
         dtype="float32",
@@ -260,28 +251,15 @@ def _worker(args):
     xyz = np.ascontiguousarray(inputs[5], dtype=float).reshape(-1)
     distances = np.ascontiguousarray(inputs[6], dtype=float)
     field = np.ascontiguousarray(args.electric_field, dtype=float)
-    if streamed_edges == "direct":
-        token = evaluator._prepare_factorized_graph(*inputs[:5])
-        if expected_field:
+    token = evaluator._prepare_factorized_graph(*inputs[:5])
+    if expected_field:
 
-            def evaluate_base():
-                evaluator._compute_prepared_factorized_field(
-                    token, xyz, distances, field
-                )
-        else:
-
-            def evaluate_base():
-                evaluator._compute_prepared_factorized(token, xyz, distances)
+        def evaluate_base():
+            evaluator._compute_prepared_factorized_field(token, xyz, distances, field)
     else:
-        native_args = (*inputs[:5], xyz, distances)
-        if expected_field:
 
-            def evaluate_base():
-                evaluator.compute_node_energies_forces_field(*native_args, field)
-        else:
-
-            def evaluate_base():
-                evaluator.compute_node_energies_forces(*native_args)
+        def evaluate_base():
+            evaluator._compute_prepared_factorized(token, xyz, distances)
 
     response_result = None
     if args.response == "none":
@@ -888,158 +866,6 @@ def _capacity(args):
     print(json.dumps(payload["qualification"], indent=2))
 
 
-def _sha256(path):
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-def _parity(args):
-    _bootstrap()
-    import numpy as np
-    from ase.build import bulk
-    from mace.calculators import MACECalculator
-    from symmetrix import Symmetrix
-    from symmetrix import symmetrix as native_symmetrix
-    from symmetrix.extract_mace_data import _load_mace_checkpoint
-
-    checkpoint = args.checkpoint.resolve()
-    compact = args.model.resolve()
-    field = np.asarray(args.electric_field, dtype=np.float64)
-    atoms = bulk("AlN", "wurtzite", a=3.112, c=4.982)
-    atoms.info["electric_field"] = field
-
-    model = _load_mace_checkpoint(checkpoint, "cuda")
-    reference_calculator = MACECalculator(
-        models=[model],
-        model_type="MACEField",
-        head=args.head,
-        device="cuda",
-        default_dtype="float32",
-    )
-    atoms.calc = reference_calculator
-    reference = {
-        "energy": float(atoms.get_potential_energy()),
-        "forces": atoms.get_forces().copy(),
-        "stress": atoms.get_stress().copy(),
-    }
-
-    def evaluate(calculator, mode):
-        calculator.evaluator.set_streamed_edges(mode)
-        inputs = calculator._mace_inputs(atoms)
-        calculator.evaluator.compute_node_energies_forces_field(
-            *inputs[:5],
-            np.asarray(inputs[5]).reshape(-1),
-            inputs[6],
-            field,
-        )
-        collected = calculator._collect_mace_results(atoms, inputs)
-        return {
-            "energy": float(collected["energy"]),
-            "forces": np.asarray(collected["forces"]).copy(),
-            "stress": np.asarray(collected["stress"]).copy(),
-            "field_adjoint": np.asarray(calculator.evaluator.electric_field_adj).copy(),
-        }
-
-    # The retired serial evaluator is the family's artifact-free ``reference``
-    # routing, so the two serial spellings collapse into the one reference row
-    # that is now the comparison baseline.
-    configurations = [
-        ("reference", "float64", "off", "reference"),
-        ("materialized", "float32", "off", "kokkos-materialized"),
-        ("all_interactions", "float32", "off", "kokkos-all-interactions"),
-        ("factorized", "float32", "off", "kokkos-factorized-r1-generic"),
-        ("factorized", "float32", "required", "kokkos-factorized-r1-nvrtc"),
-    ]
-    records = []
-    lifecycle = None
-    # ``set_streamed_edges`` takes the native execution-mode spelling, which the
-    # reference routing spells ``generic`` for the compact families.
-    native_modes = {"reference": "generic"}
-    for mode, dtype, jit_policy, label in configurations:
-        calculator = Symmetrix(
-            compact,
-            dtype=dtype,
-            streamed_edges=mode,
-            jit=jit_policy,
-        )
-        if mode == "factorized":
-            calculator.evaluator._set_standard_m0_executor("automatic")
-            calculator.evaluator._set_standard_r0_executor("automatic")
-
-        if label == "kokkos-factorized-r1-nvrtc":
-            retained_before = evaluate(calculator, "materialized")
-            actual = evaluate(calculator, "factorized")
-            selection = {
-                "m0": calculator.evaluator.standard_m0_selected_executor,
-                "r0": calculator.evaluator.standard_r0_selected_executor,
-            }
-            generated_repeat = evaluate(calculator, "factorized")
-            retained_after = evaluate(calculator, "materialized")
-
-            def maximum_difference(lhs, rhs, key):
-                return float(
-                    np.max(np.abs(np.asarray(lhs[key]) - np.asarray(rhs[key])))
-                )
-
-            lifecycle = {
-                "jit_status": calculator.jit_status,
-                "jit_backend": calculator.jit_compiler_backend,
-                "jit_artifact_id": calculator.jit_artifact_id,
-                "selection_during_generated": selection,
-                "generated_repeat": {
-                    key: maximum_difference(actual, generated_repeat, key)
-                    for key in ("energy", "forces", "stress", "field_adjoint")
-                },
-                "retained_restored": {
-                    key: maximum_difference(retained_before, retained_after, key)
-                    for key in ("energy", "forces", "stress", "field_adjoint")
-                },
-            }
-        else:
-            actual = evaluate(calculator, native_modes.get(mode, mode))
-        records.append(
-            {
-                "label": label,
-                "energy": actual["energy"],
-                "energy_abs_error": abs(actual["energy"] - reference["energy"]),
-                "forces_max_abs_error": float(
-                    np.max(np.abs(actual["forces"] - reference["forces"]))
-                ),
-                "stress_max_abs_error": float(
-                    np.max(np.abs(actual["stress"] - reference["stress"]))
-                ),
-                "jit_status": calculator.jit_status,
-                "jit_backend": calculator.jit_compiler_backend,
-            }
-        )
-
-    output = {
-        "provenance": {
-            "checkpoint": str(checkpoint),
-            "checkpoint_sha256": _sha256(checkpoint),
-            "compact_model": str(compact),
-            "compact_model_sha256": _sha256(compact),
-            "execution_space": native_symmetrix._kokkos_default_execution_space(),
-            "head": args.head,
-            "electric_field": field.tolist(),
-        },
-        "reference": {"energy": reference["energy"]},
-        "records": records,
-        "lifecycle": lifecycle,
-    }
-    args.output.resolve().parent.mkdir(parents=True, exist_ok=True)
-    args.output.resolve().write_text(json.dumps(output, indent=2) + "\n")
-    print(json.dumps(output, indent=2))
-    del calculator
-    del reference_calculator
-    del model
-    gc.collect()
-    native_symmetrix._finalize_kokkos()
-
-
 def _parser():
     parser = argparse.ArgumentParser()
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -1049,7 +875,6 @@ def _parser():
     worker.add_argument(
         "--policy",
         choices=(
-            "all_interactions",
             "retained",
             "m0_only",
             "r0_only",
@@ -1095,7 +920,6 @@ def _parser():
         "--policies",
         nargs="+",
         choices=(
-            "all_interactions",
             "retained",
             "m0_only",
             "r0_only",
@@ -1165,14 +989,6 @@ def _parser():
         "--electric-field", nargs=3, type=float, default=(0.01, -0.02, 0.03)
     )
     capacity.add_argument("--timeout", type=float, default=3600.0)
-    parity = subparsers.add_parser("parity")
-    parity.add_argument("--checkpoint", type=Path, required=True)
-    parity.add_argument("--model", type=Path, required=True)
-    parity.add_argument("--output", type=Path, required=True)
-    parity.add_argument("--head", default="Default")
-    parity.add_argument(
-        "--electric-field", nargs=3, type=float, default=(0.013, -0.021, 0.008)
-    )
     return parser
 
 
@@ -1182,10 +998,8 @@ def main():
         _worker(args)
     elif args.command == "run":
         _run(args)
-    elif args.command == "capacity":
-        _capacity(args)
     else:
-        _parity(args)
+        _capacity(args)
 
 
 if __name__ == "__main__":

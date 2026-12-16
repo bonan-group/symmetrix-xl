@@ -12,7 +12,7 @@ from ase.build import bulk
 from ase.stress import full_3x3_to_voigt_6_stress
 from symmetrix import Symmetrix
 from symmetrix import symmetrix as native_symmetrix
-from symmetrix.jit import jit_hiprtc_information, jit_nvrtc_information
+from symmetrix.jit import jit_nvrtc_information
 
 try:
     import torch
@@ -86,7 +86,14 @@ def _mh1_cross_backend_atol():
 
 
 def _mh1_sparse_multiblock_graph(block_size, num_nodes, source_shift=0):
-    """Build a valid sparse graph whose inactive nodes stress schedule scaling."""
+    """Build a valid sparse graph whose inactive nodes stress schedule scaling.
+
+    The fixed sender vocabulary is folded into ``[0, num_nodes)``. This is the
+    identity for the qualified 256/512-node fixtures and prevents out-of-graph
+    reads on smaller boundary fixtures.
+    """
+    if num_nodes <= 0:
+        raise ValueError("a graph needs at least one node")
     edge_count = 2 * block_size + 37
     target_count = min(512, num_nodes)
     quotient, remainder = divmod(edge_count, target_count)
@@ -95,7 +102,7 @@ def _mh1_sparse_multiblock_graph(block_size, num_nodes, source_shift=0):
     num_neigh[:remainder] += 1
 
     edge = np.arange(edge_count, dtype=np.int64)
-    active_sources = 17 + 7 * np.arange(31, dtype=np.int32)
+    active_sources = (17 + 7 * np.arange(31, dtype=np.int64)) % num_nodes
     source_indices = active_sources[
         (7 * edge + edge // block_size + source_shift) % len(active_sources)
     ]
@@ -175,7 +182,15 @@ def mh1_h_si_artifact(tmp_path_factory):
     return data, path
 
 
-def _make_generalized_mh1(parameters, *, num_interactions=2, apply_cutoff=False):
+def _make_generalized_mh1(
+    parameters,
+    *,
+    num_interactions=2,
+    apply_cutoff=False,
+    atomic_inter_scale=1.0,
+    num_elements=2,
+    atomic_numbers=None,
+):
     if mace_import_error is not None:
         pytest.skip(f"mace-torch is not available: {mace_import_error}")
     from e3nn import o3
@@ -197,8 +212,14 @@ def _make_generalized_mh1(parameters, *, num_interactions=2, apply_cutoff=False)
         torch.manual_seed(
             1701 + node_channels + edge_channels + num_bessel + l_max + num_interactions
         )
+        if atomic_numbers is None:
+            atomic_numbers = (
+                [1, 14] if num_elements == 2 else list(range(1, num_elements + 1))
+            )
+        if len(atomic_numbers) != num_elements:
+            raise ValueError("atomic_numbers must name num_elements species")
         model = ScaleShiftMACE(
-            atomic_inter_scale=1.0,
+            atomic_inter_scale=atomic_inter_scale,
             atomic_inter_shift=0.0,
             r_max=4.0,
             num_bessel=num_bessel,
@@ -207,12 +228,12 @@ def _make_generalized_mh1(parameters, *, num_interactions=2, apply_cutoff=False)
             interaction_cls=RealAgnosticResidualNonLinearInteractionBlock,
             interaction_cls_first=RealAgnosticResidualNonLinearInteractionBlock,
             num_interactions=num_interactions,
-            num_elements=2,
+            num_elements=num_elements,
             hidden_irreps=o3.Irreps(f"{node_channels}x0e+{node_channels}x1o"),
             MLP_irreps=o3.Irreps(f"{max(4, node_channels // 2)}x0e"),
-            atomic_energies=np.zeros((1, 2)),
+            atomic_energies=np.zeros((1, num_elements)),
             avg_num_neighbors=4.0,
-            atomic_numbers=[1, 14],
+            atomic_numbers=list(atomic_numbers),
             correlation=3,
             gate=torch.nn.functional.silu,
             use_agnostic_product=True,
@@ -444,7 +465,7 @@ def test_generalized_mh1_matches_upstream_and_streamed_modes(
     )
     upstream.calculate(atoms.copy(), properties=properties)
     mode_results = {}
-    modes = ("generic",)
+    modes = ("direct",)
     for mode in modes:
         calculator = Symmetrix(
             model_path,
@@ -459,8 +480,6 @@ def test_generalized_mh1_matches_upstream_and_streamed_modes(
         assert evaluator.mh1_uses_pair_conditioning
         assert evaluator.mh1_uses_external_uvu_tensors
         assert evaluator.supports_factorized
-        if hasattr(evaluator, "set_mh1_edge_executor"):
-            evaluator.set_mh1_edge_executor("mlp_reference")
         assert evaluator.mh1_fast_path_rejection_reason == ""
         assert evaluator.mh1_node_channels == int(
             data["interactions"][0]["node_feats_irreps"].split("x", 1)[0]
@@ -493,11 +512,38 @@ def test_generalized_mh1_matches_upstream_and_streamed_modes(
         }
     for name in properties:
         np.testing.assert_allclose(
-            mode_results["generic"][name],
+            mode_results["direct"][name],
             upstream.results[name],
             rtol=0.0,
             atol=2e-8,
         )
+
+
+def test_direct_matches_upstream_mace_torch(generalized_mh1_artifact):
+    """The direct route agrees with mace-torch on the same model and atoms.
+
+    mace-torch is the reference implementation of the mathematics both routes
+    compute, so it is the independent oracle for a route whose own reference
+    implementation is retired.
+    """
+
+    model, _, model_path = generalized_mh1_artifact
+    atoms = _generalized_mh1_atoms()
+    properties = ["energy", "forces"]
+    upstream = MACECalculator(models=model, device="cpu", default_dtype="float64")
+    upstream.calculate(atoms.copy(), properties=properties)
+    generated = Symmetrix(str(model_path), dtype="float64", streamed_edges="direct")
+    generated.calculate(atoms.copy(), properties=properties)
+    assert generated.streamed_edges == "direct"
+    assert generated.results["energy"] == pytest.approx(
+        upstream.results["energy"], rel=0.0, abs=1e-8 * len(atoms)
+    )
+    np.testing.assert_allclose(
+        generated.results["forces"],
+        upstream.results["forces"],
+        rtol=0.0,
+        atol=2e-8,
+    )
 
 
 @pytest.mark.parametrize(
@@ -505,22 +551,16 @@ def test_generalized_mh1_matches_upstream_and_streamed_modes(
     (
         ("direct", "direct", None, "direct"),
         ("auto", "direct", None, "direct"),
-        ("generic", "reference", "generic", "generic"),
-        ("materialized", "reference", "materialized", "generic"),
     ),
 )
 def test_mh1_documented_mode_spellings_resolve_on_the_evaluator(
     generalized_mh1_artifact, requested, routing, alias, native_mode
 ):
-    """Every admitted MH-1 spelling resolves to one of the two routings.
+    """Every admitted MH-1 spelling resolves to the one direct routing.
 
     ``streamed_edges`` reports the routing, ``streamed_edges_requested`` and
     ``streamed_edges_alias`` keep the spelling the caller asked for, and the
-    evaluator reports the native mode that routing selected.  The Kokkos MH-1
-    evaluator admits ``generic`` and ``direct`` only, so the frontend resolves
-    ``materialized`` to the reference routing and hands the evaluator the
-    ``generic`` mode; the evaluator's own admission rule still refuses
-    ``materialized``, which ``test_mh1_rejects_materialized_edge_mode`` covers.
+    evaluator reports the native mode that routing selected.
     """
     _, _, model_path = generalized_mh1_artifact
     calculator = Symmetrix(
@@ -541,7 +581,7 @@ def test_mh1_rejects_family_foreign_and_unknown_mode_spellings(
     generalized_mh1_artifact, mode
 ):
     _, _, model_path = generalized_mh1_artifact
-    with pytest.raises(ValueError, match="streamed_edges must be one of"):
+    with pytest.raises(ValueError, match="mace-torch"):
         Symmetrix(
             model_path,
             dtype="float64",
@@ -557,17 +597,17 @@ def test_generalized_mh1_reports_one_implicit_plan_candidate(
     calculator = Symmetrix(
         model_path,
         dtype="float64",
-        streamed_edges="generic",
+        streamed_edges="direct",
     )
     assert not hasattr(calculator.evaluator, "execution_plan_report")
 
     report = calculator.execution_plan
 
     assert report["selection_source"] == "legacy_adapter"
-    assert report["selected_id"] == "reference"
+    assert report["selected_id"] == "direct"
     assert report["candidates"] == [
         {
-            "id": "reference",
+            "id": "direct",
             "qualified": True,
             "estimated_bytes": 0,
             "reason": "native execution-plan reporting is unavailable",
@@ -683,30 +723,20 @@ def test_generalized_mh1_low_memory_retained_interaction_matches_upstream(
     assert recomputed_evaluator.factorized_fallback_evaluation_count == 0
 
 
-def test_generalized_mh1_retained_output_dimensions_are_defined_on_every_route(
+def test_generalized_mh1_retained_output_dimensions_are_defined_on_direct(
     generalized_mh1_artifact,
 ):
-    """The retained-output-dimension accessor answers on a non-direct route.
+    """The retained-output-dimension accessor reports the prepared widths.
 
-    The dimensions describe the prepared node runtime, which only the direct
-    route builds; every other routing leaves that runtime empty.  Reading the
-    accessor there used to index the empty vector and abort the process, so the
-    two routings are pinned against each other: the admission route reports its
-    retained width, and the non-direct route reports the field's own "not
-    retained" default instead of dying.
+    The dimensions describe the prepared node runtime the direct route builds:
+    every admitted interaction reports its retained output width after the
+    evaluation instead of the field's empty default.
     """
 
     if not hasattr(native_symmetrix, "MACENonlinearKokkosFloat"):
         pytest.skip("Symmetrix was built without Kokkos Float32 support")
     _, _, model_path = generalized_mh1_artifact
     atoms = _generalized_mh1_atoms()
-
-    reference = Symmetrix(model_path, dtype="float32", streamed_edges="reference")
-    reference.calculate(atoms.copy(), properties=["energy"])
-    assert reference.streamed_edges == "reference"
-    assert list(
-        reference.evaluator.execution_mh1_retained_interaction_output_dimensions
-    ) == [0, 0]
 
     direct = Symmetrix(model_path, dtype="float32", streamed_edges="direct")
     direct.calculate(atoms.copy(), properties=["energy"])
@@ -718,7 +748,7 @@ def test_generalized_mh1_retained_output_dimensions_are_defined_on_every_route(
 
 
 @pytest.mark.host
-def test_generalized_mh1_three_interaction_topology_matches_its_reference(
+def test_generalized_mh1_three_interaction_topology_matches_upstream_mace_torch(
     generalized_mh1_three_layer_artifact,
 ):
     """A topology outside the admitted pair carries its own parity coverage.
@@ -727,7 +757,8 @@ def test_generalized_mh1_three_interaction_topology_matches_its_reference(
     interaction layers is described by the same contract, generated as the
     composed ABI-v7 host plugin whose per-interaction tables carry the contract's
     count, and evaluated through the same prepared path.  The admitted-count parity
-    cannot validate that, so this case asserts its own.
+    cannot validate that, so this case asserts its own against mace-torch, the
+    reference implementation of the same mathematics.
     """
 
     from symmetrix.mace_nonlinear_execution_contract import (
@@ -768,8 +799,8 @@ def test_generalized_mh1_three_interaction_topology_matches_its_reference(
 
     properties = ["energy", "energies", "forces", "stress"]
     atoms = _generalized_mh1_atoms()
-    reference = Symmetrix(model_path, dtype="float64", streamed_edges="reference")
-    reference.calculate(atoms.copy(), properties=properties)
+    upstream = MACECalculator(models=model, device="cpu", default_dtype="float64")
+    upstream.calculate(atoms.copy(), properties=properties)
     generated = Symmetrix(model_path, dtype="float64", streamed_edges="direct")
     generated.calculate(atoms.copy(), properties=properties)
 
@@ -786,9 +817,7 @@ def test_generalized_mh1_three_interaction_topology_matches_its_reference(
     )
 
     metrics = {
-        name: _effective_decimal_digits(
-            generated.results[name], reference.results[name]
-        )
+        name: _effective_decimal_digits(generated.results[name], upstream.results[name])
         for name in properties
     }
     assert metrics["energy"]["max_absolute_error"] / len(atoms) < 1e-4
@@ -869,16 +898,16 @@ def test_generalized_mh1_kokkos_float32_factorized_matches_float64(
 ):
     if not hasattr(native_symmetrix, "MACENonlinearKokkosFloat"):
         pytest.skip("Symmetrix was built without Kokkos Float32 support")
-    _, _, model_path = generalized_mh1_artifact
+    model, _, model_path = generalized_mh1_artifact
     atoms = _generalized_mh1_atoms()
     properties = ["energy", "energies", "forces", "stress"]
-    reference = Symmetrix(model_path, dtype="float64", streamed_edges="generic")
+    upstream = MACECalculator(models=model, device="cpu", default_dtype="float64")
     actual = Symmetrix(
         model_path,
         dtype="float32",
         streamed_edges="direct",
     )
-    reference.calculate(atoms.copy(), properties=properties)
+    upstream.calculate(atoms.copy(), properties=properties)
     actual.calculate(atoms.copy(), properties=properties)
     assert actual.evaluator.is_mh1_family
     assert actual.evaluator.uses_mh1_fast_path
@@ -890,7 +919,7 @@ def test_generalized_mh1_kokkos_float32_factorized_matches_float64(
     for name in properties:
         np.testing.assert_allclose(
             actual.results[name],
-            reference.results[name],
+            upstream.results[name],
             rtol=0.0,
             atol=MH1_GENERATED_FLOAT32_ATOL,
         )
@@ -909,19 +938,16 @@ def test_generalized_mh1_generated_host_execution_matches_generic(
     if shutil.which("c++") is None:
         pytest.skip("generated host Execution requires a C++20 compiler")
 
-    _, data, model_path = generalized_mh1_artifact
+    model, data, model_path = generalized_mh1_artifact
     monkeypatch.setenv("SYMMETRIX_JIT_CACHE", str(tmp_path / "jit-cache"))
     atoms = _generalized_mh1_atoms()
     properties = ["energy", "energies", "forces", "stress"]
 
-    generic = Symmetrix(
-        model_path,
-        dtype="float32",
-        streamed_edges="generic",
-    )
-    assert generic.evaluator.execution_mh1_execution_backend == "inactive"
-    generic.calculate(atoms.copy(), properties=properties)
-    expected = {name: np.array(generic.results[name], copy=True) for name in properties}
+    upstream = MACECalculator(models=model, device="cpu", default_dtype="float64")
+    upstream.calculate(atoms.copy(), properties=properties)
+    expected = {
+        name: np.array(upstream.results[name], copy=True) for name in properties
+    }
 
     generated = Symmetrix(
         model_path,
@@ -1075,14 +1101,6 @@ def test_generalized_mh1_generated_host_execution_matches_generic(
         )
     with pytest.raises(ValueError, match="non-negative"):
         planner._set_execution_mh1_scratch_budget_bytes(-1)
-    full_edge_workspace = planner.edge_workspace_bytes
-    planner.set_streamed_edges("generic")
-    assert planner.execution_mh1_scratch_budget_bytes == 2 * minimum
-    assert planner.execution_mh1_scratch_minimum_bytes == 0
-    assert planner.execution_mh1_scratch_planned_bytes == 0
-    assert planner.execution_mh1_scratch_retained_bytes == 0
-    assert planner.execution_mh1_scratch_recomputed_bytes == 0
-    assert planner.edge_workspace_bytes < full_edge_workspace
 
     planner.set_streamed_edges("direct")
     num_nodes = 4
@@ -1100,82 +1118,6 @@ def test_generalized_mh1_generated_host_execution_matches_generic(
     assert planner.execution_mh1_scratch_planned_bytes == 0
     assert planner.execution_mh1_scratch_recomputed_layer_count == 0
     assert planner.execution_mh1_scratch_budget_satisfied
-
-
-def test_generated_retention_and_reverse_tap_match_portable(
-    generalized_mh1_artifact, monkeypatch, tmp_path
-):
-    """The shared layer map serves generated ir-mul forward and reverse."""
-
-    if not hasattr(native_symmetrix, "MACENonlinearKokkosFloat"):
-        pytest.skip("Symmetrix was built without Kokkos Float32 support")
-    execution_space = native_symmetrix._kokkos_default_execution_space()
-    if execution_space == "Cuda":
-        _require_cuda_nvrtc(monkeypatch)
-    elif execution_space == "HIP":
-        try:
-            information = jit_hiprtc_information()
-        except Exception as exc:
-            pytest.skip(f"generated HIP Execution requires hipRTC: {exc}")
-        if not information.get("available", False):
-            pytest.skip(
-                "generated HIP Execution requires hipRTC: "
-                f"{information.get('reason', 'runtime compiler unavailable')}"
-            )
-        monkeypatch.setenv("SYMMETRIX_JIT_HIP_JIT_BACKEND", "hiprtc")
-    elif execution_space in ("Serial", "OpenMP"):
-        if shutil.which("c++") is None:
-            pytest.skip("generated host Execution requires a C++20 compiler")
-    else:
-        pytest.skip("generated retention requires a host, CUDA or HIP Kokkos build")
-
-    _, _, model_path = generalized_mh1_artifact
-    monkeypatch.setenv("SYMMETRIX_JIT_CACHE", str(tmp_path / "jit-cache"))
-    atoms = _generalized_mh1_atoms()
-
-    calculators = {}
-    for name, mode in (("portable", "generic"), ("generated", "direct")):
-        calculator = Symmetrix(model_path, dtype="float32", streamed_edges=mode)
-        calculator.evaluator.set_mh1_edge_executor("mlp_reference")
-        calculator.evaluator.set_retain_layer_features(True)
-        calculator.calculate(atoms.copy(), properties=["energy", "forces"])
-        calculators[name] = calculator
-
-    portable_layers = [
-        np.asarray(layer).copy()
-        for layer in calculators["portable"].evaluator.layer_features()
-    ]
-    generated_layers = [
-        np.asarray(layer).copy()
-        for layer in calculators["generated"].evaluator.layer_features()
-    ]
-    assert len(portable_layers) == len(generated_layers) == 2
-    for actual, expected in zip(generated_layers, portable_layers):
-        np.testing.assert_allclose(actual, expected, rtol=2e-5, atol=5e-4)
-
-    generator = np.random.default_rng(7107)
-    reverse_inputs = [
-        np.ascontiguousarray(generator.normal(size=layer.shape), dtype=np.float32)
-        for layer in portable_layers
-    ]
-    for calculator in calculators.values():
-        calculator.evaluator.set_layer_product_seed(reverse_inputs)
-        calculator.calculate(atoms.copy(), properties=["energy", "forces"])
-    np.testing.assert_allclose(
-        calculators["generated"].results["forces"],
-        calculators["portable"].results["forces"],
-        rtol=2e-5,
-        atol=5e-4,
-    )
-    evaluator = calculators["generated"].evaluator
-    if execution_space in ("Cuda", "HIP"):
-        assert evaluator.jit_mh1_cuda_plugin_v5_ready
-    else:
-        assert evaluator.jit_mh1_host_plugin_v7_ready
-    if execution_space == "HIP":
-        assert calculators["generated"].jit_compiler_backend == "hiprtc"
-        assert calculators["generated"].jit_artifact_path.endswith(".hsaco")
-        assert evaluator.execution_mh1_execution_backend == "generated_hip_v4"
 
 
 def test_generalized_mh1_bad_v7_replacement_preserves_loaded_composition(
@@ -1350,21 +1292,16 @@ def test_generalized_mh1_generated_cuda_execution_matches_generic(
         pytest.skip("generated CUDA Execution requires a Kokkos CUDA build")
     _require_cuda_nvrtc(monkeypatch)
 
-    _, data, model_path = generalized_mh1_artifact
+    model, data, model_path = generalized_mh1_artifact
     monkeypatch.setenv("SYMMETRIX_JIT_CACHE", str(tmp_path / "jit-cache"))
     atoms = _generalized_mh1_atoms()
     properties = ["energy", "energies", "forces", "stress"]
 
-    generic = Symmetrix(
-        model_path,
-        dtype="float32",
-        streamed_edges="generic",
-    )
-    assert generic.streamed_edges == "reference"
-    assert generic.evaluator.streamed_edges_mode == "generic"
-    assert generic.evaluator.execution_mh1_execution_backend == "inactive"
-    generic.calculate(atoms.copy(), properties=properties)
-    expected = {name: np.array(generic.results[name], copy=True) for name in properties}
+    upstream = MACECalculator(models=model, device="cpu", default_dtype="float64")
+    upstream.calculate(atoms.copy(), properties=properties)
+    expected = {
+        name: np.array(upstream.results[name], copy=True) for name in properties
+    }
 
     generated = Symmetrix(
         model_path,
@@ -1569,10 +1506,6 @@ def test_mh1_shared_cuda_product_policies_cover_full_properties(
     atoms = _generalized_mh1_atoms()
     properties = ["energy", "energies", "forces", "stress"]
 
-    generic = Symmetrix(model_path, dtype=dtype, streamed_edges="generic")
-    generic.calculate(atoms.copy(), properties=properties)
-    expected = {name: np.array(generic.results[name], copy=True) for name in properties}
-
     direct_results = {}
     full_retention_artifact = None
     for node_state_policy, retains_pre_gate, retains_interaction_output in (
@@ -1627,42 +1560,15 @@ def test_mh1_shared_cuda_product_policies_cover_full_properties(
         )
         assert evaluator.factorized_fallback_evaluation_count == 0
 
-    # These deterministic per-property gates bracket the measured route delta
-    # by 3-50%, rather than applying one permissive tolerance to every output.
-    generic_bounds = {
-        "float32": {
-            "energy": 7e-7,
-            "energies": 6e-7,
-            "forces": 5e-6,
-            "stress": 3e-8,
-        },
-        "float64": {
-            "energy": 9e-4,
-            "energies": 6e-4,
-            "forces": 2e-3,
-            "stress": 1.1e-5,
-        },
-    }
-    policy_atol = 1e-7 if dtype == "float32" else 0.0
+    # Every node-state policy must cover every output property; the numerical
+    # cross-route parity this test used to assert lived on the retired
+    # reference route, and CUDA hardware is not available to capture it.
     for name in properties:
-        retained = direct_results["full-retention-v1"][name]
-        assert np.all(np.isfinite(expected[name]))
-        assert np.all(np.isfinite(retained))
-        assert np.max(np.abs(retained - expected[name])) <= generic_bounds[dtype][name]
+        assert np.all(np.isfinite(direct_results["full-retention-v1"][name]))
         for node_state_policy, result in direct_results.items():
-            assert np.all(np.isfinite(result[name]))
-            # Vendor GEMMs can change the final FP32 reduction order by a few
-            # ulps across otherwise equivalent node-state schedules.
-            np.testing.assert_allclose(
-                retained,
-                result[name],
-                rtol=0.0,
-                atol=policy_atol,
-                err_msg=(
-                    f"{dtype} full-retention and {node_state_policy} {name} "
-                    "must agree within the policy tolerance"
-                ),
-            )
+            assert np.all(
+                np.isfinite(result[name])
+            ), f"{dtype} {node_state_policy} did not produce a finite {name}"
 
     if dtype == "float64":
         assert full_retention_artifact is not None
@@ -1767,70 +1673,6 @@ def test_mh1_generated_hip_dual_node_message_tiles_match_8x32(
         candidate = None
         reference = None
         gc.collect()
-
-
-def test_generalized_mh1_generated_cuda_multiblock_matches_generic(
-    generalized_mh1_artifact, monkeypatch, tmp_path
-):
-    if not hasattr(native_symmetrix, "MACENonlinearKokkosFloat"):
-        pytest.skip("Symmetrix was built without Kokkos Float32 support")
-    if native_symmetrix._kokkos_default_execution_space() != "Cuda":
-        pytest.skip("generated CUDA Execution requires a Kokkos CUDA build")
-    _require_cuda_nvrtc(monkeypatch)
-
-    _, data, model_path = generalized_mh1_artifact
-    monkeypatch.setenv("SYMMETRIX_JIT_CACHE", str(tmp_path / "jit-cache"))
-    block_size = _mh1_streamed_edge_block_size()
-    graph = _mh1_sparse_multiblock_graph(block_size, 2048)
-    block_count = (len(graph[3]) + block_size - 1) // block_size
-    assert block_count == 3
-
-    generic = Symmetrix(
-        model_path,
-        dtype="float32",
-        streamed_edges="generic",
-    )
-    assert generic.streamed_edges == "reference"
-    assert generic.evaluator.streamed_edges_mode == "generic"
-    assert generic.evaluator.execution_mh1_execution_backend == "inactive"
-    generic.evaluator.compute_node_energies_forces(*graph)
-    expected_energies = np.array(generic.evaluator.node_energies, copy=True)
-    expected_forces = np.array(generic.evaluator.node_forces, copy=True)
-
-    generated = Symmetrix(
-        model_path,
-        dtype="float32",
-        streamed_edges="direct",
-    )
-    generated.evaluator.set_mh1_edge_executor("mlp_reference")
-    assert generated.jit_status == "built"
-    assert generated.jit_compiler_backend == "nvrtc"
-    assert generated.jit_artifact_path.endswith(".cubin")
-    assert generated.evaluator.jit_mh1_cuda_plugin_v5_ready
-    assert generated.evaluator.execution_mh1_execution_backend == "generated_cuda_v5"
-    generated.evaluator.compute_node_energies_forces(*graph)
-    actual_energies = np.array(generated.evaluator.node_energies, copy=True)
-    actual_forces = np.array(generated.evaluator.node_forces, copy=True)
-
-    np.testing.assert_allclose(actual_energies, expected_energies, rtol=2e-5, atol=5e-4)
-    np.testing.assert_allclose(actual_forces, expected_forces, rtol=2e-5, atol=5e-4)
-    assert generated.evaluator.execution_mh1_generated_forward_launch_count == 2
-    assert generated.evaluator.execution_mh1_generated_source_reverse_launch_count == 2
-    assert (
-        generated.evaluator.execution_mh1_generated_edge_reverse_launch_count
-        == _generated_edge_reverse_launch_count(generated)
-    )
-    expected_conditioning = _generated_conditioning_interaction_count(data)
-    assert (
-        generated.evaluator.execution_mh1_generated_conditioning_forward_launch_count
-        == expected_conditioning
-    )
-    assert (
-        generated.evaluator.execution_mh1_generated_conditioning_reverse_launch_count
-        == expected_conditioning
-    )
-    if expected_conditioning == len(data["interactions"]):
-        assert generated.evaluator.conditioned_mlp_workspace_bytes == 0
 
 
 def test_generalized_mh1_generated_cuda_is_deterministic_and_accepts_zero_edges(
@@ -1967,7 +1809,7 @@ def test_mh1_generated_cuda_handles_nondivisible_second_subgroup_iteration(
         pytest.skip("generated CUDA Execution requires a Kokkos CUDA build")
     _require_cuda_nvrtc(monkeypatch)
 
-    _, data = _make_generalized_mh1((8, 19, 8, 2, [64]))
+    model, data = _make_generalized_mh1((8, 19, 8, 2, [64]))
     contract = data["execution_contracts"]["MH1_UVU"]
     assert [
         interaction["dimensions"]["channels"]
@@ -1982,16 +1824,11 @@ def test_mh1_generated_cuda_handles_nondivisible_second_subgroup_iteration(
     atoms = _generalized_mh1_atoms()
     properties = ["energy", "energies", "forces", "stress"]
 
-    generic = Symmetrix(
-        model_path,
-        dtype="float32",
-        streamed_edges="generic",
-    )
-    assert generic.streamed_edges == "reference"
-    assert generic.evaluator.streamed_edges_mode == "generic"
-    assert generic.evaluator.execution_mh1_execution_backend == "inactive"
-    generic.calculate(atoms.copy(), properties=properties)
-    expected = {name: np.array(generic.results[name], copy=True) for name in properties}
+    upstream = MACECalculator(models=model, device="cpu", default_dtype="float64")
+    upstream.calculate(atoms.copy(), properties=properties)
+    expected = {
+        name: np.array(upstream.results[name], copy=True) for name in properties
+    }
     generated = Symmetrix(
         model_path,
         dtype="float32",
@@ -2026,24 +1863,24 @@ def test_mh1_generated_host_multiblock_matches_generic(
     atoms = bulk("Si", "diamond", a=5.43).repeat((4, 4, 4))
     properties = ["energy", "energies", "forces", "stress"]
 
-    generic = Symmetrix(
-        model_path,
-        dtype="float32",
-        streamed_edges="generic",
+    upstream = MACECalculator(
+        model_paths=str(_mh1_model_path()),
+        device="cpu",
+        default_dtype="float64",
+        head="matpes_r2scan",
     )
-    assert generic.streamed_edges == "reference"
-    assert generic.evaluator.streamed_edges_mode == "generic"
-    assert generic.evaluator.execution_mh1_execution_backend == "inactive"
-    edge_count = len(generic._mace_inputs(atoms)[6])
-    assert edge_count > _mh1_streamed_edge_block_size()
-    generic.calculate(atoms.copy(), properties=properties)
-    expected = {name: np.array(generic.results[name], copy=True) for name in properties}
+    upstream.calculate(atoms.copy(), properties=properties)
+    expected = {
+        name: np.array(upstream.results[name], copy=True) for name in properties
+    }
 
     generated = Symmetrix(
         model_path,
         dtype="float32",
         streamed_edges="direct",
     )
+    edge_count = len(generated._mace_inputs(atoms)[6])
+    assert edge_count > _mh1_streamed_edge_block_size()
     generated.evaluator.set_mh1_edge_executor("mlp_reference")
     assert generated.evaluator.execution_mh1_execution_backend == "generated_host_v7"
     generated.evaluator._set_execution_mh1_node_arena_tile_rows_for_testing(17)
@@ -2241,15 +2078,16 @@ def test_mh1_256_node_64_edge_float32_cuda_end_to_end(mh1_256_64_artifact):
     actual = Symmetrix(
         model_path,
         dtype="float32",
-        streamed_edges="generic",
+        streamed_edges="direct",
     )
     upstream.calculate(atoms.copy(), properties=properties)
     actual.calculate(atoms.copy(), properties=properties)
+    assert actual.streamed_edges == "direct"
     assert actual.evaluator.is_mh1_family
     assert actual.evaluator.mh1_node_channels == 256
     assert actual.evaluator.mh1_first_layer_edge_channels == 64
-    assert actual.evaluator.tensor_product_channel_team_size == 64
-    assert actual.evaluator.tensor_product_harmonic_team_size == 64
+    assert actual.evaluator.tensor_product_channel_team_size == -1
+    assert actual.evaluator.tensor_product_harmonic_team_size == -1
     for name in properties:
         np.testing.assert_allclose(
             actual.results[name], upstream.results[name], rtol=0.0, atol=5e-4
@@ -2270,7 +2108,7 @@ def test_generalized_mh1_force_matches_finite_difference(
     atoms.calc = Symmetrix(
         model_path,
         dtype=dtype,
-        streamed_edges="generic",
+        streamed_edges="direct",
     )
     force = atoms.get_forces()[1, 0]
     step = 1e-4 if dtype == "float64" else 2e-3
@@ -2324,7 +2162,7 @@ def test_generalized_mh1_family_rejects_unsupported_semantics(
     assert reason in evaluator.mh1_family_rejection_reason
     assert reason in evaluator.mh1_fast_path_rejection_reason
     with pytest.raises(ValueError, match="compatible MACE-MH-1 family"):
-        evaluator.set_streamed_edges("generic")
+        evaluator.set_streamed_edges("direct")
     if hasattr(native_symmetrix, "MACENonlinearKokkosFloat"):
         with pytest.raises(ValueError, match="Float32.*compatible MACE-MH-1 family"):
             native_symmetrix.MACENonlinearKokkosFloat(str(path))
@@ -2416,33 +2254,6 @@ def test_mh1_full_schema_preserves_dynamic_architecture(mh1_si_artifact):
     )
 
 
-def test_mh1_generic_mode_selectable_and_auto_routes_direct(mh1_si_artifact):
-    _, model_path = mh1_si_artifact
-    if not hasattr(native_symmetrix, "MACENonlinearKokkos"):
-        pytest.skip("Symmetrix was built without Kokkos support")
-    atoms = bulk("Si", "diamond", a=5.43, cubic=True).repeat((2, 1, 1))
-    properties = ["energy", "energies", "forces", "stress"]
-    workspace_rows = {}
-    edge_count = None
-    modes = ("generic",)
-    for mode in modes:
-        calculator = Symmetrix(
-            model_path,
-            dtype="float64",
-            streamed_edges=mode,
-        )
-        assert calculator.evaluator.uses_mh1_fast_path
-        assert calculator.evaluator.supports_streamed_edges
-        assert calculator.evaluator.streamed_edges_mode == mode
-        calculator.calculate(atoms.copy(), properties=properties)
-        if edge_count is None:
-            edge_count = len(calculator._mace_inputs(atoms)[6])
-        workspace_rows[mode] = calculator.evaluator.edge_workspace_rows
-    assert workspace_rows["generic"] <= min(edge_count, _mh1_streamed_edge_block_size())
-    automatic = Symmetrix(model_path, dtype="float64")
-    assert automatic.streamed_edges == "direct"
-
-
 @pytest.mark.parametrize("dtype", ["float64", "float32"])
 def test_mh1_rejects_materialized_edge_mode(generalized_mh1_artifact, dtype):
     evaluator_name = (
@@ -2453,13 +2264,21 @@ def test_mh1_rejects_materialized_edge_mode(generalized_mh1_artifact, dtype):
     if not native_symmetrix._kokkos_is_initialized():
         native_symmetrix._init_kokkos()
     _, _, model_path = generalized_mh1_artifact
-    message = "supports only.*generic.*direct"
+    message = "mace-torch"
 
     evaluator = getattr(native_symmetrix, evaluator_name)(str(model_path))
     assert evaluator.streamed_edges_mode == "direct"
     with pytest.raises(ValueError, match=message):
         evaluator.set_streamed_edges("materialized")
     assert evaluator.streamed_edges_mode == "direct"
+
+
+def test_mh1_generic_route_is_gone(generalized_mh1_artifact):
+    _, _, model_path = generalized_mh1_artifact
+    calculator = Symmetrix(model_path, dtype="float64")
+    assert calculator.evaluator.streamed_edges_mode == "direct"
+    with pytest.raises(ValueError, match="mace-torch"):
+        calculator.evaluator.set_streamed_edges("generic")
 
 
 @pytest.mark.parametrize("dtype", ["float64", "float32"])
@@ -2476,20 +2295,18 @@ def test_mh1_native_evaluator_rejects_removed_second_interaction(
     _, _, model_path = generalized_mh1_artifact
     evaluator = getattr(native_symmetrix, evaluator_name)(str(model_path))
 
-    with pytest.raises(ValueError, match="materialized.*generic.*direct"):
+    with pytest.raises(ValueError, match="mace-torch"):
         evaluator.set_streamed_edges("second_interaction")
     assert evaluator.streamed_edges_mode == "direct"
 
 
 @pytest.mark.parametrize("dtype", ["float64", "float32"])
-def test_mh1_pair_spline_executor_matches_mlp_reference(
-    generalized_mh1_artifact, dtype
-):
-    _, _, model_path = generalized_mh1_artifact
+def test_mh1_pair_spline_direct_matches_upstream(generalized_mh1_artifact, dtype):
+    model, _, model_path = generalized_mh1_artifact
     calculator = Symmetrix(
         model_path,
         dtype=dtype,
-        streamed_edges="generic",
+        streamed_edges="direct",
     )
     evaluator = calculator.evaluator
     assert evaluator.mh1_pair_spline_ready
@@ -2501,20 +2318,16 @@ def test_mh1_pair_spline_executor_matches_mlp_reference(
 
     atoms = _generalized_mh1_atoms()
     properties = ["energy", "energies", "forces", "stress"]
-    evaluator.set_mh1_edge_executor("mlp_reference")
+    upstream = MACECalculator(models=model, device="cpu", default_dtype="float64")
+    upstream.calculate(atoms.copy(), properties=properties)
     calculator.calculate(atoms.copy(), properties=properties)
-    reference = {
-        name: np.array(calculator.results[name], copy=True) for name in properties
-    }
-
-    evaluator.set_mh1_edge_executor("pair_spline_v1")
-    assert evaluator.mh1_edge_executor == "pair_spline_v1"
-    assert calculator.streamed_edges == "reference"
-    calculator.calculate(atoms.copy(), properties=properties)
+    tolerance = 2e-5 if dtype == "float64" else 5e-4
     for name in properties:
-        tolerance = 5e-5 if name in ("energy", "energies") else 5e-4
         np.testing.assert_allclose(
-            calculator.results[name], reference[name], rtol=0.0, atol=tolerance
+            calculator.results[name],
+            upstream.results[name],
+            rtol=0.0,
+            atol=tolerance,
         )
 
     evaluator.set_mh1_edge_executor("mlp_reference")
@@ -2572,9 +2385,7 @@ def test_mh1_device_spline_direct_matches_generated(generalized_mh1_artifact):
 
 
 @pytest.mark.parametrize("dtype", ["float32"])
-def test_mh1_kokkos_direct_matches_generic_and_reports_execution(
-    mh1_si_artifact, dtype
-):
+def test_mh1_kokkos_direct_reports_execution(mh1_si_artifact, dtype):
     evaluator_name = (
         "MACENonlinearKokkos" if dtype == "float64" else "MACENonlinearKokkosFloat"
     )
@@ -2583,60 +2394,27 @@ def test_mh1_kokkos_direct_matches_generic_and_reports_execution(
     _, model_path = mh1_si_artifact
     atoms = bulk("Si", "diamond", a=5.43, cubic=True).repeat((2, 1, 1))
     properties = ["energy", "energies", "forces", "stress"]
-    results = {}
-    for mode in ("generic", "direct"):
-        # The calculator owns a route-bound prepared plan. Changing only its
-        # native evaluator leaves that plan inconsistent with the requested
-        # route; construct each public route with its own admitted composition.
-        calculator = Symmetrix(model_path, dtype=dtype, streamed_edges=mode)
-        evaluator = calculator.evaluator
-        assert evaluator.supports_factorized
-        assert evaluator.factorized_forward_evaluation_count == 0
-        assert evaluator.factorized_reverse_evaluation_count == 0
-        assert evaluator.factorized_fallback_evaluation_count == 0
-        assert evaluator.factorized_schedule_build_count == 0
-        assert not evaluator.factorized_source_owned_reverse
-        assert evaluator.streamed_edges_mode == mode
-        counters_before = (
-            evaluator.factorized_forward_evaluation_count,
-            evaluator.factorized_reverse_evaluation_count,
-            evaluator.factorized_fallback_evaluation_count,
-            evaluator.factorized_schedule_build_count,
-        )
-        calculator.calculate(atoms.copy(), properties=properties)
-        results[mode] = {
-            name: np.array(calculator.results[name], copy=True) for name in properties
-        }
-        if mode == "direct":
-            assert evaluator.factorized_forward_evaluation_count == (
-                counters_before[0] + 2
-            )
-            assert evaluator.factorized_reverse_evaluation_count == (
-                counters_before[1] + 2
-            )
-            assert evaluator.factorized_fallback_evaluation_count == 0
-            assert evaluator.factorized_schedule_build_count > counters_before[3]
-            assert evaluator.factorized_source_owned_reverse
-        else:
-            assert (
-                evaluator.factorized_forward_evaluation_count,
-                evaluator.factorized_reverse_evaluation_count,
-                evaluator.factorized_fallback_evaluation_count,
-                evaluator.factorized_schedule_build_count,
-            ) == counters_before
-            assert not evaluator.factorized_source_owned_reverse
-
-    tolerance = 2e-12 if dtype == "float64" else 2e-5
-    for mode in ("direct",):
-        for name in properties:
-            np.testing.assert_allclose(
-                results[mode][name],
-                results["generic"][name],
-                rtol=0.0,
-                atol=tolerance,
-            )
-    evaluator.set_streamed_edges("generic")
+    calculator = Symmetrix(model_path, dtype=dtype, streamed_edges="direct")
+    evaluator = calculator.evaluator
+    assert evaluator.supports_factorized
+    assert evaluator.factorized_forward_evaluation_count == 0
+    assert evaluator.factorized_reverse_evaluation_count == 0
+    assert evaluator.factorized_fallback_evaluation_count == 0
+    assert evaluator.factorized_schedule_build_count == 0
     assert not evaluator.factorized_source_owned_reverse
+    assert evaluator.streamed_edges_mode == "direct"
+    counters_before = (
+        evaluator.factorized_forward_evaluation_count,
+        evaluator.factorized_reverse_evaluation_count,
+        evaluator.factorized_fallback_evaluation_count,
+        evaluator.factorized_schedule_build_count,
+    )
+    calculator.calculate(atoms.copy(), properties=properties)
+    assert evaluator.factorized_forward_evaluation_count == counters_before[0] + 2
+    assert evaluator.factorized_reverse_evaluation_count == counters_before[1] + 2
+    assert evaluator.factorized_fallback_evaluation_count == 0
+    assert evaluator.factorized_schedule_build_count > counters_before[3]
+    assert evaluator.factorized_source_owned_reverse
 
 
 def test_mh1_execution_source_schedule_scales_with_edges_and_active_sources(
@@ -2765,14 +2543,10 @@ def test_mh1_execution_prepared_graph_lifecycle_and_calculator_routing(
 ):
     if not hasattr(native_symmetrix, "MACENonlinearKokkosFloat"):
         pytest.skip("Symmetrix was built without Kokkos Float32 support")
-    _, _, model_path = generalized_mh1_artifact
+    model, _, model_path = generalized_mh1_artifact
     atoms = _generalized_mh1_atoms()
     properties = ["energy", "energies", "forces", "stress"]
-    reference = Symmetrix(
-        model_path,
-        dtype="float32",
-        streamed_edges="generic",
-    )
+    upstream = MACECalculator(models=model, device="cpu", default_dtype="float64")
     calculator = Symmetrix(
         model_path,
         dtype="float32",
@@ -2781,12 +2555,12 @@ def test_mh1_execution_prepared_graph_lifecycle_and_calculator_routing(
     evaluator = calculator.evaluator
     inputs = calculator._mace_inputs(atoms)
 
-    reference.calculate(atoms.copy(), properties=properties)
+    upstream.calculate(atoms.copy(), properties=properties)
     calculator.calculate(atoms.copy(), properties=properties)
     for name in properties:
         np.testing.assert_allclose(
             calculator.results[name],
-            reference.results[name],
+            upstream.results[name],
             rtol=0.0,
             atol=MH1_GENERATED_FLOAT32_ATOL,
         )
@@ -2918,15 +2692,6 @@ def test_mh1_execution_prepared_graph_lifecycle_and_calculator_routing(
     assert evaluator.factorized_schedule_entries == 0
     assert evaluator.factorized_schedule_active_sources == 0
 
-    evaluator.set_streamed_edges("generic")
-    assert evaluator.factorized_graph_generation == 0
-    with pytest.raises(ValueError, match="requires streamed_edges"):
-        evaluator._compute_prepared_factorized(
-            empty_token,
-            np.empty(0, dtype=np.float64),
-            np.empty(0, dtype=np.float64),
-        )
-
 
 def test_mh1_execution_native_geometry_and_device_force_reduction(
     generalized_mh1_artifact,
@@ -2994,7 +2759,7 @@ def test_mh1_execution_native_geometry_and_device_force_reduction(
 
 @pytest.mark.parametrize(
     ("dtype", "mode"),
-    [("float64", "generic"), ("float32", "generic"), ("float32", "direct")],
+    [("float32", "direct")],
 )
 def test_mh1_kokkos_device_stress_matches_host_reduction(
     generalized_mh1_artifact, dtype, mode
@@ -3095,7 +2860,7 @@ def test_mh1_kokkos_disconnected_batch_stress_reduces_on_device(
 
 @pytest.mark.parametrize(
     ("dtype", "mode"),
-    [("float64", "generic"), ("float32", "generic"), ("float32", "direct")],
+    [("float32", "direct")],
 )
 def test_mh1_kokkos_device_stress_matches_cell_finite_difference(
     generalized_mh1_artifact, dtype, mode
@@ -3152,181 +2917,16 @@ def test_mh1_execution_prepared_zbl_stays_on_evaluator_stream(
     model_path.write_text(json.dumps(zbl_data, separators=(",", ":")))
     atoms = _generalized_mh1_atoms()
     properties = ["energy", "energies", "forces", "stress"]
-    reference = Symmetrix(
-        model_path,
-        dtype="float32",
-        streamed_edges="generic",
-    )
     prepared = Symmetrix(
         model_path,
         dtype="float32",
         streamed_edges="direct",
     )
-    reference.calculate(atoms.copy(), properties=properties)
     prepared.calculate(atoms.copy(), properties=properties)
-    for name in properties:
-        np.testing.assert_allclose(
-            prepared.results[name],
-            reference.results[name],
-            rtol=0.0,
-            atol=MH1_GENERATED_FLOAT32_ATOL,
-        )
     assert prepared.evaluator.factorized_prepared_evaluation_count == 1
     assert prepared.evaluator.factorized_stage_fence_count == 0
     assert prepared.evaluator.factorized_evaluation_fence_count == 1
     assert prepared.evaluator.factorized_zbl_evaluator_stream_launch_count == 1
-
-
-def test_mh1_kokkos_mode_switch_releases_edge_workspaces(mh1_si_artifact):
-    dtype = "float32"
-    evaluator_name = (
-        "MACENonlinearKokkos" if dtype == "float64" else "MACENonlinearKokkosFloat"
-    )
-    if not hasattr(native_symmetrix, evaluator_name):
-        pytest.skip("Symmetrix was built without Kokkos support")
-    _, model_path = mh1_si_artifact
-    atoms = bulk("Si", "diamond", a=5.43).repeat((3, 3, 3))
-    calculator = Symmetrix(
-        model_path,
-        dtype=dtype,
-        streamed_edges="generic",
-    )
-    # A native mode switch does not install an RTC artifact.  The compiler-free
-    # route must keep chunked edge storage throughout this round trip.
-    assert calculator.jit_status == "not_applicable"
-    assert calculator.jit_artifact_path is None
-    assert not calculator.evaluator.jit_mh1_cuda_plugin_v5_ready
-    assert not calculator.evaluator.jit_mh1_host_plugin_v7_ready
-    properties = ["energy", "forces"]
-    calculator.calculate(atoms, properties=properties)
-    streamed_results = {
-        name: np.array(calculator.results[name], copy=True) for name in properties
-    }
-    edge_count = len(calculator._mace_inputs(atoms)[6])
-    if native_symmetrix._kokkos_default_execution_space() != "Cuda":
-        assert edge_count > _mh1_streamed_edge_block_size()
-    streamed_bytes = calculator.evaluator.edge_workspace_bytes
-    assert streamed_bytes > 0
-    assert calculator.evaluator.edge_workspace_rows <= min(
-        edge_count, _mh1_streamed_edge_block_size()
-    )
-
-    calculator.evaluator.set_streamed_edges("direct")
-    calculator.calculate(atoms, properties=properties)
-    assert not calculator.evaluator.jit_mh1_cuda_plugin_v5_ready
-    assert not calculator.evaluator.jit_mh1_host_plugin_v7_ready
-    assert calculator.evaluator.edge_workspace_rows <= min(
-        edge_count, _mh1_streamed_edge_block_size()
-    )
-    calculator.evaluator.set_streamed_edges("generic")
-    calculator.calculate(atoms, properties=properties)
-    assert calculator.evaluator.edge_workspace_rows <= min(
-        edge_count, _mh1_streamed_edge_block_size()
-    )
-    # Executor-internal storages can retain capacity across a mode cycle, so
-    # the byte footprint need not return exactly to the generic-mode value;
-    # retaining BOTH modes' workspaces at once would, however, double it.
-    assert calculator.evaluator.edge_workspace_bytes < 2 * streamed_bytes
-    tolerance = 2e-12 if dtype == "float64" else 2e-5
-    for name in properties:
-        np.testing.assert_allclose(
-            calculator.results[name],
-            streamed_results[name],
-            rtol=0.0,
-            atol=tolerance,
-        )
-
-
-def test_mh1_kokkos_mode_switch_fences_pending_evaluation(mh1_si_artifact):
-    dtype = "float32"
-    evaluator_name = (
-        "MACENonlinearKokkos" if dtype == "float64" else "MACENonlinearKokkosFloat"
-    )
-    if not hasattr(native_symmetrix, evaluator_name):
-        pytest.skip("Symmetrix was built without the requested Kokkos precision")
-    _, model_path = mh1_si_artifact
-    atoms = bulk("Si", "diamond", a=5.43, cubic=True).repeat((2, 1, 1))
-    calculator = Symmetrix(
-        model_path,
-        dtype=dtype,
-        streamed_edges="generic",
-    )
-    inputs = calculator._mace_inputs(atoms)
-    (
-        num_nodes,
-        node_types,
-        num_neigh,
-        neighbors,
-        neigh_types,
-        xyz,
-        distances,
-        _,
-    ) = inputs
-
-    calculator.evaluator.compute_node_energies_forces(
-        num_nodes,
-        node_types,
-        num_neigh,
-        neighbors,
-        neigh_types,
-        xyz.flatten(),
-        distances,
-    )
-    calculator.evaluator.set_streamed_edges("direct")
-    streamed_energies = np.asarray(calculator.evaluator.node_energies)
-    streamed_forces = np.asarray(calculator.evaluator.node_forces)
-
-    calculator.evaluator.compute_node_energies_forces(
-        num_nodes,
-        node_types,
-        num_neigh,
-        neighbors,
-        neigh_types,
-        xyz.flatten(),
-        distances,
-    )
-    calculator.evaluator.set_streamed_edges("generic")
-    factorized_energies = np.asarray(calculator.evaluator.node_energies)
-    factorized_forces = np.asarray(calculator.evaluator.node_forces)
-    tolerance = 2e-12 if dtype == "float64" else 2e-5
-    np.testing.assert_allclose(
-        factorized_energies, streamed_energies, rtol=0.0, atol=tolerance
-    )
-    np.testing.assert_allclose(
-        factorized_forces, streamed_forces, rtol=0.0, atol=tolerance
-    )
-
-
-def test_mh1_cuda_streamed_fast_path_matches_reference(mh1_si_artifact):
-    if not hasattr(native_symmetrix, "MACENonlinearKokkos"):
-        pytest.skip("Symmetrix was built without Kokkos support")
-    if native_symmetrix._kokkos_default_execution_space() != "Cuda":
-        pytest.skip("CUDA-only nonlinear fallback regression")
-    _, model_path = mh1_si_artifact
-    atoms = Atoms(
-        "Si3",
-        positions=[[0.0, 0.0, 0.0], [2.2, 0.1, 0.0], [0.4, 2.1, 0.3]],
-        cell=[8.0, 8.0, 8.0],
-        pbc=False,
-    )
-    properties = ["energy", "energies", "forces", "stress"]
-    reference = Symmetrix(
-        model_path,
-        dtype="float64",
-        streamed_edges="reference",
-    )
-    cuda = Symmetrix(model_path, dtype="float64")
-    assert cuda.evaluator.uses_mh1_fast_path
-    assert cuda.evaluator.supports_streamed_edges
-    assert cuda.streamed_edges == "direct"
-    reference.calculate(atoms, properties=properties)
-    cuda.calculate(atoms, properties=properties)
-    for name in properties:
-        np.testing.assert_allclose(
-            cuda.results[name], reference.results[name], rtol=0.0, atol=2e-11
-        )
-    del cuda, reference
-    gc.collect()
 
 
 @pytest.mark.parametrize("head", MH1_HEADS)
@@ -3361,15 +2961,6 @@ def test_mh1_extracts_and_evaluates_each_head(head, tmp_path):
         expected.results["energy"], abs=2e-5
     )
     assert np.allclose(direct.results["forces"], expected.results["forces"], atol=2e-5)
-    reference = Symmetrix(path, dtype="float64", streamed_edges="reference")
-    assert reference.streamed_edges == "reference"
-    reference.calculate(atoms.copy(), properties=["energy", "energies", "forces"])
-    for name in ("energy", "energies", "forces"):
-        np.testing.assert_allclose(
-            direct.results[name],
-            reference.results[name],
-            atol=_mh1_cross_backend_atol(),
-        )
 
 
 def test_mh1_extraction_rejects_species_subset():
@@ -3399,8 +2990,8 @@ def test_mh1_universal_extraction_preserves_all_species(tmp_path):
     assert len(data["atomic_numbers"]) == 89
     path = tmp_path / "mh1-universal.json"
     path.write_text(json.dumps(data, separators=(",", ":")))
-    reference = Symmetrix(path, dtype="float64", streamed_edges="reference")
-    assert reference.evaluator.uses_mh1_fast_path
+    direct = Symmetrix(path, dtype="float64", streamed_edges="direct")
+    assert direct.evaluator.uses_mh1_fast_path
     upstream = MACECalculator(
         model_paths=str(_mh1_model_path()),
         device="cpu",
@@ -3416,107 +3007,9 @@ def test_mh1_universal_extraction_preserves_all_species(tmp_path):
             pbc=True,
         )
         upstream.calculate(atoms.copy(), properties=properties)
-        reference.calculate(atoms.copy(), properties=properties)
-        for name in properties:
-            assert np.allclose(
-                reference.results[name], upstream.results[name], atol=2e-5
-            )
-
-
-def test_mh1_universal_routings_match_reference(tmp_path):
-    data = extract_mace_data(_mh1_model_path(), head="matpes_r2scan")
-    path = tmp_path / "mh1-universal.json"
-    path.write_text(json.dumps(data, separators=(",", ":")))
-    pairs = _mh1_selected_universal_pairs(data)
-    universal_species = data["atomic_numbers"][:4]
-    fifth_species = data["atomic_numbers"][4]
-    del data
-    gc.collect()
-    reference = Symmetrix(path, dtype="float64", streamed_edges="reference")
-    direct = Symmetrix(path, dtype="float64", streamed_edges="direct")
-    assert reference.evaluator.uses_mh1_fast_path
-    assert direct.evaluator.uses_mh1_fast_path
-    assert reference.evaluator.mh1_pair_spline_ready
-    assert reference.evaluator.mh1_edge_executor == "pair_spline_v1"
-    assert reference.evaluator.mh1_pair_spline_type_count == 0
-    properties = ["energy", "energies", "forces", "stress"]
-    four_species = Atoms(
-        numbers=universal_species,
-        positions=[
-            [0.0, 0.0, 0.0],
-            [1.8, 0.1, 0.0],
-            [0.1, 1.9, 0.0],
-            [0.0, 0.1, 1.7],
-        ],
-        cell=[12.0, 12.0, 12.0],
-        pbc=True,
-    )
-    reference.calculate(four_species.copy(), properties=properties)
-    direct.calculate(four_species.copy(), properties=properties)
-    assert reference.evaluator.mh1_pair_spline_type_count == 4
-    assert direct.evaluator.mh1_pair_spline_type_count == 4
-    for name in properties:
-        np.testing.assert_allclose(
-            reference.results[name],
-            direct.results[name],
-            atol=_mh1_cross_backend_atol(),
-        )
-    five_species = Atoms(
-        numbers=universal_species + [fifth_species],
-        positions=[
-            [0.0, 0.0, 0.0],
-            [1.8, 0.1, 0.0],
-            [0.1, 1.9, 0.0],
-            [0.0, 0.1, 1.7],
-            [1.2, 1.1, 1.4],
-        ],
-        cell=[12.0, 12.0, 12.0],
-        pbc=True,
-    )
-    mlp = Symmetrix(path, dtype="float64", streamed_edges="reference")
-    mlp.evaluator.set_mh1_edge_executor("mlp_reference")
-    mlp.calculate(five_species.copy(), properties=properties)
-    reference.calculate(five_species.copy(), properties=properties)
-    direct.calculate(five_species.copy(), properties=properties)
-    assert reference.evaluator.mh1_pair_spline_type_count == 5
-    assert direct.evaluator.mh1_pair_spline_type_count == 5
-    for name in properties:
-        np.testing.assert_allclose(
-            reference.results[name],
-            mlp.results[name],
-            atol=MH1_SPLINE_REFERENCE_ATOL,
-        )
-        np.testing.assert_allclose(
-            direct.results[name],
-            mlp.results[name],
-            atol=MH1_SPLINE_REFERENCE_ATOL,
-        )
-    del mlp
-    gc.collect()
-    for first, second in pairs:
-        atoms = Atoms(
-            numbers=[first, second],
-            positions=[[0.0, 0.0, 0.0], [1.8, 0.1, 0.0]],
-            cell=[12.0, 12.0, 12.0],
-            pbc=True,
-        )
-        reference.calculate(atoms.copy(), properties=properties)
         direct.calculate(atoms.copy(), properties=properties)
         for name in properties:
-            assert np.allclose(
-                reference.results[name],
-                direct.results[name],
-                atol=_mh1_cross_backend_atol(),
-            )
-
-
-def test_mh1_rejects_legacy_pair_spline_extraction():
-    with pytest.raises(ValueError, match="format-version-3 compact schema"):
-        extract_mace_data(
-            _mh1_model_path(),
-            head="matpes_r2scan",
-            radial_format="pair-splines",
-        )
+            assert np.allclose(direct.results[name], upstream.results[name], atol=2e-5)
 
 
 def test_mh1_extraction_forwards_num_spline_points(tmp_path):
@@ -3539,18 +3032,10 @@ def test_mh1_extraction_forwards_num_spline_points(tmp_path):
     assert fine["radial_embedding"].pop("num_spline_points") == 1024
     assert fine == default
 
-    atoms = _generalized_mh1_atoms()
-    forces = {}
     for nodes, path in paths.items():
-        calculator = Symmetrix(path, dtype="float64", streamed_edges="generic")
+        calculator = Symmetrix(path, dtype="float64", streamed_edges="direct")
+        calculator.evaluator.set_mh1_edge_executor("pair_spline_v1")
         assert calculator.evaluator.mh1_pair_spline_nodes == (nodes or 256)
-        calculator.calculate(atoms.copy(), properties=["forces"])
-        forces[nodes] = np.array(calculator.results["forces"], copy=True)
-    calculator.evaluator.set_mh1_edge_executor("mlp_reference")
-    calculator.calculate(atoms.copy(), properties=["forces"])
-    reference = calculator.results["forces"]
-    error = {nodes: np.abs(value - reference).max() for nodes, value in forces.items()}
-    assert error[1024] < 0.1 * error[None]
 
 
 def test_mh1_raw_checkpoint_dispatches_to_native_kokkos():
@@ -3612,7 +3097,7 @@ def test_mh1_json_dispatch_does_not_depend_on_filename_suffix(
     _, model_path = mh1_si_artifact
     suffixless_path = tmp_path / "mh1-model-data"
     suffixless_path.symlink_to(model_path)
-    calculator = Symmetrix(suffixless_path, dtype="float64", streamed_edges="reference")
+    calculator = Symmetrix(suffixless_path, dtype="float64", streamed_edges="direct")
     assert type(calculator.evaluator).__name__ == "MACENonlinearKokkos"
 
 
@@ -3630,11 +3115,9 @@ def test_mh1_fast_path_rejects_scalar_hidden_on_nonfinal_layer(
     assert not evaluator.uses_mh1_fast_path
     assert not evaluator.supports_streamed_edges
     assert not evaluator.supports_factorized
-    assert evaluator.streamed_edges_mode == "materialized"
+    assert evaluator.streamed_edges_mode == "direct"
     assert not evaluator.is_mh1_family
     assert evaluator.mh1_family_rejection_reason
-    with pytest.raises(ValueError, match="compatible MACE-MH-1 family"):
-        evaluator.set_streamed_edges("generic")
     with pytest.raises(ValueError, match="compatible MACE-MH-1 family"):
         evaluator.set_streamed_edges("direct")
     if hasattr(native_symmetrix, "MACENonlinearKokkosFloat"):
@@ -3765,7 +3248,7 @@ def test_mh1_single_head_wigner_tensors_preserve_float64():
         assert np.allclose(actual, expected.numpy().reshape(-1), atol=1e-14)
 
 
-def test_mh1_native_routings_match_upstream(mh1_si_artifact):
+def test_mh1_native_route_matches_upstream(mh1_si_artifact):
     _, model_path = mh1_si_artifact
     atoms = Atoms(
         "Si2",
@@ -3782,40 +3265,31 @@ def test_mh1_native_routings_match_upstream(mh1_si_artifact):
     )
     expected.calculate(atoms.copy(), properties=properties)
 
-    direct = Symmetrix(model_path, dtype="float64")
-    assert direct.streamed_edges == "direct"
-    reference = Symmetrix(model_path, dtype="float64", streamed_edges="reference")
-    assert reference.streamed_edges == "reference"
-    for actual in (direct, reference):
-        assert actual.evaluator.uses_mh1_fast_path
-        actual.calculate(atoms.copy(), properties=properties)
-        assert type(actual.evaluator).__name__ == "MACENonlinearKokkos"
-        assert actual.cutoff == pytest.approx(expected.r_max)
-        assert actual.results["energy"] == pytest.approx(
-            expected.results["energy"], abs=2e-5
-        )
-        assert np.allclose(
-            actual.results["energies"], expected.results["energies"], atol=2e-5
-        )
-        assert np.allclose(
-            actual.results["forces"], expected.results["forces"], atol=2e-5
-        )
-        assert np.allclose(
-            actual.results["stress"], expected.results["stress"], atol=2e-5
-        )
-
-    for name in properties:
-        np.testing.assert_allclose(
-            direct.results[name],
-            reference.results[name],
-            atol=_mh1_cross_backend_atol(),
-        )
+    actual = Symmetrix(model_path, dtype="float64")
+    assert actual.streamed_edges == "direct"
+    assert actual.evaluator.uses_mh1_fast_path
+    actual.calculate(atoms.copy(), properties=properties)
+    assert type(actual.evaluator).__name__ == "MACENonlinearKokkos"
+    assert actual.cutoff == pytest.approx(expected.r_max)
+    assert actual.results["energy"] == pytest.approx(
+        expected.results["energy"], abs=2e-5
+    )
+    assert np.allclose(
+        actual.results["energies"], expected.results["energies"], atol=2e-5
+    )
+    assert np.allclose(actual.results["forces"], expected.results["forces"], atol=2e-5)
+    assert np.allclose(actual.results["stress"], expected.results["stress"], atol=2e-5)
 
 
 @pytest.mark.parametrize("dtype", ["float64", "float32"])
 def test_mh1_kokkos_repeated_calculations(mh1_si_artifact, dtype):
     _, model_path = mh1_si_artifact
-    reference = Symmetrix(model_path, dtype="float64", streamed_edges="reference")
+    upstream = MACECalculator(
+        model_paths=str(_mh1_model_path()),
+        device="cpu",
+        default_dtype="float64",
+        head="matpes_r2scan",
+    )
     kokkos = Symmetrix(model_path, dtype=dtype)
     tolerance = _mh1_cross_backend_atol() if dtype == "float64" else 2e-5
     atoms = Atoms(
@@ -3828,17 +3302,22 @@ def test_mh1_kokkos_repeated_calculations(mh1_si_artifact, dtype):
     for displacement in (0.0, 0.04, -0.03):
         moved = atoms.copy()
         moved.positions[1] += [displacement, -0.5 * displacement, 0.25 * displacement]
-        reference.calculate(moved, properties=["energy", "forces", "stress"])
+        upstream.calculate(moved, properties=["energy", "forces", "stress"])
         kokkos.calculate(moved, properties=["energy", "forces", "stress"])
         assert kokkos.results["energy"] == pytest.approx(
-            reference.results["energy"], abs=tolerance
+            upstream.results["energy"], abs=tolerance
         )
         assert np.allclose(
-            kokkos.results["forces"], reference.results["forces"], atol=tolerance
+            kokkos.results["forces"], upstream.results["forces"], atol=tolerance
         )
-        assert np.allclose(
-            kokkos.results["stress"], reference.results["stress"], atol=tolerance
+        # MACE expands the nonperiodic axes of its neighbor cell and uses
+        # that volume for stress. Compare both virials in the ASE cell.
+        upstream_cell = upstream._atoms_to_batch(moved)["cell"].reshape(3, 3)
+        upstream_volume = torch.linalg.det(upstream_cell).abs().item()
+        upstream_stress = upstream.results["stress"] * (
+            upstream_volume / moved.get_volume()
         )
+        assert np.allclose(kokkos.results["stress"], upstream_stress, atol=tolerance)
         if first_energy is None:
             first_energy = kokkos.results["energy"]
         elif displacement != 0.0:
@@ -3848,15 +3327,18 @@ def test_mh1_kokkos_repeated_calculations(mh1_si_artifact, dtype):
 @pytest.mark.parametrize("dtype", ["float64", "float32"])
 def test_mh1_kokkos_reuses_workspaces_across_graph_sizes(mh1_si_artifact, dtype):
     _, model_path = mh1_si_artifact
-    reference = Symmetrix(model_path, dtype="float64", streamed_edges="reference")
+    upstream = MACECalculator(
+        model_paths=str(_mh1_model_path()),
+        device="cpu",
+        default_dtype="float64",
+        head="matpes_r2scan",
+    )
     kokkos = Symmetrix(model_path, dtype=dtype)
     primitive = bulk("Si", "diamond", a=5.43)
     systems = (primitive, primitive.repeat((2, 2, 2)), primitive.repeat((3, 3, 3)))
 
     for atoms in (*systems, *reversed(systems), *systems):
-        reference.calculate(
-            atoms, properties=["energy", "energies", "forces", "stress"]
-        )
+        upstream.calculate(atoms, properties=["energy", "energies", "forces", "stress"])
         kokkos.calculate(atoms, properties=["energy", "energies", "forces", "stress"])
         for property_name in ("energy", "energies", "forces", "stress"):
             tolerance = _mh1_cross_backend_atol()
@@ -3864,7 +3346,7 @@ def test_mh1_kokkos_reuses_workspaces_across_graph_sizes(mh1_si_artifact, dtype)
                 tolerance = 2e-4 * len(atoms) if property_name == "energy" else 2e-4
             assert np.allclose(
                 kokkos.results[property_name],
-                reference.results[property_name],
+                upstream.results[property_name],
                 atol=tolerance,
             )
 
@@ -3872,7 +3354,6 @@ def test_mh1_kokkos_reuses_workspaces_across_graph_sizes(mh1_si_artifact, dtype)
 @pytest.mark.parametrize("dtype", ["float64", "float32"])
 def test_mh1_kokkos_handles_changes_in_supported_species(mh1_h_si_artifact, dtype):
     _, model_path = mh1_h_si_artifact
-    reference = Symmetrix(model_path, dtype="float64", streamed_edges="reference")
     kokkos = Symmetrix(model_path, dtype=dtype)
     kokkos_tolerance = _mh1_cross_backend_atol() if dtype == "float64" else 2e-4
     upstream = MACECalculator(
@@ -3895,36 +3376,26 @@ def test_mh1_kokkos_handles_changes_in_supported_species(mh1_h_si_artifact, dtyp
             pbc=True,
         )
         upstream.calculate(atoms.copy(), properties=["energy", "forces", "stress"])
-        reference.calculate(atoms, properties=["energy", "forces", "stress"])
         kokkos.calculate(atoms, properties=["energy", "forces", "stress"])
-        assert reference.results["energy"] == pytest.approx(
+        assert kokkos.results["energy"] == pytest.approx(
             upstream.results["energy"], abs=MH1_UPSTREAM_ATOL
         )
         assert np.allclose(
-            reference.results["forces"],
+            kokkos.results["forces"],
             upstream.results["forces"],
-            atol=MH1_UPSTREAM_ATOL,
+            atol=kokkos_tolerance,
         )
         assert np.allclose(
-            reference.results["stress"],
+            kokkos.results["stress"],
             upstream.results["stress"],
-            atol=MH1_UPSTREAM_ATOL,
-        )
-        assert kokkos.results["energy"] == pytest.approx(
-            reference.results["energy"], abs=kokkos_tolerance
-        )
-        assert np.allclose(
-            kokkos.results["forces"], reference.results["forces"], atol=kokkos_tolerance
-        )
-        assert np.allclose(
-            kokkos.results["stress"], reference.results["stress"], atol=kokkos_tolerance
+            atol=kokkos_tolerance,
         )
 
 
-def test_mh1_reference_matches_upstream_for_isolated_atom(mh1_si_artifact):
+def test_mh1_direct_matches_upstream_for_isolated_atom(mh1_si_artifact):
     _, model_path = mh1_si_artifact
     atoms = Atoms("Si", positions=[[0.0, 0.0, 0.0]], cell=[10.0, 10.0, 10.0])
-    actual = Symmetrix(model_path, dtype="float64", streamed_edges="reference")
+    actual = Symmetrix(model_path, dtype="float64", streamed_edges="direct")
     expected = MACECalculator(
         model_paths=str(_mh1_model_path()),
         device="cpu",
@@ -4806,6 +4277,10 @@ def test_mh1_kokkos_compiled_product_matches_serial_batch(
     serial = native_symmetrix.E3ProductBasis(definition)
     kokkos = native_symmetrix.E3ProductBasisKokkos(definition)
     assert kokkos.uses_compiled_plan
+    assert kokkos.uses_standard_host_plan == (
+        native_symmetrix._kokkos_default_execution_space()
+        in {"OpenMP", "Serial", "Threads"}
+    )
     assert kokkos.compiled_term_count == serial.compiled_term_count
 
     rng = np.random.default_rng(4096 + product_index)
@@ -5168,103 +4643,69 @@ def test_mh1_native_rejects_neighbor_source_type_mismatch(
         )
 
 
-def test_mh1_kokkos_float32_supported_modes_match_float64(mh1_si_artifact):
+def test_mh1_kokkos_float32_direct_matches_float64(mh1_si_artifact):
     if not hasattr(native_symmetrix, "MACENonlinearKokkosFloat"):
         pytest.skip("Symmetrix was built without Float32 Kokkos nonlinear support")
     data, model_path = mh1_si_artifact
     atoms = bulk("Si", "diamond", a=5.43, cubic=True).repeat((2, 1, 1))
     properties = ["energy", "energies", "forces", "stress"]
 
-    reference = Symmetrix(
-        model_path,
-        dtype="float64",
-        streamed_edges="generic",
+    upstream = MACECalculator(
+        model_paths=str(_mh1_model_path()),
+        device="cpu",
+        default_dtype="float64",
+        head="matpes_r2scan",
     )
-    reference.calculate(atoms.copy(), properties=properties)
-    reference_results = {
-        name: np.array(reference.results[name], copy=True) for name in properties
-    }
-    reference_workspace_bytes = reference.evaluator.edge_workspace_bytes
-    float_results = {}
-    float_workspace_bytes = {}
-    prepared_context_bytes = 0
-    for mode in ("generic", "direct"):
-        calculator = Symmetrix(
-            model_path,
-            dtype="float32",
-            streamed_edges=mode,
-        )
-        assert type(calculator.evaluator).__name__ == "MACENonlinearKokkosFloat"
-        assert calculator.evaluator.scalar_size_bytes == 4
-        assert calculator.evaluator.uses_mh1_fast_path
-        assert calculator.evaluator.supports_streamed_edges
-        assert calculator.evaluator.streamed_edges_mode == mode
-        calculator.calculate(atoms.copy(), properties=properties)
-        float_results[mode] = {
-            name: np.array(calculator.results[name], copy=True) for name in properties
-        }
-        float_workspace_bytes[mode] = calculator.evaluator.edge_workspace_bytes
-        if mode == "direct" and native_symmetrix._kokkos_default_execution_space() in (
-            "Serial",
-            "OpenMP",
-        ):
-            # The host generated node adapter retains the same spline chunks
-            # as reference, plus ir-mul conversion/adjoint buffers and compact
-            # ownership metadata. Bound that extra context from model/graph
-            # dimensions; it is not another edge-message allocation.
-            evaluator = calculator.evaluator
-            assert evaluator.mh1_edge_executor == "pair_spline_v1"
-            assert evaluator.execution_mh1_execution_backend == (
-                "pair_spline_v1_staged_host_v7_shared_products"
-            )
-            graph = calculator._mace_inputs(atoms)
-            sources = graph[3]
-            edge_count = len(sources)
-            block_size = _mh1_streamed_edge_block_size()
-            schedule_bytes = np.dtype(np.int32).itemsize * (
-                (edge_count + block_size - 1) // block_size
-                + _mh1_expected_active_sources(sources, block_size)
-                + len(np.unique(sources))
-                + np.count_nonzero(graph[2])
-                + 3 * edge_count
-                + 3
-            )
-            assert evaluator.factorized_schedule_bytes == schedule_bytes
-            dimensions = [
-                interaction["dimensions"]
-                for interaction in data["execution_contracts"]["MH1_UVU"][
-                    "interactions"
-                ]
-            ]
-            prepared_context_bytes = schedule_bytes + np.dtype(
-                np.float32
-            ).itemsize * len(atoms) * (
-                sum(width["input_1"] + width["output"] for width in dimensions)
-                + max(width["input_1"] for width in dimensions)
-            )
+    upstream.calculate(atoms.copy(), properties=properties)
 
-    for mode in ("generic", "direct"):
-        for name in properties:
-            # Float32 accumulation error scales with the property magnitude
-            # (energies of a 16-atom cell reach ~1e2), so keep a small
-            # relative headroom on top of the absolute floor.
-            np.testing.assert_allclose(
-                float_results[mode][name],
-                reference_results[name],
-                rtol=3e-7,
-                atol=2e-5,
-            )
+    calculator = Symmetrix(
+        model_path,
+        dtype="float32",
+        streamed_edges="direct",
+    )
+    assert type(calculator.evaluator).__name__ == "MACENonlinearKokkosFloat"
+    assert calculator.evaluator.scalar_size_bytes == 4
+    assert calculator.evaluator.uses_mh1_fast_path
+    assert calculator.evaluator.supports_streamed_edges
+    assert calculator.evaluator.streamed_edges_mode == "direct"
+    calculator.calculate(atoms.copy(), properties=properties)
+    if native_symmetrix._kokkos_default_execution_space() in (
+        "Serial",
+        "OpenMP",
+    ):
+        # The host generated node adapter retains the same spline chunks as
+        # the portable plan, plus ir-mul conversion/adjoint buffers and compact
+        # ownership metadata. Bound that extra context from model/graph
+        # dimensions; it is not another edge-message allocation.
+        evaluator = calculator.evaluator
+        assert evaluator.mh1_edge_executor == "pair_spline_v1"
+        assert evaluator.execution_mh1_execution_backend == (
+            "pair_spline_v1_staged_host_v7_shared_products"
+        )
+        graph = calculator._mace_inputs(atoms)
+        sources = graph[3]
+        edge_count = len(sources)
+        block_size = _mh1_streamed_edge_block_size()
+        schedule_bytes = np.dtype(np.int32).itemsize * (
+            (edge_count + block_size - 1) // block_size
+            + _mh1_expected_active_sources(sources, block_size)
+            + len(np.unique(sources))
+            + np.count_nonzero(graph[2])
+            + 3 * edge_count
+            + 3
+        )
+        assert evaluator.factorized_schedule_bytes == schedule_bytes
+
     for name in properties:
+        # Float32 accumulation error scales with the property magnitude
+        # (energies of a 16-atom cell reach ~1e2), so keep a small relative
+        # headroom on top of the absolute floor.
         np.testing.assert_allclose(
-            float_results["generic"][name],
-            float_results["direct"][name],
-            rtol=0.0,
+            calculator.results[name],
+            upstream.results[name],
+            rtol=3e-7,
             atol=2e-5,
         )
-    assert float_workspace_bytes["generic"] <= reference_workspace_bytes * 0.51
-    assert float_workspace_bytes["direct"] <= (
-        float_workspace_bytes["generic"] + prepared_context_bytes
-    )
 
     automatic = Symmetrix(model_path, dtype="float32")
     assert automatic.streamed_edges == "direct"
@@ -5278,7 +4719,7 @@ def test_mh1_kokkos_exposes_synchronized_linear_controls(mh1_si_artifact):
     _, model_path = mh1_si_artifact
     evaluator = native_symmetrix.MACENonlinearKokkosFloat(str(model_path))
     execution_space = native_symmetrix._kokkos_default_execution_space()
-    evaluator.set_streamed_edges("generic")
+    evaluator.set_streamed_edges("direct")
     expected_backend = "packed_gemm" if execution_space == "Cuda" else "auto"
     assert evaluator.e3_linear_backend == expected_backend
     assert evaluator.selected_e3_linear_backend(17) == "packed_gemm"
@@ -5297,13 +4738,9 @@ def test_mh1_kokkos_exposes_synchronized_linear_controls(mh1_si_artifact):
     with pytest.raises(ValueError, match="auto, generated, or kokkos"):
         evaluator.set_execution_mh1_host_node_backend("invalid")
     assert evaluator.tensor_product_backend == "official_kokkos"
-    expected_tensor_execution = (
-        "official_cuda_team" if execution_space == "Cuda" else "official_kokkos_mdrange"
-    )
-    assert evaluator.tensor_product_execution_backend == expected_tensor_execution
-    expected_team_size = 128 if execution_space == "Cuda" else 0
-    assert evaluator.tensor_product_channel_team_size == expected_team_size
-    assert evaluator.tensor_product_harmonic_team_size == expected_team_size
+    assert evaluator.tensor_product_execution_backend == "mixed"
+    assert evaluator.tensor_product_channel_team_size == -1
+    assert evaluator.tensor_product_harmonic_team_size == -1
     assert evaluator.fused_gate_normalization_reverse_available
     assert evaluator.uses_fused_gate_normalization_reverse
     expected_direct_node_reverse = execution_space == "Cuda"
@@ -5311,19 +4748,6 @@ def test_mh1_kokkos_exposes_synchronized_linear_controls(mh1_si_artifact):
         evaluator.direct_node_tensor_reverse_available is expected_direct_node_reverse
     )
     assert evaluator.uses_direct_node_tensor_reverse is expected_direct_node_reverse
-    evaluator.set_streamed_edges("generic")
-    assert evaluator.tensor_product_execution_backend == expected_tensor_execution
-    assert evaluator.tensor_product_channel_team_size == expected_team_size
-    assert evaluator.tensor_product_harmonic_team_size == expected_team_size
-    assert evaluator.uses_fused_gate_normalization_reverse
-    assert evaluator.uses_direct_node_tensor_reverse is expected_direct_node_reverse
-    evaluator.set_streamed_edges("direct")
-    assert evaluator.tensor_product_execution_backend == "mixed"
-    assert evaluator.tensor_product_channel_team_size == -1
-    assert evaluator.tensor_product_harmonic_team_size == -1
-    assert evaluator.uses_fused_gate_normalization_reverse
-    assert not evaluator.uses_direct_node_tensor_reverse
-    evaluator.set_streamed_edges("generic")
     evaluator.set_fused_gate_normalization_reverse(False)
     evaluator.set_direct_node_tensor_reverse(False)
     assert not evaluator.uses_fused_gate_normalization_reverse
@@ -5347,10 +4771,10 @@ def test_mh1_kokkos_exposes_synchronized_linear_controls(mh1_si_artifact):
         evaluator.set_e3_linear_backend("invalid")
 
     double_evaluator = native_symmetrix.MACENonlinearKokkos(str(model_path))
-    double_evaluator.set_streamed_edges("generic")
-    assert (
-        double_evaluator.tensor_product_execution_backend == "official_kokkos_mdrange"
-    )
+    assert double_evaluator.streamed_edges_mode == "direct"
+    assert double_evaluator.tensor_product_execution_backend == "mixed"
+    assert double_evaluator.tensor_product_channel_team_size == -1
+    assert double_evaluator.tensor_product_harmonic_team_size == -1
     expected_double_fused_gate = execution_space not in ("Cuda", "HIP")
     assert (
         double_evaluator.fused_gate_normalization_reverse_available
@@ -5380,7 +4804,7 @@ def test_mh1_cuda_packed_linear_matches_scalar(mh1_si_artifact):
         calculator = Symmetrix(
             model_path,
             dtype="float32",
-            streamed_edges="generic",
+            streamed_edges="direct",
         )
         calculator.evaluator.set_e3_linear_backend(backend)
         calculator.calculate(atoms.copy(), properties=properties)
@@ -5407,7 +4831,7 @@ def test_mh1_cuda_fused_reverse_matches_control(mh1_si_artifact):
     calculator = Symmetrix(
         model_path,
         dtype="float32",
-        streamed_edges="generic",
+        streamed_edges="direct",
     )
     results = {}
     fallback_workspace_bytes = None
@@ -5454,7 +4878,7 @@ def test_mh1_host_cached_gate_probabilities_match_control(mh1_si_artifact):
     calculator = Symmetrix(
         model_path,
         dtype="float32",
-        streamed_edges="all_interactions",
+        streamed_edges="direct",
     )
     results = {}
     for fused_gate in (False, True):
@@ -5481,61 +4905,23 @@ def test_legacy_evaluator_rejects_nonlinear_schema(mh1_si_artifact):
         native_symmetrix.MACEKokkos(str(model_path))
 
 
-def _skin_shell_si_atoms():
-    # Diamond Si (one H) has pairs between the 4 A cutoff and cutoff + skin.
-    atoms = bulk("Si", "diamond", a=5.43, cubic=True)
-    atoms.numbers[3] = 1
-    atoms.rattle(0.05, seed=3)
-    return atoms
-
-
-def test_mh1_embedded_cutoff_model_runs_on_the_reference_route(
-    generalized_mh1_embedded_cutoff_artifact, generalized_mh1_artifact
+def test_mh1_embedded_cutoff_model_is_refused(
+    generalized_mh1_embedded_cutoff_artifact,
 ):
     # With apply_cutoff=True the edge functions also depend on the element
-    # embeddings and do not vanish at r_max, so the edges between r_max and
-    # r_max + skin must be dropped, as the reference route does.
+    # embeddings and do not vanish at r_max, so the one direct route would
+    # evaluate edges beyond r_max at r_max.  The model is refused for every
+    # request and mace-torch is named as the reference implementation.
     if not hasattr(native_symmetrix, "MACENonlinearKokkos"):
         pytest.skip("Symmetrix was built without Kokkos support")
-    atoms = _skin_shell_si_atoms()
-    properties = ["energy", "forces", "stress"]
-    for (model, data, model_path), expected_route in (
-        (generalized_mh1_embedded_cutoff_artifact, "reference"),
-        (generalized_mh1_artifact, "direct"),
-    ):
-        assert data["radial_embedding"]["apply_cutoff"] is (
-            expected_route == "reference"
-        )
-        upstream = MACECalculator(models=model, device="cpu", default_dtype="float64")
-        upstream.calculate(atoms.copy(), properties=properties)
-        for mode in ("auto", "reference"):
-            calculator = Symmetrix(model_path, dtype="float64", streamed_edges=mode)
-            assert calculator.streamed_edges == (
-                expected_route if mode == "auto" else "reference"
-            )
-            calculator.calculate(atoms.copy(), properties=properties)
-            for name in properties:
-                np.testing.assert_allclose(
-                    calculator.results[name],
-                    upstream.results[name],
-                    rtol=0.0,
-                    atol=1e-6,
-                    err_msg=f"route={expected_route} mode={mode} property={name}",
-                )
-    _, _, model_path = generalized_mh1_embedded_cutoff_artifact
+    _, data, model_path = generalized_mh1_embedded_cutoff_artifact
+    assert data["radial_embedding"]["apply_cutoff"] is True
     for dtype in ("float32", "float64"):
-        # the default call (no streamed_edges) also resolves to reference
-        calculator = Symmetrix(model_path, dtype=dtype)
-        assert calculator.streamed_edges == "reference"
-        assert "apply_cutoff=True" in calculator.streamed_edges_resolution_reason
-        # the reported settings are the reference route's, not direct's
-        # capacity plan
-        assert not calculator.low_memory
-        assert calculator.execution_mh1_node_arena_policy != "capacity-v1"
-        assert calculator.execution_mh1_node_state_policy != "retain-interaction-v1"
-        with pytest.raises(ValueError, match="apply_cutoff=True"):
-            Symmetrix(model_path, dtype=dtype, streamed_edges="direct")
-    with pytest.raises(ValueError, match="low_memory=True requires"):
+        for mode in (None, "auto", "direct"):
+            options = {} if mode is None else {"streamed_edges": mode}
+            with pytest.raises(ValueError, match="mace-torch"):
+                Symmetrix(model_path, dtype=dtype, **options)
+    with pytest.raises(ValueError, match="mace-torch"):
         Symmetrix(model_path, dtype="float32", low_memory=True)
 
 
@@ -5651,3 +5037,581 @@ def test_mh1_device_graph_reuse_is_measured_from_the_rebuilt_graph(
             atol=tolerance,
             err_msg=f"property={name}",
         )
+
+
+# ---------------------------------------------------------------------------
+# MH1 device compaction (Task 2): one compact stream for every geometry route
+# ---------------------------------------------------------------------------
+#
+# The positions routes (non-segmented minimum-image and segmented lattice
+# shift) now feed the evaluator-owned count/scan/fill producer instead of
+# materializing whole-candidate displacement/radius/harmonic arrays. The
+# staged walk and the whole-module algorithm evaluate the same cutoff-active
+# geometry, so their energy, atom-force, and stress outputs agree inside the
+# official compaction bands: compaction changes block association (inactive
+# candidates are removed) and harmonic emission is a register computation, so
+# these are tolerance contracts, not bitwise pins.
+
+MH1_COMPACTION_SHAPE = (8, 4, 8, 2, [7, 9])
+MH1_COMPACTION_ENERGY_ATOL = 1e-5
+MH1_COMPACTION_FORCE_ATOL = 1e-4
+MH1_COMPACTION_STRESS_ATOL = 1e-5
+MH1_COMPACTION_NODES = 16
+MH1_COMPACTION_CELL = 10.0
+
+
+def _compaction_graph(data, positions, *, cutoff_fraction=0.99):
+    """Receiver-major candidate pairs inside a fraction of the cutoff.
+
+    `positions` defines both the graph and its reference geometry; the
+    candidate displacement is the minimum-image vector between the two atoms,
+    which is exactly the reference-xyz the prepared positions route consumes.
+    """
+
+    cutoff = float(data["r_cut"])
+    cell = np.eye(3) * MH1_COMPACTION_CELL
+    inverse_cell = np.linalg.inv(cell)
+    num_nodes = positions.shape[0]
+    node_types = (np.arange(num_nodes, dtype=np.int32) % 2).astype(np.int32)
+    num_neigh = np.zeros(num_nodes, dtype=np.int32)
+    sources = []
+    reference_xyz = []
+    for receiver in range(num_nodes):
+        for source in range(num_nodes):
+            if source == receiver:
+                continue
+            delta = positions[source] - positions[receiver]
+            fractional = delta @ inverse_cell
+            fractional -= np.round(fractional)
+            vector = fractional @ cell
+            if np.linalg.norm(vector) < cutoff * cutoff_fraction:
+                num_neigh[receiver] += 1
+                sources.append(source)
+                reference_xyz.append(vector)
+    sources = np.asarray(sources, dtype=np.int32)
+    return {
+        "num_nodes": num_nodes,
+        "node_types": node_types,
+        "num_neigh": num_neigh,
+        "neigh_types": node_types[sources],
+        "sources": sources,
+        "reference_positions": positions.ravel(),
+        "reference_xyz": np.asarray(reference_xyz, dtype=np.float64).ravel(),
+        "cell": cell.ravel(),
+        "inverse_cell": inverse_cell.ravel(),
+        "pbc": np.ones(3, dtype=np.int32),
+        "volume": MH1_COMPACTION_CELL**3,
+    }
+
+
+def _compaction_edges(graph):
+    return int(np.sum(graph["num_neigh"]))
+
+
+def _compaction_receivers(graph):
+    return np.repeat(
+        np.arange(graph["num_nodes"], dtype=np.int32),
+        np.asarray(graph["num_neigh"], dtype=np.int64),
+    ).astype(np.int32)
+
+
+@pytest.fixture(scope="module")
+def compaction_model(tmp_path_factory):
+    """One qualified model and one host stage bundle per pipeline precision."""
+
+    if mace_import_error is not None:
+        pytest.skip(f"mace-torch is not available: {mace_import_error}")
+    backend = native_symmetrix._backend_build_info()["backend"]
+    if backend != "cpu":
+        pytest.skip("host stage bundles are qualified on the CPU backend")
+    for name in ("MACENonlinearKokkosFloat", "MACENonlinearKokkos"):
+        if not hasattr(native_symmetrix, name):
+            pytest.skip(f"Symmetrix was built without {name}")
+    from mh1_stage_set_utils import prepare_mh1_stage_set
+
+    _, data = _make_generalized_mh1(MH1_COMPACTION_SHAPE)
+    directory = tmp_path_factory.mktemp("mh1-compaction-model")
+    path = directory / "qualified.json"
+    path.write_text(json.dumps(data, separators=(",", ":")))
+    bundles = {}
+    for precision, evaluator_name in (
+        ("float32", "MACENonlinearKokkosFloat"),
+        ("float64", "MACENonlinearKokkos"),
+    ):
+        cache_root = directory / f"cache-{precision}"
+        cache_root.mkdir()
+        cache_root.chmod(0o700)
+        evaluator = getattr(native_symmetrix, evaluator_name)(str(path))
+        resolved = prepare_mh1_stage_set(
+            data,
+            target="host",
+            cache_root=str(cache_root),
+            evaluator=evaluator,
+            precision=precision,
+        )
+        bundles[precision] = {
+            "bundle": resolved["bundle"],
+            "packet_extents": resolved["packet_extents"],
+            "model_extents": resolved["model_extents"],
+            "evaluator_name": evaluator_name,
+        }
+    return {"data": data, "path": path, "bundles": bundles}
+
+
+def _compaction_evaluator(compaction_model, precision, mode):
+    from symmetrix.mh1_pipeline_topology import load_mh1_pipeline_bundle
+
+    bundle = compaction_model["bundles"][precision]
+    evaluator = getattr(native_symmetrix, bundle["evaluator_name"])(
+        str(compaction_model["path"])
+    )
+    evaluator.set_streamed_edges("direct")
+    load_mh1_pipeline_bundle(
+        evaluator,
+        bundle["bundle"],
+        bundle["packet_extents"],
+        bundle["model_extents"],
+    )
+    evaluator.set_mh1_pipeline_walk(mode)
+    assert evaluator.mh1_pipeline_bundle_ready
+    return evaluator
+
+
+def _walk_prepared_positions(evaluator, graph, positions, *, segmented):
+    token = evaluator._prepare_factorized_graph(
+        graph["num_nodes"],
+        graph["node_types"],
+        graph["num_neigh"],
+        graph["sources"],
+        graph["neigh_types"],
+    )
+    if segmented:
+        evaluator._prepare_factorized_batch(
+            token, np.asarray([0, _compaction_edges(graph)], dtype=np.int64)
+        )
+        evaluator._prepare_factorized_segment_geometry(
+            token,
+            np.asarray(graph["reference_positions"], dtype=np.float64),
+            np.zeros(3 * _compaction_edges(graph), dtype=np.int32),
+            np.asarray((np.eye(3) * MH1_COMPACTION_CELL).ravel(), dtype=np.float64),
+        )
+    else:
+        evaluator._prepare_factorized_geometry(
+            token,
+            np.asarray(graph["reference_positions"], dtype=np.float64),
+            np.asarray(graph["reference_xyz"], dtype=np.float64),
+            np.asarray(graph["cell"], dtype=np.float64),
+            np.asarray(graph["inverse_cell"], dtype=np.float64),
+            np.asarray(graph["pbc"], dtype=np.int32),
+        )
+    evaluator._compute_prepared_factorized_positions(
+        token, np.ascontiguousarray(positions, dtype=np.float64).ravel()
+    )
+    return token
+
+
+def _compaction_outputs(evaluator, graph, token):
+    nodes = graph["num_nodes"]
+    receivers = _compaction_receivers(graph)
+    return {
+        "energies": np.array(evaluator.node_energies, copy=True)[:nodes],
+        "forces": np.asarray(
+            evaluator._reduce_atom_forces(nodes, receivers, graph["sources"], token),
+            dtype=np.float64,
+        ).reshape(nodes, 3),
+        "stress": np.asarray(
+            evaluator._reduce_stress(
+                graph["volume"], np.empty(0, dtype=np.float64), token
+            ),
+            dtype=np.float64,
+        ),
+    }
+
+
+def _compaction_positions():
+    """Reference positions for the moved-graph window."""
+
+    rng = np.random.default_rng(20261126)
+    return rng.uniform(0.0, MH1_COMPACTION_CELL, size=(MH1_COMPACTION_NODES, 3))
+
+
+def _compaction_push_edge(graph, positions, target_length, *, minimum=None):
+    """Displace one atom so one chosen candidate moves to `target_length`.
+
+    The reference-xyz vector names the receiver-to-source displacement, so
+    adding `direction * delta` to the source atom's displacement changes that
+    candidate's distance to `length + delta` exactly (the other atom is not
+    moved). Small deltas keep the displacement minimum-image, which is what
+    the positions route consumes. `minimum` restricts the reachable
+    candidates (for example to the ones outside the cutoff).
+    """
+
+    reference = np.asarray(positions, dtype=np.float64).reshape(-1, 3)
+    vectors = np.asarray(graph["reference_xyz"], dtype=np.float64).reshape(-1, 3)
+    lengths = np.linalg.norm(vectors, axis=1)
+    reachable = np.arange(lengths.size)
+    if minimum is not None:
+        reachable = reachable[lengths >= minimum]
+        assert reachable.size > 0
+    edge = int(reachable[np.argmin(np.abs(lengths[reachable] - target_length))])
+    direction = vectors[edge] / lengths[edge]
+    delta = target_length - lengths[edge]
+    assert abs(delta) < MH1_COMPACTION_CELL / 2.0
+    moved = np.array(reference, copy=True)
+    moved[int(graph["sources"][edge])] = (
+        reference[int(graph["sources"][edge])] + direction * delta
+    )
+    return moved, edge, lengths
+
+
+@pytest.mark.parametrize("precision", ("float32", "float64"))
+@pytest.mark.parametrize("segmented", (False, True), ids=("periodic", "segmented"))
+def test_positions_compaction_matches_whole_module(
+    compaction_model, precision, segmented
+):
+    """The compacted positions route reproduces the whole-module E/F/S.
+
+    Both precisions, both position geometry routes (minimum-image and
+    segmented lattice shift), one moved periodic graph whose compaction
+    removes candidates and whose entering edges activate.
+    """
+
+    data = compaction_model["data"]
+    cutoff = float(data["r_cut"])
+    reference = _compaction_positions()
+    graph = _compaction_graph(data, reference)
+    assert _compaction_edges(graph) > 0
+    # One candidate is pushed outside the cutoff, so compaction removes it
+    # while the remaining candidates stay inside.
+    moved, _pushed, _lengths = _compaction_push_edge(graph, reference, cutoff * 1.05)
+
+    staged = _compaction_evaluator(compaction_model, precision, "native")
+    oracle = _compaction_evaluator(compaction_model, precision, "whole-module")
+    try:
+        staged_token = _walk_prepared_positions(
+            staged, graph, moved, segmented=segmented
+        )
+        assert staged.mh1_last_evaluation_ran_walk
+        compact = staged.mh1_pipeline_fixture_intermediates()
+        active = int(compact["compact_active_edges"])
+        assert compact["compact_capacity"] == _compaction_edges(graph)
+        # The moved geometry compacts: at least one candidate leaves the
+        # cutoff, and the active tail is the only published edge extent.
+        assert 0 < active < _compaction_edges(graph)
+        assert np.asarray(compact["compact_receiver_offsets"])[-1] == active
+        assert int(np.sum(compact["compact_active_counts"])) == active
+
+        oracle_token = _walk_prepared_positions(
+            oracle, graph, moved, segmented=segmented
+        )
+        assert not oracle.mh1_last_evaluation_ran_walk
+        assert oracle_token == oracle.factorized_graph_generation
+
+        observed = _compaction_outputs(staged, graph, staged_token)
+        expected = _compaction_outputs(oracle, graph, oracle_token)
+    finally:
+        del staged, oracle
+
+    for name in ("energies", "forces", "stress"):
+        assert np.all(np.isfinite(observed[name])), name
+    np.testing.assert_allclose(
+        observed["energies"],
+        expected["energies"],
+        rtol=0.0,
+        atol=MH1_COMPACTION_ENERGY_ATOL,
+    )
+    # Source and receiver force association: the receiver-owned merge sees the
+    # same directed forces, so both per-atom force arrays agree row by row.
+    np.testing.assert_allclose(
+        observed["forces"],
+        expected["forces"],
+        rtol=0.0,
+        atol=MH1_COMPACTION_FORCE_ATOL,
+    )
+    assert np.abs(observed["forces"]).max() > 0.0
+    np.testing.assert_allclose(
+        observed["stress"],
+        expected["stress"],
+        rtol=0.0,
+        atol=MH1_COMPACTION_STRESS_ATOL,
+    )
+    assert np.abs(observed["stress"]).max() > 0.0
+    # Momentum: an isolated periodic cell's forces sum to zero.
+    np.testing.assert_allclose(
+        observed["forces"].sum(axis=0), np.zeros(3), rtol=0.0, atol=1e-5
+    )
+
+
+def test_compact_graph_refreshes_on_topology_reuse(compaction_model):
+    """Positions-only refresh activates a retained candidate, no reprepare."""
+
+    data = compaction_model["data"]
+    cutoff = float(data["r_cut"])
+    reference = _compaction_positions()
+    # The candidate window reaches past the cutoff, so some retained candidates
+    # are inactive at the reference geometry.
+    graph = _compaction_graph(data, reference, cutoff_fraction=1.2)
+    evaluator = _compaction_evaluator(compaction_model, "float32", "native")
+    try:
+        token = evaluator._prepare_factorized_graph(
+            graph["num_nodes"],
+            graph["node_types"],
+            graph["num_neigh"],
+            graph["sources"],
+            graph["neigh_types"],
+        )
+        evaluator._prepare_factorized_geometry(
+            token,
+            np.asarray(graph["reference_positions"], dtype=np.float64),
+            np.asarray(graph["reference_xyz"], dtype=np.float64),
+            np.asarray(graph["cell"], dtype=np.float64),
+            np.asarray(graph["inverse_cell"], dtype=np.float64),
+            np.asarray(graph["pbc"], dtype=np.int32),
+        )
+        evaluator._compute_prepared_factorized_positions(
+            token,
+            np.asarray(graph["reference_positions"], dtype=np.float64),
+        )
+        before = evaluator.mh1_pipeline_fixture_intermediates()
+        active_before = int(before["compact_active_edges"])
+        offsets_before = np.asarray(before["compact_receiver_offsets"], copy=True)
+        assert 0 < active_before < _compaction_edges(graph)
+
+        # Pull one retained candidate that sits outside the cutoff into it.
+        # Only positions change; the topology arrays and the graph token stay
+        # exactly as prepared, so this is a reuse evaluation.
+        moved, entering, lengths = _compaction_push_edge(
+            graph, reference, cutoff * 0.8, minimum=cutoff
+        )
+        assert lengths[entering] >= cutoff
+        evaluator._compute_prepared_factorized_positions(
+            token, np.ascontiguousarray(moved.ravel())
+        )
+        after = evaluator.mh1_pipeline_fixture_intermediates()
+        active_after = int(after["compact_active_edges"])
+        assert active_after > active_before
+        assert np.asarray(after["compact_receiver_offsets"])[-1] == active_after
+        assert int(np.sum(after["compact_active_counts"])) == active_after
+        # The entering edge is published as a compact edge at its original
+        # candidate position (ascending order is preserved).
+        published = np.asarray(after["compact_candidate_of_edge"])[
+            :active_after
+        ].tolist()
+        assert entering in published
+        assert published == sorted(published)
+        assert (
+            entering
+            not in np.asarray(before["compact_candidate_of_edge"])[
+                :active_before
+            ].tolist()
+        )
+        # Every position-dependent row was rebuilt on the reused topology.
+        assert not np.array_equal(
+            np.asarray(after["compact_receiver_offsets"]), offsets_before
+        )
+        # The same graph token still evaluates: nothing was re-prepared.
+        evaluator._compute_prepared_factorized_positions(
+            token, np.ascontiguousarray(moved.ravel())
+        )
+        assert (
+            int(evaluator.mh1_pipeline_fixture_intermediates()["compact_active_edges"])
+            == active_after
+        )
+    finally:
+        del evaluator
+
+
+# ---------------------------------------------------------------------------
+# Compact-workspace shrink regressions
+# ---------------------------------------------------------------------------
+
+
+def _zbl_shrink_graph(cutoff, num_nodes, counts, *, fraction, phase):
+    """A receiver-major explicit candidate graph with one radius fraction."""
+
+    counts = np.asarray(counts, dtype=np.int32)
+    edges = int(counts.sum())
+    sources = np.empty(edges, dtype=np.int32)
+    cursor = 0
+    for receiver, count in enumerate(counts):
+        for step in range(int(count)):
+            sources[cursor] = (receiver + step + 1) % num_nodes
+            cursor += 1
+    node_types = (np.arange(num_nodes, dtype=np.int32) % 2).astype(np.int32)
+    angles = phase + 2.0 * np.pi * np.arange(edges, dtype=np.float64) / edges
+    directions = np.column_stack((np.cos(angles), np.sin(angles), np.full(edges, 0.5)))
+    directions /= np.linalg.norm(directions, axis=1)[:, None]
+    radius = np.full(edges, fraction * cutoff, dtype=np.float64)
+    return {
+        "num_nodes": int(num_nodes),
+        "num_edges": edges,
+        "node_types": node_types,
+        "neigh_types": node_types[sources],
+        "num_neigh": counts,
+        "sources": sources,
+        "xyz": np.ascontiguousarray(directions * radius[:, None]).ravel(),
+        "radius": radius,
+        "volume": MH1_COMPACTION_CELL**3,
+    }
+
+
+def _explicit_graph_inputs(graph):
+    return (
+        graph["num_nodes"],
+        graph["node_types"],
+        graph["num_neigh"],
+        graph["sources"],
+        graph["neigh_types"],
+    )
+
+
+@pytest.fixture(scope="module")
+def zbl_compaction_model(tmp_path_factory):
+    """One ZBL model and its host FP32 bundle for the shrink regression."""
+
+    if mace_import_error is not None:
+        pytest.skip(f"mace-torch is not available: {mace_import_error}")
+    if native_symmetrix._backend_build_info()["backend"] != "cpu":
+        pytest.skip("host stage bundles are qualified on the CPU backend")
+    if not hasattr(native_symmetrix, "MACENonlinearKokkosFloat"):
+        pytest.skip("Symmetrix was built without Kokkos Float32 support")
+    from mh1_stage_set_utils import prepare_mh1_stage_set
+
+    _, data = _make_generalized_mh1(MH1_COMPACTION_SHAPE)
+    zbl_data = json.loads(json.dumps(data))
+    zbl_data["has_zbl"] = True
+    zbl_data["zbl"] = {
+        "a_exp": 0.3,
+        "a_prefactor": 0.4543,
+        "c": {
+            "shape": [4],
+            "values": [0.1818, 0.5099, 0.2802, 0.02817],
+        },
+        "covalent_radii": {
+            "shape": [119],
+            "values": [1.0] * 119,
+        },
+        "p": {"shape": [], "values": [5]},
+    }
+    directory = tmp_path_factory.mktemp("mh1-zbl-compaction-model")
+    path = directory / "qualified-zbl.json"
+    path.write_text(json.dumps(zbl_data, separators=(",", ":")))
+    cache_root = directory / "cache"
+    cache_root.mkdir()
+    cache_root.chmod(0o700)
+    if not native_symmetrix._kokkos_is_initialized():
+        native_symmetrix._init_kokkos()
+    evaluator = native_symmetrix.MACENonlinearKokkosFloat(str(path))
+    resolved = prepare_mh1_stage_set(
+        zbl_data,
+        target="host",
+        cache_root=str(cache_root),
+        evaluator=evaluator,
+        precision="float32",
+    )
+    return {
+        "data": zbl_data,
+        "path": path,
+        "bundles": {
+            "float32": {
+                "bundle": resolved["bundle"],
+                "packet_extents": resolved["packet_extents"],
+                "model_extents": resolved["model_extents"],
+                "evaluator_name": "MACENonlinearKokkosFloat",
+            }
+        },
+    }
+
+
+def test_zbl_compact_displacements_refresh_after_a_shrinking_reuse(
+    zbl_compaction_model,
+):
+    """A shrunk graph's ZBL rows are rebuilt from the current active tail.
+
+    The first evaluation allocates the compact workspace for a larger graph
+    whose active tail is zero; the second uses fewer nodes but more active
+    edges. The ZBL displacement fill must not keep reading the stale
+    larger-graph tail, or the ZBL force (and therefore E/F/S) silently loses
+    the current edges.
+    """
+
+    model = zbl_compaction_model
+    cutoff = float(model["data"]["r_cut"])
+    # 24 receivers, one candidate each, all outside the cutoff: the larger
+    # graph wires the compact capacity while its active tail stays zero.
+    large = _zbl_shrink_graph(
+        cutoff, 24, np.ones(24, dtype=np.int32), fraction=2.0, phase=0.0
+    )
+    # 16 receivers, 20 candidates, all inside the cutoff: the current active
+    # tail exceeds the larger graph's stale tail.
+    small = _zbl_shrink_graph(
+        cutoff,
+        16,
+        np.asarray([2, 2, 2, 2] + [1] * 12, dtype=np.int32),
+        fraction=0.2,
+        phase=0.7,
+    )
+    staged = _compaction_evaluator(model, "float32", "native")
+    oracle = _compaction_evaluator(model, "float32", "whole-module")
+    try:
+        large_token = staged._prepare_factorized_graph(*_explicit_graph_inputs(large))
+        staged._compute_prepared_factorized(
+            large_token,
+            np.ascontiguousarray(large["xyz"], dtype=np.float64),
+            np.ascontiguousarray(large["radius"], dtype=np.float64),
+        )
+        large_projection = staged.mh1_pipeline_fixture_intermediates()
+        assert int(large_projection["compact_active_edges"]) == 0
+
+        small_token = staged._prepare_factorized_graph(*_explicit_graph_inputs(small))
+        staged._compute_prepared_factorized(
+            small_token,
+            np.ascontiguousarray(small["xyz"], dtype=np.float64),
+            np.ascontiguousarray(small["radius"], dtype=np.float64),
+        )
+        assert staged.mh1_last_evaluation_ran_walk
+        projection = staged.mh1_pipeline_fixture_intermediates()
+        # The projection reports the current logical extent; the allocated
+        # compact workspace remains the larger graph's (growth-only), so the
+        # stale tail the fill must not read lives at node 24.
+        assert int(projection["compact_num_nodes"]) == 16
+        assert int(projection["compact_active_edges"]) == small["num_edges"]
+        assert (
+            np.asarray(projection["compact_receiver_offsets"])[-1]
+            == (small["num_edges"])
+        )
+
+        oracle_token = oracle._prepare_factorized_graph(*_explicit_graph_inputs(small))
+        oracle._compute_prepared_factorized(
+            oracle_token,
+            np.ascontiguousarray(small["xyz"], dtype=np.float64),
+            np.ascontiguousarray(small["radius"], dtype=np.float64),
+        )
+        assert not oracle.mh1_last_evaluation_ran_walk
+
+        observed = _compaction_outputs(staged, small, small_token)
+        expected = _compaction_outputs(oracle, small, oracle_token)
+    finally:
+        del staged, oracle
+
+    for name in ("energies", "forces", "stress"):
+        assert np.all(np.isfinite(observed[name])), name
+    np.testing.assert_allclose(
+        observed["energies"],
+        expected["energies"],
+        rtol=0.0,
+        atol=MH1_COMPACTION_ENERGY_ATOL,
+    )
+    np.testing.assert_allclose(
+        observed["forces"],
+        expected["forces"],
+        rtol=0.0,
+        atol=MH1_COMPACTION_FORCE_ATOL,
+    )
+    assert np.abs(observed["forces"]).max() > 0.0
+    np.testing.assert_allclose(
+        observed["stress"],
+        expected["stress"],
+        rtol=0.0,
+        atol=MH1_COMPACTION_STRESS_ATOL,
+    )

@@ -141,7 +141,6 @@ def rank2_macefield_json_path(tmp_path_factory):
     "pair_style",
     [
         "symmetrix/mace/kk electric_field 0.01 0.0 0.0 no_domain_decomposition",
-        "symmetrix/mace/kk electric_field 0.01 0.0 0.0 no_mpi_message_passing",
     ],
 )
 @pytest.mark.parametrize(
@@ -160,6 +159,7 @@ def rank2_macefield_json_path(tmp_path_factory):
 )
 def test_lammps_kokkos_macefield_energy_forces_match_native(
     macefield_json_path,
+    prepare_host_r1,
     pair_style,
     formula,
     crystal,
@@ -175,9 +175,10 @@ def test_lammps_kokkos_macefield_energy_forces_match_native(
     if not native_symmetrix._kokkos_is_initialized():
         native_symmetrix._init_kokkos()
     native = native_symmetrix.MACEKokkos(str(macefield_json_path))
-    # The Kokkos evaluator defaults to the materialized edge representation;
-    # the compiler-free generic path is the reference implementation.
-    native.set_streamed_edges("generic")
+    # The Kokkos evaluator serves the prepared direct edge representation.
+    native.set_streamed_edges("direct")
+    artifact = prepare_host_r1(macefield_json_path, "float64")
+    native._load_jit_host_plugin(str(artifact))
     atomic_numbers = atoms.get_atomic_numbers().tolist()
     mace_atomic_numbers = native.atomic_numbers
     i_list, j_list, r, xyz = neighbor_list("ijdD", atoms, native.r_cut)
@@ -186,7 +187,7 @@ def test_lammps_kokkos_macefield_energy_forces_match_native(
         [mace_atomic_numbers.index(atomic_numbers[i]) for i in range(num_nodes)],
         dtype=np.int32,
     )
-    num_neigh = np.asarray(np.bincount(j_list, minlength=num_nodes), dtype=np.int32)
+    num_neigh = np.asarray(np.bincount(i_list, minlength=num_nodes), dtype=np.int32)
     neigh_types = np.asarray(
         [mace_atomic_numbers.index(atomic_numbers[j]) for j in j_list], dtype=np.int32
     )
@@ -236,7 +237,7 @@ def test_lammps_kokkos_macefield_energy_forces_match_native(
             mass            1 {masses[0]}
             mass            2 {masses[1]}
 
-            pair_style      {pair_style}
+            pair_style      {pair_style} profile speed jit_host_artifact {artifact}
             pair_coeff      * * {macefield_json_path} {symbols[0]} {symbols[1]}
 
             run 0
@@ -254,10 +255,12 @@ def test_lammps_kokkos_macefield_energy_forces_match_native(
 
 def test_lammps_kokkos_rank2_macefield_energy_forces_match_native(
     rank2_macefield_json_path,
+    prepare_host_r1,
 ):
     test_lammps_kokkos_macefield_energy_forces_match_native(
         rank2_macefield_json_path,
-        "symmetrix/mace/kk electric_field 0.01 0.0 0.0 no_mpi_message_passing",
+        prepare_host_r1,
+        "symmetrix/mace/kk electric_field 0.01 0.0 0.0 no_domain_decomposition",
         "AlN",
         "wurtzite",
         {"a": 3.112, "c": 4.982},
@@ -272,7 +275,7 @@ def test_lammps_kokkos_rejects_unsupported_streamed_edge_modes(mode):
     try:
         with pytest.raises(
             Exception,
-            match="streamed_edges requires auto, materialized, non-compiled, or direct",
+            match="streamed_edges requires auto or direct",
         ):
             lmp.command(f"pair_style symmetrix/mace/kk streamed_edges {mode}")
     finally:
@@ -285,9 +288,9 @@ def test_lammps_kokkos_rejects_invalid_fixed_workspace_option(value):
     try:
         with pytest.raises(
             Exception,
-            match="allow_fixed_workspace requires yes or no",
+            match="use_tiled_execution requires yes or no",
         ):
-            lmp.command(f"pair_style symmetrix/mace/kk allow_fixed_workspace {value}")
+            lmp.command(f"pair_style symmetrix/mace/kk use_tiled_execution {value}")
     finally:
         lmp.close()
 
@@ -350,10 +353,10 @@ def test_lammps_kokkos_fixed_workspace_requires_capacity_profile():
     try:
         with pytest.raises(
             Exception,
-            match="allow_fixed_workspace yes requires profile capacity",
+            match="use_tiled_execution yes requires profile capacity",
         ):
             lmp.command(
-                "pair_style symmetrix/mace/kk profile speed allow_fixed_workspace yes"
+                "pair_style symmetrix/mace/kk profile speed use_tiled_execution yes"
             )
     finally:
         lmp.close()
@@ -364,7 +367,7 @@ def test_lammps_kokkos_accepts_fixed_workspace_opt_in():
     try:
         lmp.command(
             "pair_style symmetrix/mace/kk mpi_message_passing profile capacity "
-            "allow_fixed_workspace yes"
+            "use_tiled_execution yes"
         )
     finally:
         lmp.close()
@@ -373,8 +376,8 @@ def test_lammps_kokkos_accepts_fixed_workspace_opt_in():
 @pytest.mark.parametrize(
     "settings",
     (
-        "profile capacity allow_fixed_workspace yes",
-        "no_domain_decomposition profile capacity allow_fixed_workspace yes",
+        "profile capacity use_tiled_execution yes",
+        "no_domain_decomposition profile capacity use_tiled_execution yes",
         "no_domain_decomposition _debug_execution_plan mh0-single-layer-tiled-v1",
         "no_domain_decomposition _debug_execution_plan mh0-dual-layer-tiled-v1",
     ),
@@ -389,49 +392,3 @@ def test_lammps_kokkos_no_domain_decomposition_rejects_fixed_workspace(settings)
             lmp.command(f"pair_style symmetrix/mace/kk {settings}")
     finally:
         lmp.close()
-
-
-def test_lammps_kokkos_non_compiled_handles_periodic_ghost_receivers(
-    macefield_json_path,
-):
-    def evaluate(streamed_edges):
-        lmp = lammps(cmdargs=["-screen", "none", "-k", "on", "-sf", "kk"])
-        try:
-            lmp.commands_string(
-                f"""
-                clear
-                units           metal
-                boundary        p p p
-                atom_style      atomic
-                atom_modify     map yes sort 0 0
-                newton          on
-
-                region          box block 0.0 12.5 0.0 12.5 0.0 12.5
-                create_box      2 box
-                create_atoms    1 single 0.5 6.25 6.25 units box
-                create_atoms    2 single 12.0 6.25 6.25 units box
-                mass            1 24.305
-                mass            2 15.999
-
-                pair_style      symmetrix/mace/kk electric_field 0.01 0.0 0.0 no_mpi_message_passing streamed_edges {streamed_edges}
-                pair_coeff      * * {macefield_json_path} Mg O
-
-                run 0
-                """
-            )
-            num_ghosts = lmp.extract_global("nghost")
-            energy = lmp.get_thermo("pe")
-            forces = lmp.numpy.extract_atom("f", nelem=2, dim=3).copy()
-        finally:
-            lmp.close()
-        return num_ghosts, energy, forces
-
-    legacy_ghosts, legacy_energy, legacy_forces = evaluate("materialized")
-    non_compiled_ghosts, non_compiled_energy, non_compiled_forces = evaluate(
-        "non-compiled"
-    )
-
-    assert legacy_ghosts > 0
-    assert non_compiled_ghosts > 0
-    assert non_compiled_energy == pytest.approx(legacy_energy, abs=1e-6)
-    assert np.allclose(non_compiled_forces, legacy_forces, atol=1e-5, rtol=1e-5)

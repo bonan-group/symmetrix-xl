@@ -51,24 +51,71 @@ thread count, sampling protocol, and optional MACE-Torch correctness check.
 On Apple silicon, `--metal` runs the GPU stages on the Metal backend and
 reports the device and the stages it executes.
 
-Artifact preparation commands are exposed as `symmetrix_prepare_jit_host_artifact`
-and `symmetrix_prepare_jit_device_artifact`. The converter is
+## Prepare execution artifacts
+
+Use a compact JSON exported for the model you will run. For example, preview
+and prepare an FP32 host stage bundle:
+
+```bash
+symmetrix prepare model.json --stages --backend host --precision float32 --dry-run
+symmetrix prepare model.json --stages --backend host --precision float32
+```
+
+`--stages` selects the foundation bundle for supported `MACE` (MH0),
+`MACEField`, and `MACELES` models. It selects the MH1 stage set for
+`MACE_Nonlinear` and the backbone stage set for two-layer `MACE_Polar`.
+One-layer foundation bundles have five stages, two-layer foundation bundles
+have nine, and the MH1 backbone has seventeen prepared stages plus a native
+interlude. Without `--stages`, the command prepares the selected whole-module
+artifact for standard MACE or the MH1 host plugin. Families with retained
+routes outside those defaults report the route in the refusal.
+
+The CLI defaults to `host` and `float64`. Use `--precision float32` for
+single-layer MH0, MACEField, MACELES, and HIP staged setup. The two-layer
+standard MH0 bundle also supports FP64 on host and CUDA. With `--backend cuda`
+or `--backend hip`, load the corresponding installed backend in a fresh
+process. Implemented device routes derive `sm_<arch>` or `gfx<arch>` from the
+selected device. Admission and qualification depend on the model, precision,
+backend, and execution surface. See {doc}`execution_support_matrix`.
+
+Dry-run reports the planned route, artifact recipe, ordered stages, variants,
+and pending slots without writing artifacts or probing a compiler. It applies
+the same request-level admission as preparation. Actual preparation also
+checks the native model contract and the loaded backend, resolves the cache,
+and reports artifact paths. Set `SYMMETRIX_JIT_CACHE` to choose the private user
+cache. Set `SYMMETRIX_JIT_HOST_TARGET` consistently when preparing and consuming
+a specifically targeted host bundle. Use `symmetrix backend show --probe` or
+`symmetrix doctor --json` to inspect the selected backend. See {doc}`/user/execution` for cache and package lookup.
+
+The legacy whole-module artifact commands are
+`symmetrix_prepare_jit_host_artifact` and
+`symmetrix_prepare_jit_device_artifact`. The converter is
 `symmetrix_extract_mace --model MODEL [--output PATH]`; it accepts species,
-head, compact/pair-spline format, and device-artifact preparation options and
+head, and device-artifact preparation options and
 requires the optional `symmetrix-xl[mace]` dependencies for native MACE files.
 Metatrain MACE training checkpoints (`.ckpt`) and exported metatomic deployment
 models (`.pt`) are also accepted with `symmetrix-xl[metatrain]`; their external
 energy scaler and composition baseline are folded back into the compact MACE
 parameters during conversion. Omitting the species
 options creates the preferred universal compact export. Explicit species
-selection is limited to restricted exports or pair-spline radial data;
+selection is limited to restricted exports;
 nonlinear models always retain the complete checkpoint domain. Exports use
 format version 4. `symmetrix_recompose_mace_json --input OLD --output NEW`
-converts a format-1/2 JSON (which carries the inverse of `linear_up`; such
-files still load, with a warning; re-export to v4 is recommended but optional)
-to format 4 without the checkpoint;
-`--validate-only FILE...` checks files and prints the warning and cancellation
-estimate of old ones.
+converts a format-2 compact JSON (which carries the inverse of `linear_up`)
+to format 4 without the checkpoint; a format-1 pair-spline file is rejected
+and must be re-exported with `symmetrix_extract_mace`.
+`--validate-only FILE...` checks files and reports the cancellation estimate
+of a format-2 one.
 `symmetrix_calibrate_kernel_launch` explicitly calibrates bounded GPU launch
 profiles for a model and structure; normal `kernel_launch_policy="automatic"`
 execution consumes a compatible calibration record but does not benchmark.
+
+`symmetrix oracle list [--corpus-root DIR] [--json]` validates and lists the
+active upstream numerical cases. `symmetrix oracle show --case NAME
+[--corpus-root DIR] --json` emits one JSON object containing the case `manifest`
+and all stored `arrays`, including structure inputs, properties, and array-backed
+stages. NumPy scalars become JSON scalars and arrays become nested lists. These
+commands only retrieve reference data; they do not evaluate a model or compare
+candidates. Exit status is 0 for success and 2 for a loader or validation error.
+See `docs/developer/oracle_corpus.md` for the immutable corpus schema,
+generation provenance, and slow live-torch boundary.

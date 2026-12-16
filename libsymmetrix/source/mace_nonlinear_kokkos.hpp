@@ -24,6 +24,9 @@
 #include "execution_mode.hpp"
 #include "mace_prediction_heads.hpp"
 #include "mace_nonlinear_stage.hpp"
+#include "mh1_model_reduction.hpp"
+#include "mh1_pipeline_forward.hpp"
+#include "mh1_pipeline_reverse.hpp"
 #include "radial_function_set_kokkos.hpp"
 #include "mace_nonlinear_jit_cuda_plugin.hpp"
 #include "mace_nonlinear_jit_host_plugin.hpp"
@@ -32,6 +35,14 @@
 #include "mace_jit_operator_module.hpp"
 #include "tools_kokkos.hpp"
 #include "zbl_kokkos.hpp"
+
+// M4.2: one contiguous Phi0_l @ Q_l projection into the existing h0 slab.
+// The caller owns all storage; the Host/FP64 route is a Kokkos GEMM with no
+// temporary matrix allocation and no additional alpha/path scaling.
+template<typename Precision>
+void mh1_l0_project_pre_gate(
+    const Precision* phi0, const Precision* q, Precision* pre_gate,
+    int num_nodes, int level, int k0, int width);
 
 template<typename Precision>
 class MaceBackboneKokkosT {
@@ -123,6 +134,72 @@ public:
     void load_jit_mh1_host_plugin_v5(std::string path);
     void load_jit_mh1_host_plugin_v6(std::string path);
     void load_jit_mh1_host_plugin_v7(std::string path);
+    // Compiler-free sequence-v3 stage bundles and the evaluator-owned walk.
+    void load_mh1_pipeline_bundle(
+        const nlohmann::json& bundle, const nlohmann::json& packet_extents,
+        const nlohmann::json& model_topology);
+    bool mh1_pipeline_bundle_ready() const { return mh1_pipeline_ready_; }
+    std::string mh1_pipeline_bundle_manifest() const {
+        return mh1_pipeline_bundle_manifest_;
+    }
+    std::uint64_t mh1_pipeline_table_generation() const {
+        return mh1_pipeline_table_generation_;
+    }
+    std::size_t mh1_pipeline_module_count() const {
+        return mh1_pipeline_modules_.size();
+    }
+    // Narrow construction seam for the persistent forward cursor: one admitted
+    // (kind, layer, direction) module and the bundle generation its memos key
+    // on. The cursor never resolves stage modules itself and never reloads an
+    // artifact; production uses the same accessor before constructing its
+    // per-evaluation cursor, so both paths launch the same modules.
+    const symmetrix::execution::OperatorModule& mh1_pipeline_forward_module(
+        symmetrix::mh1_pipeline::Mh1StageKind kind, std::size_t layer,
+        bool reverse) const
+    {
+        return mh1_pipeline_admitted_module(kind, layer, reverse);
+    }
+    std::uint64_t mh1_pipeline_bundle_generation() const {
+        return mh1_pipeline_bundle_generation_;
+    }
+    void require_mh1_pipeline_table_generation(std::uint64_t generation) const;
+    void launch_mh1_pipeline_stage_for_testing(
+        const std::string& stage, const std::string& symbol,
+        const std::string& primary_args, const std::string& secondary_args) const;
+    void launch_mh1_pipeline_up_interlude_for_testing(
+        const std::string& stage, std::uintptr_t layer_input,
+        std::uintptr_t linear_parameters, std::uintptr_t h1_bias,
+        std::uintptr_t node_species, std::uintptr_t up,
+        std::int32_t num_nodes) const;
+    void launch_mh1_pipeline_fold_for_testing(
+        const std::string& stage, std::uintptr_t source_adjoint,
+        std::uintptr_t prepared_reverse_weights,
+        std::uintptr_t linear_parameters, std::uintptr_t correction,
+        std::int64_t num_nodes) const;
+    std::size_t mh1_pipeline_fold_phase_count_for_testing(
+        const std::string& stage) const;
+    symmetrix::mh1_pipeline::Mh1PipelineForwardReport
+        execute_mh1_pipeline_forward(
+            symmetrix::mh1_pipeline::Mh1PipelineWorkspaceT<Precision>& workspace,
+            const symmetrix::mh1_pipeline::Mh1PipelineForwardGraphT<Precision>& graph,
+            const symmetrix::mh1_pipeline::Mh1PipelineForwardEmbeddingProgramT<
+                Precision>& embedding,
+            const symmetrix::mh1_pipeline::Mh1PipelineForwardLayerTablesT<
+                Precision>* tables);
+    symmetrix::mh1_pipeline::Mh1PipelineReverseReport
+        execute_mh1_pipeline_reverse(
+            symmetrix::mh1_pipeline::Mh1PipelineWorkspaceT<Precision>& workspace,
+            const symmetrix::mh1_pipeline::Mh1PipelineReverseGraphT<Precision>& graph,
+            const symmetrix::mh1_pipeline::Mh1PipelineReverseLayerTablesT<
+                Precision>* tables,
+            const symmetrix::mh1_pipeline::Mh1PipelineReverseLinearT<
+                Precision>& fold,
+            double volume);
+    bool mh1_pipeline_has_zbl() const { return has_zbl; }
+    void execute_mh1_pipeline_zbl(
+        symmetrix::mh1_pipeline::Mh1PipelineWorkspaceT<Precision>& workspace,
+        const symmetrix::mh1_pipeline::Mh1PipelineReverseGraphT<Precision>& graph,
+        symmetrix::mh1_pipeline::Mh1PipelineReverseReport& report);
     bool jit_mh1_host_plugin_ready() const;
     bool jit_mh1_host_plugin_v4_ready() const;
     bool jit_mh1_host_plugin_v5_ready() const;
@@ -161,7 +238,6 @@ public:
     int execution_cuda_runtime_version() const;
     int execution_cuda_driver_version() const;
     std::string execution_mh1_execution_backend() const {
-        if(!uses_prepared_execution(streamed_edges)) return "inactive";
         if(mh1_edge_executor_=="pair_spline_v1") {
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
             if constexpr(device_execution_space<Kokkos::DefaultExecutionSpace>)
@@ -192,6 +268,24 @@ public:
     bool mh1_pair_spline_ready() const { return mh1_pair_spline_ready_; }
     int mh1_pair_spline_nodes() const { return mh1_pair_spline_nodes_; }
     int mh1_pair_spline_type_count() const { return mh1_spline_type_count_; }
+    nlohmann::json mh1_pair_spline_fixture_tables() const;
+    nlohmann::json mh1_pair_spline_tables() const {
+        return mh1_pair_spline_fixture_tables();
+    }
+    nlohmann::json mh1_pipeline_fixture_intermediates() const;
+    nlohmann::json mh1_pipeline_node_parameter_packs();
+    Kokkos::View<const Precision**, Kokkos::LayoutRight, Kokkos::HostSpace>
+    compute_mh1_pipeline_harmonics(Kokkos::View<const double*> xyz);
+    Kokkos::View<const Precision**, Kokkos::LayoutRight, Kokkos::HostSpace>
+    mh1_pipeline_harmonics_host_mirror() const {
+        return Kokkos::create_mirror_view_and_copy(
+            Kokkos::HostSpace(), edge_harmonics);
+    }
+    void prepare_mh1_pair_spline_for_graph(
+        Kokkos::View<const int*> node_types,
+        Kokkos::View<const int*> neigh_types) {
+        prepare_mh1_pair_spline_for_graph(node_types, neigh_types, 0);
+    }
     void set_execution_mh1_node_arena_policy(std::string policy);
     const std::string& execution_mh1_node_arena_policy() const {
         return execution_mh1_node_arena_policy_;
@@ -404,6 +498,10 @@ public:
         execution_geometry_device_total_=total_bytes;
     }
     std::size_t execution_geometry_workspace_bytes() const;
+    // Task 3: the walk device's (free, total) bytes for the staged tile-row
+    // policy. Returns the testing override when one is set, else the live
+    // CUDA/HIP query; (0, 0) when no device memory information is available.
+    std::array<std::size_t, 2> execution_geometry_device_memory() const;
     std::size_t execution_geometry_allocation_count() const {
         return execution_geometry_allocations;
     }
@@ -495,6 +593,9 @@ public:
     std::size_t execution_mh1_up_adjoint_scratch_reuse_count() const {
         return execution_mh1_up_adjoint_scratch_reuses;
     }
+    std::size_t execution_mh1_walk_topology_reuse_count() const {
+        return execution_mh1_walk_topology_reuses;
+    }
     std::size_t execution_mh1_generated_forward_launch_count() const {
         return execution_mh1_generated_forward_launches;
     }
@@ -511,8 +612,7 @@ public:
         return execution_mh1_generated_conditioning_reverse_launches;
     }
     bool factorized_source_owned_reverse() const {
-        return uses_prepared_execution(streamed_edges)
-            &&factorized_source_owned_reverse_used;
+        return factorized_source_owned_reverse_used;
     }
     int edge_workspace_rows() const;
     std::size_t edge_workspace_bytes() const;
@@ -552,6 +652,57 @@ public:
         Kokkos::View<const int*> neigh_types,Kokkos::View<const double*> xyz,
         Kokkos::View<const double*> distances,
         std::uint64_t execution_graph_generation=0);
+    enum class Mh1WalkMode { automatic, native, whole_module };
+    void set_mh1_pipeline_walk(std::string mode);
+    std::string mh1_pipeline_walk() const;
+    // Opt-in native stage timing. The construction default follows
+    // `SYMMETRIX_MH1_STAGE_TIMING` (any value whose first character is neither
+    // NUL nor '0' enables it); this setter overrides that per evaluator. An
+    // enabled composition fences before and after every stage and records
+    // seconds in the last forward/reverse report; it adds no launch. A
+    // disabled composition executes the bodies directly, records nothing, and
+    // reports the absent record as None.
+    void set_mh1_stage_timing_enabled(bool enabled) {
+        mh1_stage_timing_enabled_ = enabled;
+    }
+    bool mh1_stage_timing_enabled() const { return mh1_stage_timing_enabled_; }
+    bool mh1_last_evaluation_ran_walk() const { return mh1_last_walk_; }
+    std::size_t mh1_walk_evaluation_count() const {
+        return mh1_walk_evaluations_;
+    }
+    std::size_t mh1_walk_stage_launch_count() const {
+        return mh1_walk_stage_launches_;
+    }
+    Kokkos::View<const double*> mh1_walk_node_forces() const;
+    const double* mh1_walk_stress_tensor() const;
+    // Qualification seams: the actual launch accounting from the last native
+    // forward/reverse pair, including the reverse radial launch geometry.
+    symmetrix::mh1_pipeline::Mh1PipelineForwardReport
+    mh1_walk_forward_report() const;
+    symmetrix::mh1_pipeline::Mh1PipelineReverseReport
+    mh1_walk_reverse_report() const;
+    nlohmann::json mh1_l0_diagnostics() const;
+    // Diagnostic census of the fixed load: the Execution MH-1 runtime
+    // parameter copies, the retained model JSON (canonical dump and a tree
+    // estimate), the L0 table cache, and the loaded stage-module count.
+    std::vector<std::pair<std::string, std::uint64_t>>
+    mh1_load_byte_diagnostics();
+    void release_staged_model_json();
+    void set_mh1_model_source_file(std::string filename);
+    // Production walk boundary: release the buffers the next evaluation
+    // re-materializes and that `state_view()` does not read (the retained
+    // pre-gate adjoint). Host only.
+    void release_mh1_pipeline_walk_buffers(
+        symmetrix::mh1_pipeline::Mh1PipelineWorkspaceT<Precision>& workspace);
+    void arm_mh1_l0_prepare_failure_for_testing(std::string reason) {
+        mh1_l0_prepare_failure_override_ = std::move(reason);
+    }
+    void invalidate_mh1_l0_selection_for_testing(std::string reason);
+    void set_mh1_l0_cache_limits_for_testing(
+        std::size_t entries, std::size_t bytes, bool clear) {
+        mh1_l0_table_cache().configure(entries, bytes, clear);
+    }
+    void evict_mh1_l0_cache_for_testing();
     void compute_Y(
         Kokkos::View<const double*> xyz,
         Kokkos::View<const double*> distances,
@@ -789,13 +940,7 @@ private:
     std::string execution_mh1_host_node_backend_request="auto";
     MaceMH1FamilyDescriptor mh1_family;
     std::string mh1_fast_path_rejection;
-    ExecutionMode streamed_edges=ExecutionMode::materialized;
-    bool materialized_reference_ready_=false;
-    bool uses_prepared_graph() const {
-        return uses_prepared_execution(streamed_edges)
-            ||(materialized_reference_ready_
-                &&streamed_edges==ExecutionMode::materialized);
-    }
+    ExecutionMode streamed_edges=ExecutionMode::direct;
     Kokkos::DefaultExecutionSpace factorized_execution_space;
     std::size_t factorized_forward_evaluations=0;
     std::size_t factorized_reverse_evaluations=0;
@@ -858,6 +1003,9 @@ private:
     std::size_t execution_mh1_generated_conditioning_forward_launches=0;
     std::size_t execution_mh1_generated_conditioning_reverse_launches=0;
     std::size_t execution_mh1_up_adjoint_scratch_reuses=0;
+    std::size_t execution_mh1_walk_topology_reuses=0;
+    std::size_t mh1_walk_evaluations_=0;
+    std::size_t mh1_walk_stage_launches_=0;
     bool factorized_source_owned_reverse_used=false;
     bool execution_mh1_has_model_contract=false;
     bool execution_mh1_has_model_contract_v4=false;
@@ -911,6 +1059,27 @@ private:
     std::vector<Kokkos::View<Precision**,Kokkos::LayoutRight>>
         retained_layer_features;
     bool retain_layer_features=false;
+    // The same per-layer tensors in the product output's native (channel-
+    // major) layout.  The retained view is the consumer's model-convention
+    // copy; the next layer's skip consumes the native one, so an arm that
+    // publishes a contraction keeps both while the retention is armed.
+    std::vector<Kokkos::View<Precision**,Kokkos::LayoutRight>>
+        retained_layer_products;
+    // Scratch for the arms that publish a contraction rather than the product
+    // (the staged walk's l-major h stage and the generated fallback): the
+    // decoded contraction, the layer input and the skip's own output, and the
+    // three buffers of the reverse seed fold.
+    Kokkos::View<Precision**,Kokkos::LayoutRight>
+        retained_product_contraction_storage,
+        retained_product_input_storage,
+        retained_product_skip_storage,
+        retained_product_embedding_storage,
+        layer_product_seed_native_storage,
+        layer_product_seed_contraction_storage,
+        layer_product_seed_propagation_storage;
+    // True between a layer's skip fold and the next lower layer's merge; a
+    // stale term must never leak into another evaluation.
+    bool layer_product_seed_propagation_valid=false;
     // The per-layer product seeds a consumer owns
     // (``set_layer_product_seed``): the retention's reverse twin.  A retained
     // feature is the forward tap of one layer's product output, so a
@@ -967,7 +1136,6 @@ private:
 #else
     static constexpr int streamed_edge_block_size=1024;
 #endif
-    bool streams_layer(int layer) const;
 public:
     struct LayerRetainedFeatureLayout {
         int width=0;
@@ -993,6 +1161,20 @@ public:
         Kokkos::View<Precision*> generated_native_coefficients;
         Kokkos::View<Precision*> portable_native_secondary_coefficients;
         Kokkos::View<Precision*> generated_native_secondary_coefficients;
+        // Staged l-major address pieces, one entry per native channel-major
+        // column: the band's per-node prefix, its component-major offset
+        // inside the band, and the band's per-node width.  The staged walk's
+        // h stage (and the M2.2 node program's reverse) lays each canonical
+        // band out as one slab over all nodes,
+        // `nodes*prefix + node*width + within`, so these name the decode and
+        // its transpose without re-parsing the irreps in the evaluator.
+        Kokkos::View<int*> level_major_prefix;
+        Kokkos::View<int*> level_major_within;
+        Kokkos::View<int*> level_major_width;
+        // The layer's skip input is its own irreps (layer 0's embedding is
+        // ``4x0e`` on the qualified shape, not the product width), so its
+        // staged ir-mul -> channel-major permutation is a second map.
+        Kokkos::View<int*> skip_input_ir_mul_indices;
     };
     // Retain (or stop retaining) the per-layer node features.  Retaining
     // copies each layer's product output, so it is the caller's decision; the
@@ -1062,16 +1244,42 @@ public:
         int num_nodes,int samples,Kokkos::View<const int*> source_indices,
         Kokkos::View<const int*> target_indices);
     // Add one layer's seed, given in the retained basis, into that layer's
-    // model-basis product adjoint.  Public for the same nvcc rule as above:
-    // its conversion runs as an extended lambda.
+    // model-basis product adjoint.  `level_major` says the adjoint lives in
+    // the walk's staged l-major carrier, where each angular level is one slab
+    // over all nodes, rather than in node-major rows.  Public for the same
+    // nvcc rule as above: its conversion runs as an extended lambda.
     void add_layer_product_seed(int layer,int num_nodes,
         const Kokkos::View<Precision**,Kokkos::LayoutRight>& adjoint,
-        bool generated_layout=false) const;
+        bool generated_layout=false, bool level_major=false) const;
+    // Compose one layer's retained product output from the contraction an arm
+    // publishes and the layer's product input, then copy it into both retained
+    // slots.  The contraction is the walk's l-major slab when
+    // ``contraction_level_major`` is set and node-major ir-mul rows otherwise;
+    // the input is the native channel-major tensor unless ``input_ir_mul``
+    // marks it as a node-major ir-mul row tensor (layer 0's embedding).  A
+    // no-op when the retention is off.  Public for the nvcc rule above: its
+    // decode runs as an extended lambda.
+    void materialize_retained_layer_product(int layer,int num_nodes,
+        const Precision* contraction,bool contraction_level_major,
+        const Precision* input,int input_width,bool input_ir_mul);
+    // Fold one layer's consumer product seed -- and the skip term a higher
+    // layer propagated -- back through the product linear into the contraction
+    // adjoint the arm's reverse consumes, and propagate this layer's own skip
+    // adjoint to the next lower layer.  ``carrier_level_major`` names the
+    // walk's l-major adjoint; otherwise the carrier is node-major, in ir-mul
+    // rows when ``carrier_ir_mul`` is set and channel-major rows otherwise.
+    // A no-op when the layer owns no seed and nothing was propagated.  Public
+    // for the nvcc rule above.
+    void fold_layer_product_seed(int layer,int num_nodes,Precision* carrier,
+        bool carrier_level_major,bool carrier_ir_mul);
     // Copy one layer's product output into the retained slot (a no-op when the
-    // retention is off).  Public for the same nvcc rule as above.
+    // retention is off).  `level_major` says the source is the walk's staged
+    // l-major tensor, where each angular level is one slab over all nodes,
+    // rather than a node-major row per node.  Public for the same nvcc rule as
+    // above.
     void retain_layer_output(int layer, int num_nodes,
         const Kokkos::View<const Precision**,Kokkos::LayoutRight>& output,
-        bool generated_layout=false);
+        bool generated_layout=false, bool level_major=false);
 private:
     void record_factorized_input_h2d(
         std::size_t elements,std::size_t element_size,const char* what);
@@ -1160,6 +1368,109 @@ private:
         execution_mh1_cuda_node_expectation(int layer) const;
     ZBLKokkos zbl;
     std::unique_ptr<SphericalHarmonicsState> spherical_harmonics_state;
+    std::vector<std::unique_ptr<symmetrix::execution::OperatorModule>>
+        mh1_pipeline_modules_;
+    const symmetrix::execution::OperatorModule& mh1_pipeline_module_for_testing(
+        const std::string& stage) const;
+    const symmetrix::execution::OperatorModule& mh1_pipeline_admitted_module(
+        symmetrix::mh1_pipeline::Mh1StageKind kind, std::size_t layer,
+        bool reverse) const;
+    std::string mh1_pipeline_bundle_manifest_;
+    std::uint64_t mh1_pipeline_table_generation_ = 0;
+    std::uint64_t mh1_pipeline_bundle_generation_ = 0;
+    bool mh1_pipeline_ready_ = false;
+    bool mh1_pipeline_schema_allowed_ = false;
+    // Opt-in stage timing (see `set_mh1_stage_timing_enabled`). Declared
+    // beside the pipeline's own admission state because it gates only the
+    // staged composition's observations.
+    bool mh1_stage_timing_enabled_ = false;
+    struct Mh1PipelineWalkPlan;
+    nlohmann::json mh1_pipeline_packet_extents_;
+    Mh1WalkMode mh1_walk_mode_ = Mh1WalkMode::whole_module;
+    std::shared_ptr<Mh1PipelineWalkPlan> mh1_walk_plan_;
+    std::optional<Mh1ReducedModel> mh1_reduced_model_;
+    nlohmann::json mh1_model_json_;
+    std::string mh1_model_filename_;
+    std::string mh1_model_sha256_;
+    Mh1L0CacheKey mh1_l0_prepared_key_;
+    Mh1L0CacheKey mh1_l0_selection_key_;
+    std::shared_ptr<Mh1L0CacheEntry> mh1_l0_selection_;
+    std::uint64_t mh1_l0_attempted_generation_ = 0;
+    std::uint64_t mh1_l0_selected_generation_ = 0;
+    std::string mh1_l0_prepare_reason_;
+    std::string mh1_l0_prepare_failure_override_;
+    std::string mh1_l0_route_ = "none";
+    std::string mh1_l0_fallback_reason_;
+    std::size_t mh1_l0_timed_preparations_ = 0;
+    std::size_t mh1_l0_timed_workspace_growth_bytes_ = 0;
+    std::size_t mh1_l0_factored_evaluations_ = 0;
+    std::size_t mh1_l0_fallback_evaluations_ = 0;
+    bool mh1_prepared_factored_active_ = false;
+    bool mh1_l0_evict_during_next_evaluation_for_testing_ = false;
+    bool mh1_l0_test_active_eviction_observed_ = false;
+    std::size_t mh1_l0_test_active_eviction_in_use_ = 0;
+    std::size_t mh1_l0_test_active_eviction_entries_ = 0;
+    std::size_t mh1_l0_test_active_eviction_delta_ = 0;
+    // Deferred staged-admission refusal; generic routes remain constructible.
+    std::string mh1_reduction_refusal_;
+    bool mh1_last_walk_ = false;
+    // The current evaluation's compact stream (the walk workspace's member).
+    // Some partitions do not see `Mh1PipelineWalkPlan`'s definition, so the
+    // walk body publishes the pointer here; it is cleared whenever the plan
+    // (and therefore the workspace) is released.
+    symmetrix::mh1_pipeline::Mh1PipelineCompactGraphT<Precision>*
+        mh1_compact_graph_ = nullptr;
+    // The reduced arrays are also the unfused source for the two linears the
+    // float host whole-module path rewrites.
+    std::vector<double> mh1_walk_atomic_energies_;
+    std::vector<double> mh1_walk_radial_basis_;
+    // Merge an adopted consumer seed into one layer's product adjoint. The
+    // walk's own carrier holds that adjoint, so the whole-module merge
+    // (``add_layer_product_seed``) is given a view over it, in the generated
+    // basis and the l-major layout the walk emits.
+    void merge_mh1_pipeline_product_seed(
+        symmetrix::mh1_pipeline::Mh1PipelineWorkspaceT<Precision>& workspace,
+        std::size_t layer);
+    // Publish every layer's retained product output -- the composed
+    // ``products[l].linear(contr_l) + skip_l(input_l)`` a derived family's own
+    // stage kinds consume -- in ascending layer order, because layer l+1's skip
+    // reads layer l's product. A no-op when no consumer asked for the features;
+    // the cursor's `retained_product` step is its only caller.
+    void publish_retained_layer_products(
+        symmetrix::mh1_pipeline::Mh1PipelineWorkspaceT<Precision>& workspace);
+    void prepare_mh1_pipeline_walk_plan(
+        Kokkos::View<const int*> node_types,
+        Kokkos::View<const int*> neigh_types);
+    void ensure_mh1_pipeline_walk_workspace(
+        std::size_t num_nodes, std::size_t num_edges);
+    void prepare_mh1_factorized_l0(std::uint64_t graph_generation);
+    bool mh1_factorized_l0_ready(std::uint64_t graph_generation) const;
+    void compute_mh1_pipeline_walk(int num_nodes,
+        Kokkos::View<const int*> node_types,
+        Kokkos::View<const int*> num_neigh,
+        Kokkos::View<const int*> neigh_indices,
+        Kokkos::View<const int*> neigh_types,
+        Kokkos::View<const double*> xyz,
+        Kokkos::View<const double*> distances);
+    // The one walk body behind every geometry route: the evaluator runs the
+    // compact producer over `geometry` (explicit candidate geometry,
+    // non-segmented positions, or segmented positions) and then the staged
+    // forward/reverse pair over the compact stream.
+    void compute_mh1_pipeline_walk_geometry(int num_nodes,
+        Kokkos::View<const int*> node_types,
+        Kokkos::View<const int*> num_neigh,
+        Kokkos::View<const int*> neigh_indices,
+        Kokkos::View<const int*> neigh_types,
+        const symmetrix::mh1_pipeline::Mh1PipelineCompactGeometryT<Precision>&
+            geometry,
+        std::size_t capacity);
+    // True when this evaluation goes through the native bundle walk (the
+    // same selection rule `compute_node_energies_forces` applies).
+    bool mh1_walk_selected() const;
+protected:
+    void admit_mh1_pipeline_backbone_schema() {
+        mh1_pipeline_schema_allowed_ = true;
+    }
 };
 
 // Public family evaluators are sibling types over the same internal backbone.
@@ -1173,7 +1484,9 @@ public:
     explicit MaceNonlinearKokkosT(
         const std::string& filename, const std::string& requested_head = {})
         :MaceBackboneKokkosT<Precision>(
-            filename,requested_head,MaceBackboneSchema::mh1) {}
+            filename,requested_head,MaceBackboneSchema::mh1) {
+        this->admit_mh1_pipeline_backbone_schema();
+    }
 };
 
 using MaceNonlinearKokkos = MaceNonlinearKokkosT<double>;

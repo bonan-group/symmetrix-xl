@@ -202,6 +202,18 @@ _MH1_CUDA_V5_METADATA_WITH_POLICY = {
     "abi": "symmetrix.jit.mh1.cuda-plugin/5",
     "abi_version": 5,
 }
+# The direct device R1 plan validates and normalizes the model's R1 contract
+# before the (patched) renderers and preparers run, so the sandbox model must
+# carry the production contract rather than a fixture-shaped stand-in.  The
+# tests compare what the renderers receive against this same contract.
+_R1_CONTRACT = json.loads(
+    (
+        Path(__file__).resolve().parent
+        / "data"
+        / "execution_contracts"
+        / "jit_r1_mace_mpa0_medium_contract.json"
+    ).read_text(encoding="utf-8")
+)
 
 
 class _DummyEvaluator:
@@ -209,7 +221,7 @@ class _DummyEvaluator:
 
     def __init__(self, events):
         self.events = events
-        self.streamed_edges_mode = "materialized"
+        self.streamed_edges_mode = "direct"
         self.load_error = None
         self.jit_cuda_plugin_ready = False
         self.jit_cuda_plugin_artifact_id = ""
@@ -246,9 +258,14 @@ class _DummyEvaluator:
         self.m1_recompute_fallback_reason = ""
         self.mh0_state_policy = "full-retention-v1"
         self.mh0_state_policy_fallback_reason = ""
+        self.mh0_state_policy_pin = False
         self.edge_geometry_policy = "cartesian-f64-v1"
         self.low_memory_geometry_policy = "unit-f32-radius-f64-v1"
         self.low_memory = False
+        # The real compact evaluator exposes the two foundation request flags;
+        # the direct device R1 plan reads them to select the reverse edge tile.
+        self.direct_foundation_requested = False
+        self.direct_foundation_pipeline_requested = False
 
     def set_streamed_edges(self, mode):
         self.events.append(("mode", mode))
@@ -261,7 +278,8 @@ class _DummyEvaluator:
         self.events.append(("m1_polynomial", policy))
         self.m1_polynomial_policy = "recompute" if policy == "recompute" else "retained"
 
-    def _set_mh0_state_policy(self, policy):
+    def _set_mh0_state_policy(self, policy, pin=True):
+        self.mh0_state_policy_pin = pin
         if policy != "full-retention-v1":
             self.events.append(("mh0_state", policy))
         if policy == "reuse-adjoints-v1" and not self.jit_host_plugin_ready:
@@ -279,7 +297,11 @@ class _DummyEvaluator:
             raise RuntimeError("low-memory bundle configured before JIT load")
         self.low_memory = enabled
         self.m1_polynomial_policy = "recompute" if enabled else "retained"
-        self.mh0_state_policy = "reuse-adjoints-v1" if enabled else "full-retention-v1"
+        # The bundle replaces an unpinned request; a pinned one survives it.
+        if not self.mh0_state_policy_pin:
+            self.mh0_state_policy = (
+                "reuse-adjoints-v1" if enabled else "full-retention-v1"
+            )
         self.edge_geometry_policy = (
             self.low_memory_geometry_policy if enabled else "cartesian-f64-v1"
         )
@@ -370,7 +392,7 @@ def test_m1_polynomial_policy_rejects_unknown_value(jit_harness):
     with pytest.raises(ValueError, match="m1_polynomial_policy must be one of"):
         Symmetrix(
             jit_harness["model_path"],
-            streamed_edges="materialized",
+            streamed_edges="direct",
             m1_polynomial_policy="unknown",
         )
 
@@ -390,7 +412,7 @@ def test_mh1_node_arena_policy_rejects_unknown_value(jit_harness):
     ):
         Symmetrix(
             jit_harness["model_path"],
-            streamed_edges="materialized",
+            streamed_edges="direct",
             execution_mh1_node_arena_policy="unknown",
         )
 
@@ -436,8 +458,9 @@ def test_m1_polynomial_policy_falls_back_for_legacy_evaluator(
     monkeypatch.delattr(_DummyEvaluator, "_set_m1_polynomial_policy")
     calculator = Symmetrix(
         jit_harness["model_path"],
-        streamed_edges="materialized",
+        streamed_edges="direct",
         m1_polynomial_policy=policy,
+        _defer_direct_jit=True,
     )
 
     assert calculator.m1_polynomial_policy_request == policy
@@ -458,7 +481,7 @@ def test_m1_polynomial_policy_explicit_recompute_fails_without_support(
     ):
         Symmetrix(
             jit_harness["model_path"],
-            streamed_edges="materialized",
+            streamed_edges="direct",
             m1_polynomial_policy="recompute",
         )
 
@@ -493,14 +516,38 @@ def test_low_memory_bundle_is_applied_after_jit_load(
     assert calculator.low_memory is True
     assert calculator.m1_polynomial_policy_request == "retained"
     assert calculator.m1_polynomial_policy == "recompute"
-    assert calculator.execution_mh0_state_policy == "reuse-adjoints-v1"
-    assert calculator.mh0_state_policy == "reuse-adjoints-v1"
+    # An explicit request is pinned: the low-memory bundle does not replace it.
+    assert calculator.execution_mh0_state_policy == "full-retention-v1"
+    assert calculator.mh0_state_policy == "full-retention-v1"
     assert calculator.edge_geometry_policy == geometry_policy
     load_index = next(
         index for index, event in enumerate(jit_harness["events"]) if event[0] == "load"
     )
     bundle_index = jit_harness["events"].index(("low_memory", True))
     assert load_index < bundle_index
+
+
+def test_low_memory_bundle_replaces_an_unpinned_mh0_state_request(
+    jit_harness, monkeypatch
+):
+    monkeypatch.setattr(
+        Symmetrix,
+        "_configure_low_memory_operator_modules",
+        lambda _self, **_kwargs: None,
+    )
+    calculator = Symmetrix(
+        jit_harness["model_path"],
+        dtype="float32",
+        streamed_edges="factorized",
+        low_memory=True,
+        m1_polynomial_policy="retained",
+        edge_geometry_policy="cartesian-f64-v1",
+    )
+
+    # Without a pin the bundle's reuse request reaches the evaluator.
+    assert calculator.low_memory is True
+    assert calculator.m1_polynomial_policy == "recompute"
+    assert calculator.mh0_state_policy == "reuse-adjoints-v1"
 
 
 def test_direct_defaults_to_capacity_profile(jit_harness, monkeypatch):
@@ -547,26 +594,6 @@ def test_mh0_state_policy_is_configured_after_jit_load(jit_harness):
 def test_low_memory_rejects_non_boolean_values(jit_harness, low_memory):
     with pytest.raises(ValueError, match="low_memory must be a bool"):
         Symmetrix(jit_harness["model_path"], low_memory=low_memory)
-
-
-@pytest.mark.parametrize(
-    ("options", "message"),
-    (
-        (
-            {"dtype": "float32", "streamed_edges": "all_interactions"},
-            "requires streamed_edges='direct'",
-        ),
-        (
-            {"dtype": "float32", "streamed_edges": "auto"},
-            "requires streamed_edges='direct'",
-        ),
-    ),
-)
-def test_low_memory_rejects_unsupported_public_configuration(
-    jit_harness, options, message
-):
-    with pytest.raises(ValueError, match=message):
-        Symmetrix(jit_harness["model_path"], low_memory=True, **options)
 
 
 def test_low_memory_requires_native_bundle_support(jit_harness, monkeypatch):
@@ -1051,7 +1078,9 @@ def jit_harness(monkeypatch, tmp_path):
 
     model = {
         "model_type": "MACE",
-        "execution_contracts": {"R1": {"fixture": "contract"}},
+        "symmetrix_format_version": 2,
+        "radial_representation": "compact",
+        "execution_contracts": {"R1": dict(_R1_CONTRACT)},
     }
     model_path = tmp_path / "model.json"
     model_path.write_text(json.dumps(model), encoding="utf-8")
@@ -1579,7 +1608,7 @@ def test_jit_default_failure_raises(jit_harness):
         )
 
 
-def test_literal_direct_failure_never_switches_to_generic(jit_harness):
+def test_literal_direct_failure_never_falls_back(jit_harness):
     jit_harness["prepare_result"] = SimpleNamespace(
         status="fallback",
         cache_key="cache-key",
@@ -1591,7 +1620,7 @@ def test_literal_direct_failure_never_switches_to_generic(jit_harness):
 
     with pytest.raises(
         symmetrix_calc._JitRequiredError,
-        match="(?s)compiler missing.*does not fall back.*streamed_edges='non-compiled'",
+        match="(?s)compiler missing.*does not fall back.*mace-torch",
     ):
         Symmetrix(
             jit_harness["model_path"],
@@ -1719,26 +1748,6 @@ def test_jit_required_reports_real_compiler_failure(jit_harness, tmp_path):
             dtype="float32",
             streamed_edges="factorized",
         )
-
-
-@pytest.mark.parametrize(
-    ("kwargs", "reason"),
-    [
-        ({"streamed_edges": "materialized"}, "streamed_edges"),
-    ],
-)
-def test_jit_is_not_applicable_to_non_factorized_modes(jit_harness, kwargs, reason):
-    options = {
-        "dtype": "float32",
-        "streamed_edges": "factorized",
-    }
-    options.update(kwargs)
-
-    calculator = Symmetrix(jit_harness["model_path"], **options)
-
-    assert calculator.jit_status == "not_applicable"
-    assert reason in calculator.jit_reason
-    assert jit_harness["prepare_calls"] == []
 
 
 def _unbound_global_loads(code, namespace):
@@ -2338,35 +2347,13 @@ def test_execution_mh1_scratch_budget_validation_and_routing(jit_harness):
             )
 
 
-@pytest.mark.parametrize("mode", ["materialized", "all_interactions"])
-def test_non_factorized_modes_do_not_dispatch_jit(jit_harness, monkeypatch, mode):
-    monkeypatch.setenv("SYMMETRIX_JIT_POLICY", "invalid-but-unused")
-    monkeypatch.setattr(
-        symmetrix_calc.symmetrix,
-        "_required_jit_generation_version",
-        lambda: (_ for _ in ()).throw(AssertionError("version query must not run")),
-    )
-    calculator = Symmetrix(
-        jit_harness["model_path"],
-        dtype="float32",
-        streamed_edges=mode,
-    )
-    assert calculator.jit_status == "not_applicable"
-    assert calculator.jit_reason == "streamed_edges does not require RTC"
-    assert jit_harness["prepare_calls"] == []
-
-
 @pytest.mark.parametrize(
     ("requested", "routing", "native", "alias", "uses_jit"),
     (
-        ("materialized", "reference", "generic", "materialized", False),
-        ("generic", "reference", "generic", "generic", False),
-        ("non-compiled", "reference", "generic", "non-compiled", False),
-        ("all_interactions", "reference", "generic", "all_interactions", False),
         ("direct", "direct", "direct", None, True),
         ("factorized", "direct", "direct", "factorized", True),
         ("direct_streamed", "direct", "direct", "direct_streamed", True),
-        ("auto", "reference", "generic", None, False),
+        ("auto", "direct", "direct", None, True),
     ),
 )
 def test_execution_mode_aliases_canonicalize_before_native_dispatch(
@@ -2393,14 +2380,10 @@ def test_execution_mode_aliases_canonicalize_before_native_dispatch(
 @pytest.mark.parametrize(
     ("requested", "deprecated"),
     (
-        ("materialized", False),
         ("direct", False),
-        ("non-compiled", False),
         ("factorized", False),
         ("direct_streamed", False),
         ("auto", False),
-        ("generic", True),
-        ("all_interactions", True),
     ),
 )
 def test_every_documented_mode_spelling_keeps_its_warning_behavior(
@@ -2422,7 +2405,7 @@ def test_every_documented_mode_spelling_keeps_its_warning_behavior(
         and "streamed_edges" in str(warning.message)
     ]
     assert bool(deprecations) is deprecated
-    assert calculator.streamed_edges in ("direct", "reference")
+    assert calculator.streamed_edges == "direct"
 
 
 @pytest.mark.parametrize(
@@ -2430,7 +2413,7 @@ def test_every_documented_mode_spelling_keeps_its_warning_behavior(
     ("debug_v1", "mlp_reference", "Direct", "DIRECT", ""),
 )
 def test_family_foreign_and_unknown_mode_spellings_are_rejected(jit_harness, mode):
-    with pytest.raises(ValueError, match="streamed_edges must be one of"):
+    with pytest.raises(ValueError, match="serves one direct route"):
         Symmetrix(
             jit_harness["model_path"],
             dtype="float32",
@@ -2451,7 +2434,7 @@ def test_direct_compatibility_aliases_preserve_speed_profile(jit_harness, mode):
 
 
 def test_removed_receiver_factorized_selector_is_rejected(jit_harness):
-    with pytest.raises(ValueError, match="streamed_edges must be one of"):
+    with pytest.raises(ValueError, match="serves one direct route"):
         Symmetrix(
             jit_harness["model_path"],
             dtype="float32",

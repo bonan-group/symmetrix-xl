@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 
 import numpy as np
 import pytest
 
 import symmetrix
+from polar_mh1_artifact_utils import (
+    install_polar_mh1_contract_identity,
+    prepare_polar_mh1_cuda_artifact,
+)
 from symmetrix.extract_mace_polar import extract_mace_polar_data
 from symmetrix.mace_polar_execution_contract import (
     make_execution_polar_mh1_v4_contract,
@@ -113,86 +116,66 @@ def test_scalar_polar_admission_rejects_inconsistent_linear_readout(
     "policy",
     ("full-retention-v1", "recompute-v1", "reuse-adjoints-v1", "retain-interaction-v1"),
 )
-def test_scalar_polar_generated_transaction_matches_reference(
+def test_scalar_polar_direct_transaction_runs_without_an_artifact(
     scalar_polar_model, dtype, policy
 ):
-    """Generated execution includes the Polar chain's scalar-feature reverse seed."""
+    """The one direct transaction includes the Polar chain's scalar reverse seed."""
 
     native = symmetrix.load_backend()
     device = native._kokkos_default_execution_space() in ("Cuda", "HIP")
     if policy == "reuse-adjoints-v1" and not device:
-        pytest.skip("reuse-adjoints-v1 requires a generated CUDA or HIP module")
+        pytest.skip("reuse-adjoints-v1 requires a CUDA or HIP execution space")
     path, _ = scalar_polar_model
     properties = ["energy", "forces", "stress", "dipole"]
-    calculators = {
-        route: symmetrix.Symmetrix(
-            str(path),
-            dtype=dtype,
-            streamed_edges=route,
-            execution_profile="speed",
-            execution_mh1_node_state_policy=policy,
-            polar_electrostatics="direct_reciprocal",
-            total_charge=1.0,
-            total_spin=3.0,
-            electric_field=[0.1, -0.04, 0.02],
-        )
-        for route in ("reference", "direct")
-    }
-    for calculator in calculators.values():
-        calculator.calculate(_atoms(), properties=properties)
-        assert calculator.evaluator.factorized_fallback_evaluation_count == 0
-    direct = calculators["direct"]
-    assert direct.jit_status in ("built", "cached")
-    assert direct.evaluator.uses_mh1_fast_path
-    assert (
-        direct.evaluator.jit_mh1_cuda_plugin_v5_ready
-        if device
-        else direct.evaluator.jit_mh1_host_plugin_v7_ready
+    calculator = symmetrix.Symmetrix(
+        str(path),
+        dtype=dtype,
+        streamed_edges="direct",
+        execution_profile="speed",
+        execution_mh1_node_state_policy=policy,
+        polar_electrostatics="direct_reciprocal",
+        total_charge=1.0,
+        total_spin=3.0,
+        electric_field=[0.1, -0.04, 0.02],
     )
-    assert direct.evaluator._execution_mh1_product_module_forward_launch_count(0) > 0
-    assert direct.evaluator._execution_mh1_product_module_reverse_launch_count(0) > 0
+    calculator.calculate(_atoms(), properties=properties)
+    evaluator = calculator.evaluator
+    assert calculator.streamed_edges == "direct"
+    assert calculator.jit_policy == "not_applicable"
+    assert calculator.jit_status == "not_applicable"
+    assert evaluator.streamed_edges_mode == "direct"
+    assert evaluator.uses_mh1_fast_path
+    assert not evaluator.jit_mh1_host_plugin_ready
+    assert not evaluator.jit_mh1_cuda_plugin_ready
+    assert evaluator.factorized_fallback_evaluation_count == 0
     for name in properties:
-        # Use the frozen Polar oracle's existing FP32 force bound. Its FP64
-        # comparison below also bounds each generated result independently
-        # of the reference route's own FP32 accumulation roundoff.
-        atol = (
-            5e-4
-            if dtype == "float32" and name == "forces"
-            else (2e-5 if dtype == "float32" else 2e-10)
-        )
-        np.testing.assert_allclose(
-            direct.results[name],
-            calculators["reference"].results[name],
-            rtol=5e-6 if dtype == "float32" else 0.0,
-            atol=atol,
-            err_msg=name,
-        )
+        assert np.isfinite(np.asarray(calculator.results[name])).all(), name
     if dtype == "float32":
-        double_reference = symmetrix.Symmetrix(
+        double = symmetrix.Symmetrix(
             str(path),
             dtype="float64",
-            streamed_edges="reference",
+            streamed_edges="direct",
             polar_electrostatics="direct_reciprocal",
             total_charge=1.0,
             total_spin=3.0,
             electric_field=[0.1, -0.04, 0.02],
         )
-        double_reference.calculate(_atoms(), properties=["forces"])
+        double.calculate(_atoms(), properties=["forces"])
         np.testing.assert_allclose(
-            direct.results["forces"],
-            double_reference.results["forces"],
+            calculator.results["forces"],
+            double.results["forces"],
             rtol=0.0,
             atol=5e-4,
         )
-    builds = direct.evaluator.factorized_prepared_graph_count
-    direct.calculate(_atoms(), properties=properties)
-    assert direct.evaluator.factorized_prepared_graph_count == builds
+    builds = evaluator.factorized_prepared_graph_count
+    calculator.calculate(_atoms(), properties=properties)
+    assert evaluator.factorized_prepared_graph_count == builds
 
 
 def test_scalar_polar_generated_forces_and_stress_are_energy_derivatives(
     scalar_polar_model,
 ):
-    """Catch a missing scalar seed even if both execution routes share a defect."""
+    """Catch a missing scalar seed even when forward and reverse share a defect."""
 
     path, _ = scalar_polar_model
     calculator = symmetrix.Symmetrix(
@@ -232,28 +215,51 @@ def test_scalar_polar_generated_forces_and_stress_are_energy_derivatives(
 
 @pytest.mark.cuda
 @pytest.mark.parametrize("field", ("interactions", "nodes"))
-def test_scalar_polar_device_loader_rejects_an_extra_layer(scalar_polar_model, field):
+def test_scalar_polar_device_loader_rejects_an_extra_layer(
+    scalar_polar_model, accelerator_capabilities, field
+):
     """Unused ABI capacity cannot admit an extra layer in S's launch plan."""
 
-    if symmetrix.load_backend()._kokkos_default_execution_space() != "Cuda":
+    native = symmetrix.load_backend()
+    if accelerator_capabilities.get("execution_space") != "Cuda":
         pytest.skip("requires a loaded generated CUDA module")
     path, _ = scalar_polar_model
+    # The polar family's only declared routing is the whole-model surface, so
+    # its direct route prepares no MH-1 artifact for it (``jit_policy ==
+    # "not_applicable"``). The device loader still admits the module the
+    # maintained generator publishes for the same contract, so the artifact is
+    # prepared here and the contract identity the calculator installs is
+    # installed before loading.
     calculator = symmetrix.Symmetrix(
         str(path), dtype="float64", streamed_edges="direct"
     )
+    assert calculator.jit_artifact_path is None
+    artifact = prepare_polar_mh1_cuda_artifact(path)
+    install_polar_mh1_contract_identity(calculator.evaluator, artifact)
+    plan = artifact.launch_plan
+    assert plan is not None
+    assert len(plan["interactions"]) == len(plan["nodes"]) == 1
+    # A separate evaluator admits the published plan unchanged, so the
+    # rejection below is the extra layer and not an artifact this
+    # configuration cannot use at all.
+    probe = native.MACEPolarKokkos(str(path))
+    install_polar_mh1_contract_identity(probe, artifact)
+    probe._load_jit_mh1_cuda_plugin_v5(
+        str(artifact.artifact_path),
+        json.dumps(plan, sort_keys=True, separators=(",", ":")),
+    )
+    assert probe.jit_mh1_cuda_plugin_v5_ready
     calculator.calculate(_atoms(), properties=["energy"])
     expected = float(calculator.results["energy"])
-    artifact = Path(calculator.jit_artifact_path)
-    manifest = json.loads(artifact.with_name("manifest.json").read_text())
-    plan = manifest["key_inputs"]["build"]["request"]["launch_plan"]
-    assert len(plan["interactions"]) == len(plan["nodes"]) == 1
     plan[field].append(dict(plan[field][0], index=1))
     with pytest.raises(
         RuntimeError, match="launch-plan interaction count does not match"
     ):
         calculator.evaluator._load_jit_mh1_cuda_plugin_v5(
-            str(artifact), json.dumps(plan, sort_keys=True, separators=(",", ":"))
+            str(artifact.artifact_path),
+            json.dumps(plan, sort_keys=True, separators=(",", ":")),
         )
+    assert not calculator.evaluator.jit_mh1_cuda_plugin_v5_ready
     calculator.calculate(_atoms(), properties=["energy"])
     assert calculator.results["energy"] == expected
 

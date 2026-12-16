@@ -91,6 +91,17 @@ def test_benchmark_extraction_cache_reuses_species_specific_json(monkeypatch, tm
         return {"model_type": "MACE", "atomic_numbers": kwargs["species"]}
 
     monkeypatch.setattr(extraction, "extract_mace_data", extract)
+
+    selections = []
+    real_dumps = json.dumps
+
+    def record_selection(value, **kwargs):
+        if isinstance(value, dict) and "checkpoint_sha256" in value:
+            selections.append(dict(value))
+        return real_dumps(value, **kwargs)
+
+    monkeypatch.setattr(bench.json, "dumps", record_selection)
+
     first, first_hit = bench._prepare_benchmark_model(checkpoint, [38, 8, 22, 8])
     second, second_hit = bench._prepare_benchmark_model(checkpoint, [8, 22, 38])
 
@@ -98,16 +109,20 @@ def test_benchmark_extraction_cache_reuses_species_specific_json(monkeypatch, tm
     assert not first_hit
     assert second_hit
     assert json.loads(first.read_text())["atomic_numbers"] == [8, 22, 38]
+    assert len(selections) == 2
+    for selection in selections:
+        assert selection["cache_version"] == 2
+        assert "radial_format" not in selection
     assert calls == [
         (
             checkpoint,
             {
                 "species": [8, 22, 38],
                 "num_spline_points": 256,
-                "radial_format": "compact",
             },
         )
     ]
+    assert "radial_format" not in calls[0][1]
 
 
 def test_directed_edge_count_uses_device_graph_without_host_materialization():

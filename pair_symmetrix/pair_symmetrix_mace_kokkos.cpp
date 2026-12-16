@@ -16,6 +16,9 @@
 #include "pair_symmetrix_mace_kokkos.h"
 #include "model_metadata.hpp"
 
+#include "device_backend.hpp"
+#include "jit_host_policy.hpp"
+
 #include "atom_kokkos.h"
 #include "atom_masks.h"
 #include "comm.h"
@@ -40,10 +43,21 @@
 #include <limits>
 #include <sstream>
 #include <stdexcept>
+#include <filesystem>
+#include <fstream>
 #include <type_traits>
 #include <vector>
+#include "mh1_pipeline_sequence.hpp"
+#include "jit_bundle_lookup.hpp"
+#include "jit_codegen_core.hpp"
+#include "jit_stage_bundle.hpp"
 
 using namespace LAMMPS_NS;
+
+// The bundle compile policy state is parsed by the shared table in
+// jit_bundle_lookup.hpp (symmetrix::jitbundle::compile_policy_from_literal):
+// the keyword and the environment variable accept the same literals, and an
+// unknown literal is a setup error, never a silent default.
 
 /* ---------------------------------------------------------------------- */
 
@@ -103,19 +117,45 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::compute(int eflag, int vfla
   if (time_pair) Kokkos::fence("Symmetrix timing pair begin");
   const double pair_start = time_pair ? platform::walltime() : 0.0;
   execution_pair_evaluation_count += 1.0;
-  if (mode == "no_domain_decomposition") {
+  if (mh1_model) {
+    compute_mh1_no_domain_decomposition(eflag, vflag);
+  } else if (mode == "no_domain_decomposition") {
     compute_no_domain_decomposition(eflag, vflag);
   } else if (mode == "mpi_message_passing") {
-    compute_mpi_message_passing(eflag, vflag);
-  } else if (mode == "no_mpi_message_passing") {
-    compute_no_mpi_message_passing(eflag, vflag);
+    if (comm->nprocs == 1 && mace->direct_foundation_pipeline_requested()
+        && !mace->single_layer_readout)
+      // One rank needs no decomposition, and the distributed path has no H1
+      // exchange for a staged two-layer model: the serial path serves it.
+      compute_no_domain_decomposition(eflag, vflag);
+    else
+      compute_mpi_message_passing(eflag, vflag);
   }
+  // The correction is additive and independent of how the model was evaluated.
+  if (dispersion_d3) compute_dispersion_d3(eflag, vflag);
   if (eflag || vflag) atomKK->modified(execution_space,datamask_modify);
   else atomKK->modified(execution_space,F_MASK);
   if (time_pair) {
     Kokkos::fence("Symmetrix timing pair end");
     execution_pair_seconds += platform::walltime() - pair_start;
   }
+}
+
+/* ---------------------------------------------------------------------- */
+
+template<class DeviceType, typename Precision>
+void PairSymmetrixMACEKokkos<DeviceType, Precision>::finish()
+{
+  // The run-end counters the staged-route cells assert on: how many pair
+  // evaluations ran, how many rebuilt the topology, and how many steps
+  // refreshed geometry only (the explicit-edge fallback between rebuilds).
+  if (comm->me == 0)
+    utils::logmesg(
+      lmp,
+      "Symmetrix route counters: evaluations {} rebuilds {} "
+      "geometry_refreshes {} geometry_only_updates {}\n",
+      execution_pair_evaluation_count, execution_graph_rebuild_count,
+      execution_geometry_refresh_count,
+      execution_geometry_only_update_count);
 }
 
 /* ---------------------------------------------------------------------- */
@@ -172,8 +212,6 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::allocate()
       setflag[i][j] = 0;
 
   memory->create(cutsq, atom->ntypes+1, atom->ntypes+1, "pair:cutsq");
-  // A re-issued pair_style line can switch to no_mpi_message_passing after
-  // the first pair_coeff allocated these arrays.
   memory->create(cutghost, atom->ntypes+1, atom->ntypes+1, "pair:cutghost");
 }
 
@@ -186,12 +224,17 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::settings(int narg, char **a
 {
   mode = (comm->nprocs == 1) ? "no_domain_decomposition" : "mpi_message_passing";
   electric_field_set = false;
+  dispersion_d3 = false;
+  dispersion_functional = "pbe";
+  dispersion_damping = "bj";
+  dispersion_pair_cutoff = 0.0;
+  dispersion_coordination_cutoff = 0.0;
   streamed_edges = "auto";
   execution_profile = "capacity";
   execution_profile_set = false;
   low_memory_alias_set = false;
   low_memory_alias_value = false;
-  allow_fixed_workspace = false;
+  use_tiled_execution = false;
   debug_execution_plan.clear();
   debug_single_layer_workspace_receivers = 0;
   debug_dual_layer_workspace_receivers = 0;
@@ -207,11 +250,63 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::settings(int narg, char **a
   jit_m0_device_blocks_per_compute_unit = 0;
   jit_r0_device_blocks_per_compute_unit = 0;
   jit_r0_device_schedule.clear();
+  execution_stage_pipeline = "whole-module";
+  execution_stage_pipeline_set = false;
+  execution_deterministic = false;
+  mh1_walk = "auto";
+  mh1_walk_set = false;
+  stage_prepare_request.clear();
+  stage_prepare_request_set = false;
+  stage_compile_on_miss_set = false;
+  stage_package_roots_set = false;
+  // Compile-on-miss is ON by default. The environment switch selects the
+  // state: off/none is the opt-out for sites that only run prepared stages,
+  // package-only forbids RTC on this node; the pair-style keyword overrides
+  // it.
+  stage_compile_policy = "prepare-on-miss";
+  if (const char *flag = std::getenv("SYMMETRIX_LAMMPS_STAGE_COMPILE_ON_MISS")) {
+    const std::string text(flag);
+    std::string policy;
+    if (text.empty())
+      stage_compile_policy = "none";  // the historical opt-out spelling
+    else if (symmetrix::jitbundle::compile_policy_from_literal(text, policy))
+      stage_compile_policy = policy;
+    else
+      error->all(FLERR,
+                 "SYMMETRIX_LAMMPS_STAGE_COMPILE_ON_MISS='{}' is not a compile "
+                 "policy; use prepare-on-miss, package-only, none, or the "
+                 "yes/no spelling (a misspelled state must not silently "
+                 "compile)", text);
+  }
+  stage_package_roots.clear();
+  if (const char *roots = std::getenv("SYMMETRIX_LAMMPS_STAGE_PACKAGE_ROOTS")) {
+    const std::string text(roots);
+    std::size_t start = 0;
+    while (start <= text.size()) {
+      const std::size_t separator = text.find(':', start);
+      const std::string entry = text.substr(
+        start, separator == std::string::npos ? std::string::npos
+                                              : separator - start);
+      if (!entry.empty())
+        stage_package_roots.push_back(entry);
+      if (separator == std::string::npos)
+        break;
+      start = separator + 1;
+    }
+  }
+  for (const auto &root : symmetrix::jitbundle::package_roots_from_environment())
+    stage_package_roots.push_back(root.string());
 
   for (int i=0; i<narg; ++i) {
     const std::string token(arg[i]);
-    if (token == "no_domain_decomposition" || token == "mpi_message_passing" || token == "no_mpi_message_passing") {
+    if (token == "no_domain_decomposition" || token == "mpi_message_passing") {
       mode = token;
+    } else if (token == "no_mpi_message_passing") {
+      error->all(
+        FLERR,
+        "pair_style symmetrix/mace/kk no_mpi_message_passing is retired; use "
+        "no_domain_decomposition on one rank or mpi_message_passing with every "
+        "type pair kept");
     } else if (token == "electric_field") {
       if (i+3 >= narg)
         error->all(FLERR, "pair_style symmetrix/mace/kk electric_field requires three components");
@@ -231,16 +326,42 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::settings(int narg, char **a
       Kokkos::deep_copy(electric_field, h_electric_field);
       electric_field_set = true;
       i += 3;
+    } else if (token == "dispersion") {
+      if (i+1 >= narg)
+        error->all(FLERR, "pair_style symmetrix/mace/kk dispersion requires d3 <functional> <damping> <pair_cutoff> <coordination_cutoff>");
+      const std::string dispersion_form(arg[++i]);
+      if (dispersion_form != "d3")
+        error->all(FLERR, "pair_style symmetrix/mace/kk dispersion supports only d3; FourierD3 has no pair-style route (got '{}')", dispersion_form);
+      if (i+4 >= narg)
+        error->all(FLERR, "pair_style symmetrix/mace/kk dispersion d3 requires <functional> <damping> <pair_cutoff> <coordination_cutoff>");
+      dispersion_functional = arg[++i];
+      dispersion_damping = arg[++i];
+      if (dispersion_damping != "zero" && dispersion_damping != "bj"
+          && dispersion_damping != "zerom" && dispersion_damping != "bjm")
+        error->all(FLERR, "pair_style symmetrix/mace/kk dispersion d3 damping must be zero, bj, zerom, or bjm (got '{}')", dispersion_damping);
+      try {
+        dispersion_pair_cutoff = std::stod(arg[++i]);
+        dispersion_coordination_cutoff = std::stod(arg[++i]);
+      } catch (const std::exception&) {
+        error->all(FLERR, "pair_style symmetrix/mace/kk dispersion d3 cutoffs must be numeric");
+      }
+      if (!(dispersion_pair_cutoff > 0.0) || !std::isfinite(dispersion_pair_cutoff))
+        error->all(FLERR, "pair_style symmetrix/mace/kk dispersion d3 pair cutoff must be finite and positive");
+      if (!(dispersion_coordination_cutoff > 0.0) || !std::isfinite(dispersion_coordination_cutoff))
+        error->all(FLERR, "pair_style symmetrix/mace/kk dispersion d3 coordination cutoff must be finite and positive");
+      if (dispersion_coordination_cutoff > dispersion_pair_cutoff)
+        error->all(FLERR, "pair_style symmetrix/mace/kk dispersion d3 coordination cutoff must not exceed the pair cutoff");
+      // The evaluator owns the parameters above, so a re-parsed line drops it
+      // and the next setup rebuilds it from the new numbers.
+      dispersion.reset();
+      dispersion_num_nodes = -1;
+      dispersion_d3 = true;
     } else if (token == "streamed_edges") {
       if (i+1 >= narg)
-        error->all(FLERR, "pair_style symmetrix/mace/kk streamed_edges requires auto, materialized, non-compiled, or direct");
+        error->all(FLERR, "pair_style symmetrix/mace/kk streamed_edges requires auto or direct");
       streamed_edges = arg[++i];
-      if (streamed_edges != "auto" && streamed_edges != "materialized"
-          && streamed_edges != "generic" && streamed_edges != "non-compiled" && streamed_edges != "direct"
-          && streamed_edges != "all_interactions"
-          && streamed_edges != "factorized"
-          && streamed_edges != "direct_streamed")
-        error->all(FLERR, "pair_style symmetrix/mace/kk streamed_edges requires auto, materialized, non-compiled, or direct");
+      if (streamed_edges != "auto" && streamed_edges != "direct")
+        error->all(FLERR, "pair_style symmetrix/mace/kk streamed_edges requires auto or direct");
     } else if (token == "profile") {
       if (i+1 >= narg)
         error->all(FLERR, "pair_style symmetrix/mace/kk profile requires capacity or speed");
@@ -259,20 +380,34 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::settings(int narg, char **a
         low_memory_alias_value = false;
       else
         error->all(FLERR, "pair_style symmetrix/mace/kk low_memory requires yes or no");
-    } else if (token == "allow_fixed_workspace") {
+    } else if (token == "use_tiled_execution") {
       if (i+1 >= narg)
-        error->all(FLERR, "pair_style symmetrix/mace/kk allow_fixed_workspace requires yes or no");
+        error->all(FLERR, "pair_style symmetrix/mace/kk use_tiled_execution requires yes or no");
       const std::string value(arg[++i]);
       if (value == "yes")
-        allow_fixed_workspace = true;
+        use_tiled_execution = true;
       else if (value == "no")
-        allow_fixed_workspace = false;
+        use_tiled_execution = false;
       else
-        error->all(FLERR, "pair_style symmetrix/mace/kk allow_fixed_workspace requires yes or no");
+        error->all(FLERR, "pair_style symmetrix/mace/kk use_tiled_execution requires yes or no");
     } else if (token == "_debug_execution_plan") {
       if (i+1 >= narg)
         error->all(FLERR, "pair_style symmetrix/mace/kk _debug_execution_plan requires a plan ID");
       debug_execution_plan = arg[++i];
+    } else if (token == "_debug_explicit_edge_geometry") {
+      if (i+1 >= narg)
+        error->all(
+          FLERR,
+          "pair_style symmetrix/mace/kk _debug_explicit_edge_geometry requires yes or no");
+      const std::string value(arg[++i]);
+      if (value == "yes")
+        debug_explicit_edge_geometry = true;
+      else if (value == "no")
+        debug_explicit_edge_geometry = false;
+      else
+        error->all(
+          FLERR,
+          "pair_style symmetrix/mace/kk _debug_explicit_edge_geometry requires yes or no");
     } else if (token == "_debug_single_layer_workspace_receivers") {
       if (i+1 >= narg)
         error->all(
@@ -380,6 +515,52 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::settings(int narg, char **a
       jit_r0_device_schedule = arg[++i];
       if (jit_r0_device_schedule != "receiver-edge16" && jit_r0_device_schedule != "receiver-edge32")
         error->all(FLERR, "pair_style symmetrix/mace/kk jit_r0_device_schedule requires receiver-edge16 or receiver-edge32");
+    } else if (token == "execution_stage_pipeline") {
+      if (i+1 >= narg)
+        error->all(FLERR, "pair_style symmetrix/mace/kk execution_stage_pipeline requires staged or whole-module");
+      execution_stage_pipeline = arg[++i];
+      execution_stage_pipeline_set = true;
+      if (execution_stage_pipeline != "staged" && execution_stage_pipeline != "whole-module")
+        error->all(FLERR, "pair_style symmetrix/mace/kk execution_stage_pipeline requires staged or whole-module");
+    } else if (token == "execution_deterministic") {
+      if (i+1 >= narg)
+        error->all(FLERR, "pair_style symmetrix/mace/kk execution_deterministic requires yes or no");
+      const std::string value(arg[++i]);
+      if (value == "yes")
+        execution_deterministic = true;
+      else if (value == "no")
+        execution_deterministic = false;
+      else
+        error->all(FLERR, "pair_style symmetrix/mace/kk execution_deterministic requires yes or no");
+    } else if (token == "stage_compile_on_miss") {
+      if (i+1 >= narg)
+        error->all(FLERR, "pair_style symmetrix/mace/kk stage_compile_on_miss requires yes, no, or package-only");
+      const std::string value(arg[++i]);
+      std::string policy;
+      if (!symmetrix::jitbundle::compile_policy_from_literal(value, policy))
+        error->all(FLERR, "pair_style symmetrix/mace/kk stage_compile_on_miss requires yes, no, or package-only");
+      stage_compile_policy = policy;
+      stage_compile_on_miss_set = true;
+    } else if (token == "stage_prepare_request") {
+      if (i+1 >= narg)
+        error->all(FLERR, "pair_style symmetrix/mace/kk stage_prepare_request requires a path");
+      stage_prepare_request = arg[++i];
+      stage_prepare_request_set = true;
+    } else if (token == "stage_package_root") {
+      if (i + 1 >= narg)
+        error->all(FLERR, "pair_style symmetrix/mace/kk stage_package_root requires a directory");
+      stage_package_roots.emplace_back(arg[++i]);
+      stage_package_roots_set = true;
+    } else if (token == "mh1_walk") {
+      if (i + 1 >= narg)
+        error->all(FLERR,
+          "pair_style symmetrix/mace/kk mh1_walk requires auto, native, or whole-module");
+      mh1_walk = arg[++i];
+      mh1_walk_set = true;
+      if (mh1_walk != "auto" && mh1_walk != "native"
+          && mh1_walk != "whole-module")
+        error->all(FLERR,
+          "pair_style symmetrix/mace/kk mh1_walk requires auto, native, or whole-module");
     } else {
       error->all(FLERR, "The command \'pair_style symmetrix/mace/kk {}\' is invalid", token);
     }
@@ -387,6 +568,17 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::settings(int narg, char **a
 
   if (mode == "no_domain_decomposition" and comm->nprocs != 1)
     error->all(FLERR, "Cannot use no_domain_decomposition with multiple MPI processes");
+  // The deterministic stage variants are qualified for single-rank staged
+  // execution only; the pair style knows the rank count here, before any
+  // model is loaded or stage resolved.
+  if (execution_deterministic && comm->nprocs != 1)
+    error->all(
+      FLERR,
+      "pair_style symmetrix/mace/kk execution_deterministic yes requires "
+      "one rank: the deterministic staged walk is qualified for single-rank "
+      "execution only (this run has {} MPI ranks); use one rank or leave "
+      "execution_deterministic unset",
+      comm->nprocs);
 
   // Plain hybrid wrappers may give a many-body sub-style a type-filtered
   // neighbor list.  The MPI path requires one receiver for every owned atom;
@@ -398,7 +590,14 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::settings(int narg, char **a
       FLERR,
       "pair_style symmetrix/mace/kk mpi_message_passing is supported under hybrid/overlay/kk only");
 
-  ghostneigh = (mode == "no_mpi_message_passing");
+  // A D3 correction spans every element pair, so it cannot share the style
+  // with a hybrid sub-style that owns only part of the type map.
+  if (dispersion_d3 && force->pair != this)
+    error->all(FLERR, "pair_style symmetrix/mace/kk dispersion d3 requires this style to own every type pair; do not use it as a hybrid sub-style");
+
+  // D3 needs coordination numbers for every node it evaluates, including the
+  // ghost sources of owned atoms, so its neighbour list carries ghost rows.
+  ghostneigh = dispersion_d3;
   if (low_memory_alias_set) {
     const std::string alias_profile =
       low_memory_alias_value ? "capacity" : "speed";
@@ -412,6 +611,25 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::settings(int narg, char **a
         FLERR,
         "pair_style symmetrix/mace/kk low_memory is deprecated; use profile capacity or profile speed");
   }
+  if (execution_deterministic && execution_stage_pipeline != "staged")
+    error->all(
+      FLERR,
+      "pair_style symmetrix/mace/kk execution_deterministic yes requires "
+      "execution_stage_pipeline staged: the deterministic stage variants "
+      "are the staged route's opt-in selection; pass "
+      "execution_stage_pipeline staged or leave execution_deterministic "
+      "unset");
+  // Only explicitly supplied keywords form a staged request. Environment
+  // configuration (package roots, compile policy) is consumed when staged
+  // execution is actually selected, so it never changes another route.
+  if ((stage_prepare_request_set || stage_package_roots_set
+       || stage_compile_on_miss_set || mh1_walk_set)
+      && execution_stage_pipeline != "staged")
+    error->all(
+      FLERR,
+      "pair_style symmetrix/mace/kk stage_prepare_request, "
+      "stage_package_root, stage_compile_on_miss, and mh1_walk require "
+      "execution_stage_pipeline staged");
   if (!jit_host_artifact.empty() && !jit_device_artifact.empty())
     error->all(
       FLERR,
@@ -435,36 +653,67 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::settings(int narg, char **a
       FLERR,
       "pair_style symmetrix/mace/kk jit_r0_device_blocks_per_compute_unit and "
       "jit_r0_device_schedule require jit_r0_device_artifact");
-  if (has_operator_artifact && jit_device_artifact.empty())
+  // The M0/R0 keywords predate host low-memory execution. They must pair
+  // with the R1 artifact of the same execution space: a device build loads
+  // device modules from jit_device_artifact, and a host build loads the
+  // generated host plugins from jit_host_artifact. A staged request defers
+  // that pairing to `coeff()`, where the model shape decides it: a
+  // single-interaction model has no R1 contract, so only a two-interaction
+  // model is held to it, and that decision cannot be made before the model
+  // file is read.
+  constexpr bool operator_host_execution =
+    symmetrix::execution::host_execution_space<DeviceType>;
+  if (has_operator_artifact && jit_device_artifact.empty()
+      && !(operator_host_execution && !jit_host_artifact.empty())
+      && execution_stage_pipeline != "staged")
     error->all(
       FLERR,
-      "pair_style symmetrix/mace/kk M0/R0 device artifacts require "
-      "jit_device_artifact");
-  if (has_operator_artifact && execution_profile != "capacity")
+      "pair_style symmetrix/mace/kk M0/R0 artifacts require the R1 artifact "
+      "of their execution space: jit_device_artifact on a device build or "
+      "jit_host_artifact on a host build");
+  if (has_operator_artifact && execution_profile != "capacity"
+      && execution_stage_pipeline != "whole-module")
     error->all(
       FLERR,
       "pair_style symmetrix/mace/kk M0/R0 device artifacts require profile capacity");
-  if (allow_fixed_workspace && execution_profile != "capacity")
+  if (use_tiled_execution && execution_profile != "capacity")
     error->all(
       FLERR,
-      "pair_style symmetrix/mace/kk allow_fixed_workspace yes requires profile capacity");
-  // A tiled plan keeps per-edge forces for one tile only, while no_domain_decomposition
-  // reduces per-edge forces over the whole graph; mpi_message_passing reads per-atom forces.
-  if (mode == "no_domain_decomposition"
-      && (allow_fixed_workspace
+      "pair_style symmetrix/mace/kk use_tiled_execution yes requires profile capacity");
+  if (execution_deterministic
+      && (use_tiled_execution
           || debug_execution_plan == "mh0-single-layer-tiled-v1"
           || debug_execution_plan == "mh0-dual-layer-tiled-v1"))
     error->all(
       FLERR,
-      "pair_style symmetrix/mace/kk fixed-workspace tiled plans (allow_fixed_workspace yes or a "
+      "pair_style symmetrix/mace/kk execution_deterministic yes does not "
+      "take a fixed-workspace tiled plan (use_tiled_execution yes or a "
+      "tiled _debug_execution_plan): the deterministic staged route runs "
+      "untiled with retained harmonics; leave use_tiled_execution unset "
+      "and clear the tiled _debug_execution_plan, or leave "
+      "execution_deterministic unset");
+  // A tiled plan keeps per-edge forces for one tile only, while no_domain_decomposition
+  // reduces per-edge forces over the whole graph; mpi_message_passing reads per-atom forces.
+  // The staged pipeline's tiled request is the one tiled plan this mode serves:
+  // its walk folds the per-tile forces itself, and the whole-module tiled plans
+  // stay refused here.
+  if (mode == "no_domain_decomposition"
+      && ((use_tiled_execution && execution_stage_pipeline != "staged")
+          || debug_execution_plan == "mh0-single-layer-tiled-v1"
+          || debug_execution_plan == "mh0-dual-layer-tiled-v1"))
+    error->all(
+      FLERR,
+      "pair_style symmetrix/mace/kk fixed-workspace tiled plans (use_tiled_execution yes or a "
       "tiled _debug_execution_plan) are not supported with no_domain_decomposition; "
       "use mpi_message_passing");
   if (debug_single_layer_workspace_receivers != 0
-      && debug_execution_plan != "mh0-single-layer-tiled-v1")
+      && !(debug_execution_plan == "mh0-single-layer-tiled-v1"
+           || (execution_stage_pipeline == "staged" && use_tiled_execution)))
     error->all(
       FLERR,
       "pair_style symmetrix/mace/kk _debug_single_layer_workspace_receivers requires "
-      "_debug_execution_plan mh0-single-layer-tiled-v1");
+      "_debug_execution_plan mh0-single-layer-tiled-v1, or "
+      "execution_stage_pipeline staged with use_tiled_execution yes");
   if (debug_dual_layer_workspace_receivers != 0
       && debug_execution_plan != "mh0-dual-layer-tiled-v1")
     error->all(
@@ -480,7 +729,7 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::settings(int narg, char **a
   settings_key.clear();
   for (const std::string &value : {
          mode, streamed_edges, execution_profile,
-         std::string(allow_fixed_workspace ? "1" : "0"), debug_execution_plan,
+         std::string(use_tiled_execution ? "1" : "0"), debug_execution_plan,
          std::to_string(debug_single_layer_workspace_receivers),
          std::to_string(debug_dual_layer_workspace_receivers), prediction_head,
          jit_host_artifact, jit_device_artifact, jit_m0_device_artifact,
@@ -489,9 +738,19 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::settings(int narg, char **a
          std::string(jit_device_blocks_per_compute_unit_set ? "1" : "0"),
          std::to_string(jit_m0_device_blocks_per_compute_unit),
          std::to_string(jit_r0_device_blocks_per_compute_unit),
-         jit_r0_device_schedule,
+         jit_r0_device_schedule, execution_stage_pipeline, mh1_walk,
+        std::string(execution_deterministic ? "1" : "0"),
+         stage_compile_policy, stage_prepare_request,
+         std::string(dispersion_d3 ? "1" : "0"), dispersion_functional,
+         dispersion_damping,
+         std::to_string(dispersion_pair_cutoff),
+         std::to_string(dispersion_coordination_cutoff),
          std::string(electric_field_set ? "1" : "0")}) {
     settings_key += value;
+    settings_key += '\n';
+  }
+  for (const std::string &root : stage_package_roots) {
+    settings_key += root;
     settings_key += '\n';
   }
 }
@@ -516,10 +775,18 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::coeff(int narg, char **arg)
   bool nonlinear_model = false;
   try {
     nonlinear_model = symmetrix_is_nonlinear_model(arg[2]);
+    if (execution_deterministic
+        && symmetrix_model_type(std::string(arg[2])) == "MACELES")
+      error->all(
+        FLERR,
+        "pair_style symmetrix/mace/kk execution_deterministic yes is not "
+        "available for MACELES models: this pair style loads no MACELES "
+        "document (the dedicated LES evaluator is calculator-only); use a "
+        "served model family");
     if (!nonlinear_model) {
       utils::logmesg(lmp, "Loading MACEKokkos model from \'{}\' ... ", arg[2]);
       mace = std::make_unique<MACEKokkos<Precision>>(arg[2], prediction_head);
-      mace->set_allow_fixed_workspace(allow_fixed_workspace);
+      mace->set_use_tiled_execution(use_tiled_execution);
       if (debug_single_layer_workspace_receivers != 0)
         mace->set_single_layer_workspace_receiver_limit_for_testing(
           debug_single_layer_workspace_receivers);
@@ -530,44 +797,128 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::coeff(int narg, char **arg)
   } catch (const std::exception& exception) {
     error->one(FLERR, "pair_style symmetrix/mace/kk could not load model '{}': {}", arg[2], exception.what());
   }
-  if (nonlinear_model)
-    error->all(FLERR, "MACE_Nonlinear models are not supported by pair_style symmetrix/mace/kk in this release");
+  if (nonlinear_model) {
+    coeff_mh1(narg, arg);
+    return;
+  }
+  // `execution_stage_pipeline` applies to both families; `mh1_walk` names the
+  // MH1 sequence walk and is refused for a foundation model.
+  if (mh1_walk_set)
+    error->all(
+      FLERR,
+      "pair_style symmetrix/mace/kk mh1_walk applies to MACE_Nonlinear "
+      "models only");
   utils::logmesg(lmp, "success\n");
   const std::string requested_streamed_edges = streamed_edges;
-  if (streamed_edges == "auto") {
-    if (!jit_host_artifact.empty() || !jit_device_artifact.empty())
-      streamed_edges = "direct";
-    else if (mace->supports_streamed_edges())
-      streamed_edges = "generic";
+  if (streamed_edges == "auto")
+    streamed_edges = "direct";
+  try {
+    mace->set_streamed_edges(streamed_edges);
+  } catch (const std::exception& exception) {
+    error->all(FLERR, "pair_style symmetrix/mace/kk streamed_edges is incompatible with this model: {}", exception.what());
   }
-  if (streamed_edges != "auto") {
-    try {
-      mace->set_streamed_edges(streamed_edges);
-    } catch (const std::exception& exception) {
-      error->all(FLERR, "pair_style symmetrix/mace/kk streamed_edges is incompatible with this model: {}", exception.what());
-    }
-  }
-  if (!mace->supports_streamed_edges() && comm->me == 0)
-    error->warning(
-      FLERR,
-      "Loaded the original Symmetrix pair-spline format (named v1 here); using streamed_edges='materialized'. "
-      "Re-export with radial_format='compact' to enable streamed_edges='generic' execution.");
   if (comm->me == 0)
     utils::logmesg(
       lmp,
       "Symmetrix streamed_edges requested='{}' resolved='{}'\n",
       requested_streamed_edges, mace->streamed_edges_mode());
-  if (allow_fixed_workspace && !uses_direct_execution(mace->streamed_edges))
-    error->all(
-      FLERR,
-      "pair_style symmetrix/mace/kk allow_fixed_workspace yes requires streamed_edges direct");
-  if (uses_prepared_execution(mace->streamed_edges)) {
-    if (mode == "no_mpi_message_passing")
+  if (execution_stage_pipeline == "staged") {
+    // The staged tiled walk runs its rendered stages on a CUDA device: the
+    // host (and every other accelerator backend) has no served tiled route,
+    // so the request is refused here by name, before any stage is resolved.
+#if defined(KOKKOS_ENABLE_CUDA)
+    constexpr bool cuda_execution_space =
+      std::is_same_v<DeviceType, Kokkos::Cuda>;
+#else
+    constexpr bool cuda_execution_space = false;
+#endif
+    if (use_tiled_execution && !cuda_execution_space)
       error->all(
         FLERR,
-        "pair_style symmetrix/mace/kk prepared execution requires "
-        "no_domain_decomposition or mpi_message_passing");
+        "pair_style symmetrix/mace/kk use_tiled_execution yes under "
+        "execution_stage_pipeline staged requires a CUDA build: the staged "
+        "tiled walk runs on a CUDA device only; leave use_tiled_execution "
+        "unset on this build");
+    // Foundation staged execution replaces *stage execution*, not the direct
+    // graph admission. A two-layer model admits that graph through the
+    // generated whole-model R1 artifact. A single-interaction model has no R1
+    // contract at all, so it admits the graph with no whole-model artifact;
+    // its capacity direct plan still executes state-free M0/R0 operators, and
+    // those are generated from the M0/R0 payloads every admitted model
+    // carries. Nothing here falls back to whole-module execution.
+    if (execution_deterministic && mace->has_field_coupling)
+      error->all(
+        FLERR,
+        "pair_style symmetrix/mace/kk execution_deterministic yes is not "
+        "available for MACEField models: the field-coupled staged route has "
+        "no qualified deterministic stage variants in this release; use "
+        "execution_deterministic no, or select execution_stage_pipeline "
+        "whole-module");
+    if (!std::is_same_v<Precision, float>)
+      error->all(
+        FLERR,
+        "pair_style symmetrix/mace/kk execution_stage_pipeline staged "
+        "requires the FP32 evaluator; use pair_style "
+        "symmetrix/mace/float32/kk");
+    if (!uses_direct_execution(mace->streamed_edges))
+      error->all(
+        FLERR,
+        "pair_style symmetrix/mace/kk execution_stage_pipeline staged "
+        "requires streamed_edges direct");
+    if (!mace->single_layer_readout
+        && jit_host_artifact.empty() && jit_device_artifact.empty())
+      error->all(
+        FLERR,
+        "pair_style symmetrix/mace/kk execution_stage_pipeline staged for a "
+        "foundation model also needs the generated whole-model direct "
+        "artifact (jit_host_artifact or jit_device_artifact): the staged "
+        "modules replace stage execution, not the direct graph admission");
+    if (jit_m0_device_artifact.empty() || jit_r0_device_artifact.empty())
+      error->all(
+        FLERR,
+        "pair_style symmetrix/mace/kk execution_stage_pipeline staged for a "
+        "foundation model requires the state-free M0 and R0 artifacts "
+        "(jit_m0_device_artifact, jit_r0_device_artifact) the capacity direct "
+        "plan admits; the pair-style fragment printed by "
+        "`prepare_jit_device_artifact --lammps-arguments` carries them, and a "
+        "host build loads the generated host plugins from the same paths");
+    if (mode == "mpi_message_passing" && mace->has_field_coupling)
+      error->all(
+        FLERR,
+        "pair_style symmetrix/mace/kk execution_stage_pipeline staged does "
+        "not support MACEField models under mpi_message_passing: the staged "
+        "walk has no hidden-state exchange for the field-coupled H1 pass; "
+        "use execution_stage_pipeline whole-module");
+    try {
+      mace->set_direct_foundation(true);
+      mace->set_direct_foundation_pipeline(true);
+    } catch (const std::exception& exception) {
+      error->all(
+        FLERR,
+        "pair_style symmetrix/mace/kk execution_stage_pipeline staged is not "
+        "supported by this model: {}", exception.what());
+    }
+    if (use_tiled_execution) {
+      // The tiled walk advances one tile at a time and cannot keep an adjoint
+      // rebound onto primal storage, so it refuses adjoint reuse by name. The
+      // staged route otherwise reads an unpinned request as reuse; the tiled
+      // request pins the retained layout here, before any plan or graph
+      // exists, exactly as the Python route does.
+      try {
+        mace->set_mh0_state_policy("full-retention-v1", true);
+      } catch (const std::exception& exception) {
+        error->all(
+          FLERR,
+          "pair_style symmetrix/mace/kk use_tiled_execution yes under "
+          "execution_stage_pipeline staged is not supported by this model: {}",
+          exception.what());
+      }
+    }
   }
+  if (use_tiled_execution && !uses_direct_execution(mace->streamed_edges))
+    error->all(
+      FLERR,
+      "pair_style symmetrix/mace/kk use_tiled_execution yes requires streamed_edges direct");
   if (uses_direct_execution(mace->streamed_edges)) {
     if (!jit_host_artifact.empty()) {
       try {
@@ -617,7 +968,9 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::coeff(int narg, char **arg)
             jit_device_blocks_per_compute_unit, artifact_blocks);
       }
 #endif
-    } else if (!mace->single_layer_readout) {
+    } else if (!mace->single_layer_readout
+               && execution_stage_pipeline != "staged"
+               && execution_stage_pipeline != "whole-module") {
       error->all(
         FLERR,
         "pair_style symmetrix/mace/kk streamed_edges direct requires "
@@ -626,19 +979,26 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::coeff(int narg, char **arg)
     }
     if (!jit_m0_device_artifact.empty()) {
       try {
-        mace->load_m0_device_module(
-          jit_m0_device_artifact, jit_m0_device_schedule,
-          jit_m0_device_blocks_per_compute_unit != 0
-            ? jit_m0_device_blocks_per_compute_unit
-            : jit_device_blocks_per_compute_unit);
+        // The keyword names predate host low-memory execution: a host build
+        // loads the generated state-free M0 host plugin from the same
+        // artifact path, a device build loads the device module. The
+        // artifact's own embedded identity is what admits either.
+        if constexpr (symmetrix::execution::host_execution_space<DeviceType>)
+          mace->load_m0_host_plugin(jit_m0_device_artifact);
+        else
+          mace->load_m0_device_module(
+            jit_m0_device_artifact, jit_m0_device_schedule,
+            jit_m0_device_blocks_per_compute_unit != 0
+              ? jit_m0_device_blocks_per_compute_unit
+              : jit_device_blocks_per_compute_unit);
       } catch (const std::exception& exception) {
         error->all(
           FLERR,
-          "Failed to load Execution M0 device artifact '{}': {}",
+          "Failed to load Execution M0 artifact '{}': {}",
           jit_m0_device_artifact, exception.what());
       }
-      if (!mace->m0_device_module_ready())
-        error->all(FLERR, "Execution M0 device artifact loaded without activating an M0 executor");
+      if (!mace->m0_device_module_ready() && !mace->m0_host_plugin_ready())
+        error->all(FLERR, "Execution M0 artifact loaded without activating an M0 executor");
       utils::logmesg(
         lmp,
         "Activated Execution M0 device artifact '{}' with schedule '{}'\n",
@@ -647,22 +1007,39 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::coeff(int narg, char **arg)
     }
     if (!jit_r0_device_artifact.empty()) {
       try {
-        // Without its own keywords (a fragment printed before them) R0 takes the common count and the loader's default schedule.
-        mace->load_r0_device_module(
-          jit_r0_device_artifact,
-          jit_r0_device_blocks_per_compute_unit != 0
-            ? jit_r0_device_blocks_per_compute_unit
-            : jit_device_blocks_per_compute_unit,
-          false,
-          jit_r0_device_schedule.empty() ? "receiver-edge16" : jit_r0_device_schedule);
+        // Same keyword history as M0: a host build loads the generated R0
+        // host plugin, a device build the device module. R0 takes the common
+        // block count and the loader's default schedule when it has no
+        // keywords of its own.
+        if constexpr (symmetrix::execution::host_execution_space<DeviceType>) {
+          // The generated R0 host plugin's identity includes the host JIT
+          // policy's effective target, the same compiler-free resolution the
+          // stage set uses. The keyword names the artifact, not its target.
+          const auto candidates =
+            symmetrix::hostpolicy::host_policy_candidates();
+          if (candidates.empty())
+            error->all(
+              FLERR,
+              "pair_style symmetrix/mace/kk could not resolve a host JIT "
+              "policy for the R0 host plugin");
+          mace->load_r0_host_plugin(
+            jit_r0_device_artifact, false, candidates.front().effective_target);
+        } else
+          mace->load_r0_device_module(
+            jit_r0_device_artifact,
+            jit_r0_device_blocks_per_compute_unit != 0
+              ? jit_r0_device_blocks_per_compute_unit
+              : jit_device_blocks_per_compute_unit,
+            false,
+            jit_r0_device_schedule.empty() ? "receiver-edge16" : jit_r0_device_schedule);
       } catch (const std::exception& exception) {
         error->all(
           FLERR,
-          "Failed to load Execution R0 device artifact '{}': {}",
+          "Failed to load Execution R0 artifact '{}': {}",
           jit_r0_device_artifact, exception.what());
       }
-      if (!mace->r0_device_module_ready())
-        error->all(FLERR, "Execution R0 device artifact loaded without activating an R0 executor");
+      if (!mace->r0_device_module_ready() && !mace->r0_host_plugin_ready())
+        error->all(FLERR, "Execution R0 artifact loaded without activating an R0 executor");
       utils::logmesg(
         lmp,
         "Activated Execution R0 device artifact '{}'\n",
@@ -673,9 +1050,32 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::coeff(int narg, char **arg)
       FLERR,
       "pair_style symmetrix/mace/kk JIT artifacts require streamed_edges direct");
   }
+  // Staged foundation execution runs the capacity direct plan: its compact
+  // edge geometry is what the foundation admission requires, and the
+  // whole-model direct artifact loaded above supplies the generated RTC
+  // execution that plan needs. An explicit `profile` is honored as given.
+  const std::string plan_profile = execution_profile;
   try {
     mace->set_execution_plan_request(
-      mace->streamed_edges_mode(), execution_profile, debug_execution_plan);
+      mace->streamed_edges_mode(), plan_profile, debug_execution_plan);
+  } catch (const std::exception& exception) {
+    error->all(
+      FLERR,
+      "pair_style symmetrix/mace/kk could not resolve profile '{}': {}",
+      plan_profile, exception.what());
+  }
+  if (execution_stage_pipeline == "staged") {
+    // The direct-pipeline policy and its artifact are already fixed above;
+    // resolve the stage set and hand it to the evaluator.
+    auto staged = prepare_staged_set(std::string(arg[2]));
+    load_foundation_stage_set(staged);
+    if (!mace->foundation_pipeline_ready())
+      error->all(
+        FLERR,
+        "the foundation stage set loaded without becoming ready; refusing to "
+        "continue");
+  }
+  try {
     mace->resolve_execution_plan();
   } catch (const std::exception& exception) {
     error->all(
@@ -686,10 +1086,11 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::coeff(int narg, char **arg)
   if (comm->me == 0) {
     utils::logmesg(
       lmp, "Symmetrix execution profile='{}'\n", execution_profile);
-    if (allow_fixed_workspace)
+    if (use_tiled_execution)
       utils::logmesg(lmp, "Allowed fixed-workspace execution\n");
   }
   execution_graph_generation = 0;
+  staged_tiled_plan_logged = false;
   execution_num_nodes = 0;
   execution_num_feature_nodes = 0;
   execution_num_edges = 0;
@@ -739,6 +1140,16 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::coeff(int narg, char **arg)
   Kokkos::deep_copy(mace_types, h_mace_types);
 
   // set message size
+  // D3 needs each node's atomic number. Record the LAMMPS-type map here so the
+  // correction never re-derives it from pair_coeff arguments.
+  type_atomic_number.assign(atom->ntypes+1, 0);
+  for (int i=3; i<narg; ++i) {
+    auto number = std::find(periodic_table.begin(), periodic_table.end(), arg[i]);
+    type_atomic_number[i-2] =
+        static_cast<int>(std::distance(periodic_table.begin(), number)) + 1;
+  }
+  if (dispersion_d3 && mace->has_field_coupling)
+    error->all(FLERR, "pair_style symmetrix/mace/kk dispersion d3 is not supported with MACEField models");
   if (mode == "mpi_message_passing") {
     if (mace->single_layer_readout) {
       comm_forward = 0;
@@ -767,8 +1178,496 @@ double PairSymmetrixMACEKokkos<DeviceType, Precision>::init_one(int i, int j)
 {
   if (setflag[i][j] == 0) error->all(FLERR, "All pair coeffs are not set");
 
-  if (ghostneigh) cutghost[i][j] = cutghost[j][i] = mace->r_cut;
-  return mace->r_cut;
+  const double model_cutoff = mh1_model ? mace_nonlinear->r_cut : mace->r_cut;
+  // The force cutoff sizes the local neighbour rows, the ghost halo, and the
+  // cutoff LAMMPS reports for communication, so D3 raises it to the widest range
+  // it reads: its pair term and its coordination shells.
+  const double dispersion_cutoff = dispersion_d3
+      ? std::max(dispersion_pair_cutoff, dispersion_coordination_cutoff) : 0.0;
+  const double cutoff = dispersion_d3
+      ? std::max(model_cutoff, dispersion_cutoff) : model_cutoff;
+  if (ghostneigh)
+    cutghost[i][j] = cutghost[j][i] = cutoff;
+  return cutoff;
+}
+
+/* ----------------------------------------------------------------------
+   MACE_Nonlinear (MH1) pair coefficients: bundle-path loading
+------------------------------------------------------------------------- */
+
+template<class DeviceType, typename Precision>
+void PairSymmetrixMACEKokkos<DeviceType, Precision>::coeff_mh1(int narg, char **arg)
+{
+  if (!std::is_same_v<DeviceType, Kokkos::DefaultExecutionSpace>)
+    error->all(
+      FLERR,
+      "MACE_Nonlinear models require the pair_style symmetrix/mace/kk variant "
+      "whose Kokkos device matches the Symmetrix execution space");
+  if (mode != "no_domain_decomposition")
+    error->all(
+      FLERR,
+      "pair_style symmetrix/mace/kk MACE_Nonlinear models currently require "
+      "no_domain_decomposition");
+  if (dispersion_d3)
+    error->all(
+      FLERR,
+      "pair_style symmetrix/mace/kk dispersion d3 does not support "
+      "MACE_Nonlinear (MH-1) models");
+  if (!jit_host_artifact.empty() || !jit_device_artifact.empty()
+      || !jit_m0_device_artifact.empty() || !jit_r0_device_artifact.empty())
+    error->all(
+      FLERR,
+      "pair_style symmetrix/mace/kk JIT artifact keywords do not apply to "
+      "MACE_Nonlinear models; use execution_stage_pipeline staged for the "
+      "staged route");
+
+  utils::logmesg(lmp, "Loading MACE_Nonlinear model from \'{}\' ... ", arg[2]);
+  try {
+    mace_nonlinear = std::make_unique<MaceNonlinearKokkosT<float>>(
+      arg[2], prediction_head);
+  } catch (const std::exception &exception) {
+    error->all(
+      FLERR, "Failed to load MACE_Nonlinear model \'{}\': {}",
+      arg[2], exception.what());
+  }
+  if (!mace_nonlinear->is_mh1_family())
+    error->all(
+      FLERR,
+      "The MACE_Nonlinear model \'{}\' is not an MH-1 family model: {}",
+      arg[2], mace_nonlinear->mh1_family_rejection_reason());
+  if (mace_nonlinear->has_field_coupling)
+    error->all(
+      FLERR,
+      "MACEField nonlinear models are not supported by pair_style "
+      "symmetrix/mace/kk");
+  mh1_model = true;
+  utils::logmesg(lmp, "success (MH1, r_cut {})\n", mace_nonlinear->r_cut);
+
+  // The whole-module monolith is this release's default. Staged execution is
+  // an explicit opt-in and the only path that loads stage modules here;
+  // neither owner silently falls back to the other.
+  if (execution_stage_pipeline == "staged") {
+    // One native resolution derived from the loaded model, then the ordered
+    // per-stage lookup (requested roots -> package roots -> user cache ->
+    // compile-on-miss). A miss under a no-compile policy fails loudly; the
+    // staged path never falls back to another execution path.
+    if (execution_deterministic)
+      error->all(
+        FLERR,
+        "pair_style symmetrix/mace/kk execution_deterministic yes is not "
+        "available for MACE_Nonlinear models: the MH-1 staged route has no "
+        "deterministic stage variants in this release; use "
+        "execution_deterministic no, or select execution_stage_pipeline "
+        "whole-module");
+    auto staged = prepare_staged_set(std::string(arg[2]));
+    load_mh1_stage_set(staged);
+    // `auto` (the default) resolves to the native staged walk on host and
+    // SM120 builds. An explicit `whole-module` keeps the loaded stage set for
+    // inspection but evaluates through the monolith.
+    std::string walk = mh1_walk;
+    if (walk == "auto")
+      walk = "native";
+    if (comm->me == 0)
+      utils::logmesg(
+        lmp,
+        "Symmetrix MH1 walk selection: {} (requested {})\n", walk, mh1_walk);
+    try {
+      mace_nonlinear->set_mh1_pipeline_walk(walk);
+    } catch (const std::exception &exception) {
+      error->all(FLERR, "MH1 walk selection failed: {}", exception.what());
+    }
+  } else {
+    try {
+      mace_nonlinear->set_mh1_pipeline_walk("whole-module");
+    } catch (const std::exception &exception) {
+      error->all(FLERR, "MH1 walk selection failed: {}", exception.what());
+    }
+    if (comm->me == 0)
+      utils::logmesg(
+        lmp,
+        "Symmetrix MH1 execution pipeline='whole-module' (native monolith "
+        "evaluator; no stage set loaded)\n");
+  }
+
+  // extract atomic numbers from pair_coeff
+  mace_types = Kokkos::View<int*>("mace_types", atom->ntypes);
+  auto h_mace_types = Kokkos::create_mirror_view(mace_types);
+  auto h_mace_atomic_numbers = Kokkos::create_mirror_view_and_copy(
+    Kokkos::HostSpace(), mace_nonlinear->atomic_numbers);
+  for (int i=3; i<narg; ++i) {
+    auto iter1 = std::find(periodic_table.begin(), periodic_table.end(), arg[i]);
+    if (iter1 == periodic_table.end())
+      error->all(FLERR, "{} does not appear in the periodic table", arg[i]);
+    int atomic_number = std::distance(periodic_table.begin(), iter1) + 1;
+    int mace_index = -1;
+    for (int j=0; j<mace_nonlinear->atomic_numbers.extent(0); ++j)
+      if (h_mace_atomic_numbers(j) == atomic_number)
+        mace_index = j;
+    if (mace_index < 0)
+      error->all(FLERR, "Problem matching LAMMPS types to MACE_Nonlinear types.");
+    utils::logmesg(lmp, "  mapping LAMMPS type {} ({}) to MACE_Nonlinear type {}\n",
+                   i-2, arg[i], mace_index);
+    h_mace_types(i-3) = mace_index;
+  }
+  Kokkos::deep_copy(mace_types, h_mace_types);
+
+  // The MH1 branch serves no_domain_decomposition only: no hidden-state
+  // communication buffers are exchanged.
+  comm_forward = 0;
+  comm_reverse = 0;
+
+  for (int i=1; i<atom->ntypes+1; i++)
+    for (int j=i; j<atom->ntypes+1; j++)
+      setflag[i][j] = 1;
+  coeff_settings_key = settings_key;
+}
+
+
+namespace {
+
+// The high-level policy a staged request may supply as data. It carries only
+// fields the native resolver consumes from the calling environment: nothing
+// here selects or identifies an artifact.
+struct StagePolicyDocument {
+  std::string target;
+  std::string precision;
+  std::string profile;
+  long long edge_tile = 64;
+  int stage_jobs = 0;
+  std::map<std::string, std::string> variants;
+};
+
+// A staged request consumes the native model resolution. Anything that would
+// smuggle in a bundle manifest, a prepare request, or an expanded stage list
+// is refused by name rather than ignored.
+StagePolicyDocument read_stage_policy_document(const std::string &path)
+{
+  std::ifstream stream(path, std::ios::binary);
+  if (!stream)
+    throw std::invalid_argument("'" + path + "' could not be opened");
+  nlohmann::json value;
+  try {
+    stream >> value;
+  } catch (const std::exception &exception) {
+    throw std::invalid_argument(
+      "'" + path + "' is not valid JSON: " + std::string(exception.what()));
+  }
+  if (!value.is_object())
+    throw std::invalid_argument("'" + path + "' must be a JSON object");
+  for (const char *forbidden : {"format", "manifest", "manifest_path",
+                                "bundle", "request_sha256", "request",
+                                "stages", "pipeline", "sequence_version",
+                                "model_sha256", "model_file_sha256", "abi",
+                                "build_base", "host_policy", "cxx_flags"})
+    if (value.contains(forbidden))
+      throw std::invalid_argument(
+        std::string("'") + path + "' carries the unsupported field '"
+        + forbidden + "'; a staged request consumes the native high-level "
+        "model resolution and ordered stage keys, never a bundle manifest, "
+        "prepare request, or expanded stage list");
+  StagePolicyDocument document;
+  const auto text = [&value, &path](const char *key) -> std::string {
+    const auto found = value.find(key);
+    if (found == value.end())
+      return {};
+    if (!found->is_string())
+      throw std::invalid_argument(
+        std::string("'") + path + "' field '" + key + "' must be a string");
+    return found->get<std::string>();
+  };
+  document.target = text("target");
+  document.precision = text("precision");
+  document.profile = text("profile");
+  if (value.contains("edge_tile")) {
+    if (!value.at("edge_tile").is_number_integer())
+      throw std::invalid_argument(
+        "'" + path + "' field 'edge_tile' must be an integer");
+    document.edge_tile = value.at("edge_tile").get<long long>();
+  }
+  if (value.contains("stage_jobs")) {
+    if (!value.at("stage_jobs").is_number_integer())
+      throw std::invalid_argument(
+        "'" + path + "' field 'stage_jobs' must be an integer");
+    document.stage_jobs = value.at("stage_jobs").get<int>();
+  }
+  if (value.contains("variants")) {
+    if (!value.at("variants").is_object())
+      throw std::invalid_argument(
+        "'" + path + "' field 'variants' must be an object");
+    for (const auto &item : value.at("variants").items()) {
+      if (!item.value().is_string())
+        throw std::invalid_argument(
+          "'" + path + "' variant '" + item.key() + "' must be a string");
+      document.variants[item.key()] = item.value().get<std::string>();
+    }
+  }
+  for (const auto &item : value.items()) {
+    const std::string &key = item.key();
+    if (key == "target" || key == "precision" || key == "profile"
+        || key == "edge_tile" || key == "stage_jobs" || key == "variants")
+      continue;
+    throw std::invalid_argument(
+      "'" + path + "' carries the unsupported field '" + key
+      + "'; admitted fields are target, precision, profile, edge_tile, "
+        "stage_jobs, and variants");
+  }
+  return document;
+}
+
+} // namespace
+
+/* ----------------------------------------------------------------------
+   resolve and prepare the staged set: native model resolution plus the
+   ordered per-stage lookup (requested roots -> package roots -> user cache ->
+   compile-on-miss)
+------------------------------------------------------------------------- */
+
+template<class DeviceType, typename Precision>
+symmetrix::stagebundle::NativeStageSet
+PairSymmetrixMACEKokkos<DeviceType, Precision>::prepare_staged_set(
+    const std::string &model_path)
+{
+  symmetrix::stagebundle::NativeStageSetRequest request;
+  request.model_path = model_path;
+  request.pipeline = mh1_model ? "mh1" : "mh0";
+#if defined(KOKKOS_ENABLE_HIP)
+  // The loaded device's gfx target is the staged target on a HIP build; the
+  // same native environment feeds the stage resolver's runtime check so this
+  // admission cannot drift from it.
+  const auto environment = execution_device_execution_environment();
+  if (!environment.available || environment.backend != "hip"
+      || environment.architecture.empty())
+    error->all(
+      FLERR,
+      "pair_style symmetrix/mace/kk execution_stage_pipeline staged could "
+      "not resolve the loaded HIP device target; request "
+      "execution_stage_pipeline whole-module explicitly instead");
+  request.target = environment.architecture;
+#else
+  request.target = "host";
+#if defined(KOKKOS_ENABLE_CUDA)
+  const int capability = mh1_model
+    ? mace_nonlinear->execution_cuda_compute_capability()
+    : mace->execution_cuda_compute_capability();
+  if (capability <= 0)
+    error->all(
+      FLERR,
+      "pair_style symmetrix/mace/kk execution_stage_pipeline staged could "
+      "not resolve the loaded CUDA device compute capability; request "
+      "execution_stage_pipeline whole-module explicitly instead");
+  request.target = "sm_" + std::to_string(capability);
+  request.compute_capability = {
+    {"available", true},
+    {"compute_capability",
+     std::to_string(capability / 10) + "." + std::to_string(capability % 10)},
+    {"compute_capability_code", capability}};
+#endif
+#endif
+  request.precision = "float32";
+  request.profile = "generic_abi3";
+  request.edge_tile = 64;
+  request.deterministic = execution_deterministic;
+  // Package-only and none both probe caches without probing a compiler; a
+  // miss under either is a loud failure (no uncompiled fallback).
+  request.compile_on_miss = stage_compile_policy == "prepare-on-miss";
+  request.stage_jobs = request.compile_on_miss ? 4 : 0;
+  request.allow_uncompiled_fallback = false;
+  const std::string cache_root =
+    symmetrix::jitbundle::user_cache_root_from_environment();
+  if (cache_root.empty())
+    error->all(
+      FLERR,
+      "pair_style symmetrix/mace/kk execution_stage_pipeline staged requires "
+      "a user stage cache root; set SYMMETRIX_JIT_CACHE or XDG_CACHE_HOME");
+  request.cache_root = cache_root;
+  for (const std::string &root : stage_package_roots)
+    request.package_roots.emplace_back(root);
+  if (!stage_prepare_request.empty()) {
+    StagePolicyDocument document;
+    try {
+      document = read_stage_policy_document(stage_prepare_request);
+    } catch (const std::exception &exception) {
+      error->all(
+        FLERR, "pair_style symmetrix/mace/kk stage_prepare_request: {}",
+        exception.what());
+    }
+    if (!document.target.empty() && document.target != request.target)
+      error->all(
+        FLERR,
+        "pair_style symmetrix/mace/kk stage_prepare_request target '{}' "
+        "disagrees with this backend's '{}'", document.target, request.target);
+    if (!document.precision.empty() && document.precision != request.precision)
+      error->all(
+        FLERR,
+        "pair_style symmetrix/mace/kk stage_prepare_request precision '{}' "
+        "disagrees with the staged FP32 evaluator", document.precision);
+    if (!document.profile.empty())
+      request.profile = document.profile;
+    request.edge_tile = document.edge_tile;
+    request.variants = document.variants;
+    if (document.stage_jobs > 0)
+      request.stage_jobs = document.stage_jobs;
+  }
+
+  symmetrix::stagebundle::NativeStageSet staged;
+  try {
+    staged = symmetrix::stagebundle::prepare_native_stage_set(request);
+  } catch (const std::exception &exception) {
+    error->all(
+      FLERR,
+      "pair_style symmetrix/mace/kk staged {} resolution failed for '{}': {}",
+      request.pipeline, model_path, exception.what());
+  }
+  if (staged.prepared.status != "ready") {
+    std::string detail = staged.prepared.reason;
+    if (detail.empty())
+      detail = "no stage artifact could be resolved";
+    for (std::size_t index = 0;
+         index < staged.prepared.diagnostics.size() && index < 3; ++index)
+      detail += " [" + staged.prepared.diagnostics[index] + "]";
+    error->all(
+      FLERR,
+      "No staged {} set could be prepared for model '{}' under policy '{}' "
+      "and target '{}': {} (compile failures and misses never fall back to "
+      "whole-module execution)",
+      request.pipeline, model_path, stage_compile_policy, request.target,
+      detail);
+  }
+  if (comm->me == 0)
+    utils::logmesg(
+      lmp,
+      "Prepared staged {} set for '{}': {} stages, source: {} compiled, {} "
+      "user-cache, {} package, {} requested (target {}, policy {})\n",
+      request.pipeline, model_path, staged.prepared.outcomes.size(),
+      staged.prepared.compiled, staged.prepared.cache_hits,
+      staged.prepared.package_hits, staged.prepared.requested_hits,
+      request.target, stage_compile_policy);
+  return staged;
+}
+
+/* ----------------------------------------------------------------------
+   load the nine foundation stage modules (MH0)
+------------------------------------------------------------------------- */
+
+template<class DeviceType, typename Precision>
+void PairSymmetrixMACEKokkos<DeviceType, Precision>::load_foundation_stage_set(
+    symmetrix::stagebundle::NativeStageSet &staged)
+{
+  const bool host_target = staged.resolution.target == "host";
+  const std::string artifact_field = host_target ? "so_sha256" : "cubin_sha256";
+  std::vector<symmetrix::execution::FoundationStageModuleRequest> requests;
+  requests.reserve(staged.prepared.outcomes.size());
+  for (const auto &outcome : staged.prepared.outcomes) {
+    const auto &record = outcome.record;
+    symmetrix::execution::FoundationStageModuleRequest request;
+    request.stage = outcome.stage;
+    request.path = record.value("path", std::string());
+    request.artifact_id = record.value("artifact_id", std::string());
+    request.stage_fingerprint =
+      record.value("stage_fingerprint", std::string());
+    // The pair requests the artifact by its ordered stage key.
+    request.cache_key = outcome.source_sha256;
+    request.cubin_sha256 = record.value(artifact_field, std::string());
+    request.variant = record.value("variant", std::string());
+    request.layout = record.value("layout", std::string());
+    request.target = record.value("target", std::string());
+    request.native_source_content_sha256 =
+      record.value("native_source_content_sha256", std::string());
+    request.model_sha256 = record.value("model_sha256", std::string());
+    request.model_file_sha256 =
+      record.value("model_file_sha256", std::string());
+    request.access = record.value("access", std::string());
+    request.access_sha256 = record.value("access_sha256", std::string());
+    request.profile = record.value("profile", std::string());
+    request.stage_key = outcome.source_sha256;
+    request.source_free = outcome.source_free;
+    requests.push_back(std::move(request));
+  }
+  try {
+    mace->load_foundation_pipeline_bundle(requests);
+  } catch (const std::exception &exception) {
+    error->all(
+      FLERR,
+      "Failed to load the foundation stage set: {}; the staged path does not "
+      "fall back to whole-module execution", exception.what());
+  }
+  if (comm->me == 0)
+    utils::logmesg(
+      lmp,
+      "Activated {} foundation stages ({} source-free package entries)\n",
+      requests.size(),
+      std::count_if(
+        staged.prepared.outcomes.begin(), staged.prepared.outcomes.end(),
+        [](const symmetrix::stagebundle::StageOutcome &outcome) {
+          return outcome.source_free;
+        }));
+}
+
+/* ----------------------------------------------------------------------
+   load the seventeen MH1 stage modules
+------------------------------------------------------------------------- */
+
+template<class DeviceType, typename Precision>
+void PairSymmetrixMACEKokkos<DeviceType, Precision>::load_mh1_stage_set(
+    symmetrix::stagebundle::NativeStageSet &staged)
+{
+  const bool host_target = staged.resolution.target == "host";
+  const std::string artifact_field = host_target ? "so_sha256" : "cubin_sha256";
+  nlohmann::json stages = nlohmann::json::array();
+  for (const auto &outcome : staged.prepared.outcomes) {
+    const auto &record = outcome.record;
+    stages.push_back({
+      {"stage", outcome.stage},
+      {"kind", record.value("kind", std::string())},
+      {"layer", record.value("layer", 0LL)},
+      {"variant", record.value("variant", std::string())},
+      {"artifact_id", record.value("artifact_id", std::string())},
+      {"path", record.value("path", std::string())},
+      {"cache_key", outcome.source_sha256},
+      {"stage_fingerprint", record.value("stage_fingerprint", std::string())},
+      {"access", record.value("access", std::string())},
+      {"access_sha256", record.value("access_sha256", std::string())},
+      {"target", record.value("target", std::string())},
+      {"artifact_sha256", record.value(artifact_field, std::string())},
+      {"topology", record.contains("topology")
+        ? record.at("topology") : nlohmann::json::object()},
+      {"source_free", outcome.source_free}});
+  }
+  // The declared topology is the projection this pair derived from the model
+  // file it loaded; the evaluator's own packet/model admission and the
+  // artifact-embedded identity checks run inside the loader. No bundle
+  // manifest is read, so nothing can declare a foreign model's shape.
+  const nlohmann::json bundle = {
+    {"sequence_version", staged.resolution.sequence_version},
+    {"topology", staged.resolution.packet_extents},
+    {"stages", stages}};
+  try {
+    mace_nonlinear->load_mh1_pipeline_bundle(
+      bundle, staged.resolution.packet_extents,
+      staged.resolution.packet_extents);
+  } catch (const std::exception &exception) {
+    error->all(
+      FLERR,
+      "Failed to load the MH1 stage set: {}; the staged path does not fall "
+      "back to whole-module execution", exception.what());
+  }
+  if (!mace_nonlinear->mh1_pipeline_bundle_ready())
+    error->all(
+      FLERR,
+      "the MH1 stage set loaded without becoming ready; refusing to continue");
+  if (comm->me == 0)
+    utils::logmesg(
+      lmp,
+      "Activated MH1 stage set '{}' ({} stages, {} source-free package "
+      "entries, table generation {})\n",
+      staged.resolution.sequence_version,
+      mace_nonlinear->mh1_pipeline_module_count(),
+      std::count_if(
+        staged.prepared.outcomes.begin(), staged.prepared.outcomes.end(),
+        [](const symmetrix::stagebundle::StageOutcome &outcome) {
+          return outcome.source_free;
+        }),
+      mace_nonlinear->mh1_pipeline_table_generation());
 }
 
 /* ----------------------------------------------------------------------
@@ -781,6 +1680,7 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::init_style()
   // Compute initialization follows pair initialization, so rebuild the number
   // of active symmetrix/timing computes for every full LAMMPS initialization.
   execution_timing_enabled = 0.0;
+  staged_tiled_plan_logged = false;
   if (atom->map_user == atom->MAP_NONE) error->all(FLERR, "symmetrix/mace/kk requires \'atom_modify map [yes|array|hash]\'");
   if (force->newton_pair == 0) error->all(FLERR, "symmetrix/mace/kk requires newton pair on");
   // The models take positions in Angstrom and return energies in eV; the unit
@@ -800,27 +1700,63 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::init_style()
     force->pair->comm_reverse = std::max(force->pair->comm_reverse, comm_reverse);
   }
 
-  if (mode == "no_domain_decomposition" or mode == "mpi_message_passing") {
-    auto request = neighbor->add_request(this, NeighConst::REQ_FULL);
-    request->set_kokkos_host(std::is_same_v<DeviceType,LMPHostType> &&
-                             !std::is_same_v<DeviceType,LMPDeviceType>);
-    request->set_kokkos_device(std::is_same_v<DeviceType,LMPDeviceType>);
-  } else {
-    // enforce the communication cutoff is more than twice the model cutoff
-    const double comm_cutoff = comm->get_comm_cutoff();
-    if (comm->get_comm_cutoff() < (2*mace->r_cut + neighbor->skin)) {
-      std::string cutoff_val = std::to_string((2.0 * mace->r_cut) + neighbor->skin);
-      char *args[2];
-      args[0] = (char *)"cutoff";
-      args[1] = const_cast<char *>(cutoff_val.c_str());
-      comm->modify_params(2, args);
-      if (comm->me == 0) error->warning(FLERR, "symmetrix/mace/kk is setting the communication cutoff to {}", cutoff_val);
-    }
-    auto request = neighbor->add_request(this, NeighConst::REQ_FULL | NeighConst::REQ_GHOST);
-    request->set_kokkos_host(std::is_same_v<DeviceType,LMPHostType> &&
-                             !std::is_same_v<DeviceType,LMPDeviceType>);
-    request->set_kokkos_device(std::is_same_v<DeviceType,LMPDeviceType>);
+  // D3 needs ghost rows only when the box is not fully periodic: it then
+  // reads the pair's own list instead of the native periodic graph, and a
+  // ghost source still needs its own coordination number from its own shell. A
+  // source inside the coordination cutoff of an owned atom can sit that far
+  // again from its own neighbours, so that halo spans twice the D3 range. A
+  // fully periodic box needs neither.
+  const bool fully_periodic = domain->periodicity[0] && domain->periodicity[1]
+      && domain->periodicity[2];
+  // The native periodic graph stands in for the whole edge set only when one
+  // rank owns every atom; anything else reads the pair's own list, which needs
+  // ghost rows for the same reasons.
+  const bool dispersion_needs_ghost_rows =
+      dispersion_d3 && !(fully_periodic && comm->nprocs == 1);
+  const bool request_ghost_rows = dispersion_needs_ghost_rows;
+  if (fully_periodic && !dispersion_needs_ghost_rows)
+    ghostneigh = 0;
+
+  double required_comm_cutoff = 0.0;
+  if (dispersion_needs_ghost_rows)
+    required_comm_cutoff = std::max(
+        required_comm_cutoff,
+        2*std::max(dispersion_pair_cutoff, dispersion_coordination_cutoff)
+            + neighbor->skin);
+  if (required_comm_cutoff > 0.0 && comm->get_comm_cutoff() < required_comm_cutoff) {
+    std::string cutoff_val = std::to_string(required_comm_cutoff);
+    char *args[2];
+    args[0] = (char *)"cutoff";
+    args[1] = const_cast<char *>(cutoff_val.c_str());
+    comm->modify_params(2, args);
+    if (comm->me == 0)
+      error->warning(FLERR, "symmetrix/mace/kk is setting the communication cutoff to {}", cutoff_val);
   }
+  if (dispersion_d3) {
+    // The native D3 kernels take stress from the cell, and a wrapped image
+    // needs a cell to wrap into, so a collinear box is refused here rather
+    // than at whichever step it first appears. The functional table lives in
+    // the native package; resolving it now keeps an unsupported functional an
+    // input error instead of a first-evaluation failure.
+    const double cell[9] = {
+        domain->xprd, 0.0, 0.0,
+        domain->xy, domain->yprd, 0.0,
+        domain->xz, domain->yz, domain->zprd};
+    const double determinant =
+        cell[0]*(cell[4]*cell[8]-cell[5]*cell[7])
+        -cell[1]*(cell[3]*cell[8]-cell[5]*cell[6])
+        +cell[2]*(cell[3]*cell[7]-cell[4]*cell[6]);
+    if (!(std::abs(determinant) > 0.0))
+      error->all(FLERR, "pair_style symmetrix/mace/kk dispersion d3 requires a non-degenerate cell with a non-zero volume");
+    ensure_dispersion_evaluator();
+  }
+  auto request = neighbor->add_request(this,
+      request_ghost_rows
+          ? (NeighConst::REQ_FULL | NeighConst::REQ_GHOST)
+          : NeighConst::REQ_FULL);
+  request->set_kokkos_host(std::is_same_v<DeviceType,LMPHostType> &&
+                           !std::is_same_v<DeviceType,LMPDeviceType>);
+  request->set_kokkos_device(std::is_same_v<DeviceType,LMPDeviceType>);
 }
 
 /* ---------------------------------------------------------------------- */
@@ -860,6 +1796,39 @@ int PairSymmetrixMACEKokkos<DeviceType, Precision>::checked_comm_value_count(
     return 0;
   }
   return static_cast<int>(num_atoms*values_per_atom);
+}
+
+/* ---------------------------------------------------------------------- */
+
+template<class DeviceType, typename Precision>
+bool PairSymmetrixMACEKokkos<DeviceType, Precision>::
+staged_distributed_h1_exchange() const
+{
+  return mace && execution_stage_pipeline == "staged"
+    && mace->direct_foundation_pipeline_requested()
+    && !mace->single_layer_readout;
+}
+
+/* ---------------------------------------------------------------------- */
+
+template<class DeviceType, typename Precision>
+void PairSymmetrixMACEKokkos<DeviceType, Precision>::
+log_staged_tiled_plan()
+{
+  if (comm->me != 0 || staged_tiled_plan_logged) return;
+  const auto report = mace->foundation_pipeline_report();
+  utils::logmesg(
+    lmp,
+    "Symmetrix staged tiled plan: plan={} workspace_nodes={} "
+    "workspace_edges={} tile_row_capacity={} tile_edge_capacity={} "
+    "workspace_estimate_bytes={} measured_workspace_bytes={}\n",
+    report.at("plan"), report.at("workspace_nodes"),
+    report.at("workspace_edges"),
+    mace->foundation_pipeline_tile_row_capacity,
+    mace->foundation_pipeline_tile_edge_capacity,
+    report.at("workspace_estimate_bytes"),
+    report.at("measured_workspace_bytes"));
+  staged_tiled_plan_logged = true;
 }
 
 /* ---------------------------------------------------------------------- */
@@ -1001,6 +1970,19 @@ int PairSymmetrixMACEKokkos<DeviceType, Precision>::pack_reverse_comm(int n, int
     static_cast<std::size_t>(n), "reverse-pack");
   const auto num_values = static_cast<std::size_t>(value_count);
   ensure_legacy_comm_capacity(0, num_values);
+  if (staged_distributed_h1_exchange()) {
+    // The ghosts' adjoint rows live in the native slab; the owner adds the
+    // received rows back into its own rows in the reverse unpack.
+    const auto rows = Kokkos::create_mirror_view_and_copy(
+      Kokkos::HostSpace(), mace->foundation_pipeline_node_to_row);
+    const auto stride = static_cast<std::size_t>(mace->num_LM)
+      *static_cast<std::size_t>(mace->num_channels);
+    for (std::size_t ii=0; ii<static_cast<std::size_t>(n); ++ii)
+      mace->pack_foundation_h1_adj(
+        rows(first+static_cast<int>(ii)), buf + ii*stride);
+    execution_mpi_staged_packet_d2h_bytes += num_values * sizeof(double);
+    return value_count;
+  }
 
   using unmanaged_host_packet = Kokkos::View<
       double*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
@@ -1033,6 +2015,19 @@ int PairSymmetrixMACEKokkos<DeviceType, Precision>::pack_reverse_comm_kokkos(
   const auto value_count = checked_comm_value_count(
     static_cast<std::size_t>(n), "reverse-pack");
   const auto num_values = static_cast<std::size_t>(value_count);
+  if (staged_distributed_h1_exchange()) {
+    const auto rows = Kokkos::create_mirror_view_and_copy(
+      Kokkos::HostSpace(), mace->foundation_pipeline_node_to_row);
+    auto host_buf = Kokkos::create_mirror_view(d_buf);
+    const auto stride = static_cast<std::size_t>(mace->num_LM)
+      *static_cast<std::size_t>(mace->num_channels);
+    for (std::size_t ii=0; ii<static_cast<std::size_t>(n); ++ii)
+      mace->pack_foundation_h1_adj(
+        rows(first+static_cast<int>(ii)), host_buf.data() + ii*stride);
+    Kokkos::deep_copy(d_buf, host_buf);
+    execution_mpi_staged_packet_d2h_bytes += num_values * sizeof(double);
+    return value_count;
+  }
   const auto source = H1_adj.data()
     + static_cast<std::size_t>(first)*H1_adj.stride(0);
   // LAMMPS packets are double-valued, so FP32 still needs scalar conversion.
@@ -1069,6 +2064,19 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::unpack_reverse_comm(int n, 
   const auto value_count = checked_comm_value_count(num_indices, "reverse-unpack");
   const auto num_values = static_cast<std::size_t>(value_count);
   ensure_legacy_comm_capacity(num_indices, num_values);
+  if (staged_distributed_h1_exchange()) {
+    // Every ghost row that reached this owner is added into the native
+    // adjoint slab row of the owned local atom; the slab itself is never
+    // rewritten from the pair's legacy buffer.
+    const auto rows = Kokkos::create_mirror_view_and_copy(
+      Kokkos::HostSpace(), mace->foundation_pipeline_node_to_row);
+    const auto stride = static_cast<std::size_t>(mace->num_LM)
+      *static_cast<std::size_t>(mace->num_channels);
+    for (std::size_t ii=0; ii<num_indices; ++ii)
+      mace->add_foundation_h1_adj(rows(list[ii]), buf + ii*stride);
+    execution_mpi_staged_packet_h2d_bytes += num_values * sizeof(double);
+    return;
+  }
 
   using unmanaged_host_indices = Kokkos::View<
       const int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
@@ -1111,6 +2119,22 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::unpack_reverse_comm_kokkos(
   auto H1_adj = this->H1_adj;
   const auto num_values = static_cast<std::size_t>(
     checked_comm_value_count(static_cast<std::size_t>(n), "reverse-unpack"));
+  if (staged_distributed_h1_exchange()) {
+    const auto h_sendlist = Kokkos::create_mirror_view_and_copy(
+      Kokkos::HostSpace(), d_sendlist);
+    const auto h_buf = Kokkos::create_mirror_view_and_copy(
+      Kokkos::HostSpace(), d_buf);
+    const auto rows = Kokkos::create_mirror_view_and_copy(
+      Kokkos::HostSpace(), mace->foundation_pipeline_node_to_row);
+    const auto stride = static_cast<std::size_t>(mace->num_LM)
+      *static_cast<std::size_t>(mace->num_channels);
+    for (std::size_t ii=0; ii<static_cast<std::size_t>(n); ++ii)
+      mace->add_foundation_h1_adj(
+        rows(h_sendlist(ii)), h_buf.data() + ii*stride);
+    execution_mpi_staged_packet_h2d_bytes +=
+      static_cast<std::size_t>(n) * stride * sizeof(double);
+    return;
+  }
   const int channels = mace->num_channels;
   const int row = mace->num_LM*channels;
   // Each atom appears once in this swap, so each destination has one writer.
@@ -1143,6 +2167,17 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::compute_no_domain_decomposi
   const double r_cut_squared = r_cut*r_cut;
   const bool stable_execution =
     uses_prepared_execution(mace->streamed_edges);
+  const bool foundation_pipeline = mace->direct_foundation_pipeline_requested();
+  // The staged tiled request runs the one-call tiled walk: the graph it
+  // prepares carries only the arrays that walk reads, so every evaluation
+  // must drive it (the untiled entries refuse that graph by name).
+  const bool staged_tiled_execution =
+    use_tiled_execution && foundation_pipeline;
+  if (staged_tiled_execution && !stable_execution)
+    error->all(
+      FLERR,
+      "pair_style symmetrix/mace/kk use_tiled_execution yes requires "
+      "prepared direct execution");
 
   NeighListKokkos<DeviceType>* k_list = static_cast<NeighListKokkos<DeviceType>*>(list);
   auto d_numneigh = k_list->d_numneigh;
@@ -1161,8 +2196,30 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::compute_no_domain_decomposi
 
   // node_indices, node_types, and num_neigh
   const int num_nodes = k_list->inum;
+  // The foundation pipeline rebuilds its compact geometry from the retained
+  // reference vectors and the wrapped per-node displacements, so the pair
+  // style refreshes that state instead of rewriting every candidate edge
+  // vector. The route needs the pipeline, a prepared graph, an orthogonal
+  // cell (the native cell layout is exercised for orthogonal boxes only), and
+  // the compact fp32 edge geometry; anything else keeps the explicit route.
+  // Field-coupled models keep the explicit route as well: this path evaluates
+  // through the field-free entry. A tiled request keeps it too: the tiled walk
+  // consumes the explicit edge vectors. A box that changed since the last
+  // topology rebuild also falls back, because the retained reference vectors
+  // carry the rebuild-time image offsets.
+  const bool positions_route_eligible = stable_execution
+    && !debug_explicit_edge_geometry
+    && mace->direct_foundation_pipeline_requested()
+    && !mace->has_field_coupling
+    && !staged_tiled_execution
+    && domain->triclinic == 0
+    && mace->edge_geometry_policy_name() == "unit-f32-radius-f64-v1";
   bool rebuild_topology = !stable_execution || execution_graph_generation == 0
     || neighbor->ago == 0 || num_nodes != execution_num_nodes;
+  const bool positions_route = positions_route_eligible
+    && (rebuild_topology
+      || (prepared_box[0] == domain->xprd && prepared_box[1] == domain->yprd
+        && prepared_box[2] == domain->zprd));
   if (node_indices.size() < num_nodes) Kokkos::realloc(node_indices, num_nodes);
   if (node_types.size() < num_nodes) Kokkos::realloc(node_types, num_nodes);
   if (num_neigh.size() < num_nodes) Kokkos::realloc(num_neigh, num_nodes);
@@ -1179,16 +2236,22 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::compute_no_domain_decomposi
   auto node_of_atom = this->node_of_atom;
   auto mace_types = this->mace_types;
   if (!rebuild_topology) {
-    // An atom type can change without a neighbor list build (fix sgcmc
-    // evaluates a trial species in place), and the prepared graph keeps the
-    // types it was built with.
-    int changed_node_types = 0;
-    Kokkos::parallel_reduce("PairSymmetrixMACEKokkos::count_changed_node_types",
-      num_nodes,
-      KOKKOS_LAMBDA (const int ii, int& count) {
-        if (node_types(ii) != mace_types(type(d_ilist(ii))-1)) count += 1;
-      }, changed_node_types);
-    rebuild_topology = changed_node_types != 0;
+    // An atom type can change without a neighbor list build (`set`,
+    // `fix sgcmc`, and `fix atom/swap` rewrite a species in place), and the
+    // prepared graph keeps the types it was built with.  The scan compares
+    // the rebuild-time node table with the host atom types: a species-changing
+    // command writes the host array, which a device mirror need not have
+    // synced yet, and the host loop needs neither a launch nor a
+    // device-to-host read.  It stops at the first changed node.
+    const int mapped_types = static_cast<int>(scan_mace_types.size());
+    for (int ii = 0; ii < num_nodes; ++ii) {
+      const int lammps_type = atom->type[scan_node_indices[ii]] - 1;
+      if (lammps_type < 0 || lammps_type >= mapped_types
+          || scan_node_types[ii] != scan_mace_types[lammps_type]) {
+        rebuild_topology = true;
+        break;
+      }
+    }
   }
   int num_edges = execution_num_edges;
   if (rebuild_topology) {
@@ -1233,6 +2296,16 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::compute_no_domain_decomposi
       KOKKOS_LAMBDA (const int ii, int& edge_count) {
         edge_count += num_neigh(ii);
       }, num_edges);
+    // Host copies of the rebuild-time node table: the per-step species scan
+    // compares them against the host atom types without a device read.
+    const auto copy_to_host = [](std::vector<int>& destination, const auto& source) {
+      const auto host = Kokkos::create_mirror_view_and_copy(
+        Kokkos::HostSpace(), source);
+      destination.assign(host.data(), host.data()+host.extent(0));
+    };
+    copy_to_host(scan_node_indices, node_indices);
+    copy_to_host(scan_node_types, node_types);
+    copy_to_host(scan_mace_types, mace_types);
   }
 
   // first neighbor
@@ -1259,6 +2332,9 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::compute_no_domain_decomposi
   const char* edge_kernel_label = rebuild_topology
     ? "PairSymmetrixMACEKokkos::set_edge_topology_geometry"
     : "PairSymmetrixMACEKokkos::update_edge_geometry";
+  // The retained-geometry route needs the reference vectors once per topology
+  // rebuild and never again; a stable topology skips the kernel entirely.
+  if (!positions_route || rebuild_topology) {
   Kokkos::parallel_for(edge_kernel_label,
     num_nodes,
     KOKKOS_LAMBDA (const int ii) {
@@ -1276,7 +2352,7 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::compute_no_domain_decomposi
         if (stable_execution || r_squared < r_cut_squared) {
           const double distance = std::sqrt(r_squared);
           const double scale =
-            stable_execution && distance >= r_cut
+            stable_execution && !positions_route && distance >= r_cut
             ? r_cut/distance : 1.0;
           if (rebuild_topology) {
             const int j_local = AtomKokkos::map_kokkos<DeviceType>(
@@ -1296,22 +2372,128 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::compute_no_domain_decomposi
     execution_geometry_refresh_count += 1.0;
   if (stable_execution && !rebuild_topology)
     execution_geometry_only_update_count += 1.0;
+  }
 
   if (stable_execution) {
     if (rebuild_topology) {
-      execution_graph_generation = mace->prepare_factorized_graph_device(
-        num_nodes, node_types, num_neigh, neigh_indices, neigh_types);
+      if (staged_tiled_execution) {
+        // A tiled graph the native planner refuses (an unservable model, a
+        // failed admission) is a first-evaluation failure: name the request
+        // and the native reason instead of letting the exception escape.
+        try {
+          execution_graph_generation = mace->prepare_factorized_graph_device(
+            num_nodes, node_types, num_neigh, neigh_indices, neigh_types);
+        } catch (const std::exception& exception) {
+          error->all(
+            FLERR,
+            "pair_style symmetrix/mace/kk staged tiled execution failed: {}",
+            exception.what());
+        }
+      } else
+        execution_graph_generation = mace->prepare_factorized_graph_device(
+          num_nodes, node_types, num_neigh, neigh_indices, neigh_types);
       execution_num_nodes = num_nodes;
       execution_num_edges = num_edges;
       execution_graph_rebuild_count += 1.0;
     }
-    if (mace->has_field_coupling)
+    if (staged_tiled_execution) {
+      // The one-call staged tiled walk: the pair style's explicit edge
+      // vectors feed the cursor, which carves the prepared graph into the
+      // plan's row tiles, runs every rendered stage once per tile and folds
+      // the per-tile forces and stress once. The tile size is the plan's own
+      // recorded limit, and the walk leaves unit-volume stress. A native
+      // refusal (an unservable model, a stale graph, a bad window) is a
+      // first-evaluation failure named by its reason.
+      try {
+        mace->run_tiled_foundation_pipeline_evaluation(
+          xyz, r,
+          static_cast<std::int64_t>(
+            mace->single_layer_workspace_receiver_limit),
+          1.0);
+      } catch (const std::exception& exception) {
+        error->all(
+          FLERR,
+          "pair_style symmetrix/mace/kk staged tiled execution failed: {}",
+          exception.what());
+      }
+      log_staged_tiled_plan();
+    } else if (positions_route) {
+      // Node-ordered positions and the current cell feed the native
+      // prepared-positions geometry; the retained reference vectors come from
+      // the topology rebuild's edge kernel above.
+      if (node_positions.size() < 3*static_cast<std::size_t>(num_nodes))
+        Kokkos::realloc(node_positions, 3*static_cast<std::size_t>(num_nodes));
+      auto node_positions =
+        Kokkos::subview(this->node_positions,
+          Kokkos::make_pair(std::size_t(0), 3*static_cast<std::size_t>(num_nodes)));
+      Kokkos::parallel_for(
+        "PairSymmetrixMACEKokkos::gather_node_positions", num_nodes,
+        KOKKOS_LAMBDA (const int ii) {
+          const int i = node_indices(ii);
+          node_positions(3*ii) = x(i,0);
+          node_positions(3*ii+1) = x(i,1);
+          node_positions(3*ii+2) = x(i,2);
+        });
+      if (rebuild_topology) {
+        if (prepared_cell.size() != 9) {
+          Kokkos::realloc(prepared_cell, 9);
+          Kokkos::realloc(prepared_inverse_cell, 9);
+          Kokkos::realloc(prepared_pbc, 3);
+        }
+        const double cell_host[9] = {
+          domain->xprd, 0.0, 0.0, 0.0, domain->yprd, 0.0, 0.0, 0.0, domain->zprd};
+        const double inverse_host[9] = {
+          1.0/domain->xprd, 0.0, 0.0,
+          0.0, 1.0/domain->yprd, 0.0,
+          0.0, 0.0, 1.0/domain->zprd};
+        const int pbc_host[3] = {
+          domain->periodicity[0], domain->periodicity[1], domain->periodicity[2]};
+        const auto cell_source = Kokkos::View<
+          const double*, Kokkos::HostSpace, Kokkos::MemoryUnmanaged>(
+            cell_host, 9);
+        const auto inverse_source = Kokkos::View<
+          const double*, Kokkos::HostSpace, Kokkos::MemoryUnmanaged>(
+            inverse_host, 9);
+        const auto pbc_source = Kokkos::View<
+          const int*, Kokkos::HostSpace, Kokkos::MemoryUnmanaged>(pbc_host, 3);
+        Kokkos::deep_copy(prepared_cell, cell_source);
+        Kokkos::deep_copy(prepared_inverse_cell, inverse_source);
+        Kokkos::deep_copy(prepared_pbc, pbc_source);
+        mace->prepare_factorized_geometry_device(
+          execution_graph_generation, node_positions, xyz,
+          prepared_cell, prepared_inverse_cell, prepared_pbc);
+        prepared_box[0] = domain->xprd;
+        prepared_box[1] = domain->yprd;
+        prepared_box[2] = domain->zprd;
+      }
+      mace->foundation_pipeline_positions_geometry_generation = 0;
+      mace->update_prepared_factorized_positions_geometry_device(
+        execution_graph_generation, node_positions);
+      mace->foundation_pipeline_positions_geometry_generation =
+        execution_graph_generation;
+      // The route is selected for the compact fp32 edge geometry only, so the
+      // native extent checks read the retained geometry rather than the
+      // explicit edge views this path does not materialize.
+      mace->compact_edge_geometry_active = true;
+      try {
+        mace->compute_node_energies_forces(
+          num_nodes,
+          Kokkos::View<const int*>(), Kokkos::View<const int*>(),
+          Kokkos::View<const int*>(), Kokkos::View<const int*>(),
+          mace->execution_prepared_xyz, Kokkos::View<const double*>(),
+          execution_graph_generation);
+      } catch (...) {
+        mace->compact_edge_geometry_active = false;
+        throw;
+      }
+      mace->compact_edge_geometry_active = false;
+    } else if (mace->has_field_coupling) {
       mace->compute_node_energies_forces_field(
         num_nodes,
         Kokkos::View<const int*>(), Kokkos::View<const int*>(),
         Kokkos::View<const int*>(), Kokkos::View<const int*>(),
         xyz, r, electric_field, execution_graph_generation);
-    else
+    } else
       mace->compute_node_energies_forces(
         num_nodes,
         Kokkos::View<const int*>(), Kokkos::View<const int*>(),
@@ -1346,7 +2528,28 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::compute_no_domain_decomposi
     k_eatom.sync_host();
   }
 
+  // The direct foundation pipeline publishes one per-atom force and a native
+  // stress tensor: its compact directed-force stream is receiver-major over
+  // cutoff-active edges only, so it does not share the pair's candidate-edge
+  // ordering and `node_forces` is intentionally empty on that path. Read the
+  // reduced per-atom forces instead of indexing the empty view. The tiled
+  // walk has already folded every tile's directed forces into `atom_forces`
+  // on the same execution space, so only the untiled route reduces here.
   auto mace_node_forces = mace->node_forces;
+  if (foundation_pipeline) {
+    if (!staged_tiled_execution)
+      mace->reduce_forces(execution_graph_generation);
+    const auto mace_atom_forces = mace->atom_forces;
+    Kokkos::parallel_for(
+      "PairSymmetrixMACEKokkos::foundation_force_reduction",
+      num_nodes,
+      KOKKOS_LAMBDA (const int ii) {
+        const int i = node_indices(ii);
+        Kokkos::atomic_add(&f(i,0), mace_atom_forces(3*ii));
+        Kokkos::atomic_add(&f(i,1), mace_atom_forces(3*ii+1));
+        Kokkos::atomic_add(&f(i,2), mace_atom_forces(3*ii+2));
+      });
+  } else {
   Kokkos::parallel_for("PairSymmetrixMACEKokkos::force_reduction",
     Kokkos::TeamPolicy<>(num_nodes, Kokkos::AUTO),
     KOKKOS_LAMBDA (Kokkos::TeamPolicy<>::member_type team_member) {
@@ -1371,8 +2574,28 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::compute_no_domain_decomposi
           Kokkos::atomic_add(&f(i,2), -f_z);
         });
     });
+  }
 
   if (vflag_global) {
+    if (foundation_pipeline) {
+      // The pipeline stress tensor is the unit-volume tensor
+      // `s[f][v] = -sum_e directed_force_f * displacement_v`, the MH1 walk's
+      // contract; LAMMPS virial sums are its negated symmetric combinations.
+      // The tiled walk folded its tiles' stress into `stress_tensor`; the
+      // untiled route reduces its compact stream here.
+      if (!staged_tiled_execution)
+        mace->reduce_prepared_stress(1.0, execution_graph_generation);
+      else
+        mace->factorized_execution_space.fence("Staged tiled walk stress");
+      const auto h_stress = Kokkos::create_mirror_view_and_copy(
+        Kokkos::HostSpace(), mace->stress_tensor);
+      virial[0] -= h_stress(0);
+      virial[1] -= h_stress(4);
+      virial[2] -= h_stress(8);
+      virial[3] -= 0.5*(h_stress(1)+h_stress(3));
+      virial[4] -= 0.5*(h_stress(2)+h_stress(6));
+      virial[5] -= 0.5*(h_stress(5)+h_stress(7));
+    } else {
     Kokkos::View<double*,Kokkos::LayoutRight> v("v", 6);
     Kokkos::deep_copy(v, 0.0);
     Kokkos::parallel_for("PairSymmetrixMACEKokkos::virial_reduction",
@@ -1415,6 +2638,7 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::compute_no_domain_decomposi
     virial[3] += h_v(3);
     virial[4] += h_v(4);
     virial[5] += h_v(5);
+    }
   }
 
   if (vflag_atom)
@@ -1450,6 +2674,13 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::compute_mpi_message_passing
 
   const bool stable_execution =
     uses_prepared_execution(mace->streamed_edges);
+  const bool foundation_pipeline = mace->direct_foundation_pipeline_requested();
+  // The staged tiled request runs the walk on the prepared graph: a
+  // single-layer rank drives the one-call walk over its owned rows, and a
+  // two-layer run braces that walk's prefix and suffix with the H1 exchange
+  // on every rank, a rank that owns no row included.
+  const bool staged_tiled_execution =
+    use_tiled_execution && foundation_pipeline;
 
   // node_indices, node_types, and num_neigh
   const double r_cut = mace->r_cut;
@@ -1470,7 +2701,7 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::compute_mpi_message_passing
       "pair_style symmetrix/mace/kk mpi_message_passing requires every owned "
       "atom in its neighbor list; a hybrid pair_coeff assignment removed atoms "
       "of some type. Use no_domain_decomposition on one rank, or "
-      "no_mpi_message_passing with streamed_edges generic or materialized.");
+      "mpi_message_passing with every type pair kept.");
   bool rebuild_topology = !stable_execution
     || execution_graph_generation == 0 || neighbor->ago == 0
     || num_nodes != execution_num_nodes
@@ -1613,10 +2844,26 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::compute_mpi_message_passing
 
   if (stable_execution) {
     if (rebuild_topology) {
-      execution_graph_generation = mace->prepare_factorized_graph_device(
-        num_nodes, num_feature_nodes,
-        node_indices, node_types, feature_types,
-        num_neigh, neigh_indices, neigh_types);
+      if (staged_tiled_execution) {
+        // A tiled graph the native planner refuses (an unservable model, a
+        // failed admission) is a first-evaluation failure: name the request
+        // and the native reason instead of letting the exception escape.
+        try {
+          execution_graph_generation = mace->prepare_factorized_graph_device(
+            num_nodes, num_feature_nodes,
+            node_indices, node_types, feature_types,
+            num_neigh, neigh_indices, neigh_types);
+        } catch (const std::exception& exception) {
+          error->one(
+            FLERR,
+            "pair_style symmetrix/mace/kk staged tiled execution failed: {}",
+            exception.what());
+        }
+      } else
+        execution_graph_generation = mace->prepare_factorized_graph_device(
+          num_nodes, num_feature_nodes,
+          node_indices, node_types, feature_types,
+          num_neigh, neigh_indices, neigh_types);
       execution_num_nodes = num_nodes;
       execution_num_feature_nodes = num_feature_nodes;
       execution_num_edges = num_edges;
@@ -1711,7 +2958,68 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::compute_mpi_message_passing
 
     if (stable_execution) {
       const bool single_layer = mace->single_layer_readout;
-      if (single_layer)
+      if (foundation_pipeline) {
+        // The staged walk evaluates the distributed graph in place: the owned
+        // atoms are its receivers, the ghosts extend them to feature nodes.
+        // A single-layer model has no hidden state to exchange; a two-layer
+        // model runs the prefix here and exchanges H1 below.
+        if (mace->has_field_coupling)
+          error->all(
+            FLERR,
+            "pair_style symmetrix/mace/kk execution_stage_pipeline staged "
+            "does not support MACEField models under mpi_message_passing: "
+            "the staged walk has no hidden-state exchange for the "
+            "field-coupled H1 pass; use execution_stage_pipeline "
+            "whole-module");
+        if (staged_tiled_execution) {
+          // The tile size is the plan's own recorded limit, and the walk
+          // leaves unit-volume stress. A native refusal is a first
+          // evaluation failure named by its reason. A single-layer rank that
+          // owns no row drives no walk (the walk requires a nonempty graph);
+          // the two-layer protocol's empty begin/finish arm is entered on
+          // every rank, so no collective depends on a rank-local count.
+          if (single_layer) {
+            if (num_nodes > 0) {
+              try {
+                mace->run_tiled_foundation_pipeline_evaluation(
+                  xyz, r,
+                  static_cast<std::int64_t>(
+                    mace->single_layer_workspace_receiver_limit),
+                  1.0);
+              } catch (const std::exception& exception) {
+                error->one(
+                  FLERR,
+                  "pair_style symmetrix/mace/kk staged tiled execution "
+                  "failed: {}",
+                  exception.what());
+              }
+            }
+            log_staged_tiled_plan();
+          } else {
+            try {
+              mace->begin_tiled_foundation_pipeline_evaluation(
+                xyz, r,
+                static_cast<std::int64_t>(
+                  mace->single_layer_workspace_receiver_limit),
+                1.0);
+            } catch (const std::exception& exception) {
+              error->one(
+                FLERR,
+                "pair_style symmetrix/mace/kk staged tiled execution failed: "
+                "{}",
+                exception.what());
+            }
+          }
+        } else if (mace->single_layer_readout)
+          mace->compute_node_energies_forces(
+            num_nodes,
+            Kokkos::View<const int*>(), Kokkos::View<const int*>(),
+            Kokkos::View<const int*>(), Kokkos::View<const int*>(),
+            xyz, r, execution_graph_generation);
+        else
+          mace->begin_foundation_distributed_evaluation(
+            xyz, r, execution_graph_generation);
+      } else if (single_layer)
         mace->compute_factorized_single_layer_distributed_evaluation(
           num_nodes, num_feature_nodes, xyz, r, execution_graph_generation);
       else
@@ -1761,7 +3069,7 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::compute_mpi_message_passing
         << "; policy=" << mace->low_memory_policy_name()
         << "; profile=" << execution_profile
         << "; plan=" << mace->execution_plan_report().selected_id
-        << "; fixed workspace=" << (allow_fixed_workspace ? "allowed" : "disabled")
+        << "; fixed workspace=" << (use_tiled_execution ? "allowed" : "disabled")
         << "; workspace receivers="
         << (dual_layer_tiled ? mace->dual_layer_workspace_active_receivers()
                              : mace->single_layer_workspace_active_receivers())
@@ -1816,18 +3124,42 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::compute_mpi_message_passing
     }
     if (!single_layer) {
       if (!dual_layer_tiled) {
-        Kokkos::deep_copy(H1, Precision(0));
-        const auto num_LM = mace->num_LM;
-        const auto num_channels = mace->num_channels;
-        const auto mace_H1 = mace->H1;
-        const auto communicated_H1 = H1;
-        Kokkos::parallel_for(
-          "PairSymmetrixMACEKokkos::scatter_factorized_H1",
-          Kokkos::MDRangePolicy<Kokkos::Rank<3>>(
-            {0,0,0}, {num_nodes,num_LM,num_channels}),
-          KOKKOS_LAMBDA (const int ii, const int LM, const int k) {
-            communicated_H1(node_indices(ii),LM,k) = mace_H1(ii,LM,k);
-          });
+        if (!foundation_pipeline) {
+          Kokkos::deep_copy(H1, Precision(0));
+          const auto num_LM = mace->num_LM;
+          const auto num_channels = mace->num_channels;
+          const auto mace_H1 = mace->H1;
+          const auto communicated_H1 = H1;
+          Kokkos::parallel_for(
+            "PairSymmetrixMACEKokkos::scatter_factorized_H1",
+            Kokkos::MDRangePolicy<Kokkos::Rank<3>>(
+              {0,0,0}, {num_nodes,num_LM,num_channels}),
+            KOKKOS_LAMBDA (const int ii, const int LM, const int k) {
+              communicated_H1(node_indices(ii),LM,k) = mace_H1(ii,LM,k);
+            });
+        } else {
+          // Seed the pair's communicated buffer with every owned row from the
+          // native slab. Forward communication then propagates those rows
+          // through the ghost-of-ghost swaps exactly as the whole-module
+          // caller does, and `continue` reads the received ghost local rows
+          // back by local feature id.
+          const auto rows = Kokkos::create_mirror_view_and_copy(
+            Kokkos::HostSpace(), mace->foundation_pipeline_node_to_row);
+          auto host_H1 = Kokkos::create_mirror_view(H1);
+          Kokkos::deep_copy(host_H1, Precision(0));
+          const auto row_stride = static_cast<std::size_t>(mace->num_LM)
+            *static_cast<std::size_t>(mace->num_channels);
+          std::vector<double> row(row_stride);
+          for (int ii=0; ii<num_nodes; ++ii) {
+            mace->pack_foundation_h1(rows(ii), row.data());
+            for (int LM=0; LM<mace->num_LM; ++LM)
+              for (int k=0; k<mace->num_channels; ++k)
+                host_H1(ii,LM,k) = static_cast<Precision>(
+                  row[static_cast<std::size_t>(LM)*mace->num_channels
+                    + static_cast<std::size_t>(k)]);
+          }
+          Kokkos::deep_copy(H1, host_H1);
+        }
       }
       Kokkos::fence();
       const double forward_start = platform::walltime();
@@ -1837,135 +3169,76 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::compute_mpi_message_passing
       execution_mpi_hidden_state_forward_seconds += forward_seconds;
       execution_mpi_hidden_state_seconds += forward_seconds;
       execution_mpi_hidden_state_forward_calls += 1.0;
-      mace->continue_factorized_distributed_evaluation(
-        H1,
-        mace->has_field_coupling
-          ? Kokkos::View<const double*>(electric_field)
-          : Kokkos::View<const double*>());
-      H1_adj = mace->H1_adj;
-      Kokkos::fence();
-      const double reverse_start = platform::walltime();
-      comm->reverse_comm(this);
-      Kokkos::fence();
-      const double reverse_seconds = platform::walltime() - reverse_start;
-      execution_mpi_hidden_state_reverse_seconds += reverse_seconds;
-      execution_mpi_hidden_state_seconds += reverse_seconds;
-      execution_mpi_hidden_state_reverse_calls += 1.0;
-      H1_adj = {};
-      mace->finish_factorized_distributed_evaluation();
+      if (foundation_pipeline) {
+        if constexpr (std::is_same_v<Precision, float>) {
+          // `continue` reads the ghost local rows of the communicated buffer
+          // by local feature id and keeps the owned rows from its own prefix.
+          const auto communicated = Kokkos::subview(
+            H1,
+            Kokkos::make_pair(0, num_feature_nodes),
+            Kokkos::ALL(), Kokkos::ALL());
+          // The tiled protocol braces the same exchange with its own phase
+          // entries: the prefix ran in the geometry branch on every rank, the
+          // middle reads the received ghost rows here, and the suffix runs
+          // after the reverse exchange. The exchange itself is unchanged, and
+          // an empty rank's entries only advance the protocol.
+          try {
+            if (staged_tiled_execution)
+              mace->continue_tiled_foundation_pipeline_evaluation(
+                communicated);
+            else
+              mace->continue_foundation_distributed_evaluation(communicated);
+          } catch (const std::exception& exception) {
+            error->one(
+              FLERR,
+              "pair_style symmetrix/mace/kk staged tiled execution failed: {}",
+              exception.what());
+          }
+          Kokkos::fence();
+          const double reverse_start = platform::walltime();
+          comm->reverse_comm(this);
+          Kokkos::fence();
+          const double reverse_seconds = platform::walltime() - reverse_start;
+          execution_mpi_hidden_state_reverse_seconds += reverse_seconds;
+          execution_mpi_hidden_state_seconds += reverse_seconds;
+          execution_mpi_hidden_state_reverse_calls += 1.0;
+          try {
+            if (staged_tiled_execution) {
+              mace->finish_tiled_foundation_pipeline_evaluation();
+              log_staged_tiled_plan();
+            } else
+              mace->finish_foundation_distributed_evaluation();
+          } catch (const std::exception& exception) {
+            error->one(
+              FLERR,
+              "pair_style symmetrix/mace/kk staged tiled execution failed: {}",
+              exception.what());
+          }
+        } else {
+          error->all(
+            FLERR,
+            "pair_style symmetrix/mace/kk execution_stage_pipeline staged "
+            "requires the FP32 evaluator");
+        }
+      } else {
+        mace->continue_factorized_distributed_evaluation(
+          H1,
+          mace->has_field_coupling
+            ? Kokkos::View<const double*>(electric_field)
+            : Kokkos::View<const double*>());
+        H1_adj = mace->H1_adj;
+        Kokkos::fence();
+        const double reverse_start = platform::walltime();
+        comm->reverse_comm(this);
+        Kokkos::fence();
+        const double reverse_seconds = platform::walltime() - reverse_start;
+        execution_mpi_hidden_state_reverse_seconds += reverse_seconds;
+        execution_mpi_hidden_state_seconds += reverse_seconds;
+        execution_mpi_hidden_state_reverse_calls += 1.0;
+        H1_adj = {};
+        mace->finish_factorized_distributed_evaluation();
+      }
     }
-  } else {
-  if (mace->node_energies.size() < num_nodes) Kokkos::realloc(mace->node_energies, num_nodes);
-  const auto node_forces_extent = std::size_t(3)*static_cast<std::size_t>(num_edges);
-  if (mace->node_forces.size() < node_forces_extent) Kokkos::realloc(mace->node_forces, node_forces_extent);
-  Kokkos::deep_copy(mace->node_energies, 0.0);
-  Kokkos::deep_copy(mace->node_forces, 0.0);
-
-  if (mace->has_zbl)
-    mace->zbl.compute_ZBL(
-      num_nodes, node_types, num_neigh, neigh_types,
-      mace->atomic_numbers, r, xyz, mace->node_energies, mace->node_forces);
-
-  if (mace->streamed_edges != ExecutionMode::materialized)
-    mace->prepare_streamed_edge_schedule(num_nodes, num_edges, num_neigh);
-  mace->compute_Y(xyz);
-
-  if (mace->streamed_edges == ExecutionMode::generic)
-    mace->compute_A0_streamed(num_nodes, node_types, num_neigh, neigh_types, r);
-  else {
-    mace->compute_R0(num_nodes, node_types, num_neigh, neigh_types, r);
-    mace->compute_A0(num_nodes, node_types, num_neigh, neigh_types);
-  }
-  mace->compute_A0_scaled(num_nodes, node_types, num_neigh, neigh_types, r);
-  mace->compute_M0(num_nodes, node_types);
-  if (mace->has_field_coupling)
-    mace->compute_H1_product(num_nodes);
-  else
-    mace->compute_H1(num_nodes);
-  // First-interaction residual (b_z, or b_z U when fused), as in the whole-model
-  // evaluation; added before the H1 communication and the field coupling.
-  mace->add_H1_first_residual(num_nodes, node_types, !mace->has_field_coupling);
-
-  // sort H1 contributions by i (rather than ii)
-  const int num_h1_nodes = k_list->inum + atom->nghost;
-  if (H1.extent(0) < num_h1_nodes)
-    Kokkos::realloc(H1, num_h1_nodes, mace->num_LM, mace->num_channels);
-  auto num_LM = mace->num_LM;
-  auto num_channels = mace->num_channels;
-  auto mace_H1 = mace->H1;
-  auto H1 = this->H1;
-  Kokkos::parallel_for("Sort H1",
-    Kokkos::MDRangePolicy<Kokkos::Rank<3>>({0,0,0}, {num_nodes,num_LM,num_channels}),
-    KOKKOS_LAMBDA (const int ii, const int LM, const int k) {
-      const int i = d_ilist(ii);
-      H1(i,LM,k) = mace_H1(ii,LM,k);
-    });
-  Kokkos::fence();
-  const double forward_start = platform::walltime();
-  comm->forward_comm(this);
-  Kokkos::fence();
-  const double forward_seconds = platform::walltime() - forward_start;
-  execution_mpi_hidden_state_forward_seconds += forward_seconds;
-  execution_mpi_hidden_state_seconds += forward_seconds;
-  execution_mpi_hidden_state_forward_calls += 1.0;
-  mace->H1 = H1;
-  if (mace->has_field_coupling) {
-    mace->compute_field_H1(num_h1_nodes, electric_field);
-    mace->compute_H1_linear_up(num_h1_nodes);
-  }
-
-  if (mace->streamed_edges == ExecutionMode::materialized) {
-    mace->compute_R1(num_nodes, node_types, num_neigh, neigh_types, r);
-    mace->compute_Phi1(num_nodes, num_neigh, neigh_indices);
-  } else {
-    mace->compute_Phi1_streamed(
-      num_nodes, node_types, num_neigh, neigh_indices, neigh_types, r);
-  }
-  mace->compute_A1(num_nodes);
-  mace->compute_A1_scaled(num_nodes, node_types, num_neigh, neigh_types, r);
-  mace->compute_M1(num_nodes, node_types);
-  mace->compute_H2(num_nodes, node_types);
-
-  mace->compute_readouts(num_nodes, node_types);
-
-  mace->reverse_H2(num_nodes, node_types, false);
-  mace->reverse_M1(num_nodes, node_types);
-  mace->reverse_A1_scaled(num_nodes, node_types, num_neigh, neigh_types, xyz, r);
-  mace->reverse_A1(num_nodes);
-  if (mace->streamed_edges == ExecutionMode::materialized)
-    mace->reverse_Phi1(
-      num_nodes, num_neigh, neigh_indices, xyz, r, false, false);
-  else
-    mace->reverse_Phi1_streamed(
-      num_nodes, node_types, num_neigh, neigh_indices, neigh_types,
-      xyz, r, false, false);
-
-  if (mace->has_field_coupling) {
-    mace->reverse_H1_linear_up(num_h1_nodes);
-    mace->reverse_field_H1(num_h1_nodes, electric_field);
-  }
-  H1_adj = mace->H1_adj;
-  Kokkos::fence();
-  const double reverse_start = platform::walltime();
-  comm->reverse_comm(this);
-  Kokkos::fence();
-  const double reverse_seconds = platform::walltime() - reverse_start;
-  execution_mpi_hidden_state_reverse_seconds += reverse_seconds;
-  execution_mpi_hidden_state_seconds += reverse_seconds;
-  execution_mpi_hidden_state_reverse_calls += 1.0;
-  H1_adj = {};
-
-  if (mace->has_field_coupling)
-    mace->reverse_H1_product(num_nodes);
-  else
-    mace->reverse_H1(num_nodes);
-  mace->reverse_M0(num_nodes, node_types);
-  mace->reverse_A0_scaled(num_nodes, node_types, num_neigh, neigh_types, xyz, r);
-  if (mace->streamed_edges == ExecutionMode::generic)
-    mace->reverse_A0_streamed(
-      num_nodes, node_types, num_neigh, neigh_types, xyz, r);
-  else
-    mace->reverse_A0(num_nodes, node_types, num_neigh, neigh_types, xyz, r);
   }
 
   if (eflag_global) {
@@ -1990,7 +3263,33 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::compute_mpi_message_passing
   }
 
   auto mace_node_forces = mace->node_forces;
-  if (fixed_workspace_tiled) {
+  // The direct foundation pipeline publishes per-atom forces and a native
+  // stress tensor; its compact directed-force stream does not share the
+  // pair's candidate-edge ordering and `node_forces` is empty on that path.
+  if (foundation_pipeline) {
+    // The staged tiled walk folds every tile's directed forces into
+    // `atom_forces` on the same execution space, so only the untiled route
+    // reduces here. A single-layer rank that owns no row drove no walk and
+    // must not read the result views: a rank that owned rows on an earlier
+    // step would add its stale forces.
+    const bool empty_single_layer_rank = staged_tiled_execution
+      && mace->single_layer_readout && num_nodes == 0;
+    if (!staged_tiled_execution)
+      mace->reduce_forces(execution_graph_generation);
+    const auto reduced_forces = mace->atom_forces;
+    // The staged walk indexes per-atom forces by feature node, which here is
+    // the local atom of the same index: an owned row holds the full force, a
+    // ghost row holds the source terms of the edges it feeds, and LAMMPS's own
+    // force reverse communication returns the ghost rows to their owners.
+    if (!empty_single_layer_rank)
+      Kokkos::parallel_for(
+        "Extract Foundation Pipeline Forces", num_feature_nodes,
+        KOKKOS_LAMBDA (const int i) {
+          Kokkos::atomic_add(&f(i,0), reduced_forces(3*i));
+          Kokkos::atomic_add(&f(i,1), reduced_forces(3*i+1));
+          Kokkos::atomic_add(&f(i,2), reduced_forces(3*i+2));
+        });
+  } else if (fixed_workspace_tiled) {
     const auto reduced_forces = mace->atom_forces;
     Kokkos::parallel_for(
       "Extract Fixed-Workspace Reduced Forces", num_feature_nodes,
@@ -2027,16 +3326,28 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::compute_mpi_message_passing
   }
 
   if (vflag_global) {
-    if (fixed_workspace_tiled) {
-      mace->reduce_prepared_stress(1.0, execution_graph_generation);
-      const auto h_stress = Kokkos::create_mirror_view_and_copy(
-        Kokkos::HostSpace(), mace->stress_tensor);
-      virial[0] -= h_stress(0);
-      virial[1] -= h_stress(4);
-      virial[2] -= h_stress(8);
-      virial[3] -= 0.5*(h_stress(1)+h_stress(3));
-      virial[4] -= 0.5*(h_stress(2)+h_stress(6));
-      virial[5] -= 0.5*(h_stress(5)+h_stress(7));
+    if (foundation_pipeline || fixed_workspace_tiled) {
+      // The staged tiled walk folded its tiles' stress into `stress_tensor`;
+      // the untiled routes reduce their compact stream here. A single-layer
+      // rank that owns no row drove no walk and leaves its virial untouched,
+      // so a stale tensor is never subtracted; a two-layer empty rank walks
+      // the protocol's empty arm, which zeroes the tensor.
+      const bool empty_single_layer_rank = staged_tiled_execution
+        && mace->single_layer_readout && num_nodes == 0;
+      if (!empty_single_layer_rank) {
+        if (staged_tiled_execution)
+          mace->factorized_execution_space.fence("Staged tiled walk stress");
+        else
+          mace->reduce_prepared_stress(1.0, execution_graph_generation);
+        const auto h_stress = Kokkos::create_mirror_view_and_copy(
+          Kokkos::HostSpace(), mace->stress_tensor);
+        virial[0] -= h_stress(0);
+        virial[1] -= h_stress(4);
+        virial[2] -= h_stress(8);
+        virial[3] -= 0.5*(h_stress(1)+h_stress(3));
+        virial[4] -= 0.5*(h_stress(2)+h_stress(6));
+        virial[5] -= 0.5*(h_stress(5)+h_stress(7));
+      }
     } else {
     Kokkos::View<double*,Kokkos::LayoutRight> v("v", 6);
     Kokkos::deep_copy(v, 0.0);
@@ -2088,10 +3399,19 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::compute_mpi_message_passing
 }
 
 
+
 /* ---------------------------------------------------------------------- */
 
+/* ----------------------------------------------------------------------
+   MH1 (MACE_Nonlinear) compute: no-domain-decomposition graph through the
+   nonlinear Kokkos evaluator. Mirrors the non-prepared branch of
+   compute_no_domain_decomposition: the model-faithful graph keeps only
+   edges strictly inside r_cut, per-node energies sum in double, and the
+   directed node forces reduce onto source and receiver.
+------------------------------------------------------------------------- */
+
 template<class DeviceType, typename Precision>
-void PairSymmetrixMACEKokkos<DeviceType, Precision>::compute_no_mpi_message_passing(int eflag, int vflag)
+void PairSymmetrixMACEKokkos<DeviceType, Precision>::compute_mh1_no_domain_decomposition(int eflag, int vflag)
 {
   ev_init(eflag, vflag, 0);
 
@@ -2102,147 +3422,108 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::compute_no_mpi_message_pass
   if (eflag_atom)
     Kokkos::deep_copy(k_eatom.template view<DeviceType>(), 0.0);
 
+  const double r_cut = mace_nonlinear->r_cut;
+  const double r_cut_squared = r_cut*r_cut;
+  // The native staged walk compacts on device and owns the strict `r < r_cut`
+  // classification, so it receives every LAMMPS skin candidate with raw
+  // geometry: a pair entering the cutoff between neighbor rebuilds stays in
+  // the candidate set. The whole-module evaluator has no compaction and keeps
+  // the model-faithful strict prefilter.
+  // coeff_mh1 always sets an explicit walk mode, so `native` is exactly the
+  // walk selection here.
+  const bool retain_candidates = mace_nonlinear->mh1_pipeline_walk() == "native";
+  const bool rebuild_for_route = retain_candidates != execution_mh1_retains_candidates;
+
   NeighListKokkos<DeviceType>* k_list = static_cast<NeighListKokkos<DeviceType>*>(list);
   auto d_numneigh = k_list->d_numneigh;
   auto d_neighbors = k_list->d_neighbors;
   auto d_ilist = k_list->d_ilist;
 
-  atomKK->sync(execution_space,X_MASK|F_MASK|TYPE_MASK);
+  atomKK->sync(execution_space,X_MASK|F_MASK|TYPE_MASK|TAG_MASK);
   auto x = atomKK->k_x.view<DeviceType>();
   auto f = atomKK->k_f.view<DeviceType>();
+  auto tag = atomKK->k_tag.view<DeviceType>();
   auto type = atomKK->k_type.view<DeviceType>();
 
-  const double r_cut_squared = mace->r_cut*mace->r_cut;
+  auto map_style = atom->map_style;
+  auto k_map_array = atomKK->k_map_array;
+  auto k_map_hash = atomKK->k_map_hash;
 
-  // locate ghosts within r_cut of locals
-  auto is_local = Kokkos::Bitset(atom->nlocal+atom->nghost);
-  Kokkos::parallel_for("fill is_local",
-    list->inum,
-    KOKKOS_LAMBDA (const int ii) {
-      const int i = d_ilist(ii);
-      is_local.set(i);
-    });
-  Kokkos::fence();
-  auto is_ghost = Kokkos::Bitset(atom->nlocal+atom->nghost);
-  Kokkos::parallel_for("fill is_ghost",
-    Kokkos::TeamPolicy<>(list->inum, Kokkos::AUTO),
-    KOKKOS_LAMBDA (Kokkos::TeamPolicy<>::member_type team_member) {
-      const int ii = team_member.league_rank();
-      const int i = d_ilist(ii);
-      const double x_i = x(i,0);
-      const double y_i = x(i,1);
-      const double z_i = x(i,2);
-      Kokkos::parallel_for(
-        Kokkos::TeamThreadRange(team_member, d_numneigh(i)),
-        [&] (const int jj) {
-          const int j = (d_neighbors(i,jj) & NEIGHMASK);
-          const double dx = x(j,0) - x_i;
-          const double dy = x(j,1) - y_i;
-          const double dz = x(j,2) - z_i;
-          const double r_squared = dx*dx + dy*dy + dz*dz;
-          if (r_squared<r_cut_squared and not is_local.test(j))
-            is_ghost.set(j);
-        });
-    });
-  Kokkos::fence();
-
-  // set num_local_nodes and num_ghost_nodes
-  const int num_local_nodes = list->inum;
-  const int num_ghost_nodes = is_ghost.count();
-
-  // collect indices of ghosts within r_cut of locals
-  auto ghost_indices = Kokkos::View<int*>("ghost_indices", num_ghost_nodes);
-  Kokkos::parallel_scan("populate ghost_indices",
-    is_ghost.size(),
-    KOKKOS_LAMBDA(int i, int& update, const bool final) {
-    if (final && is_ghost.test(i))
-      ghost_indices(update) = i;
-    update += is_ghost.test(i);
-  });
-  Kokkos::fence();
-
-  // populate node_indices, node_types, and num_neigh
-  if (node_indices.size() < num_local_nodes+num_ghost_nodes)
-    Kokkos::realloc(node_indices, num_local_nodes+num_ghost_nodes);
-  if (node_types.size() < num_local_nodes+num_ghost_nodes)
-    Kokkos::realloc(node_types, num_local_nodes+num_ghost_nodes);
-  if (num_neigh.size() < num_local_nodes+num_ghost_nodes)
-    Kokkos::realloc(num_neigh, num_local_nodes+num_ghost_nodes);
-  auto node_indices = Kokkos::subview(this->node_indices, Kokkos::make_pair(0,num_local_nodes+num_ghost_nodes));
-  auto node_types = Kokkos::subview(this->node_types, Kokkos::make_pair(0,num_local_nodes+num_ghost_nodes));
-  auto num_neigh = Kokkos::subview(this->num_neigh, Kokkos::make_pair(0,num_local_nodes+num_ghost_nodes));
-  Kokkos::deep_copy(num_neigh, 0);
+  const int num_nodes = k_list->inum;
+  const bool rebuild_topology =
+    neighbor->ago == 0 || execution_num_nodes != num_nodes || rebuild_for_route;
+  if (node_indices.size() < num_nodes) Kokkos::realloc(node_indices, num_nodes);
+  if (node_types.size() < num_nodes) Kokkos::realloc(node_types, num_nodes);
+  if (num_neigh.size() < num_nodes) Kokkos::realloc(num_neigh, num_nodes);
+  auto node_indices = Kokkos::subview(this->node_indices, Kokkos::make_pair(0,num_nodes));
+  auto node_types = Kokkos::subview(this->node_types, Kokkos::make_pair(0,num_nodes));
+  auto num_neigh = Kokkos::subview(this->num_neigh, Kokkos::make_pair(0,num_nodes));
   auto mace_types = this->mace_types;
-  Kokkos::parallel_for("populate node-based views",
-    Kokkos::TeamPolicy<>(num_local_nodes+num_ghost_nodes, Kokkos::AUTO),
-    KOKKOS_LAMBDA (Kokkos::TeamPolicy<>::member_type team_member) {
-      const int ii = team_member.league_rank();
-      const int i = (ii<num_local_nodes) ? d_ilist(ii) : ghost_indices(ii-num_local_nodes);
-      node_indices(ii) = i;
-      node_types(ii) = mace_types(type(i)-1);
-      const double x_i = x(i,0);
-      const double y_i = x(i,1);
-      const double z_i = x(i,2);
-      Kokkos::parallel_reduce(
-        Kokkos::TeamThreadRange(team_member, d_numneigh(i)),
-        [&] (const int jj, int& num_neigh_ii) {
-          const int j = (d_neighbors(i,jj) & NEIGHMASK);
-          const double dx = x(j,0) - x_i;
-          const double dy = x(j,1) - y_i;
-          const double dz = x(j,2) - z_i;
-          const double r_squared = dx*dx + dy*dy + dz*dz;
-          if (r_squared < r_cut_squared)
-            num_neigh_ii += 1;
-        }, num_neigh(ii));
-    });
-  Kokkos::fence();
+  int num_edges = execution_num_edges;
+  if (rebuild_topology) {
+    if (map_style == Atom::MAP_HASH) {
+      atomKK->k_map_hash.template sync<DeviceType>();
+      k_map_hash = atomKK->k_map_hash;
+    } else
+      k_map_array.template sync<DeviceType>();
+    Kokkos::deep_copy(num_neigh, 0);
+    Kokkos::parallel_for("PairSymmetrixMACEKokkos::mh1_set_node_based_views",
+      Kokkos::TeamPolicy<>(num_nodes, Kokkos::AUTO),
+      KOKKOS_LAMBDA (Kokkos::TeamPolicy<>::member_type team_member) {
+        const int ii = team_member.league_rank();
+        const int i = d_ilist(ii);
+        node_indices(ii) = i;
+        node_types(ii) = mace_types(type(i)-1);
+        const double x_i = x(i,0);
+        const double y_i = x(i,1);
+        const double z_i = x(i,2);
+        Kokkos::parallel_reduce(
+          Kokkos::TeamThreadRange(team_member, d_numneigh(i)),
+          [&] (const int jj, int& num_neigh_ii) {
+            const int j = (d_neighbors(i,jj) & NEIGHMASK);
+            const double dx = x(j,0) - x_i;
+            const double dy = x(j,1) - y_i;
+            const double dz = x(j,2) - z_i;
+            const double r_squared = dx*dx + dy*dy + dz*dz;
+            if (retain_candidates || r_squared < r_cut_squared)
+              num_neigh_ii += 1;
+          }, num_neigh(ii));
+      });
 
-  // count edges
-  int num_local_edges;
-  Kokkos::parallel_reduce("count local edges",
-    num_local_nodes,
-    KOKKOS_LAMBDA (const int ii, int& num_local_edges) {
-      num_local_edges += num_neigh(ii);
-    }, num_local_edges);
-  int num_ghost_edges;
-  Kokkos::parallel_reduce("count ghost edges",
-    Kokkos::RangePolicy<>(num_local_nodes, num_local_nodes+num_ghost_nodes),
-    KOKKOS_LAMBDA (const int ii, int& num_ghost_edges) {
-      num_ghost_edges += num_neigh(ii);
-    }, num_ghost_edges);
-  Kokkos::fence();
+    Kokkos::parallel_reduce("PairSymmetrixMACEKokkos::mh1_count_edges",
+      num_nodes,
+      KOKKOS_LAMBDA (const int ii, int& edge_count) {
+        edge_count += num_neigh(ii);
+      }, num_edges);
+    execution_num_nodes = num_nodes;
+    execution_num_edges = num_edges;
+    execution_mh1_retains_candidates = retain_candidates;
+  }
 
   // first neighbor
-  if (first_neigh.size() < num_local_nodes+num_ghost_nodes)
-    Kokkos::realloc(first_neigh, num_local_nodes+num_ghost_nodes);
-  auto first_neigh = Kokkos::subview(this->first_neigh, Kokkos::make_pair(0,num_local_nodes+num_ghost_nodes));
-  Kokkos::parallel_scan("populate first neighbor",
-    num_local_nodes+num_ghost_nodes,
-    KOKKOS_LAMBDA (const int ii, int& first_neigh_ii, const bool final) {
-      if (final) first_neigh(ii) = first_neigh_ii;
-      first_neigh_ii += num_neigh(ii);
-    });
-  Kokkos::fence();
+  if (first_neigh.size() < num_nodes) Kokkos::realloc(first_neigh, num_nodes);
+  auto first_neigh = Kokkos::subview(this->first_neigh, Kokkos::make_pair(0,num_nodes));
+  if (rebuild_topology)
+    Kokkos::parallel_scan("PairSymmetrixMACEKokkos::mh1_populate_first_neigh",
+      num_nodes,
+      KOKKOS_LAMBDA (const int ii, int& first_neigh_ii, const bool final) {
+          if (final) first_neigh(ii) = first_neigh_ii;
+          first_neigh_ii += num_neigh(ii);
+      });
 
-  // populate neigh_indices, neigh_types, xyz, and r
-  if (neigh_indices.size() < num_local_edges+num_ghost_edges)
-    Kokkos::realloc(neigh_indices, num_local_edges+num_ghost_edges);
-  if (neigh_types.size() < num_local_edges+num_ghost_edges)
-    Kokkos::realloc(neigh_types, num_local_edges+num_ghost_edges);
-  const auto xyz_extent = std::size_t(3)
-    *(static_cast<std::size_t>(num_local_edges)+static_cast<std::size_t>(num_ghost_edges));
-  if (xyz.size() < xyz_extent)
-    Kokkos::realloc(xyz, xyz_extent);
-  if (r.size() < num_local_edges+num_ghost_edges)
-    Kokkos::realloc(r, num_local_edges+num_ghost_edges);
-  auto neigh_indices = Kokkos::subview(this->neigh_indices, Kokkos::make_pair(0,num_local_edges+num_ghost_edges));
-  auto neigh_types = Kokkos::subview(this->neigh_types, Kokkos::make_pair(0,num_local_edges+num_ghost_edges));
+  const auto xyz_extent = std::size_t(3)*static_cast<std::size_t>(num_edges);
+  if (neigh_indices.size() < num_edges) Kokkos::realloc(neigh_indices, num_edges);
+  if (neigh_types.size() < num_edges) Kokkos::realloc(neigh_types, num_edges);
+  if (xyz.size() < xyz_extent) Kokkos::realloc(xyz, xyz_extent);
+  if (r.size() < num_edges) Kokkos::realloc(r, num_edges);
+  auto neigh_indices = Kokkos::subview(this->neigh_indices, Kokkos::make_pair(0,num_edges));
+  auto neigh_types = Kokkos::subview(this->neigh_types, Kokkos::make_pair(0,num_edges));
   auto xyz = Kokkos::subview(this->xyz, Kokkos::make_pair(std::size_t(0),xyz_extent));
-  auto r = Kokkos::subview(this->r, Kokkos::make_pair(0,num_local_edges+num_ghost_edges));
-  Kokkos::parallel_for("populate edge-based views",
-    num_local_nodes+num_ghost_nodes,
+  auto r = Kokkos::subview(this->r, Kokkos::make_pair(0,num_edges));
+  Kokkos::parallel_for("PairSymmetrixMACEKokkos::mh1_set_edge_topology_geometry",
+    num_nodes,
     KOKKOS_LAMBDA (const int ii) {
-      const int i = node_indices(ii);
+      const int i = d_ilist(ii);
       const double x_i = x(i,0);
       const double y_i = x(i,1);
       const double z_i = x(i,2);
@@ -2253,129 +3534,37 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::compute_no_mpi_message_pass
         const double dy = x(j,1) - y_i;
         const double dz = x(j,2) - z_i;
         const double r_squared = dx*dx + dy*dy + dz*dz;
-        if (r_squared < r_cut_squared) {
-          neigh_indices(ij) = j;
-          neigh_types(ij) = mace_types(type(j)-1);
+        if (retain_candidates || r_squared < r_cut_squared) {
+          const double distance = std::sqrt(r_squared);
+          if (rebuild_topology) {
+            const int j_local = AtomKokkos::map_kokkos<DeviceType>(
+              tag(j),map_style,k_map_array,k_map_hash);
+            neigh_indices(ij) = j_local;
+            neigh_types(ij) = mace_types(type(j)-1);
+          }
           xyz(3*ij) = dx;
           xyz(3*ij+1) = dy;
           xyz(3*ij+2) = dz;
-          r(ij) = std::sqrt(r_squared);
+          r(ij) = distance;
           ij += 1;
         }
       }
   });
 
-  // populate neigh_ii_indices
-  if (neigh_ii_indices.size() < num_local_edges)
-    Kokkos::realloc(neigh_ii_indices, num_local_edges);
-  auto neigh_ii_indices = Kokkos::subview(this->neigh_ii_indices, Kokkos::make_pair(0,num_local_edges));
-  Kokkos::parallel_for("populate neigh_ii_indices",
-    num_local_edges,
-    KOKKOS_LAMBDA (const int ij) {
-      const int j = neigh_indices(ij);
-      for (int ii=0; ii<num_local_nodes+num_ghost_nodes; ++ii) {
-        if (node_indices(ii) == j) {
-          neigh_ii_indices(ij) = ii;
-          break;
-        }
-      }
-    });
-  Kokkos::fence();
-
-  // ----- begin mace evaluation -----
-
-  if (mace->node_energies.size() < num_local_nodes)
-    Kokkos::realloc(mace->node_energies, num_local_nodes);
-  Kokkos::deep_copy(mace->node_energies, 0.0);
-  if (mace->node_forces.size() < xyz_extent)
-    Kokkos::realloc(mace->node_forces, xyz_extent);
-  Kokkos::deep_copy(mace->node_forces, 0.0);
-
-  if (mace->has_zbl)
-    mace->zbl.compute_ZBL(
-      num_local_nodes, node_types, num_neigh, neigh_types,
-      mace->atomic_numbers, r, xyz, mace->node_energies, mace->node_forces);
-
-  if (mace->streamed_edges == ExecutionMode::generic)
-    mace->prepare_streamed_edge_schedule(
-      num_local_nodes+num_ghost_nodes,
-      num_local_edges+num_ghost_edges,
-      num_neigh);
-  mace->compute_Y(xyz);
-
-  if (mace->streamed_edges == ExecutionMode::generic)
-    mace->compute_A0_streamed(
-      num_local_nodes+num_ghost_nodes, node_types, num_neigh, neigh_types, r);
-  else {
-    mace->compute_R0(
-      num_local_nodes+num_ghost_nodes, node_types, num_neigh, neigh_types, r);
-    mace->compute_A0(
-      num_local_nodes+num_ghost_nodes, node_types, num_neigh, neigh_types);
+  try {
+    mace_nonlinear->compute_node_energies_forces(
+      num_nodes, node_types, num_neigh, neigh_indices, neigh_types, xyz, r);
+  } catch (const std::exception &exception) {
+    error->all(
+      FLERR, "MACE_Nonlinear evaluation failed: {}", exception.what());
   }
-  mace->compute_A0_scaled(num_local_nodes+num_ghost_nodes, node_types, num_neigh, neigh_types, r);
-  mace->compute_M0(num_local_nodes+num_ghost_nodes, node_types);
-  // First-interaction residual (b_z before the field coupling, b_z U when
-  // fused), as in the whole-model evaluation.
-  if (mace->has_field_coupling) {
-    mace->compute_H1_product(num_local_nodes+num_ghost_nodes);
-    mace->add_H1_first_residual(num_local_nodes+num_ghost_nodes, node_types, false);
-    mace->compute_field_H1(num_local_nodes+num_ghost_nodes, electric_field);
-    mace->compute_H1_linear_up(num_local_nodes+num_ghost_nodes);
-  } else {
-    mace->compute_H1(num_local_nodes+num_ghost_nodes);
-    mace->add_H1_first_residual(num_local_nodes+num_ghost_nodes, node_types, true);
-  }
-
-  if (mace->streamed_edges == ExecutionMode::materialized) {
-    mace->compute_R1(num_local_nodes, node_types, num_neigh, neigh_types, r);
-    mace->compute_Phi1(num_local_nodes, num_neigh, neigh_ii_indices);
-  } else {
-    mace->compute_Phi1_streamed(
-      num_local_nodes, node_types, num_neigh, neigh_ii_indices, neigh_types, r);
-  }
-  mace->compute_A1(num_local_nodes);
-  mace->compute_A1_scaled(num_local_nodes, node_types, num_neigh, neigh_types, r);
-  mace->compute_M1(num_local_nodes, node_types);
-  mace->compute_H2(num_local_nodes, node_types);
-
-  mace->compute_readouts(num_local_nodes, node_types);
-
-  mace->reverse_H2(num_local_nodes, node_types, false);
-  mace->reverse_M1(num_local_nodes, node_types);
-  mace->reverse_A1_scaled(num_local_nodes, node_types, num_neigh, neigh_types, xyz, r);
-  mace->reverse_A1(num_local_nodes);
-  if (mace->streamed_edges == ExecutionMode::materialized)
-    mace->reverse_Phi1(
-      num_local_nodes, num_neigh, neigh_ii_indices, xyz, r, false, false);
-  else
-    mace->reverse_Phi1_streamed(
-      num_local_nodes, node_types, num_neigh, neigh_ii_indices, neigh_types,
-      xyz, r, false, false);
-
-  if (mace->has_field_coupling) {
-    mace->reverse_H1_linear_up(num_local_nodes+num_ghost_nodes);
-    mace->reverse_field_H1(num_local_nodes+num_ghost_nodes, electric_field);
-    mace->reverse_H1_product(num_local_nodes+num_ghost_nodes);
-  } else {
-    mace->reverse_H1(num_local_nodes+num_ghost_nodes);
-  }
-  mace->reverse_M0(num_local_nodes+num_ghost_nodes, node_types);
-  mace->reverse_A0_scaled(num_local_nodes+num_ghost_nodes, node_types, num_neigh, neigh_types, xyz, r);
-  if (mace->streamed_edges == ExecutionMode::generic)
-    mace->reverse_A0_streamed(
-      num_local_nodes+num_ghost_nodes, node_types, num_neigh, neigh_types,
-      xyz, r);
-  else
-    mace->reverse_A0(
-      num_local_nodes+num_ghost_nodes, node_types, num_neigh, neigh_types,
-      xyz, r);
-
-  // ----- end mace evaluation -----
 
   if (eflag_global) {
-    auto node_energies = mace->node_energies;
+    auto node_energies = mace_nonlinear->node_energies;
     double energy;
-    Kokkos::parallel_reduce("energy reduction", num_local_nodes, KOKKOS_LAMBDA (const int i, double& energy) {
+    Kokkos::parallel_reduce("PairSymmetrixMACEKokkos::mh1_energy_reduction",
+      num_nodes,
+      KOKKOS_LAMBDA (const int i, double& energy) {
         energy += node_energies(i);
       }, energy);
     eng_vdwl += energy;
@@ -2383,17 +3572,32 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::compute_no_mpi_message_pass
 
   if (eflag_atom) {
     auto d_eatom = k_eatom.template view<DeviceType>();
-    auto node_energies = mace->node_energies;
-    Kokkos::parallel_for("extract atomic energies", num_local_nodes, KOKKOS_LAMBDA (const int ii) {
+    auto node_energies = mace_nonlinear->node_energies;
+    Kokkos::parallel_for("PairSymmetrixMACEKokkos::mh1_extract_atomic_energies", num_nodes, KOKKOS_LAMBDA (const int ii) {
         d_eatom(node_indices(ii)) += node_energies(ii);
     });
     k_eatom.modify<DeviceType>();
     k_eatom.sync_host();
   }
 
-  auto mace_node_forces = mace->node_forces;
-  Kokkos::parallel_for("force reduction",
-    Kokkos::TeamPolicy<>(num_local_nodes+num_ghost_nodes, Kokkos::AUTO),
+  // M5 Task-7: when the bundle walk ran, the evaluator published its own
+  // per-atom force merge (R-M5.11(4)); the pair style has no legacy
+  // association to preserve, so it consumes that reduction directly instead
+  // of re-merging the directed edge forces.
+  const bool mh1_walk = mace_nonlinear->mh1_last_evaluation_ran_walk();
+  if (mh1_walk) {
+    auto walk_forces = mace_nonlinear->mh1_walk_node_forces();
+    Kokkos::parallel_for("PairSymmetrixMACEKokkos::mh1_walk_force_reduction",
+      num_nodes, KOKKOS_LAMBDA (const int ii) {
+        const int i = node_indices(ii);
+        Kokkos::atomic_add(&f(i,0), walk_forces(3*ii));
+        Kokkos::atomic_add(&f(i,1), walk_forces(3*ii+1));
+        Kokkos::atomic_add(&f(i,2), walk_forces(3*ii+2));
+      });
+  } else {
+  auto mace_node_forces = mace_nonlinear->node_forces;
+  Kokkos::parallel_for("PairSymmetrixMACEKokkos::mh1_force_reduction",
+    Kokkos::TeamPolicy<>(num_nodes, Kokkos::AUTO),
     KOKKOS_LAMBDA (Kokkos::TeamPolicy<>::member_type team_member) {
       const int ii = team_member.league_rank();
       const int i = node_indices(ii);
@@ -2416,15 +3620,28 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::compute_no_mpi_message_pass
           Kokkos::atomic_add(&f(i,2), -f_z);
         });
     });
+  }
 
   if (vflag_global) {
-    Kokkos::View<double*,Kokkos::LayoutRight> v("v", 6);
+    if (mh1_walk) {
+      // The walk's native stress reduction, at its unit denominator: the
+      // tensor is `s[f][v] = -sum_e directed_f * xyz_v`, so the LAMMPS
+      // virial sums are its negated symmetric combinations.
+      const double *tensor = mace_nonlinear->mh1_walk_stress_tensor();
+      virial[0] += -tensor[0];
+      virial[1] += -tensor[4];
+      virial[2] += -tensor[8];
+      virial[3] += -0.5*(tensor[3] + tensor[1]);
+      virial[4] += -0.5*(tensor[6] + tensor[2]);
+      virial[5] += -0.5*(tensor[7] + tensor[5]);
+    } else {
+    auto mace_node_forces = mace_nonlinear->node_forces;
+    Kokkos::View<double*,Kokkos::LayoutRight> v("mh1_v", 6);
     Kokkos::deep_copy(v, 0.0);
-    Kokkos::parallel_for("virial reduction",
-      Kokkos::TeamPolicy<>(num_local_nodes+num_ghost_nodes, Kokkos::AUTO),
+    Kokkos::parallel_for("PairSymmetrixMACEKokkos::mh1_virial_reduction",
+      Kokkos::TeamPolicy<>(num_nodes, Kokkos::AUTO),
       KOKKOS_LAMBDA (Kokkos::TeamPolicy<>::member_type team_member) {
         const int ii = team_member.league_rank();
-        const int i = node_indices(ii);
         double v_0, v_1, v_2, v_3, v_4, v_5;
         Kokkos::parallel_reduce(
           Kokkos::TeamThreadRange(team_member, num_neigh(ii)),
@@ -2460,13 +3677,258 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::compute_no_mpi_message_pass
     virial[3] += h_v(3);
     virial[4] += h_v(4);
     virial[5] += h_v(5);
+    }
   }
 
   if (vflag_atom)
     error->all(FLERR, "Atomic virials not yet supported by pair_style symmetrix/mace/kk.");
 }
+/* ----------------------------------------------------------------------
+   Additive two-body D3 dispersion.
 
-/* ---------------------------------------------------------------------- */
+   The correction reads no model state: it needs atomic numbers, the widest
+   range it covers (the pair term and the coordination shells), and the cell.
+
+   A fully periodic box owned by one rank uses the native periodic graph, which
+   enumerates the images itself. That path reads owned atoms only, so there is
+   no ghost state and no reverse communication. Between reneighbour rebuilds
+   the graph topology is reused and only its coordinates are refreshed.
+
+   The native graph wraps whatever nodes it is handed, so it cannot stand in
+   for the whole system once the box is distributed; a non-periodic box has no
+   images to enumerate either. Both cases read the pair's own full list of
+   owned plus ghost atoms, where a ghost source's shell must still be complete,
+   which is what the widened halo in init_style provides. Owned rows are the
+   only ones summed either way.
+------------------------------------------------------------------------- */
+
+template<class DeviceType, typename Precision>
+void PairSymmetrixMACEKokkos<DeviceType, Precision>::ensure_dispersion_evaluator()
+{
+  // `settings()` drops the evaluator whenever it parses dispersion parameters,
+  // so reaching here with one already present means the parameters are current.
+  // The functional table lives in the native package, so an unsupported
+  // functional can only be rejected by the constructor; calling this at setup
+  // makes that refusal an input error rather than a first-step failure.
+  if (dispersion) return;
+  try {
+    dispersion = std::make_unique<symmetrix::dispersion::D3Kokkos<Precision>>(
+        dispersion_damping, dispersion_functional, dispersion_pair_cutoff,
+        dispersion_coordination_cutoff);
+  } catch (const std::exception &failure) {
+    error->all(FLERR, "pair_style symmetrix/mace/kk dispersion d3: {}", failure.what());
+  }
+}
+
+template<class DeviceType, typename Precision>
+void PairSymmetrixMACEKokkos<DeviceType, Precision>::compute_dispersion_d3(
+    int /*eflag*/, int /*vflag*/)
+{
+  if (mh1_model)
+    error->all(FLERR, "pair_style symmetrix/mace/kk dispersion d3 does not support MACE_Nonlinear models");
+
+  atomKK->sync(execution_space, X_MASK|F_MASK|TYPE_MASK);
+
+  const int nlocal = atom->nlocal;
+  const bool fully_periodic = domain->periodicity[0] && domain->periodicity[1]
+      && domain->periodicity[2];
+  // The native periodic graph wraps whatever nodes it is given, so it can only
+  // stand in for the whole system when this rank owns every atom. Under domain
+  // decomposition the pair's own full neighbour list is the only complete edge
+  // set: it carries the ghost partners of owned atoms, and each rank then
+  // contributes only its owned rows.
+  const bool use_periodic_graph = fully_periodic && comm->nprocs == 1;
+  const int num_nodes = use_periodic_graph ? nlocal : nlocal + atom->nghost;
+
+  auto h_x = Kokkos::create_mirror_view_and_copy(
+      Kokkos::HostSpace(), atomKK->k_x.template view<DeviceType>());
+  auto h_type = Kokkos::create_mirror_view_and_copy(
+      Kokkos::HostSpace(), atomKK->k_type.template view<DeviceType>());
+
+  std::vector<int> numbers(static_cast<std::size_t>(num_nodes));
+  std::vector<double> positions(3*static_cast<std::size_t>(num_nodes));
+  for (int atom_index=0; atom_index<num_nodes; ++atom_index) {
+    // The Kokkos type view carries the 1-based LAMMPS type.
+    const int lammps_type = h_type(atom_index);
+    if (lammps_type < 1
+        || lammps_type >= static_cast<int>(type_atomic_number.size()))
+      error->one(FLERR, "pair_style symmetrix/mace/kk dispersion d3 has no element for LAMMPS atom type {}", lammps_type);
+    numbers[static_cast<std::size_t>(atom_index)] =
+        type_atomic_number[static_cast<std::size_t>(lammps_type)];
+    for (int axis=0; axis<3; ++axis)
+      positions[3*static_cast<std::size_t>(atom_index)+static_cast<std::size_t>(axis)] =
+          h_x(atom_index,axis);
+  }
+
+  const double cell[9] = {
+      domain->xprd, 0.0, 0.0,
+      domain->xy, domain->yprd, 0.0,
+      domain->xz, domain->yz, domain->zprd};
+  const double determinant =
+      cell[0]*(cell[4]*cell[8]-cell[5]*cell[7])
+      -cell[1]*(cell[3]*cell[8]-cell[5]*cell[6])
+      +cell[2]*(cell[3]*cell[7]-cell[4]*cell[6]);
+  if (!(std::abs(determinant) > 0.0))
+    error->all(FLERR, "pair_style symmetrix/mace/kk dispersion d3 requires a non-degenerate cell");
+  double inverse_cell[9];
+  const double inverse_determinant = 1.0/determinant;
+  inverse_cell[0] = (cell[4]*cell[8]-cell[5]*cell[7])*inverse_determinant;
+  inverse_cell[1] = (cell[2]*cell[7]-cell[1]*cell[8])*inverse_determinant;
+  inverse_cell[2] = (cell[1]*cell[5]-cell[2]*cell[4])*inverse_determinant;
+  inverse_cell[3] = (cell[5]*cell[6]-cell[3]*cell[8])*inverse_determinant;
+  inverse_cell[4] = (cell[0]*cell[8]-cell[2]*cell[6])*inverse_determinant;
+  inverse_cell[5] = (cell[2]*cell[3]-cell[0]*cell[5])*inverse_determinant;
+  inverse_cell[6] = (cell[3]*cell[7]-cell[4]*cell[6])*inverse_determinant;
+  inverse_cell[7] = (cell[1]*cell[6]-cell[0]*cell[7])*inverse_determinant;
+  inverse_cell[8] = (cell[0]*cell[4]-cell[1]*cell[3])*inverse_determinant;
+
+  ensure_dispersion_evaluator();
+
+  // The graph is built at the widest D3 range plus the skin, so an edge that
+  // drifts into range before the next reneighbour is already listed. The native
+  // kernels apply their own pair and coordination cutoffs to it.
+  const double build_cutoff =
+      std::max(dispersion_pair_cutoff, dispersion_coordination_cutoff)
+      + neighbor->skin;
+  // A reneighbour rebuild can add or drop rows and edges, and a changed node
+  // count forces it; between rebuilds only the coordinates move.
+  const bool rebuild = neighbor->ago == 0 || dispersion_num_nodes != num_nodes;
+  // Checked before the guarded block so the message is not re-wrapped by the
+  // handler below.
+  if (!use_periodic_graph && list == nullptr)
+    error->all(FLERR, "pair_style symmetrix/mace/kk dispersion d3 requires a neighbour list");
+  try {
+    if (use_periodic_graph) {
+      if (rebuild) {
+        dispersion->prepare_periodic_graph(
+            numbers, positions, cell, inverse_cell, build_cutoff);
+        dispersion_num_nodes = num_nodes;
+      } else {
+        dispersion->update_geometry(positions, cell, inverse_cell);
+      }
+    } else if (!rebuild) {
+      // Only the coordinates moved, so the edge set is still valid and the
+      // list arrays below are not read at all.
+      dispersion->update_geometry(positions, cell, inverse_cell);
+    } else {
+      auto k_list = static_cast<NeighListKokkos<DeviceType>*>(list);
+      auto h_ilist = Kokkos::create_mirror_view_and_copy(
+          Kokkos::HostSpace(), k_list->d_ilist);
+      auto h_numneigh = Kokkos::create_mirror_view_and_copy(
+          Kokkos::HostSpace(), k_list->d_numneigh);
+      auto h_neighbors = Kokkos::create_mirror_view_and_copy(
+          Kokkos::HostSpace(), k_list->d_neighbors);
+      // The Kokkos list keeps one row per atom index, and a ghost request fills
+      // the ghost rows too. Those rows are load-bearing rather than spare: the
+      // c6 weight of an owned-ghost pair needs the ghost's own coordination
+      // number, which only its row can produce, so a ghost left with an empty
+      // row silently evaluates the pair as if it were uncoordinated. Pairs
+      // beyond the build cutoff are dropped here: the native graph treats its
+      // edge list as already bounded.
+      const double build_cutoff_squared = build_cutoff*build_cutoff;
+      std::vector<int> counts(static_cast<std::size_t>(num_nodes), 0);
+      for (int entry=0; entry<k_list->inum + k_list->gnum; ++entry) {
+        const int atom_index = h_ilist(entry);
+        int count = 0;
+        for (int neighbour=0; neighbour<h_numneigh(atom_index); ++neighbour) {
+          const int source = h_neighbors(atom_index,neighbour) & NEIGHMASK;
+          const double dx = h_x(source,0)-h_x(atom_index,0);
+          const double dy = h_x(source,1)-h_x(atom_index,1);
+          const double dz = h_x(source,2)-h_x(atom_index,2);
+          if (dx*dx+dy*dy+dz*dz < build_cutoff_squared) ++count;
+        }
+        counts[static_cast<std::size_t>(atom_index)] = count;
+      }
+
+      std::vector<int> offsets(static_cast<std::size_t>(num_nodes)+1, 0);
+      std::int64_t total_edges = 0;
+      for (int atom_index=0; atom_index<num_nodes; ++atom_index) {
+        total_edges += counts[static_cast<std::size_t>(atom_index)];
+        // The native edge list is int-indexed, so the count is checked before
+        // it is narrowed rather than after it has wrapped.
+        if (total_edges > std::numeric_limits<int>::max())
+          error->all(FLERR, "pair_style symmetrix/mace/kk dispersion d3 has too many edges on one rank");
+        offsets[static_cast<std::size_t>(atom_index)+1] =
+            static_cast<int>(total_edges);
+      }
+      const std::size_t num_edges = static_cast<std::size_t>(total_edges);
+      std::vector<int> sources(num_edges, 0);
+      // LAMMPS places a ghost at its image coordinate, so an edge displacement
+      // needs no shift term here.
+      std::vector<int> shifts(3*num_edges, 0);
+      for (int entry=0; entry<k_list->inum + k_list->gnum; ++entry) {
+        const int atom_index = h_ilist(entry);
+        std::size_t edge = static_cast<std::size_t>(offsets[atom_index]);
+        for (int neighbour=0; neighbour<h_numneigh(atom_index); ++neighbour) {
+          const int source = h_neighbors(atom_index,neighbour) & NEIGHMASK;
+          const double dx = h_x(source,0)-h_x(atom_index,0);
+          const double dy = h_x(source,1)-h_x(atom_index,1);
+          const double dz = h_x(source,2)-h_x(atom_index,2);
+          if (dx*dx+dy*dy+dz*dz < build_cutoff_squared) sources[edge++] = source;
+        }
+      }
+      dispersion->prepare_host_graph(
+          numbers, offsets, sources, shifts, positions, cell, build_cutoff);
+      dispersion_num_nodes = num_nodes;
+    }
+    dispersion->compute(true, vflag_global != 0);
+  } catch (const std::exception &failure) {
+    error->one(FLERR, "pair_style symmetrix/mace/kk dispersion d3: {}", failure.what());
+  }
+
+  auto d3_atomic_energies = dispersion->atomic_energies_diagnostics();
+  auto h_atomic_energies = Kokkos::create_mirror_view_and_copy(
+      Kokkos::HostSpace(), d3_atomic_energies);
+  double local_energy = 0.0;
+  for (int atom_index=0; atom_index<nlocal; ++atom_index)
+    local_energy += h_atomic_energies(atom_index);
+  if (eflag_global) eng_vdwl += local_energy;
+
+  if (eflag_atom) {
+    auto d_eatom = k_eatom.template view<DeviceType>();
+    if constexpr (std::is_same_v<DeviceType,LMPDeviceType>) {
+      Kokkos::parallel_for(
+          "PairSymmetrixMACEKokkos::d3_atomic_energies", nlocal,
+          KOKKOS_LAMBDA (const int i) { d_eatom(i) += d3_atomic_energies(i); });
+    } else {
+      for (int atom_index=0; atom_index<nlocal; ++atom_index)
+        d_eatom(atom_index) += h_atomic_energies(atom_index);
+    }
+    k_eatom.modify<DeviceType>();
+    k_eatom.sync_host();
+  }
+
+  auto d3_forces = dispersion->result().forces;
+  if constexpr (std::is_same_v<DeviceType,LMPDeviceType>) {
+    auto f = atomKK->k_f.template view<DeviceType>();
+    Kokkos::parallel_for(
+        "PairSymmetrixMACEKokkos::d3_forces", nlocal,
+        KOKKOS_LAMBDA (const int i) {
+          f(i,0) += d3_forces(i,0);
+          f(i,1) += d3_forces(i,1);
+          f(i,2) += d3_forces(i,2);
+        });
+  } else {
+    auto h_forces = Kokkos::create_mirror_view_and_copy(
+        Kokkos::HostSpace(), d3_forces);
+    auto f = atomKK->k_f.template view<DeviceType>();
+    for (int atom_index=0; atom_index<nlocal; ++atom_index)
+      for (int axis=0; axis<3; ++axis)
+        f(atom_index,axis) += h_forces(atom_index,axis);
+  }
+
+  if (vflag_global) {
+    auto h_virial = Kokkos::create_mirror_view_and_copy(
+        Kokkos::HostSpace(), dispersion->virial_diagnostics());
+    // The native node virial is half the summed displacement-force product with
+    // the opposite sign to the LAMMPS r.f convention. Owned rows only, so ranks
+    // partition the tensor without double counting.
+    for (int atom_index=0; atom_index<nlocal; ++atom_index)
+      for (int component=0; component<6; ++component)
+        virial[component] -= h_virial(atom_index,component);
+  }
+}
+
 
 namespace LAMMPS_NS {
 template class PairSymmetrixMACEKokkos<LMPDeviceType,double>;

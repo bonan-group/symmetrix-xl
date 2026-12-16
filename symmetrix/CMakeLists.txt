@@ -38,7 +38,7 @@ set(SYMMETRIX_PYTHON_INSTALL_PACKAGE "" CACHE STRING
     "Python package receiving the native extension.")
 set(SYMMETRIX_DISTRIBUTION_NAME "symmetrix-xl" CACHE STRING
     "Owning Python distribution recorded in backend metadata.")
-set(SYMMETRIX_FRONTEND_VERSION "0.2.0" CACHE STRING
+set(SYMMETRIX_FRONTEND_VERSION "0.3.0" CACHE STRING
     "Compatible Symmetrix Python frontend version.")
 set(SYMMETRIX_BACKEND_SELECTOR "" CACHE STRING
     "Runtime backend selector recorded in backend metadata.")
@@ -503,7 +503,23 @@ set(SYMMETRIX_BINDINGS_KOKKOS
     source/cpp/zbl_kokkos.cpp
     source/cpp/long_range_kokkos.cpp
     source/cpp/mace_polar_program.cpp
-    source/cpp/mace_polar_deltas.cpp)
+    source/cpp/mace_polar_deltas.cpp
+    # Native Execution JIT substrate bindings: generic codegen-core identities,
+    # the content-addressed stage cache, and the native prepare engine. Stage
+    # renderers and bundle lookup arrive with the pipeline port.
+    source/cpp/jit_codegen_core.cpp
+    source/cpp/jit_stage_cache.cpp
+    source/cpp/jit_prepare.cpp
+    source/cpp/jit_bundle_lookup.cpp
+    # MH1 pipeline qualification surface: packet/admission and the executor
+    # walk (with its Kokkos workspace carrier and interlude seams).
+    source/cpp/mh1_pipeline_packet.cpp
+    source/cpp/mh1_pipeline_executor.cpp
+    source/cpp/mh1_interlude_seams_kokkos.cpp
+    source/cpp/pipeline_state.cpp
+    # Task-2 persistent forward cursor handle (native transition stepping and
+    # the Task-1 logical state projection).
+    source/cpp/pipeline_cursor.cpp)
 
 if(SYMMETRIX_KOKKOS)
     message(STATUS "Symmetrix will have Kokkos support.")
@@ -529,6 +545,17 @@ if(SYMMETRIX_KOKKOS AND SYMMETRIX_PARTICLE_MESH_AVAILABLE)
     # correction runtime resolves, plus the canonical-table accessor and its
     # provenance fingerprint.  No package export is published here.
     list(APPEND SYMMETRIX_BINDINGS source/cpp/fourier_d3_evaluator.cpp)
+endif()
+
+if(SYMMETRIX_KOKKOS)
+  # The JIT substrate hashes the same canonical bytes Python does, so these
+  # translation units must not reassociate or elide signed zeros.
+  set_source_files_properties(
+    source/cpp/jit_codegen_core.cpp
+    source/cpp/jit_stage_cache.cpp
+    source/cpp/jit_prepare.cpp
+    source/cpp/jit_bundle_lookup.cpp
+    PROPERTIES COMPILE_OPTIONS "-fno-fast-math")
 endif()
 
 pybind11_add_module(symmetrix_bindings MODULE ${SYMMETRIX_BINDINGS} source/cpp/symmetrix.cpp)

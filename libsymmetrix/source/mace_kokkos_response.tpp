@@ -1,17 +1,5 @@
 namespace {
 
-bool response_debug_materialized_radial()
-{
-    static const bool enabled = [] {
-        const char* value = std::getenv(
-            "SYMMETRIX_DEBUG_RESPONSE_MATERIALIZED_RADIAL");
-        return value != nullptr && std::string_view(value) != ""
-            && std::string_view(value) != "0";
-    }();
-    return enabled;
-}
-
-
 bool response_debug_stage_fences()
 {
     static const bool enabled = [] {
@@ -25,8 +13,7 @@ bool response_debug_stage_fences()
 }  // namespace
 
 // Inline first-interaction radial evaluation for the MACEField response.
-// The double-intermediate arithmetic matches the materialized compute_R0
-// kernels exactly, so inline and materialized radials are bitwise identical.
+// The double-intermediate arithmetic keeps the reference evaluation's rounding.
 template <typename Precision>
 struct ResponseR0Spline {
     Kokkos::View<const Precision****, Kokkos::LayoutRight> coefficients;
@@ -146,6 +133,10 @@ void MACEKokkos<Precision>::compute_electric_field_response(
     const bool include_force_derivative,
     const bool scatter_bec_bins)
 {
+    if (direct_foundation_pipeline_enabled)
+        throw std::invalid_argument(
+            "Foundation pipeline evaluation does not support the MACEField "
+            "response.");
     if (!has_field_coupling)
         throw std::invalid_argument(
             "MACEKokkos::compute_electric_field_hessian requires field coupling.");
@@ -174,29 +165,23 @@ void MACEKokkos<Precision>::compute_electric_field_response(
 
     const auto response_mode = streamed_edges;
     const bool response_radial_inline =
-        response_mode != ExecutionMode::materialized
-        && !response_debug_materialized_radial()
-        && num_active_types > 0
+        num_active_types > 0
         && radial_1.function_count()
             == static_cast<int>(Phi1_l.size())*num_channels
         && (!include_force_derivative
             || R0_spline_coefficients.extent(1) > 0);
-    if (response_radial_inline) {
+    if (response_radial_inline)
         macefield_response_radial_inline_evaluation_count += 1;
-    } else {
-        if (include_force_derivative
-            && (response_mode == ExecutionMode::generic
-                || uses_prepared_execution(response_mode)))
-            compute_R0(num_nodes, node_types, num_neigh, neigh_types, r);
-        if (response_mode != ExecutionMode::materialized)
-            compute_R1(
-                num_nodes, node_types, num_neigh, neigh_types, r,
-                include_force_derivative);
-        else if (!include_force_derivative)
-            R1_deriv = decltype(R1_deriv)();
-        if (response_mode != ExecutionMode::materialized)
-            macefield_response_radial_materialized_evaluation_count += 1;
-    }
+
+    // The prepared route evaluates the MH-0 radial function inline; the
+    // non-inline leg reads the materialized R0/R1 tables, whose only producer
+    // went with the reference routing, so those views are always empty here.
+    // Launching it would read an unallocated view: fail closed instead.
+    if (!response_radial_inline && response_edges > 0)
+        throw std::logic_error(
+            "the MH-0 field response requires inline radial evaluation; the "
+            "materialized radial tables the non-inline leg reads were removed "
+            "with the reference execution routing");
 
     Kokkos::View<const int*> response_edge_receivers;
     if (uses_prepared_execution(response_mode)) {
@@ -215,12 +200,6 @@ void MACEKokkos<Precision>::compute_electric_field_response(
         macefield_response_receiver_ownership = "factorized_edge";
         macefield_response_source_ownership = "edge_atomic";
         macefield_response_factorized_topology_count += 1;
-    } else if (response_mode != ExecutionMode::materialized) {
-        response_edge_receivers = streamed_edge_receivers;
-        macefield_response_receiver_ownership =
-            response_edge_receivers.extent(0) == response_edges
-                ? "streamed_edge" : "node";
-        macefield_response_source_ownership = "edge_atomic";
     } else {
         macefield_response_receiver_ownership = "node";
         macefield_response_source_ownership = "node_atomic";
@@ -1312,8 +1291,7 @@ void MACEKokkos<Precision>::compute_electric_field_response(
 
 #ifdef KOKKOS_ENABLE_CUDA
         const auto edge_receivers = response_edge_receivers;
-        if (response_mode != ExecutionMode::materialized
-            && supports_fused_streamed_reverse()
+        if (supports_fused_streamed_reverse()
             && edge_receivers.extent(0) == response_edges) {
             macefield_response_phi1_fused_launch_count += 1;
             constexpr int edges_per_team = 8;
@@ -1900,13 +1878,9 @@ void MACEKokkos<Precision>::compute_electric_field_response(
         }
 
         const auto A0_base = A0;
-        const auto A0_scale_values = A0_spline_values;
-        const auto A0_scale_derivs = A0_spline_derivs;
         const auto A0_scale_splines = A0_splines;
         const auto response_type_to_active = type_to_active;
         const int response_active_type_count = num_active_types;
-        const bool A0_scale_recompute =
-            response_mode != ExecutionMode::materialized;
         if (A0_scaled) {
             Kokkos::parallel_for(
                 "MACEField analytic A0 scaled reverse tangent",
@@ -1918,21 +1892,17 @@ void MACEKokkos<Precision>::compute_electric_field_response(
                         Kokkos::TeamThreadRange(team, num_neigh(i)),
                         [=] (const int j, double& sum) {
                             const int edge = first_neigh(i)+j;
-                            if (A0_scale_recompute) {
-                                const int type_i = response_type_to_active(
-                                    node_types(i));
-                                const int type_j = response_type_to_active(
-                                    neigh_types(edge));
-                                const int edge_type = type_i <= type_j
-                                    ? type_i*(2*response_active_type_count-type_i-1)/2
-                                        +type_j
-                                    : type_j*(2*response_active_type_count-type_j-1)/2
-                                        +type_i;
-                                sum += A0_scale_splines.evaluate_function(
-                                    edge_type, r(edge), 0);
-                            } else {
-                                sum += A0_scale_values(edge,0);
-                            }
+                            const int type_i = response_type_to_active(
+                                node_types(i));
+                            const int type_j = response_type_to_active(
+                                neigh_types(edge));
+                            const int edge_type = type_i <= type_j
+                                ? type_i*(2*response_active_type_count-type_i-1)/2
+                                    +type_j
+                                : type_j*(2*response_active_type_count-type_j-1)/2
+                                    +type_i;
+                            sum += A0_scale_splines.evaluate_function(
+                                edge_type, r(edge), 0);
                         }, scale);
                     scale += 1.0;
                     double contraction;
@@ -1952,23 +1922,19 @@ void MACEKokkos<Precision>::compute_electric_field_response(
                             const std::size_t coordinate_offset = 3*edge;
                             const std::size_t force_offset =
                                 seed*coordinate_count+coordinate_offset;
+                            const int type_i = response_type_to_active(
+                                node_types(i));
+                            const int type_j = response_type_to_active(
+                                neigh_types(edge));
+                            const int edge_type = type_i <= type_j
+                                ? type_i*(2*response_active_type_count-type_i-1)/2
+                                    +type_j
+                                : type_j*(2*response_active_type_count-type_j-1)/2
+                                    +type_i;
+                            double value;
                             double derivative;
-                            if (A0_scale_recompute) {
-                                const int type_i = response_type_to_active(
-                                    node_types(i));
-                                const int type_j = response_type_to_active(
-                                    neigh_types(edge));
-                                const int edge_type = type_i <= type_j
-                                    ? type_i*(2*response_active_type_count-type_i-1)/2
-                                        +type_j
-                                    : type_j*(2*response_active_type_count-type_j-1)/2
-                                        +type_i;
-                                double value;
-                                A0_scale_splines.evaluate_function(
-                                    edge_type, r(edge), 0, value, derivative);
-                            } else {
-                                derivative = A0_scale_derivs(edge,0);
-                            }
+                            A0_scale_splines.evaluate_function(
+                                edge_type, r(edge), 0, value, derivative);
                             const double factor = contraction/scale*derivative;
                             const double scale_force_x =
                                 factor*(compact_geometry
@@ -2008,8 +1974,7 @@ void MACEKokkos<Precision>::compute_electric_field_response(
         const auto radial0 = R0;
         const auto radial0_deriv = R0_deriv;
 #ifdef KOKKOS_ENABLE_CUDA
-        if (response_mode != ExecutionMode::materialized
-            && response_edge_receivers.extent(0) == response_edges) {
+        if (response_edge_receivers.extent(0) == response_edges) {
             macefield_response_a0_fused_launch_count += 1;
             constexpr int edges_per_team = 8;
             const auto edge_receivers = response_edge_receivers;
@@ -2084,7 +2049,7 @@ void MACEKokkos<Precision>::compute_electric_field_response(
                                 response_neigh_types(edge))
                         : -1;
                     // An empty radial spline has no interval to index, so the
-                    // materialized path must not evaluate a spline point; the
+                    // non-inline path must not evaluate a spline point; the
                     // value is unused when the radial is not inline.
                     const auto radial0_point =
                         response_radial_inline
@@ -2205,7 +2170,7 @@ void MACEKokkos<Precision>::compute_electric_field_response(
                                 response_neigh_types(edge))
                         : -1;
                     // An empty radial spline has no interval to index, so the
-                    // materialized path must not evaluate a spline point; the
+                    // non-inline path must not evaluate a spline point; the
                     // value is unused when the radial is not inline.
                     const auto radial0_point =
                         response_radial_inline
@@ -2329,16 +2294,10 @@ void MACEKokkos<Precision>::compute_electric_field_response(
         Kokkos::fence();
     }
 
-    if (response_mode == ExecutionMode::generic
-        || uses_prepared_execution(response_mode)) {
-        R1 = decltype(R1)();
-        R1_deriv = decltype(R1_deriv)();
-    }
-    if (response_mode == ExecutionMode::generic
-        || uses_prepared_execution(response_mode)) {
-        R0 = decltype(R0)();
-        R0_deriv = decltype(R0_deriv)();
-    }
+    R1 = decltype(R1)();
+    R1_deriv = decltype(R1_deriv)();
+    R0 = decltype(R0)();
+    R0_deriv = decltype(R0_deriv)();
     Kokkos::fence();
 }
 
@@ -2512,6 +2471,10 @@ void MACEKokkos<Precision>::compute_prepared_factorized_field_response(
         throw std::logic_error(
             "MACEField current response requires a completed prepared Execution "
             "evaluation for the current graph token.");
+    if (direct_foundation_pipeline_enabled)
+        throw std::invalid_argument(
+            "Foundation pipeline evaluation does not support the MACEField "
+            "response.");
     const std::size_t num_edges = execution_prepared_neigh_indices.extent(0);
     const bool compact_geometry =
         edge_geometry_policy == EdgeGeometryPolicy::unit_f32_radius_f64;

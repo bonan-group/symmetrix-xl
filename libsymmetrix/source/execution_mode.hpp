@@ -4,43 +4,30 @@
 #include <string>
 #include <string_view>
 
-// Family-neutral execution mode.  ``materialized`` retains the materialized
-// streamed edge representation, ``generic`` streams edges through the
-// interpreter, and ``direct`` runs the prepared factorized execution.  The
-// mode strings are the cross-language contract with the Python calculators, so
-// every accepted spelling, error text, and canonical name below is fixed by
-// that interface rather than by this header's naming.
+// Family-neutral execution mode.  Symmetrix serves one prepared ``direct``
+// execution route; the retired ``materialized`` and ``generic`` routes are
+// rejected by the parser below.  The mode strings are the cross-language
+// contract with the Python calculators, so every accepted spelling, error
+// text, and canonical name below is fixed by that interface rather than by
+// this header's naming.
 enum class ExecutionMode {
-    materialized,
-    generic,
     direct,
 };
 
 inline ExecutionMode parse_execution_mode(std::string_view mode)
 {
-    if (mode == "materialized")
-        return ExecutionMode::materialized;
-    if (mode == "generic" || mode == "non-compiled" || mode == "all_interactions")
-        return ExecutionMode::generic;
     if (mode == "direct" || mode == "factorized" || mode == "direct_streamed")
         return ExecutionMode::direct;
-    if (mode == "receiver_factorized")
-        throw std::invalid_argument(
-            "streamed_edges='receiver_factorized' was removed; use "
-            "streamed_edges='direct'.");
     throw std::invalid_argument(
-        "streamed_edges must be one of 'materialized', 'non-compiled', or "
-        "'direct' (compatibility aliases: 'generic', 'all_interactions', "
-        "'factorized', 'direct_streamed').");
+        "streamed_edges='direct' is the only supported execution mode "
+        "(compatibility aliases: 'factorized', 'direct_streamed'); the retired "
+        "routes have no in-tree implementation, so compare against the "
+        "upstream reference package instead.");
 }
 
 inline std::string execution_mode_name(ExecutionMode mode)
 {
     switch (mode) {
-    case ExecutionMode::materialized:
-        return "materialized";
-    case ExecutionMode::generic:
-        return "generic";
     case ExecutionMode::direct:
         return "direct";
     }

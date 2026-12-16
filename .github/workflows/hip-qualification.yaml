@@ -107,6 +107,7 @@ jobs:
             --config-settings=cmake.define.Kokkos_ARCH_AMD_GFX1100=ON \
             --config-settings=cmake.define.Kokkos_IMPL_AMDGPU_FLAGS=--offload-arch=gfx1151 \
             --config-settings=cmake.define.Kokkos_IMPL_AMDGPU_LINK=--offload-arch=gfx1151
+          uv pip install --no-deps "mace-torch @ git+https://github.com/mdi-group/mace-field@136e4ef040d7c51a5b051a7a609ffb1f29307478"
           find "$RUNNER_TEMP/symmetrix-hip-build" -name CMakeCache.txt -o -name '*manifest*.json' -o -name '*invocation*.json' | while read -r file; do cp --parents "$file" "$HIP_ARTIFACT_DIR"; done
 
       - name: Select architecture-qualified HIP backend

@@ -100,6 +100,43 @@ cmake_file="$lammps_dir/cmake/CMakeLists.txt"
 temporary_file=$(mktemp "$lammps_dir/cmake/CMakeLists.symmetrix.XXXXXX")
 trap 'rm -f -- "$temporary_file"' EXIT
 
+# The LAMMPS build embeds the same source provenance the Python extension
+# embeds, so the staged loaders validate a real identity instead of the
+# "unknown" placeholder. It is computed from this source tree at install time;
+# an install that cannot compute it fails rather than shipping a build that can
+# never admit a stage artifact.
+symmetrix_root=$(cd -- "$script_dir/.." && pwd -P)
+python_interpreter=${PYTHON:-python3}
+if ! command -v "$python_interpreter" >/dev/null 2>&1; then
+    echo "Error: '$python_interpreter' is required to compute the Symmetrix source provenance embedded in the LAMMPS build" >&2
+    exit 1
+fi
+if ! provenance=$(PYTHONPATH="$symmetrix_root" "$python_interpreter" - "$symmetrix_root" <<'PY'
+import sys
+from pathlib import Path
+
+from tools._symmetrix_build.source_provenance import (
+    symmetrix_native_source_fingerprint,
+    symmetrix_source_fingerprint,
+)
+
+root = Path(sys.argv[1]).resolve()
+print(symmetrix_source_fingerprint(root))
+print(symmetrix_native_source_fingerprint(root))
+PY
+); then
+    echo "Error: could not compute the Symmetrix source provenance from $symmetrix_root" >&2
+    exit 1
+fi
+source_content_sha256=$(printf '%s\n' "$provenance" | sed -n '1p')
+native_source_content_sha256=$(printf '%s\n' "$provenance" | sed -n '2p')
+for digest in "$source_content_sha256" "$native_source_content_sha256"; do
+    if [[ ! $digest =~ ^[0-9a-f]{64}$ ]]; then
+        echo "Error: the computed Symmetrix source provenance is not a SHA-256 digest: '$digest'" >&2
+        exit 1
+    fi
+done
+
 # Remove a block written by this installer, including the unmarked legacy form.
 awk '
     /^# BEGIN SYMMETRIX PAIR STYLE$/ { marked = 1; next }
@@ -121,6 +158,10 @@ function(symmetrix_add_lammps_library)
   # LAMMPS builds bundled Kokkos statically even when liblammps is shared.
   # Keep Symmetrix and KokkosKernels static so only one Kokkos runtime is linked.
   set(BUILD_SHARED_LIBS OFF)
+  # Provenance of the Symmetrix sources this build compiles; the staged
+  # loaders refuse a build that embeds no identity.
+  set(SYMMETRIX_BUILD_SOURCE_CONTENT_SHA256 "$source_content_sha256")
+  set(SYMMETRIX_BUILD_NATIVE_SOURCE_CONTENT_SHA256 "$native_source_content_sha256")
   add_subdirectory("$script_dir/../libsymmetrix" "\${CMAKE_BINARY_DIR}/libsymmetrix")
 endfunction()
 symmetrix_add_lammps_library()

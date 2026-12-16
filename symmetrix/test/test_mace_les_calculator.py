@@ -17,6 +17,18 @@ from symmetrix.corrections import CorrectionPipeline
 
 CONTRACT_ROOT = Path(__file__).resolve().parent / "data" / "execution_contracts"
 
+#: Reference-route values captured before that route was retired.  MACELES
+#: models are compact synthetic JSON that mace-torch cannot load, so the stored
+#: reference evaluation is the independent oracle for the direct route.
+_DIRECT_EXPECTED_VALUES_PATH = (
+    Path(__file__).resolve().parent / "fixtures" / "direct_expected_values.json"
+)
+
+
+def _direct_expected_values(case):
+    with _DIRECT_EXPECTED_VALUES_PATH.open(encoding="utf-8") as stream:
+        return json.load(stream)[case]
+
 
 @pytest.fixture()
 def mace_les_json(tmp_path):
@@ -152,7 +164,6 @@ def _calculator(model_path, corrections=()):
     return Symmetrix(
         model_path,
         dtype="float64",
-        streamed_edges="reference",
         neighbor_skin=0.0,
         corrections=corrections,
     )
@@ -161,7 +172,7 @@ def _calculator(model_path, corrections=()):
 def test_maceles_selects_the_dedicated_native_evaluator(mace_les_json):
     model_path, _ = mace_les_json
 
-    calculator = Symmetrix(model_path, dtype="float64", streamed_edges="reference")
+    calculator = Symmetrix(model_path, dtype="float64")
     evaluator_type_name = type(calculator.evaluator).__name__
     del calculator
     gc.collect()
@@ -382,13 +393,13 @@ def test_les_direct_required_jit_matches_reference_without_graph_rebuild(
     monkeypatch.setenv("SYMMETRIX_JIT_CACHE", str(jit_cache))
     monkeypatch.setenv("SYMMETRIX_JIT_POLICY", "required")
     properties = ["energy", "energies", "forces", "stress"]
-
-    reference = Symmetrix(
-        model_path,
-        dtype=dtype,
-        streamed_edges="reference",
-        neighbor_skin=0.0,
+    case = (
+        f"les_required_{dtype}_"
+        f"{'periodic' if periodic else 'nonperiodic'}_{execution_profile}"
     )
+    expected_initial = _direct_expected_values(f"{case}_initial")
+    expected_moved = _direct_expected_values(f"{case}_moved")
+
     direct = Symmetrix(
         model_path,
         dtype=dtype,
@@ -397,7 +408,6 @@ def test_les_direct_required_jit_matches_reference_without_graph_rebuild(
         neighbor_skin=0.0,
     )
 
-    reference.calculate(atoms, properties=properties)
     direct.calculate(atoms, properties=properties)
     graph_count = direct.evaluator.factorized_prepared_graph_count
     initial_les_energy = float(direct.results["les_energy"])
@@ -406,10 +416,19 @@ def test_les_direct_required_jit_matches_reference_without_graph_rebuild(
         rel=rtol,
         abs=atol,
     )
+    for property_name in ("energies", "forces", "stress", "latent_charges"):
+        np.testing.assert_allclose(
+            direct.results[property_name],
+            np.asarray(expected_initial[property_name]),
+            rtol=rtol,
+            atol=atol,
+        )
+    assert direct.results["les_energy"] == pytest.approx(
+        expected_initial["les_energy"], rel=rtol, abs=atol
+    )
 
     moved = atoms.copy()
     moved.positions[1, 0] += 0.01
-    reference.calculate(moved, properties=properties)
     direct.calculate(moved, properties=properties)
 
     assert direct.streamed_edges == "direct"
@@ -440,12 +459,12 @@ def test_les_direct_required_jit_matches_reference_without_graph_rebuild(
     for property_name in ("energies", "forces", "stress", "latent_charges"):
         np.testing.assert_allclose(
             direct.results[property_name],
-            reference.results[property_name],
+            np.asarray(expected_moved[property_name]),
             rtol=rtol,
             atol=atol,
         )
     assert direct.results["les_energy"] == pytest.approx(
-        reference.results["les_energy"], rel=rtol, abs=atol
+        expected_moved["les_energy"], rel=rtol, abs=atol
     )
     assert direct.results["les_energy"] == pytest.approx(
         np.asarray(direct.evaluator.les_atomic_energies).sum(),
@@ -478,12 +497,6 @@ def test_les_direct_compact_stress_matches_reference_and_affine_difference(
     atoms.pbc = True
     properties = ["energy", "energies", "forces", "stress"]
 
-    reference = Symmetrix(
-        model_path,
-        dtype="float32",
-        streamed_edges="reference",
-        neighbor_skin=0.5,
-    )
     direct = Symmetrix(
         model_path,
         dtype="float32",
@@ -491,13 +504,13 @@ def test_les_direct_compact_stress_matches_reference_and_affine_difference(
         execution_profile="capacity",
         neighbor_skin=0.5,
     )
-    reference.calculate(atoms, properties=properties)
     direct.calculate(atoms, properties=properties)
+    expected = _direct_expected_values("les_compact_stress_float32")
 
     assert direct.evaluator.edge_geometry_policy == "unit-f32-radius-f64-v1"
     np.testing.assert_allclose(
         direct.results["stress"],
-        reference.results["stress"],
+        np.asarray(expected["stress"]),
         rtol=3.0e-4,
         atol=1.0e-7,
     )
@@ -539,7 +552,6 @@ def test_les_direct_observer_uses_prepared_space_and_publishes_fresh_results(
         neighbor_skin=0.5,
     )
     direct.evaluator._set_factorized_observer(True)
-    reference = None
     execution_space_diagnostics = []
     try:
         moved = atoms.copy()
@@ -555,28 +567,15 @@ def test_les_direct_observer_uses_prepared_space_and_publishes_fresh_results(
         published_forces = []
 
         for index, state in enumerate(states):
-            reference = Symmetrix(
-                model_path,
-                dtype="float64",
-                streamed_edges="reference",
-                neighbor_skin=0.5,
-            )
-            reference.calculate(state, properties=properties)
             direct.calculate(state, properties=properties)
+            expected = _direct_expected_values(f"les_observer_float64_state{index}")
 
             execution_space_diagnostics.append(
-                (
-                    getattr(
-                        reference.evaluator,
-                        "_les_execution_space_diagnostics",
-                        None,
-                    ),
-                    getattr(
-                        direct.evaluator,
-                        "_les_execution_space_diagnostics",
-                        None,
-                    ),
-                )
+                getattr(
+                    direct.evaluator,
+                    "_les_execution_space_diagnostics",
+                    None,
+                ),
             )
             observer = direct.evaluator._factorized_observer()
             assert observer["enabled"]
@@ -585,12 +584,12 @@ def test_les_direct_observer_uses_prepared_space_and_publishes_fresh_results(
             for name in ("energies", "forces", "stress", "latent_charges"):
                 np.testing.assert_allclose(
                     direct.results[name],
-                    reference.results[name],
+                    np.asarray(expected[name]),
                     rtol=2.0e-10,
                     atol=2.0e-10,
                 )
             assert direct.results["les_energy"] == pytest.approx(
-                reference.results["les_energy"], rel=2.0e-10, abs=2.0e-10
+                expected["les_energy"], rel=2.0e-10, abs=2.0e-10
             )
             assert direct.evaluator.factorized_fallback_evaluation_count == 0
             current_generation = direct.evaluator.factorized_graph_generation
@@ -624,14 +623,11 @@ def test_les_direct_observer_uses_prepared_space_and_publishes_fresh_results(
         assert not direct.evaluator.factorized_observer_enabled
         assert not direct.evaluator.factorized_observer_ready
         assert direct.evaluator.factorized_observer_bytes == 0
-        del reference, direct
+        del direct
         gc.collect()
 
     assert execution_space_diagnostics == [
-        (
-            {"geometry": "default", "evaluation": "default"},
-            {"geometry": "factorized", "evaluation": "factorized"},
-        )
+        {"geometry": "factorized", "evaluation": "factorized"}
     ] * len(states)
 
 

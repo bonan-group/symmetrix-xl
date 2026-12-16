@@ -87,6 +87,7 @@ def test_hip_r1_jit_wave_and_serial_match_generic(
         model_path,
         dtype="float32",
         streamed_edges="factorized",
+        low_memory=False,
     )
     expected_energy, expected_forces = _evaluate(generic, atoms)
 
@@ -95,6 +96,7 @@ def test_hip_r1_jit_wave_and_serial_match_generic(
         model_path,
         dtype="float32",
         streamed_edges="factorized",
+        low_memory=False,
     )
     assert wave.jit_status in ("built", "cached")
     assert wave.evaluator.jit_hip_plugin_ready
@@ -112,6 +114,7 @@ def test_hip_r1_jit_wave_and_serial_match_generic(
         model_path,
         dtype="float32",
         streamed_edges="factorized",
+        low_memory=False,
     )
     assert serial.jit_status in ("built", "cached")
     assert serial.evaluator.jit_hip_plugin_ready
@@ -172,12 +175,14 @@ def test_hip_r1_hiprtc_module_matches_generic(
         model_path,
         dtype=dtype,
         streamed_edges="factorized",
+        low_memory=False,
     )
     expected_energy, expected_forces = _evaluate(generic, atoms)
     module = Symmetrix(
         model_path,
         dtype=dtype,
         streamed_edges="factorized",
+        low_memory=False,
     )
     assert module.jit_compiler_backend == "hiprtc"
     assert module.jit_status in ("built", "cached")
@@ -191,6 +196,7 @@ def test_hip_r1_hiprtc_module_matches_generic(
         model_path,
         dtype=dtype,
         streamed_edges="factorized",
+        low_memory=False,
     )
     assert cached_module.jit_status == "cached"
     assert cached_module.jit_cache_key == module.jit_cache_key
@@ -229,10 +235,13 @@ def _assert_hip_standard_m0_matches_runtime(tmp_path, dtype, tolerance):
         cell=[8.0, 8.0, 8.0],
         pbc=False,
     )
-    calculator = debug_factorized_symmetrix(
+    from symmetrix import Symmetrix
+
+    calculator = Symmetrix(
         model_path,
         dtype=dtype,
-        streamed_edges="factorized",
+        streamed_edges="direct",
+        low_memory=False,
     )
     evaluator = calculator.evaluator
     assert evaluator.standard_m0_module_ready
@@ -311,10 +320,13 @@ def test_hip_standard_r0_v2_matches_runtime(accelerator_capabilities, tmp_path):
         cell=[8.0, 8.0, 8.0],
         pbc=False,
     )
-    calculator = debug_factorized_symmetrix(
+    from symmetrix import Symmetrix
+
+    calculator = Symmetrix(
         model_path,
         dtype="float32",
-        streamed_edges="factorized",
+        streamed_edges="direct",
+        low_memory=False,
     )
     evaluator = calculator.evaluator
     assert evaluator.standard_r0_module_ready

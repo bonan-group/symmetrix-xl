@@ -46,20 +46,24 @@ def main(argv=None):
         "Defaults to the first non-PT head.",
     )
     parser.add_argument(
-        "--radial-format",
-        choices=("compact", "pair-splines"),
-        default="compact",
-        help=(
-            "Radial representation. Compact supports universal artifacts; "
-            "pair-splines writes per-pair radial spline tables."
-        ),
-    )
-    parser.add_argument(
         "--num-spline-points",
         type=int,
         default=None,
         help="Number of radial spline grid points (default 256). For MACE_Nonlinear "
         "models this sets the runtime pair-spline table size.",
+    )
+    parser.add_argument(
+        "--r1-spline-points",
+        type=int,
+        default=None,
+        help="Interaction-1 (R1) compact-radial spline count; "
+        "interaction 0 keeps --num-spline-points.",
+    )
+    parser.add_argument(
+        "--spline-grid-min",
+        type=float,
+        default=None,
+        help="Compact-MH0 radial spline grid minimum in Angstrom " "(default 1e-12).",
     )
     parser.add_argument("--output", "-o", help="Output filename.")
     parser.add_argument(
@@ -89,9 +93,6 @@ def main(argv=None):
     if args.export_model is not None:
         export_mace_model(args.model, args.export_model)
 
-    if args.prepare_jit_device_artifact and args.radial_format != "compact":
-        parser.error("--prepare-jit-device-artifact requires --radial-format compact")
-
     import json
     from pathlib import Path
 
@@ -108,7 +109,8 @@ def main(argv=None):
         species=species,
         head=args.head,
         num_spline_points=args.num_spline_points,
-        radial_format=args.radial_format,
+        r1_num_spline_points=args.r1_spline_points,
+        spline_grid_min=args.spline_grid_min,
     )
 
     ### ----- WRITE JSON -----
@@ -120,10 +122,7 @@ def main(argv=None):
         args.output = model_name + "-" + suffix + ".json"
     print("WRITING JSON TO", args.output)
     with open(args.output, "w") as f:
-        if args.radial_format == "compact":
-            json.dump(output, f, separators=(",", ":"))
-        else:
-            json.dump(output, f, indent=4)
+        json.dump(output, f, separators=(",", ":"))
         f.write("\n")
 
     if not args.prepare_jit_device_artifact:

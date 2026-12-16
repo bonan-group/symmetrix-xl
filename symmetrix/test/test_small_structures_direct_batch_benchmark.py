@@ -84,3 +84,28 @@ def test_batch_langevin_step_matches_ase(fix_center_of_mass):
     np.testing.assert_allclose(
         candidate.get_velocities(), reference.get_velocities(), atol=1e-15
     )
+
+
+def test_driver_selects_execution_pipeline_and_evaluation_mode():
+    driver = _load_driver()
+    args = driver._parser().parse_args(
+        [
+            "model.json",
+            "--execution-pipeline",
+            "staged",
+            "--evaluation-mode",
+            "per-structure",
+            "--steps",
+            "2",
+        ]
+    )
+    assert args.execution_pipeline == "staged"
+    assert args.evaluation_mode == "per-structure"
+    joined = driver._parser().parse_args(["model.json"])
+    assert joined.execution_pipeline == "whole-module"
+    assert joined.evaluation_mode == "joined"
+
+
+def test_driver_has_no_atombatch_dependency():
+    source = SCRIPT.read_text()
+    assert "atombatch" not in source

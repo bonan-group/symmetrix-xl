@@ -1,8 +1,13 @@
 __pycache__
 build
 *.json
+!symmetrix/source/symmetrix/policy/*.json
+!symmetrix/source/symmetrix/mh1_product_tree_plan.json
 !symmetrix/test/data/execution_contracts/*.json
+!symmetrix/test/data/mh1_product_tree_plan.json
 !symmetrix/test/data/polar/*.json
+!symmetrix/test/data/oracle/**/*.json
+!symmetrix/test/data/math_oracle/**/*.json
 !symmetrix/test/reference/fixtures/*.json
 !symmetrix/test/*_required_tests.json
 !benchmarks/foundation_model_support_manifest.json
