@@ -32,8 +32,9 @@ execution. Staged execution is opt-in.
   and force and stress reduction methods return NumPy arrays. Code that
   expects Python lists can convert the arrays with `.tolist()`.
 - **Optional export dependency.** The `mace` extra now installs
-  `mace-field-torch==1.1.0` in place of `mace-torch`. Evaluation of compact
-  JSON models still requires neither extra.
+  `mace-field-torch==1.1.0` in place of `mace-torch`. The MACE checkpoint
+  extras require PyTorch 2.5 through 2.15 because e3nn 0.4.4 uses TorchScript.
+  Compact JSON models can be evaluated without PyTorch.
 
 ### Staged execution
 

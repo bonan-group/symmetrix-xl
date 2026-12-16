@@ -381,9 +381,9 @@ jobs:
           SYMMETRIX_BACKEND: cpu
           SYMMETRIX_TEST_MODEL_DOWNLOADS: "0"
         run: |
-          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.15.0+cpu
           python -c "import torch; assert torch.cuda.is_available() is False"
-          pip install mace-torch e3nn
+          python -m pip install mace-torch==0.3.16 e3nn==0.4.4
           python -m pytest -q -m "not extended" symmetrix/test/test_family_registry.py symmetrix/test/test_mace_polar_frontend.py
 
   publish:
