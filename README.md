@@ -134,14 +134,19 @@ Speedup is the previous median divided by the current median.
 
 #### Release throughput on GPUs
 
-![Symmetrix-XL release throughput in million atom-steps per second on RTX 5090 and A100](docs/figures/symmetrix-xl-release-performance.png)
+![Symmetrix-XL and upstream Symmetrix throughput in million atom-steps per second on RTX 5090 and A100](docs/figures/symmetrix-xl-release-performance.png)
 
-The release series measures complete FP32 ASE energy, forces, and stress calls
-for MACE-OMAT-0 medium on 40,000 cubic SrTiO₃ atoms. On the RTX 5090, v0.2.0
-reached 0.591 million atom-steps/s, and the staged v0.3.0 release candidate
-reached 1.360. The A100 series covers released wheels through v0.2.0. The
-`mace-torch` + cuEquivariance reference is from a separate 5,000-atom RTX 5090
-benchmark. [Fu et al., Fig. 2a](https://arxiv.org/html/2610.01036v1#S7.F2)
+Symmetrix-XL v0.3.0 ports selected MACE foundation optimizations from
+upstream Symmetrix v0.3.0 into its staged pipeline.
+
+On December 16, 2026, Symmetrix-XL v0.3.0 staged (build `ea530d31`)
+reached 2.225 million atom-steps/s on the RTX 5090 and 0.894 on the A100.
+Upstream Symmetrix v0.3.0 reached 1.437 and 0.867, respectively. Both
+series measure complete FP32 ASE energy, forces, and stress calls for
+MACE-OMAT-0 medium on 40,000 cubic SrTiO₃ atoms. [Upstream release](https://github.com/wcwitt/symmetrix/releases/tag/v0.3.0)
+
+The `mace-torch` + cuEquivariance reference is from a separate 5,000-atom
+RTX 5090 benchmark. [Fu et al., Fig. 2a](https://arxiv.org/html/2610.01036v1#S7.F2)
 
 #### Molecular water timing
 
