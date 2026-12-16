@@ -368,8 +368,12 @@ def main():
             package_only=args.package_only,
         )
         if cuda:
+            import gc
+
             from symmetrix import symmetrix as native
 
+            # ASE calculator cycles can retain the evaluator after check returns.
+            gc.collect()
             if native._kokkos_is_initialized():
                 native._finalize_kokkos()
         args.output.write_text(json.dumps(result, indent=2))
