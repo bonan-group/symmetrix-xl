@@ -820,28 +820,27 @@ The prefixed keywords that configured staged execution before this surface
 remain deprecated aliases: each explicit value resolves through the same
 option table and emits exactly one `DeprecationWarning` naming its
 replacement. `Pipeline(mh1_l0_route="auto")` is the default spelling, not an
-explicit request, so it does not warn. The aliases all retire in `0.3.0`, one
-minor release after the `0.2.0` release that introduces the mapping.
+explicit request, so it does not warn. The aliases are deprecated in v0.3.0.
 
-| `Symmetrix` legacy keyword | Replacement | Retires in |
-|---|---|---|
-| `execution_mh0_state_policy` | `execution_staged={"state_policy": ...}` | `0.3.0` |
-| `execution_mh1_node_state_policy` | `execution_staged={"node_state_policy": ...}` | `0.3.0` |
-| `execution_mh1_node_arena_policy` | `execution_staged={"node_arena_policy": ...}` | `0.3.0` |
-| `execution_mh1_tile_mode` | `execution_staged={"tile_mode": ...}` | `0.3.0` |
-| `execution_mh1_tile_rows` | `execution_staged={"tile_rows": ...}` | `0.3.0` |
-| `execution_mh1_l0_route` | `execution_staged={"l0_route": ...}` | `0.3.0` |
-| `execution_mh1_scratch_budget_bytes` | `execution_staged={"scratch_budget_bytes": ...}` | `0.3.0` |
-| `execution_deterministic` | `execution_staged={"deterministic": ...}` | `0.3.0` |
-| `mh1_pipeline_walk` | `execution_staged={"pipeline_walk": ...}` | `0.3.0` |
+| `Symmetrix` legacy keyword | Replacement |
+|---|---|
+| `execution_mh0_state_policy` | `execution_staged={"state_policy": ...}` |
+| `execution_mh1_node_state_policy` | `execution_staged={"node_state_policy": ...}` |
+| `execution_mh1_node_arena_policy` | `execution_staged={"node_arena_policy": ...}` |
+| `execution_mh1_tile_mode` | `execution_staged={"tile_mode": ...}` |
+| `execution_mh1_tile_rows` | `execution_staged={"tile_rows": ...}` |
+| `execution_mh1_l0_route` | `execution_staged={"l0_route": ...}` |
+| `execution_mh1_scratch_budget_bytes` | `execution_staged={"scratch_budget_bytes": ...}` |
+| `execution_deterministic` | `execution_staged={"deterministic": ...}` |
+| `mh1_pipeline_walk` | `execution_staged={"pipeline_walk": ...}` |
 
-| `Pipeline` legacy keyword | Replacement | Retires in |
-|---|---|---|
-| `mh0_state_policy` | `staged={"state_policy": ...}` | `0.3.0` |
-| `mh1_node_state_policy` | `staged={"node_state_policy": ...}` | `0.3.0` |
-| `mh1_tile_mode` | `staged={"tile_mode": ...}` | `0.3.0` |
-| `mh1_tile_rows` | `staged={"tile_rows": ...}` | `0.3.0` |
-| `mh1_l0_route` | `staged={"l0_route": ...}` | `0.3.0` |
+| `Pipeline` legacy keyword | Replacement |
+|---|---|
+| `mh0_state_policy` | `staged={"state_policy": ...}` |
+| `mh1_node_state_policy` | `staged={"node_state_policy": ...}` |
+| `mh1_tile_mode` | `staged={"tile_mode": ...}` |
+| `mh1_tile_rows` | `staged={"tile_rows": ...}` |
+| `mh1_l0_route` | `staged={"l0_route": ...}` |
 
 ### One declaration and one session contract
 
@@ -910,12 +909,13 @@ accepted options.
 
 `model` is an evaluation model JSON path. The released MACEField checkpoint is
 a native `.model` file; extract it to JSON with the maintained checkpoint
-tooling before constructing the `Pipeline`. `target` is `host`, `sm_120`, or an
-admitted `gfx<arch>` and must match the backend loaded in the process. `precision`
-is `float32` or `float64`; the standard `MACE` foundation routes accept both
-on host (`float64` is an availability route with parity recorded against
-`MACEKokkos<double>`), the `MACEField`/`MACELES` foundation routes and every
-device target accept only `float32`, and MH1 accepts both.
+tooling before constructing the `Pipeline`. `target` is `host`, a CUDA
+`sm_<arch>`, or an admitted AMD `gfx<arch>`, matching the loaded backend.
+CUDA `sm_120` is the runtime-qualified reference. Standard two-layer `MACE`
+supports `float32` and `float64` on the host and CUDA, with FP64 parity
+qualified on the host and CUDA `sm_120`. Single-layer `MACE`, `MACEField`,
+and HIP foundation routes use FP32. MH1 supports both precisions on admitted
+targets. To stage `MACELES`, use the FP32 ASE calculator route.
 
 `neighbor_skin` is a finite nonnegative scalar in angstrom and defaults to
 `0.0`. Booleans, lists, NaN, infinity, and negative values are rejected at

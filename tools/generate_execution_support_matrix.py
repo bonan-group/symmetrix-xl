@@ -279,11 +279,9 @@ STAGE_RECORDS: tuple[StageRecordRow, ...] = (
     ),
 )
 
-#: LAMMPS staged execution spaces. ``host``, ``sm120``, and the qualified HIP
-#: ``gfx1151`` target are implemented and qualified; every other device cell
-#: is an explicit unsupported outcome with no fallback. ``MACE_Polar`` has no
-#: staged pipeline; ``MACELES`` has no LAMMPS pair-style route despite its
-#: native MH0 bundle recipe.
+#: LAMMPS stage admission follows the loaded device. The table identifies
+#: backend and rank restrictions alongside the recorded qualification.
+#: Polar has no staged pair style, and MACELES has no LAMMPS pair style.
 LAMMPS_STAGED_CELLS: tuple[LammpsStagedCell, ...] = (
     LammpsStagedCell(
         family="MACE",
@@ -303,10 +301,16 @@ LAMMPS_STAGED_CELLS: tuple[LammpsStagedCell, ...] = (
         family="MACE",
         model_types=("MACEField",),
         pipeline="mh0",
-        host="supported",
-        sm120="supported",
-        hip="supported: the stage target derives from the loaded device (gfx1151 qualified)",
-        other_cuda="supported: the stage target derives from the loaded device",
+        host="supported for compatible models on one untiled rank",
+        sm120="supported for compatible models on one untiled rank",
+        hip=(
+            "supported: the stage target derives from the loaded device. "
+            "Requires a compatible model on one untiled rank."
+        ),
+        other_cuda=(
+            "supported: the stage target derives from the loaded device. "
+            "Requires a compatible model on one untiled rank."
+        ),
         default="Native monolith direct (R1); staged is an explicit opt-in",
     ),
     LammpsStagedCell(
@@ -323,11 +327,14 @@ LAMMPS_STAGED_CELLS: tuple[LammpsStagedCell, ...] = (
         family="MACE_Nonlinear",
         model_types=("MACE_Nonlinear",),
         pipeline="mh1",
-        host="supported",
-        sm120="supported",
-        hip="supported: the stage target derives from the loaded device (gfx1151 qualified)",
-        other_cuda="supported: the stage target derives from the loaded device",
-        default="Whole-module plugin; staged is an explicit opt-in",
+        host="supported on one rank",
+        sm120="supported on one rank",
+        hip=(
+            "supported: the stage target derives from the loaded device. "
+            "Qualification covers one rank on `gfx1151` with legacy L0."
+        ),
+        other_cuda="supported: the stage target derives from the loaded device, one rank",
+        default="Whole-module plugin on host and CUDA. HIP uses the explicit staged route.",
     ),
     LammpsStagedCell(
         family="MACE_Polar",
@@ -420,7 +427,7 @@ EXPLICIT_STAGE_CELLS: tuple[ExplicitStageCell, ...] = (
         recipe="mh1-host-bundle",
         host="supported",
         sm120="supported",
-        hip="supported: the stage target derives from the loaded device (gfx1151 qualified)",
+        hip="supported with the legacy L0 route on `gfx1151`. Factored L0 requires host or CUDA.",
         other_cuda="supported: the stage target derives from the loaded device",
         notes=(
             "Retained default is the whole-module plugin; `stages=True` is "
@@ -525,7 +532,11 @@ FAMILY_REQUESTS: Mapping[str, tuple[RequestRow, ...]] = {
                 "The generated MH-1 node program; a host or device plugin "
                 "artifact is required"
             ),
-            lammps="MACE-MH-1 is not supported",
+            lammps=(
+                "Compatible MH-1 models use one rank with "
+                "`no_domain_decomposition`. See the staged LAMMPS table "
+                "for backend coverage."
+            ),
         ),
     ),
     "MACE": (
@@ -1001,7 +1012,7 @@ def render_matrix(entries: Sequence | None = None) -> str:
             "energies), `free_energy` (the same float), `energies` (per-atom, "
             "shape `(n,)`), and `forces` (shape `(n, 3)`); `stress` (ASE "
             'Voigt 6) is present only when `"stress"` is requested. '
-            "Unrequested keys are absent. The whole-module direct route "
+            "The whole-module direct route "
             "serves the standard `MACE` (MH-0) and `MACE_Nonlinear` (MH-1) "
             "families. Staged execution uses the MH-0 foundation cursor "
             "(`foundation-cursor`) or the MH-1 bundle (`mh1-bundle`). "
@@ -1368,8 +1379,9 @@ def render_matrix(entries: Sequence | None = None) -> str:
             "(the serial path) and on two ranks (the staged distributed "
             "entries), where the two-rank run matches one-rank staged and "
             "whole-module two-rank energies, forces, and virials over repeated "
-            "re-neighbored steps. Multi-rank staged execution on a device "
-            "backend is not yet qualified. A staged MACEField model is refused "
+            "re-neighbored steps. The CUDA `sm_120` qualification covers "
+            "two ranks on one GPU with a 2×1×1 processor grid. Four ranks "
+            "on one GPU remain unqualified. A staged MACEField model is refused "
             "by name under `mpi_message_passing` at every rank count, and the "
             "native distributed entries refuse alchemical weights and a "
             "non-identity receiver map by name."
@@ -1564,7 +1576,9 @@ def _validate_preparation_routes(declared_families: set[str]) -> None:
                 f"the LAMMPS staged table names unknown pipeline {cell.pipeline!r}"
             )
         if cell.pipeline in ("mh0", "mh1"):
-            if cell.host != "supported" or not cell.sm120.startswith("supported"):
+            if not cell.host.startswith("supported") or not cell.sm120.startswith(
+                "supported"
+            ):
                 raise ValueError(
                     f"the {cell.family} staged cell must state host and sm_120 support"
                 )

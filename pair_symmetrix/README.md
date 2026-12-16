@@ -51,7 +51,7 @@ as the domain mode, `streamed_edges`, `profile`, `head` or an artifact, issue
 electric field components, and the Polar pair style's charge, spin, Fermi
 level and electrostatics settings, can change without a new `pair_coeff`.
 
-Compact universal files use Symmetrix-XL format version 2. The original
+Current compact universal exports use Symmetrix-XL format version 4. The original
 Symmetrix pair-spline format (named v1 here) is retired: the pair styles reject
 a format-1 model with a re-export message instead of warning and falling back.
 Convert an old artifact by re-exporting the checkpoint with
@@ -249,8 +249,9 @@ execution. On host CPU, a staged model is also served under
 two-layer model on one rank (the serial path) and on two ranks (the staged
 distributed entries), where the two-rank run matches one staged rank and the
 whole-module two-rank route in energy, forces, and virials over repeated steps
-with re-neighboring. Multi-rank staged execution on a device backend is not
-yet qualified. A staged MACEField model is refused by name at `pair_coeff`
+with re-neighboring. CUDA `sm_120` qualification covers two ranks on one GPU
+on a 2×1×1 processor grid. Four ranks on one GPU remain unqualified.
+A staged MACEField model is refused by name at `pair_coeff`
 under `mpi_message_passing` at every rank count, and the native distributed
 entries refuse alchemical weights and a non-identity receiver map by name.
 Development and qualification happen on `sm_120`, `sm_80`, and `gfx1151`
@@ -374,16 +375,10 @@ unit system. Per-atom fields, time-dependent fields, field-response
 properties, non-Kokkos MACEField LAMMPS runs, and atomic virials are not
 yet supported.
 
-Staged execution is not available for these models: the field-coupled H1 pass is
-outside the stage sequence, so `execution_stage_pipeline staged` is refused by
-name before any stage is compiled. Under `mpi_message_passing` the refusal is
-`pair_style symmetrix/mace/kk execution_stage_pipeline staged does not support
-MACEField models under mpi_message_passing`. On one rank with
-`no_domain_decomposition`, the generated rank-2 model of the LAMMPS MACEField
-test is refused by the stage resolution (`foundation R1 channels: 4 must be a
-multiple of 32`). A field-coupled evaluator is refused by `Foundation pipeline
-evaluation does not support this MACE model family`. The D3 correction is
-available in the pair style
+Staged MACEField admission requires a compatible two-layer FP32 export and one
+rank with `no_domain_decomposition`. Stage resolution checks the shape and
+refuses models whose R1 channel count is not a multiple of 32. Tiling and
+`mpi_message_passing` refuse field models. The D3 correction is available in the pair style
 itself (`dispersion d3`, see [D3 dispersion](#d3-dispersion)), but it refuses a
 field-coupled model: the package's D2/FourierD3 corrections remain
 ASE-calculator features with no pair-style keyword.

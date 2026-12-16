@@ -45,8 +45,12 @@ CUDA `sm_120` the runtime-qualified reference. `MACE_Polar` mounts that same
 stage set (`polar-mh1-backbone-bundle`, two-layer contracts): a polar staged
 request runs on host, CUDA, and the qualified HIP gfx targets, and a HIP
 architecture outside the qualified set refuses by name, with no whole-module
-fallback. A one-layer `MACEField` refuses by name too. Foundation families
-default to `dtype="float32"`; the two-layer standard `MACE` family also serves
+fallback. To prepare an admitted Polar backbone's stages before evaluation,
+run `symmetrix prepare polar.json --stages --backend cuda --precision float32`
+with the matching CUDA backend installed. The `--backend` values for CPU
+and HIP are `host` and `hip`. A one-layer `MACEField` refuses by name too.
+Foundation families default to `dtype="float32"`; the two-layer standard
+`MACE` family also serves
 `dtype="float64"` on the host and CUDA `sm_120` targets as an
 availability route: its energy, forces, and stress match whole-module
 `dtype="float64"` (`MACEKokkos<double>`) within the recorded tolerance
@@ -868,9 +872,10 @@ exists.
 Runtime JIT is the primary staged lifecycle. Each generated stage source is
 identified by the SHA-256 of the semantic generated source: the exact source
 with exactly one delimited, query-only metadata block removed. No bundle key,
-request key, model-file hash, or path participates. MH0 has nine stage sources
-and MH1 has seventeen; identical semantic source reuses an existing artifact,
-while changed semantic source produces a different key.
+request key, model-file hash, or path participates. MH0 has five stage sources
+for a one-interaction model and nine for a two-interaction model. MH1 has
+seventeen. Identical semantic source reuses an existing artifact, and changed
+semantic source produces a different key.
 
 Resolution is independent per stage and ordered: explicitly requested
 source-retaining roots, installed source-free package roots, the user stage
@@ -882,10 +887,11 @@ bundle generation and workspace/layer. Bundle reloads and cross-evaluator
 workspace reuse revalidate; later evaluations still launch the real h stage
 and omit only the redundant probe.
 
-A rejected bundle load records the first refusal's text in
-`evaluator.foundation_pipeline_report()["rejection_reason"]` and rolls the
-staged policy back, so the next evaluation runs the whole module; a
-successful load on the same evaluator clears the field.
+A rejected native MH0 bundle load records the first refusal's text in
+`evaluator.foundation_pipeline_report["rejection_reason"]`, restores the
+previous native policy, and raises. A successful load on the same evaluator
+clears the field. Select `execution_pipeline="whole-module"` explicitly to
+evaluate through that route after a staged admission failure.
 
 At most four workers compile distinct missing stages concurrently by default,
 bounded by the number of missing stages. The standalone command accepts
@@ -902,10 +908,9 @@ always go to the user stage cache.
 Host CPU stages are key-bearing on the effective host target. `automatic`
 probes native then portable (x86-64-v3) candidates without invoking a compiler;
 `native` and `portable` are single candidates, and portable bytes are never
-published under a native key. A stage package built with a declared host tier
-must be consumed with `SYMMETRIX_JIT_HOST_TARGET` set to the same tier; the
-CUDA `sm_120` and HIP `gfx1151` are fixed device targets with no portability
-fallback.
+published under a native key. For an explicit host-tier override, use a stage
+package built with `SYMMETRIX_JIT_HOST_TARGET` set to the same tier. Device
+artifacts must match the loaded CUDA or HIP architecture.
 
 The default host `eb_tiled` `r1_forward` body evaluates only cubic spline
 values: its sole tensor output is `phi1`, so it does not emit derivative scratch
@@ -1039,7 +1044,8 @@ For explicit `dtype="float64"` evaluation, prepare the corresponding artifact
 with `--precision float64`.
 
 Symmetrix serves one prepared direct route. Use mace-torch for the reference
-implementation; there is no compiler-free execution mode.
+implementation. A direct evaluation can run without a compiler when every
+required artifact is available. A missing artifact needs a compatible compiler.
 
 `capacity` ranks qualified internal MH-0 plans using an advisory device-memory
 estimate. It chooses the fastest estimated fit; when no candidate fits, it

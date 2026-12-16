@@ -33,7 +33,8 @@ transaction. One solver-neutral JSON evaluates fully non-periodic systems in
 real space and periodic systems with direct reciprocal electrostatics. The ASE
 layer is a thin adapter; the compact C++ consumer and the one-rank,
 complete-system `symmetrix/mace/polar/kk` LAMMPS style call the same native
-evaluator. PME and distributed Polar LAMMPS are not yet implemented.
+evaluator. The ASE calculator implements PME outside the qualified Polar
+release contract. Distributed Polar LAMMPS is unsupported.
 
 MACELES models combine the MACE backbone and fitted LES stage in one model.
 Every call evaluates the complete model and publishes `les_energy`,
@@ -41,12 +42,11 @@ Every call evaluates the complete model and publishes `les_energy`,
 and stress results. D2 and D3 remain independently configured additive
 corrections.
 
-### v0.2.0 support contract
+### Model and backend coverage
 
-The public contract separates implementation availability, artifact availability,
-runtime qualification, wheel inclusion, and published support. HIP, multi-GPU,
-and LAMMPS/MPI are unsupported where not stated below; repaired-wheel inclusion
-remains an open gate. Ordinary MACE HIP does not imply Polar HIP support.
+The {doc}`/reference/execution_support_matrix` lists v0.3.0 model, backend,
+precision, and execution routes. See {doc}`/reference/build_frontend` for the
+stage and operator artifacts shipped in release wheels.
 
 Released Polar-M CPU/CUDA FP32/FP64 remains qualified. Polar S/M/L HIP
 `gfx1151` source-build/runtime evidence covers FP32/FP64 direct execution on
@@ -60,14 +60,14 @@ packet passed on CPU/OpenMP and HIP `gfx1151` for FP32/FP64 direct execution,
 periodic and nonperiodic structures, and energy, forces, stress, and
 latent charges. Mixed periodicity, batches, fixed workspace, alchemical
 mixing, Metal, multi-GPU/distributed execution, and LAMMPS are excluded. HIP
-remains experimental and source-build/runtime only; HIP wheels and other HIP
-architectures are outside the v0.2.0 contract.
+remains experimental and source-build/runtime only. HIP qualification for
+this family covers `gfx1151`.
 
-Compatible format-version-2 MACE and MACEField JSON can be used from Python/ASE
-or from the `pair_symmetrix` LAMMPS integration. Two-interaction direct LAMMPS
-runs consume a prepared JIT artifact; LAMMPS does not invoke the runtime
-compiler during a simulation. Compiler-free and single-layer paths do not
-require an R1 artifact.
+The exporter writes compact format-version-4 JSON. Compatible MACE and
+MACEField models can run from Python/ASE or the `pair_symmetrix` LAMMPS
+integration. Two-interaction MH0 direct LAMMPS runs require prepared artifacts.
+Staged LAMMPS can also prepare missing stage artifacts at setup. See
+{doc}`lammps` for the family-specific preparation steps.
 
 ## Demonstrated Scale
 

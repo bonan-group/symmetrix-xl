@@ -75,8 +75,9 @@ external runtime is installed. A missing runtime blocks FFT operations but not
 unrelated calculations; no CPU or alternative FFT fallback is substituted.
 
 For a source/C++ deployment, the matching system SONAME can be used instead.
-Set `SYMMETRIX_CUFFT_LIBRARY=/absolute/path/to/libcufft.so.12` (ABI 11 for CUDA
-12) before starting the process to override discovery. An invalid override is
+Set `SYMMETRIX_CUFFT_LIBRARY` to the absolute path to `libcufft.so.11` for
+CUDA 12 or `libcufft.so.12` for CUDA 13 before starting the process.
+An invalid override is
 an error, not a request to search other toolkits. Once cuFFT loads successfully,
 its provider remains fixed for the process lifetime. Do not mix CUDA majors
 through `LD_LIBRARY_PATH`.
