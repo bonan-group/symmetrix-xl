@@ -178,9 +178,10 @@ and
 
 ## Model conversion
 
-Compact Symmetrix-XL JSON is the preferred deployment format. JSON evaluation does
-not require PyTorch or `mace-torch`; those packages are needed only when
-loading or converting an upstream checkpoint.
+Compact Symmetrix-XL JSON is the preferred deployment format and can be
+evaluated without PyTorch. Loading or converting an upstream checkpoint
+requires the optional MACE dependencies. Use PyTorch 2.5 through 2.15 with
+these dependencies because e3nn 0.4.4 uses TorchScript.
 
 Install the optional converter dependencies and export a checkpoint:
 

@@ -64,19 +64,27 @@ def test_release_build_arm_does_not_wire_a_cmake_canonical_json_root():
     assert '--model "${STAGE_PACKAGE_MODEL}"' in workflow
 
 
-def test_cpu_release_compatibility_lane_is_pinned_and_downloads_fail_closed():
+def test_cpu_release_compatibility_uses_torch_only_in_the_pinned_frontend_step():
     workflow = (ROOT / ".github/workflows/release-cpu-wheels.yaml").read_text()
     assert "Run focused wheel compatibility suite" in workflow
     assert "python -m pytest -q" in workflow
     assert "symmetrix/test/test_polar_end_to_end_fixtures.py" in workflow
     assert "qualify-full" in workflow
-    # The canonical-model export job owns the pinned torch toolchain; the
-    # wheel build and compatibility lanes must stay torch-free and offline.
-    qualify = workflow[workflow.index("qualify-full") :]
+    qualify = workflow[
+        workflow.index("\n  qualify-full:\n") : workflow.index("\n  publish:\n")
+    ]
+    torch_free, frontend = qualify.split(
+        "- name: Torch-routed frontend against the installed wheel", 1
+    )
     build = workflow[workflow.index("\n  build:\n") : workflow.index("\n  test:\n")]
-    for lane in (build, qualify):
-        assert "torch==2.5.*" not in lane
-        assert "mace-torch==0.3.16" not in lane
+    for lane in (build, torch_free):
+        assert "torch==" not in lane
+        assert "install torch" not in lane
+        assert "install mace-torch" not in lane
+    assert (
+        "--index-url https://download.pytorch.org/whl/cpu torch==2.15.0+cpu" in frontend
+    )
+    assert "python -m pip install mace-torch==0.3.16 e3nn==0.4.4" in frontend
     assert 'SYMMETRIX_TEST_MODEL_DOWNLOADS: "0"' in qualify
 
 
