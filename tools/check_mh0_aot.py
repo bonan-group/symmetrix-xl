@@ -13,6 +13,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import zipfile
 from pathlib import Path
 
@@ -58,6 +59,17 @@ def verify_install(wheel, package):
             if p.is_file()
         }
         assert installed == {n for n in members if "_artifacts/" in n}
+        if package.name == "symmetrix":
+            # pip rewrites RECORD to account for scripts and bytecode. All
+            # installed package, runtime and SBOM bytes must stay intact.
+            members.update(
+                n for n in archive.namelist() if not n.endswith(("/", "/RECORD"))
+            )
+            assert "symmetrix_xl.libs/libgomp.so.1" in members
+            assert any(n.endswith(".dist-info/cpu-runtime.json") for n in members)
+            assert any(
+                n.endswith(".dist-info/sboms/auditwheel.cdx.json") for n in members
+            )
         for name in members:
             assert archive.read(name) == (package.parent / name).read_bytes(), name
 
@@ -159,6 +171,8 @@ def check(case, fixtures, wheel, *, cuda=False, package_only=False):
         return result
 
     native._resolve_stage_set = observe
+    if not cuda:
+        start = time.perf_counter()
     try:
         calc = Symmetrix(str(model), dtype="float32", execution_pipeline="staged")
     except PolicyAdmissionError as error:
@@ -172,6 +186,9 @@ def check(case, fixtures, wheel, *, cuda=False, package_only=False):
         assert not list(cache.iterdir())
         return {"model": model_hash, "refusal": str(error), "package_hits": 7}
 
+    timings = {}
+    if not cuda:
+        timings["construction_s"] = time.perf_counter() - start
     assert case != "novel"
     assert calc.policy_resolution.compile_policy == (
         "package-only" if package_only else "prepare-on-miss"
@@ -184,7 +201,15 @@ def check(case, fixtures, wheel, *, cuda=False, package_only=False):
     )
     reference = json.loads((fixtures / f"{case}.upstream.json").read_bytes())
     props = ["energy", "forces", "stress"]
+    if not cuda:
+        start = time.perf_counter()
     calc.calculate(atoms, properties=props)
+    if not cuda:
+        # Host ASE returns materialized energy, forces and stress together.
+        elapsed = time.perf_counter() - start
+        timings.update(
+            first_inference_s=elapsed, us_per_atom=elapsed * 1e6 / len(atoms)
+        )
     errors = {}
     for name in props:
         value = np.asarray(calc.results[name])
@@ -239,6 +264,7 @@ def check(case, fixtures, wheel, *, cuda=False, package_only=False):
     assert not list(cache.iterdir())
     verify_install(wheel, package)
     return {
+        **timings,
         "model": model_hash,
         "keys": keys,
         "stage_hits": hit["row_package_hits"],
@@ -251,6 +277,17 @@ def check(case, fixtures, wheel, *, cuda=False, package_only=False):
         "max_absolute_error": errors,
         "launches": 9,
     }
+
+
+def verify_cpu_trace(calls):
+    # The initial Python exec is the only process launch. A native library
+    # may create a worker thread with clone or clone3.
+    lines = calls.splitlines()
+    assert lines and "execve(" in lines[0] and calls.count("execve") == 1, calls
+    for line in lines[1:]:
+        assert not any(call in line for call in ("fork(", "socket(")), line
+        if "clone(" in line or "clone3(" in line:
+            assert "CLONE_THREAD" in line, line
 
 
 def cuda_environment(tmp, guard):
@@ -345,6 +382,9 @@ def main():
         verify_nvrtc_guard(args.cuda_guard)
         flags.extend(["--cuda-guard", str(args.cuda_guard.resolve())])
     results = {}
+    if not cuda:
+        wheel_sha = digest(args.wheel.read_bytes())
+        (out / "SHA256SUMS").write_text(f"{wheel_sha}  {args.wheel.name}\n")
     for case in ("A", "B", "novel"):
         with tempfile.TemporaryDirectory() as tmp:
             cache = Path(tmp) / "cache"
@@ -359,7 +399,9 @@ def main():
                     "-s",
                     "4096",
                     "-e",
-                    "trace=execve,execveat,socket",
+                    "trace=execve,execveat,socket"
+                    if cuda
+                    else "trace=execve,execveat,socket,fork,vfork,clone,clone3",
                     "-o",
                     str(trace),
                     sys.executable,
@@ -406,10 +448,12 @@ def main():
                         f'"{tmp}/rocminfo"' in line and "ENOENT" in line
                     ), line
             else:
-                assert calls.count("execve") == 1 and "socket(" not in calls, calls
+                verify_cpu_trace(calls)
             assert not list(cache.iterdir())
             results[case] = json.loads(dest.read_bytes())
     assert len({r["model"] for r in results.values()}) == 3
+    if not cuda:
+        assert digest(args.wheel.read_bytes()) == wheel_sha
     for key in ("keys", "operators"):
         assert results["A"][key] == results["B"][key]
     print(

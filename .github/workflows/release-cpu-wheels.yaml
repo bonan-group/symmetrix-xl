@@ -327,7 +327,9 @@ jobs:
       - name: Require compiler-free MH0 reuse and a named incompatible-grid refusal
         run: |
           python -I tools/check_mh0_aot.py --wheel wheelhouse/*.whl \
-            --fixtures mh0-fixtures --output mh0-cold-results
+            --fixtures mh0-fixtures --output mh0-cold-results/default
+          python -I tools/check_mh0_aot.py --wheel wheelhouse/*.whl --package-only \
+            --fixtures mh0-fixtures --output mh0-cold-results/package-only
 
       - uses: actions/upload-artifact@v4
         with:
