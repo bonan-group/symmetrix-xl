@@ -1,4 +1,4 @@
-"""Cold installed CPU MH0 qualification on Linux, without torch or build tools."""
+"""Cold installed CPU or CUDA 13 sm120 MH0 qualification on Linux, without torch or build tools."""
 
 from __future__ import annotations
 
@@ -8,24 +8,27 @@ import errno
 import hashlib
 import json
 import os
-from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
 import zipfile
+from pathlib import Path
 
 
 def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def block_launches():
-    # Apply before importing even NumPy. Native worker threads inherit the filter.
+def block_launches(*, cuda=False):
     lib = ctypes.CDLL("libseccomp.so.2")
     lib.seccomp_init.restype = ctypes.c_void_p
     ctx = ctypes.c_void_p(lib.seccomp_init(0x7FFF0000))
     assert ctx.value
-    for name in (b"execve", b"execveat", b"socket"):
+    syscalls = [b"execve", b"execveat"]
+    if not cuda:
+        syscalls.append(b"socket")
+    for name in syscalls:
         nr = lib.seccomp_syscall_resolve_name(name)
         assert nr >= 0
         assert lib.seccomp_rule_add(ctx, 0x50000 | errno.EPERM, nr, 0) == 0
@@ -40,9 +43,9 @@ def verify_install(wheel, package):
             for n in archive.namelist()
             if n.startswith(
                 (
-                    "symmetrix/_stage_artifacts/",
-                    "symmetrix/_operator_artifacts/",
-                    "symmetrix/_native_cpu",
+                    f"{package.name}/_stage_artifacts/",
+                    f"{package.name}/_operator_artifacts/",
+                    f"{package.name}/_native_",
                 )
             )
             and not n.endswith("/")
@@ -58,36 +61,89 @@ def verify_install(wheel, package):
             assert archive.read(name) == (package.parent / name).read_bytes(), name
 
 
-def check(case, fixtures, wheel):
-    block_launches()
+def verify_operators(calc, package, *, cuda):
+    operators = package / "_operator_artifacts"
+    catalog = json.loads((operators / "catalog.json").read_bytes())["artifacts"]
+    modules = dict(calc.jit_operator_modules)
+    assert set(modules) == {"R0", "M0", "M1"}
+    modules["R1"] = {
+        "status": calc.jit_status,
+        "origin": calc.jit_origin,
+        "artifact_path": calc.jit_artifact_path,
+        "artifact_id": calc.jit_artifact_id,
+    }
+    identities = {}
+    for op, info in modules.items():
+        # R0 reports its retained origin separately from the plugin fields.
+        origin = info["artifact_origin"] if op == "R0" else info["origin"]
+        assert info["status"] == "loaded" and origin == "prebuilt", (op, info)
+        path = Path(info["artifact_path"])
+        (entry,) = [
+            e
+            for e in catalog
+            if e["operator"] == op and operators / e["installed_relative_path"] == path
+        ]
+        assert entry["checksum"] == "sha256:" + digest(path.read_bytes())
+        identity = entry["identity"]
+        assert identity["precision"] == "float32"
+        assert identity["target"] == ("sm_120" if cuda else "host-isa-x86-64-v3")
+        identities[op] = {
+            "origin": origin,
+            "abi": entry["abi"],
+            "capabilities": entry["capabilities"],
+            "native": info["artifact_id"],
+            "catalog": entry["identity"],
+            "checksum": entry["checksum"],
+        }
+    return identities
+
+
+def check(case, fixtures, wheel, *, cuda=False, package_only=False):
+    if not cuda:
+        block_launches()
     import numpy as np
     from ase import Atoms
+    from symmetrix.policy import PolicyAdmissionError
+
     import symmetrix
     from symmetrix import Symmetrix, jit
     from symmetrix import symmetrix as native
-    from symmetrix.policy import PolicyAdmissionError
 
-    package = Path(symmetrix.__file__).resolve().parent
-    assert (
-        package.is_relative_to(sys.prefix)
-        and Path(native.__file__).resolve().parent == package
-    )
+    frontend = Path(symmetrix.__file__).resolve().parent
+    package = Path(native.__file__).resolve().parent
+    if cuda:
+        # The real loader runs nvidia-smi during import. Block further execs
+        # before calculator construction, and audit the entire process tree.
+        block_launches(cuda=True)
+        assert native._kokkos_default_execution_space() == "Cuda"
+        assert package == frontend.parent / "symmetrix_backend_cuda13_sm120"
+        assert (
+            Path(os.environ["LD_AUDIT"]).resolve().as_posix()
+            in Path("/proc/self/maps").read_text()
+        )
+    else:
+        assert package == frontend
+    assert frontend.is_relative_to(sys.prefix) and package.is_relative_to(sys.prefix)
+    assert not os.getenv("SYMMETRIX_STAGE_PACKAGE_ROOTS")
     verify_install(wheel, package)
     root = package / "_stage_artifacts"
-    assert jit.stage_package_roots() == (root,)
+    roots = (root, frontend / "_stage_artifacts") if cuda else (root,)
+    assert jit.stage_package_roots() == roots
     cache = Path(os.environ["SYMMETRIX_JIT_CACHE"])
     assert not list(cache.iterdir())
     model = fixtures / f"{case}.json"
     model_hash = digest(model.read_bytes())
-    if case == "novel":
-        policy = json.loads((package / "policy/symmetrix-policy-v3.json").read_bytes())
-        (cell,) = [
+    if case == "novel" or package_only:
+        policy = json.loads((frontend / "policy/symmetrix-policy-v3.json").read_bytes())
+        cells = [
             c
             for c in policy["cells"]
             if (c["model_type"], c["backend"], c["precision"])
-            == ("MACE", "host", "float32")
+            == ("MACE", "cuda" if cuda else "host", "float32")
         ]
-        cell["compile_policy"] = "package-only"
+        assert cells
+        for cell in cells:
+            cell["compile_policy"] = "package-only"
         path = cache.parent / "package-only.json"
         path.write_text(json.dumps(policy))
         os.environ["SYMMETRIX_SELECTION_POLICY"] = str(path)
@@ -96,6 +152,7 @@ def check(case, fixtures, wheel):
     resolve = native._resolve_stage_set
 
     def observe(resolution, options):
+        assert not options["requested_roots"]
         result = resolve(resolution, options)
         probes.append(result)
         return result
@@ -104,9 +161,9 @@ def check(case, fixtures, wheel):
     try:
         calc = Symmetrix(str(model), dtype="float32", execution_pipeline="staged")
     except PolicyAdmissionError as error:
-        assert (
-            case == "novel"
-            and "portable/portable missing r1_forward, r1_reverse" in str(error)
+        tier = "sm_120" if cuda else "portable/portable"
+        assert case == "novel" and f"{tier} missing r1_forward, r1_reverse" in str(
+            error
         ), error
         assert probes[-1]["row_package_hits"] == 7 and not any(
             p["compiled"] for p in probes
@@ -115,6 +172,9 @@ def check(case, fixtures, wheel):
         return {"model": model_hash, "refusal": str(error), "package_hits": 7}
 
     assert case != "novel"
+    assert calc.policy_resolution.compile_policy == (
+        "package-only" if package_only else "prepare-on-miss"
+    )
     atoms = Atoms(
         "OHH",
         positions=[[0, 0, 0], [1.13, 0.2, 0.1], [-0.3, 0.93, 0.1]],
@@ -140,6 +200,8 @@ def check(case, fixtures, wheel):
     )
     hit = probes[-1]
     assert hit["row_package_hits"] == 9 and hit["status"] == "ready"
+    assert hit["target"] == ("sm_120" if cuda else "host")
+    assert hit["precision"] == "float32"
     assert not any(
         hit[k]
         for k in (
@@ -163,48 +225,63 @@ def check(case, fixtures, wheel):
         keys[row["stage"]] = key
     assert len(keys) == 9 and set(keys.values()) == {p.name for p in root.iterdir()}
 
-    operators = package / "_operator_artifacts"
-    catalog = json.loads((operators / "catalog.json").read_bytes())["artifacts"]
-    modules = dict(calc.jit_operator_modules)
-    assert set(modules) == {"R0", "M0", "M1"}
-    modules["R1"] = dict(
-        status=calc.jit_status,
-        origin=calc.jit_origin,
-        artifact_path=calc.jit_artifact_path,
-        artifact_id=calc.jit_artifact_id,
-    )
-    identities = {}
-    for op, info in modules.items():
-        assert info["status"] == "loaded" and info["origin"] == "prebuilt"
-        path = Path(info["artifact_path"])
-        (entry,) = [
-            e
-            for e in catalog
-            if e["operator"] == op and operators / e["installed_relative_path"] == path
-        ]
-        assert entry["checksum"] == "sha256:" + digest(path.read_bytes())
-        identities[op] = dict(
-            native=info["artifact_id"],
-            catalog=entry["identity"],
-            checksum=entry["checksum"],
-        )
+    identities = verify_operators(calc, package, cuda=cuda)
     runtimes = {
         line.split()[-1]
         for line in Path("/proc/self/maps").read_text().splitlines()
         if "libgomp" in line
     }
-    assert runtimes == {
-        str(package.parent / "symmetrix_xl.libs/libgomp.so.1")
-    }, runtimes
+    if not cuda:
+        assert runtimes == {
+            str(package.parent / "symmetrix_xl.libs/libgomp.so.1")
+        }, runtimes
     assert not list(cache.iterdir())
     verify_install(wheel, package)
-    return dict(
-        model=model_hash,
-        keys=keys,
-        operators=identities,
-        max_absolute_error=errors,
-        launches=9,
+    return {
+        "model": model_hash,
+        "keys": keys,
+        "stage_hits": hit["row_package_hits"],
+        "compiled": sum(p["compiled"] for p in probes),
+        "fallbacks": calc.evaluator.factorized_fallback_evaluation_count,
+        "extension_sha256": digest(Path(native.__file__).read_bytes()),
+        "properties": {name: np.asarray(calc.results[name]).tolist() for name in props},
+        "compile_policy": calc.policy_resolution.compile_policy,
+        "operators": identities,
+        "max_absolute_error": errors,
+        "launches": 9,
+    }
+
+
+def cuda_environment(tmp, guard):
+    nvidia_smi = shutil.which("nvidia-smi")
+    if not nvidia_smi:
+        raise RuntimeError("CUDA qualification requires nvidia-smi")
+    (Path(tmp) / "nvidia-smi").symlink_to(nvidia_smi)
+    return {
+        "SYMMETRIX_BACKEND": "cuda13-sm120",
+        "LD_AUDIT": str(guard.resolve(strict=True)),
+        "CUDA_CACHE_DISABLE": "1",
+    }
+
+
+def verify_nvrtc_guard(guard):
+    # A missing or ineffective audit library is otherwise silently ignored.
+    probe = subprocess.run(
+        [
+            sys.executable,
+            "-I",
+            "-B",
+            "-c",
+            'import ctypes; ctypes.CDLL("libnvrtc.so.13").nvrtcCompileProgram(None, 0, None)',
+        ],
+        env={"LD_AUDIT": str(guard.resolve(strict=True))},
+        check=False,
+        capture_output=True,
+        timeout=10,
     )
+    assert (
+        probe.returncode == 86 and b"unexpected nvrtcCompileProgram" in probe.stderr
+    ), probe
 
 
 def main():
@@ -215,14 +292,40 @@ def main():
     parser.add_argument("--wheel", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--case", choices=["A", "B", "novel"], help=argparse.SUPPRESS)
+    parser.add_argument(
+        "--cuda-guard",
+        type=Path,
+        help="Qualify the CUDA 13 sm120 add-on using the compiled nvrtc_compile_guard.c audit library.",
+    )
+    parser.add_argument(
+        "--package-only",
+        action="store_true",
+        help="Require package-only policy also for positive cases.",
+    )
     args = parser.parse_args()
+    cuda = args.cuda_guard is not None
     if args.case:
-        result = check(args.case, args.fixtures, args.wheel)
+        result = check(
+            args.case,
+            args.fixtures,
+            args.wheel,
+            cuda=cuda,
+            package_only=args.package_only,
+        )
+        if cuda:
+            from symmetrix import symmetrix as native
+
+            if native._kokkos_is_initialized():
+                native._finalize_kokkos()
         args.output.write_text(json.dumps(result, indent=2))
         return
 
     out = args.output.resolve()
     out.mkdir(parents=True, exist_ok=True)
+    flags = ["--package-only"] if args.package_only else []
+    if cuda:
+        verify_nvrtc_guard(args.cuda_guard)
+        flags.extend(["--cuda-guard", str(args.cuda_guard.resolve())])
     results = {}
     for case in ("A", "B", "novel"):
         with tempfile.TemporaryDirectory() as tmp:
@@ -243,6 +346,7 @@ def main():
                     "-I",
                     "-B",
                     str(Path(__file__).resolve()),
+                    *flags,
                     "--case",
                     case,
                     "--wheel",
@@ -259,7 +363,11 @@ def main():
                     PATH=tmp,
                     HOME=tmp,
                     TMPDIR=tmp,
-                    SYMMETRIX_BACKEND="cpu",
+                    **(
+                        cuda_environment(tmp, args.cuda_guard)
+                        if cuda
+                        else {"SYMMETRIX_BACKEND": "cpu"}
+                    ),
                     SYMMETRIX_JIT_CACHE=str(cache),
                     OMP_NUM_THREADS="1",
                     KOKKOS_NUM_THREADS="1",
@@ -268,13 +376,29 @@ def main():
                 ),
             )
             calls = trace.read_text()
-            assert calls.count("execve") == 1 and "socket(" not in calls, calls
+            if cuda:
+                launches = [line for line in calls.splitlines() if "execve" in line]
+                assert len(launches) >= 2 and any(
+                    f'"{tmp}/nvidia-smi"' in line for line in launches
+                )
+                for line in launches[1:]:
+                    assert f'"{tmp}/nvidia-smi"' in line or (
+                        f'"{tmp}/rocminfo"' in line and "ENOENT" in line
+                    ), line
+            else:
+                assert calls.count("execve") == 1 and "socket(" not in calls, calls
             assert not list(cache.iterdir())
             results[case] = json.loads(dest.read_bytes())
     assert len({r["model"] for r in results.values()}) == 3
     for key in ("keys", "operators"):
         assert results["A"][key] == results["B"][key]
-    print("Qualified CPU MH0 wheel", args.wheel.name, digest(args.wheel.read_bytes()))
+    print(
+        "Qualified",
+        "CUDA" if cuda else "CPU",
+        "MH0 wheel",
+        args.wheel.name,
+        digest(args.wheel.read_bytes()),
+    )
 
 
 if __name__ == "__main__":
