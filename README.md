@@ -14,7 +14,7 @@ CPUs and GPUs. Install the Python package as `symmetrix-xl` and import it as
 
 ![Symmetrix-XL and upstream Symmetrix throughput in million atom-steps per second on RTX 5090 and A100](docs/figures/symmetrix-xl-release-performance.png)
 
-On December 16, 2026, Symmetrix-XL v0.3.0 staged (build `ea530d31`)
+Symmetrix-XL v0.3.0 staged mode (build `ea530d31`)
 reached 2.225 million atom-steps/s on the RTX 5090 and 0.894 on the A100.
 Upstream Symmetrix v0.3.0 reached 1.437 and 0.867, respectively. Both
 series measure complete FP32 ASE energy, forces, and stress calls for
@@ -82,7 +82,7 @@ neighbor-list skin.
 | Symmetrix-XL standard streaming | 1,250,235 | 486,680 |
 | Symmetrix-XL tiled streaming | 11,240,455 | 4,152,920 |
 
-Tiled streaming is an explicitly enabled capacity mode; standard streaming
+Tiled execution is an explicitly enabled capacity mode; standard streaming
 remains the default. The table records the largest successful capacity
 probes under the paper's protocol. On 64 A800 GPUs, tiled streaming weak-scaled
 to 703.04 million atoms at 93.81% efficiency.
