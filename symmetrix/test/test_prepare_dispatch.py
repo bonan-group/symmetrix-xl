@@ -393,8 +393,11 @@ def _polar_mh1_backbone_model(tmp_path):
 def test_prepare_executes_real_polar_stage_bundle(tmp_path, monkeypatch, precision):
     """``stages=True`` on a polar model prepares its backbone's whole stage set."""
 
+    import symmetrix
     from symmetrix.mh1_pipeline_stages import stage_order
 
+    loaded = str(symmetrix._backend_build_info()["backend"])
+    backend = "host" if loaded == "cpu" else loaded
     _, path = _polar_mh1_backbone_model(tmp_path)
     cache_root = tmp_path / "jit-cache"
     cache_root.mkdir(mode=0o700)
@@ -405,7 +408,7 @@ def test_prepare_executes_real_polar_stage_bundle(tmp_path, monkeypatch, precisi
         raise AssertionError("the whole-module path must not run for --stages")
 
     monkeypatch.setattr(prepare, "_prepare_mh1_module", unreachable_module)
-    report = prepare_model(path, stages=True, precision=precision)
+    report = prepare_model(path, backend=backend, stages=True, precision=precision)
 
     assert report.model_type == "MACE_Polar"
     assert report.pipeline == "polar"
@@ -416,8 +419,10 @@ def test_prepare_executes_real_polar_stage_bundle(tmp_path, monkeypatch, precisi
     assert len(report.artifacts) == len(report.stages)
     assert set(report.stage_variants) == set(report.stages)
     assert set(report.stage_variants.values()) == {"baseline"}
+    suffix = {"host": ".so", "cuda": ".cubin", "hip": ".hsaco"}[backend]
     for artifact in report.artifacts:
         assert artifact.is_file() and artifact.stat().st_size > 0
+        assert artifact.suffix == suffix
         # Hash-addressed under the task's own stage cache.
         assert cache_root in artifact.parents
     assert [

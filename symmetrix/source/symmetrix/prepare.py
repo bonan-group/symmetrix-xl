@@ -569,25 +569,6 @@ def _mh1_pending_slots(prepared_stages: set[str]) -> list[dict[str, Any]]:
     return pending
 
 
-def _mh1_stage_evaluator(model_path: Path, precision: str):
-    """Native MH1 evaluator, only needed for the sm_120 stage target."""
-
-    from . import symmetrix as native
-
-    evaluator_name = (
-        "MACENonlinearKokkos" if precision == "float64" else "MACENonlinearKokkosFloat"
-    )
-    evaluator_class = getattr(native, evaluator_name, None)
-    if evaluator_class is None:
-        raise RuntimeError(  # noqa: TRY004
-            "this Symmetrix build does not provide the requested MH1 evaluator "
-            f"({evaluator_name}); rebuild it with the active source tree"
-        )
-    if not native._kokkos_is_initialized():
-        native._init_kokkos()
-    return evaluator_class(str(model_path))
-
-
 def _prepare_mh1_stages(
     model_path: Path,
     model_data: dict[str, Any],
@@ -608,14 +589,18 @@ def _prepare_mh1_stages(
     from . import family_registry
     from .pipeline_artifacts import resolve_staged_stage_set
 
-    entry = family_registry.declared_registry().by_key("MACE_Nonlinear")
+    model_type = str(model_data["model_type"])
+    entry = family_registry.declared_registry().by_key(model_type)
     staged_decl = family_registry.staged_of(entry)
     stage_order = family_registry.resolve_symbol(staged_decl.stage_sequence)
-    evaluator = (
-        _mh1_stage_evaluator(model_path, precision)
-        if backend in ("cuda", "hip")
-        else None
-    )
+    evaluator = None
+    if backend in ("cuda", "hip"):
+        from . import symmetrix as native
+
+        evaluator_class = family_registry.resolve_evaluator_class(
+            entry, model_type=model_type, dtype=precision, native=native
+        )
+        evaluator = evaluator_class(str(model_path))
     selection = resolve_staged_stage_set(
         entry,
         model_data,
