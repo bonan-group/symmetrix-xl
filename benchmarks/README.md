@@ -106,3 +106,74 @@ archival. User-facing, current performance claims belong in the README or
 documentation and must state the workload and hardware context. A raw artifact
 may be added to version control only when a focused test consumes it as a stable
 fixture; test fixtures belong with that test rather than in `.artifacts`.
+
+## Four-way MH0 molecular dynamics
+
+The example in `mh0_batch_md.py` uses one `JoinedBatchEvaluator` for a fixed
+group of unconstrained ASE cells. Run from the repository root with a verified
+installation and an exported MH0 model that supports Sr, Ti and O.
+
+```python
+from ase import units
+from ase.build import bulk
+from symmetrix import JoinedBatchEvaluator, Symmetrix
+from benchmarks.mh0_batch_md import joined_nve
+
+calc = Symmetrix("model.json", dtype="float32", execution_pipeline="staged",
+                 streamed_edges="direct", execution_profile="capacity",
+                 neighbor_skin=0.5, joined_neighbor_skin=0.5)
+batch = JoinedBatchEvaluator(calc)
+cells = [bulk("Ti", "hcp", a=2.95, c=4.68).repeat((2, 2, n)) for n in (2, 3, 4)]
+for i, atoms in enumerate(cells):
+    atoms.positions[0, 0] += 0.01 * (i + 1)
+    atoms.set_velocities(0.001 * atoms.positions)
+for step, results in enumerate(joined_nve(batch, cells, steps=5, dt=0.5 * units.fs)):
+    print(step + 1, [result["energy"] for result in results])
+```
+
+Each step advances the original positions and momenta by velocity Verlet.
+Treat returned forces and the cells as read-only until the next step.
+Use at least two distinct cells with full-rank lattices for stress.
+The helper attaches one `Source` per cell. Copies preserve that token, so
+assign a new one when branching into independent replicas. Restore the same
+token by trajectory ID after converting a frame through a format that drops
+`Atoms.info`. Avoid writing opaque tokens to trajectory files. The underlying
+evaluator returns results in input order. Keep order stable for graph reuse.
+
+For the benchmark, initialize the JIT cache separately if necessary. Use
+`matscipy`, select the backend before import, choose a free physical core, and
+run each arm in a fresh process. The following assumes CPU 4 is free.
+
+```bash
+export SYMMETRIX_BACKEND=cpu SYMMETRIX_JIT_CACHE="$PWD/benchmarks/.artifacts/md-jit"
+export OMP_NUM_THREADS=1 KOKKOS_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+export MKL_NUM_THREADS=1 BLIS_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1 OMP_PROC_BIND=false
+python tools/symmetrix_build.py verify
+for arm in reference joined serial oneshot; do
+    timeout -k 1 57 taskset -c 4 python benchmarks/mh0_batch_md.py model.json "$arm" \
+        --repeat 2 --steps 24 --rebuild
+done
+timeout -k 1 57 taskset -c 4 python benchmarks/mh0_batch_md.py model.json joined --check --mixed
+```
+
+The reference repeats one displaced periodic SrTiO3 cell 2×2×1, including
+momenta. The other arms evaluate four independent copies. Both use host
+neighbor lists, matched skins, energy, forces and stress. Divide the reference
+Use `--neighbors automatic` to measure the deployment default separately.
+A standalone CUDA cell can select Kokkos while joining uses host lists.
+mean microseconds by the joined mean separately for position updates and
+fixed-cell NVE. A ratio of at least 0.90 passes. Check the per-cell directed
+active and candidate counts before comparing. Two warm steps precede each
+loop. Rebuilds use alternating displacements of 0.6 times the skin.
+Use `--check` separately for three-step independent parity and reordered,
+strained, partially periodic and displaced frames. Use `--profile PREFIX`
+only for attribution. `--pipeline whole-module` selects a diagnostic control.
+
+The optional `torchsim` arm uses `torch-sim-atomistic==0.7.0` and PyTorch
+in a separate dependency environment. It runs the low-level NVE integrator
+on a fixed packed state in float64, retaining the requested model precision.
+It checks final positions, momenta, energy, forces and stress against the
+plain driver. Its synchronized bridge copies positions and trajectory IDs
+to the host and returns model results to the state device. The adapter is
+only for this example's fixed cells, ordering and composition. Dynamic
+rebatching, cell dynamics, constraints and gradients are outside its scope.

@@ -1,0 +1,82 @@
+"""Check the example driver against independent ASE dynamics."""
+
+from pathlib import Path
+
+import numpy as np
+import pytest
+from ase.calculators.lj import LennardJones
+from ase.md.verlet import VelocityVerlet
+
+
+@pytest.fixture
+def driver(monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1]))
+    import mh0_batch_md
+
+    return mh0_batch_md
+
+
+class Independent:
+    def evaluate(self, cells, properties):
+        results = []
+        for cell in cells:
+            calc = LennardJones()
+            calc.calculate(cell, list(properties))
+            results.append(calc.results)
+        return results
+
+
+def test_nve_matches_independent_verlet(driver):
+    cells = driver.workload(1, 3, True)
+    refs = [c.copy() for c in cells]
+    for ref in refs:
+        ref.calc = LennardJones()
+    dynamics = [VelocityVerlet(ref, driver.DT) for ref in refs]
+    for results in driver.joined_nve(Independent(), cells, 3):
+        for c, d, r in zip(cells, dynamics, results, strict=True):
+            d.run(1)
+            np.testing.assert_allclose(
+                c.positions, d.atoms.positions, atol=1e-13, rtol=0
+            )
+            np.testing.assert_allclose(
+                c.get_momenta(), d.atoms.get_momenta(), atol=1e-13, rtol=0
+            )
+            np.testing.assert_allclose(r["forces"], d.atoms.get_forces())
+            np.testing.assert_allclose(r["stress"], d.atoms.get_stress())
+            assert r["energy"] == pytest.approx(d.atoms.get_potential_energy())
+
+
+def test_reject_aliases_and_source_changes(driver):
+    from symmetrix.batch import SOURCE_KEY
+
+    cells = driver.workload(1, 2, False)
+    with pytest.raises(ValueError, match="distinct cells"):
+        next(driver.joined_nve(Independent(), cells[:1] * 2, 1))
+    walk = driver.joined_nve(Independent(), cells, 2)
+    next(walk)
+    with pytest.raises(ValueError, match="distinct Source"):
+        next(driver.joined_nve(Independent(), [cells[0], cells[0].copy()], 1))
+    del cells[0].info[SOURCE_KEY]
+    with pytest.raises(ValueError, match="identity"):
+        next(walk)
+
+
+def test_optional_bridge_packing_and_stress(driver):
+    torch = pytest.importorskip("torch")
+    pytest.importorskip("torch_sim")
+    from torch_sim.io import atoms_to_state
+    from mh0_torchsim import JoinedModel
+
+    cells = driver.workload(1, 3, True)
+    model = JoinedModel(Independent(), cells, torch.device("cpu"))
+    state = atoms_to_state(cells, device=model.device, dtype=model.dtype)
+    state.system_extras["trajectory"] = torch.arange(len(cells))
+    outputs = model(state)
+    assert outputs["energy"].shape == (3,)
+    assert outputs["forces"].shape == (30, 3)
+    for atoms, stress in zip(cells, outputs["stress"], strict=True):
+        atoms.calc = LennardJones()
+        np.testing.assert_allclose(stress.numpy(), atoms.get_stress(voigt=False))
+    state.system_extras["trajectory"] = torch.arange(len(cells)).flip(0)
+    with pytest.raises(ValueError, match="repacking"):
+        model(state)
