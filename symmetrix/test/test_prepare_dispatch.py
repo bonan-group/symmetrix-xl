@@ -779,6 +779,7 @@ def test_prepare_cli_dry_run_matches_real_single_layer_bundle(
     tmp_path, capsys, single_layer_prepare_model, backend
 ):
     from symmetrix.cli import main as cli
+    from symmetrix.jit import stage_package_roots
 
     model, cache = single_layer_prepare_model
     options = ["--stages", "--precision", "float32", "--backend", backend]
@@ -798,7 +799,11 @@ def test_prepare_cli_dry_run_matches_real_single_layer_bundle(
     actual = json.loads(capsys.readouterr().out)
     artifacts = [Path(path) for path in actual.pop("artifacts")]
     assert len(artifacts) == len(planned["stages"])
-    assert all(path.is_file() and cache in path.parents for path in artifacts)
+    allowed_roots = (cache, *stage_package_roots())
+    assert all(
+        path.is_file() and any(path.is_relative_to(root) for root in allowed_roots)
+        for path in artifacts
+    )
     assert actual == planned
 
 

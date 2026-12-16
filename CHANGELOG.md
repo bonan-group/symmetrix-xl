@@ -2,7 +2,7 @@
 
 All notable changes to Symmetrix-XL are documented in this file.
 
-## 0.3.0 - Unreleased
+## 0.3.0 - 2026-12-16
 
 ### Breaking changes and migration
 
