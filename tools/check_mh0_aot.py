@@ -6,6 +6,7 @@ import argparse
 import ctypes
 import errno
 import hashlib
+from importlib import metadata
 import json
 import os
 import shutil
@@ -266,22 +267,39 @@ def cuda_environment(tmp, guard):
 
 def verify_nvrtc_guard(guard):
     # A missing or ineffective audit library is otherwise silently ignored.
-    probe = subprocess.run(
-        [
-            sys.executable,
-            "-I",
-            "-B",
-            "-c",
-            'import ctypes; ctypes.CDLL("libnvrtc.so.13").nvrtcCompileProgram(None, 0, None)',
-        ],
-        env={"LD_AUDIT": str(guard.resolve(strict=True))},
-        check=False,
-        capture_output=True,
-        timeout=10,
-    )
-    assert (
-        probe.returncode == 86 and b"unexpected nvrtcCompileProgram" in probe.stderr
-    ), probe
+    libraries = []
+    try:
+        nvrtc = metadata.distribution("nvidia-cuda-nvrtc")
+    except metadata.PackageNotFoundError:
+        pass
+    else:
+        libraries.append(str(nvrtc.locate_file("nvidia/cu13/lib/libnvrtc.so.13")))
+    try:
+        ctypes.CDLL("libnvrtc.so.13")
+    except OSError:
+        if not libraries:
+            raise
+    else:
+        libraries.append("libnvrtc.so.13")
+    for library in libraries:
+        probe = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-B",
+                "-c",
+                "import ctypes, sys; ctypes.CDLL(sys.argv[1]).nvrtcCompileProgram(None, 0, None)",
+                library,
+            ],
+            env={"LD_AUDIT": str(guard.resolve(strict=True))},
+            check=False,
+            capture_output=True,
+            timeout=10,
+        )
+        assert (
+            probe.returncode == 86 and b"unexpected nvrtcCompileProgram" in probe.stderr
+        ), probe
+        print("Blocked nvrtcCompileProgram in", library)
 
 
 def main():
@@ -338,6 +356,8 @@ def main():
                     "/usr/bin/strace",
                     "-f",
                     "-qq",
+                    "-s",
+                    "4096",
                     "-e",
                     "trace=execve,execveat,socket",
                     "-o",
