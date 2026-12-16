@@ -1954,12 +1954,11 @@ std::string render_stage_source(
                     "foundation stage " + kind
                     + " variant 'eb_tiled' is host-only; "
                       "request it on the host target");
-            return spell(device_source(
-                render_r1_stage_source(
-                    model, kind, variant, edge_tile,
-                    scalar_kind == 1u && scalar_size == 4u
-                        && (target == "sm_120"
-                            || (target == "sm_80" && kind == "r1_forward")))));
+            const bool allow_warp_rows = scalar_kind == 1u && scalar_size == 4u
+                && (kind == "r1_forward" ? stageidentity::is_cuda_target(target)
+                                         : target == "sm_120");
+            return spell(device_source(render_r1_stage_source(
+                model, kind, variant, edge_tile, allow_warp_rows)));
         }
         if (variant == "baseline")
             return spell(kind == "r1_forward"
