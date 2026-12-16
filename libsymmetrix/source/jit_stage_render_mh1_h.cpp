@@ -7289,11 +7289,11 @@ std::string mh1_node_program_node_block_reverse_body_tile(
             "            pre_gate_adjoint, linear_parameters + "
         + std::to_string(contract.linear_1.pack_offset)
         + ",\n            message_adjoint, node, nodes);\n";
+    // The monolithic tile already declared both normalization scalars
+    // above. Only the separately launched density phase needs its own.
     if (!layer_zero && contract.linear_res.bias_count != 0)
-        text += density_line + normalization_line
-            + mh1_node_program_dot_density_phase_body(
-                  contract, "        ", "node + tile_first",
-                  "resident_stride");
+        text += mh1_node_program_dot_density_phase_body(
+            contract, "        ", "node + tile_first", "resident_stride");
     if (!layer_zero) {
         text += "        mh1_node_program_linear_up_reverse(\n"
                 "            up_adjoint_row, linear_parameters + "
