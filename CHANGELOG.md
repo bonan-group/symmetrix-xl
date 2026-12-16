@@ -40,15 +40,19 @@ execution. Staged execution is opt-in.
 - Added opt-in staged execution in ASE (`execution_pipeline="staged"`) and the
   Python `Pipeline` API. On the 5,000-atom FP32 SrTiO₃ benchmark, staged
   execution is **4.03× as fast on an RTX 5090** and **2.03× as fast on one
-  Ryzen 9 9950X3D2 core** as v0.3.0 whole-module execution. Staged execution
+  Ryzen 9 9950X3D2 core** as v0.3.0 whole-module execution. The comparison uses
+  the staged `capacity` profile and the whole-module `speed` profile. Staged execution
   supports a subset of whole-module features. For example, staged MACEField
   and MACELES are limited to FP32. Whole-module execution is the default. See
   model, precision, property, and backend coverage in the
   [execution support matrix](docs/reference/execution_support_matrix.md).
 - Stage artifacts use a source-keyed cache. Cold preparation compiles missing
   stages with up to four workers by default. A standalone stage-package builder
-  can precompile stages for a selected model and target. Standard CPU and CUDA
-  wheels support staged execution through runtime preparation.
+  can precompile stages for a selected model and target. The portable CPU and
+  CUDA 13 `sm_120` release wheels include FP32 MH0 stages for compatible model
+  contracts. Other models can prepare missing stages at runtime.
+- Fixed Polar backbone preparation through `symmetrix prepare --stages` and
+  `prepare_model(..., stages=True)` on accelerator backends.
 - Added staged MH-0 and MH-1 LAMMPS execution through
   `execution_stage_pipeline staged`, with fixed-workspace staged MH-0 on
   qualified CUDA configurations. Added an optional deterministic reverse for
@@ -64,7 +68,7 @@ execution. Staged execution is opt-in.
   in staged MH-0 and MH-1. Warm FP32 ASE evaluation on the 5,000-atom SrTiO3
   workload reaches 104.217 µs/atom on one CPU core and 0.479 µs/atom on an
   RTX 5090. The [README](README.md#demonstrated-speed) compares these staged
-  timings with the published v0.2.0 direct-execution results.
+  timings with the published Symmetrix-XL v0.2.0 direct-execution results.
 - Added the A100 opt-in `SYMMETRIX_STAGED_FUSED_FP16_GEMM=1` for eligible
   FP32 staged MH-0 products. Out-of-range operands raise an error before
   results are returned.

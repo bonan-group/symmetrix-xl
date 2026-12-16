@@ -131,10 +131,11 @@ Catalog presence proves build availability, not current runtime
 qualification. Use the same option in a source build to avoid compilation on
 first use of those layouts. A custom MACE layout still compiles into the
 per-user cache when a matching compiler is available.
-For MACE, use `off` for a minimal compiler-dependent build or `full` to opt into
-all 32 verified foundation R1/R0/M0/M1 artifacts. Full is not currently a
-publication default because no cross-backend size, build-time, and first-call
-release budgets have been accepted.
+For MACE, use `off` to omit prebuilt operators or `full` to build the full
+foundation R1/R0/M0/M1 catalog. The portable CPU and CUDA 13 `sm_120` release
+wheel builds use `full` and include nine FP32 MH0 stage artifacts for compatible
+model contracts. Other CUDA release wheels use `r0`. See
+{doc}`/reference/build_frontend` for the installed payload and cache behavior.
 
 `uv` must be installed before this sequence. Activating `.venv` is required:
 the helper intentionally installs into the Python interpreter that invoked it.

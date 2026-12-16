@@ -16,7 +16,10 @@ brew install gcc uv
 
 ## Build and install
 
-On Apple silicon the ordinary install builds the Metal layer; no build options are needed. The commands below clone the repository with its submodules, create a fresh virtual environment, and build the extension, which takes a few minutes. The `mace` extra installs `mace-torch`, which is needed only to convert models.
+On Apple silicon the ordinary install builds the Metal layer. The commands
+below clone the repository with its submodules, create a virtual environment,
+and build the extension. The `mace` extra installs `mace-field-torch` for
+checkpoint conversion.
 
 ```bash
 git clone --recursive https://github.com/bonan-group/symmetrix-xl.git
@@ -55,7 +58,8 @@ symmetrix_extract_mace --model mace_agnesi_medium.model --output mace_agnesi_med
 
 ## Run
 
-Pass `metal=True` together with `dtype="float32"`; Metal has no FP64 arithmetic, so the backend is FP32 only.
+Pass `metal=True` together with `dtype="float32"` and use whole-module
+execution, the calculator default. Metal has no staged route.
 
 ```python
 from ase.build import bulk
@@ -75,6 +79,7 @@ print(atoms.get_forces()[:3])
 ## Check the installation
 
 ```bash
+uv pip install pytest
 python -m pytest symmetrix/test/test_metal_execution.py
 ```
 
@@ -88,7 +93,7 @@ Benchmarks on a laptop are sensitive to other GPU and CPU load. Animated wallpap
 
 ## Limitations
 
-- FP32 only.
+- FP32 whole-module execution only.
 - Two-interaction standard MACE models only. `metal=True` rejects MACEField, MACE-MH-1 (`MACE_Nonlinear`), and single-layer models, which have not been qualified on the Metal stages; evaluate them on the CPU.
 - Edge spherical harmonics up to `l_max` 3, the same limit as the generated `streamed_edges="direct"` path on the CPU and CUDA. This covers the MACE-MP-0, MP-0b3, OMAT-0, and OFF23 foundation models. `metal=True` rejects higher degrees, which run on the CPU through direct execution. The fastest R1 edge kernel needs a channel count that is a multiple of 32; other channel counts use a slower per-edge kernel.
 - No fixed-workspace tiled plans (`use_tiled_execution=True`), which are a CUDA capacity feature.

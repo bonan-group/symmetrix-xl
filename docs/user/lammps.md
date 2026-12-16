@@ -58,8 +58,8 @@ the frontend; select packages with `--lammps-package` instead of passing
 plugin by default and MACE through the native monolith direct route. Staged
 execution is an explicit opt-in for both families. For a single-rank host
 smoke test, save the following as `in.staged` alongside an admitted two-layer
-compact model `model.json` and a periodic `system.data` with two atom types
-ordered H then O:
+FP32 MACE-MH-1 export `model.json` containing the `native_tree_stage` block.
+Use a periodic `system.data` with two atom types ordered H then O.
 
 ```text
 units metal
@@ -76,6 +76,16 @@ Run this with a host Kokkos LAMMPS build that includes the Symmetrix pair style:
 ```bash
 export SYMMETRIX_JIT_CACHE="$HOME/.cache/symmetrix/execution-jit"
 lmp -k on t 2 -in in.staged
+```
+
+For a two-layer MH0 export, append `${jit_arguments}` to the example's
+`pair_style` line. Prepare and pass the R1, M0, and R0 operator arguments
+before running the input.
+
+```bash
+jit_arguments=$(symmetrix_prepare_jit_host_artifact --model model.json \
+  --precision float32 --lammps-arguments)
+lmp -k on t 2 -var jit_arguments "$jit_arguments" -in in.staged
 ```
 
 The current keywords are `execution_stage_pipeline staged|whole-module`,
@@ -230,19 +240,14 @@ bytes against 26,183,870,055 available. Both commands finished inside the
 benchmark's 60-second wall budget (17.8 s for the tiled arm and 13.5 s for the
 refused untiled arm).
 
-Staged execution admits field-free foundation models only. A MACEField model is
-refused before any stage is compiled: under `mpi_message_passing` by
-`execution_stage_pipeline staged does not support MACEField models under
-mpi_message_passing`, and on one rank with `no_domain_decomposition` the
-generated rank-2 model of the LAMMPS MACEField test by the stage resolution,
-`foundation R1 channels: 4 must be a multiple of 32`. A field-coupled evaluator
-is refused by `Foundation pipeline evaluation does not support this MACE model
-family`, because the field-coupled H1 pass and its split product/linear-up
-weights are not part of the stage sequence.
-Dispersion is outside the pair style for the same reason: the package's native
-D2, D3, and FourierD3 corrections are ASE-calculator corrections with no
-`pair_style` keyword, so a LAMMPS run adds dispersion only through
-`hybrid/overlay` with the LAMMPS `pair_style dispersion/d3` from EXTRA-PAIR.
+Staged MACEField admission requires a compatible two-layer FP32 export and one
+rank with `no_domain_decomposition`. Tiling and `mpi_message_passing` refuse
+field models. Stage resolution also checks the model shape, including the
+requirement for R1 channels to be a multiple of 32. See the
+{doc}`/reference/execution_support_matrix` for qualification scope.
+The pair style's `dispersion d3` option serves eligible standard MACE models
+and refuses MACEField. Symmetrix-XL's D2 and FourierD3 corrections are ASE
+calculator features.
 
 An optional source-free stage package can be prepared after a native build:
 
