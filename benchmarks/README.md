@@ -177,3 +177,12 @@ plain driver. Its synchronized bridge copies positions and trajectory IDs
 to the host and returns model results to the state device. The adapter is
 only for this example's fixed cells, ordering and composition. Dynamic
 rebatching, cell dynamics, constraints and gradients are outside its scope.
+
+For a dedicated staged MH0 calculator, try `joined_nve(batch, cells, steps=5,
+fixed_group=True)` or benchmark with `--fixed-group`. This experiment caches
+input validation and calls the internal joined path on subsequent matching
+frames. It requires an exclusively owned calculator with immutable configuration
+and no `native_atoms` threshold. A change in order, identity, species, cell,
+PBC or metadata keys triggers regular admission. Positions always pass
+through the evaluator's usual neighbor and graph checks. Keep this option
+off for shared or reconfigured calculators.

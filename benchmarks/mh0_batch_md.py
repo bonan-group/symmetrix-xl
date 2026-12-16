@@ -30,7 +30,40 @@ def nve_step(cells, results, evaluate, dt=DT):
     return results
 
 
-def joined_nve(batcher, cells, steps, dt=DT):
+def _fixed_evaluation(batch):
+    """Cache admission only for an exclusively owned, immutable MH0 calculator."""
+    from symmetrix.batch import SOURCE_KEY
+
+    calc = batch.calculator
+    if calc.staged_mechanism != "foundation-cursor" or batch.native_atoms is not None:
+        raise ValueError("fixed groups require staged MH0 without native routing")
+    fixed_key = None
+
+    def evaluate(frames):
+        nonlocal fixed_key
+        # Never cache neighbor eligibility. The regular joined implementation
+        # still checks displacement, image shifts, tuning and graph generations.
+        key = tuple(
+            (
+                id(c),
+                c.info[SOURCE_KEY],
+                c.numbers.tobytes(),
+                c.pbc.tobytes(),
+                c.cell.array.tobytes(),
+                tuple(c.info),
+            )
+            for c in frames
+        )
+        if fixed_key == key:
+            return batch.evaluate_joined(frames, PROPERTIES, "staged")
+        results = batch.evaluate(frames, PROPERTIES)
+        fixed_key = key
+        return results
+
+    return evaluate
+
+
+def joined_nve(batcher, cells, steps, dt=DT, *, fixed_group=False):
     """Mutate caller-owned ASE cells in fixed order, yielding E/F/stress after each step."""
     from symmetrix.batch import SOURCE_KEY, Source
 
@@ -50,6 +83,8 @@ def joined_nve(batcher, cells, steps, dt=DT):
     def evaluate(frames):
         return batcher.evaluate(frames, PROPERTIES)
 
+    if fixed_group:
+        evaluate = _fixed_evaluation(batcher)
     results = evaluate(cells)
     for _ in range(steps):
         if tuple(c.info.get(SOURCE_KEY) for c in cells) != sources:
@@ -128,6 +163,11 @@ def run(args, barrier=None):
         if args.arm != "oneshot":
             batch = JoinedBatchEvaluator(calc)
 
+    if getattr(args, "fixed_group", False) and (
+        args.arm != "joined" or args.pipeline != "staged"
+    ):
+        raise ValueError("--fixed-group needs staged joined evaluation")
+    fixed = _fixed_evaluation(batch) if getattr(args, "fixed_group", False) else None
     single_counts = np.zeros(3, dtype=int)
 
     def singles(frames, calculators):
@@ -157,6 +197,8 @@ def run(args, barrier=None):
         return out
 
     def evaluate(frames):
+        if fixed:
+            return fixed(frames)
         if batch:
             return batch.evaluate(frames, PROPERTIES)
         if args.arm == "oneshot":
@@ -330,6 +372,11 @@ if __name__ == "__main__":
         help="Write separate cProfile data for each warm loop (diagnostics only)",
     )
     parser.add_argument("--neighbors", choices=["host", "automatic"], default="host")
+    parser.add_argument(
+        "--fixed-group",
+        action="store_true",
+        help="Experimentally reuse admission for a dedicated staged joined group",
+    )
     parser.add_argument("--mixed", action="store_true")
     parser.add_argument("--check", action="store_true")
     parser.add_argument("--rebuild", action="store_true")

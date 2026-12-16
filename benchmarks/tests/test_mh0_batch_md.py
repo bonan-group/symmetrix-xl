@@ -64,8 +64,8 @@ def test_reject_aliases_and_source_changes(driver):
 def test_optional_bridge_packing_and_stress(driver):
     torch = pytest.importorskip("torch")
     pytest.importorskip("torch_sim")
-    from torch_sim.io import atoms_to_state
     from mh0_torchsim import JoinedModel
+    from torch_sim.io import atoms_to_state
 
     cells = driver.workload(1, 3, True)
     model = JoinedModel(Independent(), cells, torch.device("cpu"))
@@ -80,3 +80,45 @@ def test_optional_bridge_packing_and_stress(driver):
     state.system_extras["trajectory"] = torch.arange(len(cells)).flip(0)
     with pytest.raises(ValueError, match="repacking"):
         model(state)
+
+
+def test_fixed_group_readmits_structure_changes(driver):
+    from types import SimpleNamespace
+
+    from symmetrix.batch import SOURCE_KEY, Source
+
+    class CountingBatch(Independent):
+        calculator = SimpleNamespace(staged_mechanism="foundation-cursor")
+        native_atoms = None
+        admissions = 0
+
+        def evaluate(self, cells, properties):
+            self.admissions += 1
+            return super().evaluate(cells, properties)
+
+        def evaluate_joined(self, cells, properties, arm):
+            assert arm == "staged"
+            return super().evaluate(cells, properties)
+
+    batch = CountingBatch()
+    cells = driver.workload(1, 2, True)
+    for c in cells:
+        c.info[SOURCE_KEY] = Source()
+    evaluate = driver._fixed_evaluation(batch)
+    evaluate(cells)
+    cells[0].positions[0, 0] += 0.01
+    evaluate(cells)
+    assert batch.admissions == 1
+    cells.reverse()
+    evaluate(cells)
+    cells[1].pbc[0] = False
+    evaluate(cells)
+    cells[0].cell[1, 0] += 0.1
+    evaluate(cells)
+    cells[0].numbers[1] = 8
+    evaluate(cells)
+    cells[0].info[SOURCE_KEY] = Source()
+    evaluate(cells)
+    cells[0].info["total_charge"] = 1.0
+    evaluate(cells)
+    assert batch.admissions == 7
