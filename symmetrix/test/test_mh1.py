@@ -4277,6 +4277,10 @@ def test_mh1_kokkos_compiled_product_matches_serial_batch(
     serial = native_symmetrix.E3ProductBasis(definition)
     kokkos = native_symmetrix.E3ProductBasisKokkos(definition)
     assert kokkos.uses_compiled_plan
+    assert kokkos.uses_standard_host_plan == (
+        native_symmetrix._kokkos_default_execution_space()
+        in {"OpenMP", "Serial", "Threads"}
+    )
     assert kokkos.compiled_term_count == serial.compiled_term_count
 
     rng = np.random.default_rng(4096 + product_index)
