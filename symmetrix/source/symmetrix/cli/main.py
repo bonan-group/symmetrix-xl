@@ -976,7 +976,20 @@ def main(argv=None):
     args = parser.parse_args(argv)
 
     if args.command == "prepare":
-        return _prepare_command(args, parser)
+        if argv is not None or args.dry_run:
+            return _prepare_command(args, parser)
+
+        from ..backend_loader import _native_module
+        from .bench import _finalize_loaded_backend
+
+        initialized = (
+            _native_module is not None and _native_module._kokkos_is_initialized()
+        )
+        try:
+            return _prepare_command(args, parser)
+        finally:
+            if not initialized:
+                _finalize_loaded_backend()
     if args.command == "selection-policy":
         return _selection_policy_show(args)
     if args.command == "oracle" and args.oracle_command == "list":
