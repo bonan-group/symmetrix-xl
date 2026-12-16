@@ -549,3 +549,46 @@ def test_metadata_rejects_unknown_or_wrong_build(wheel_inputs, defect):
         == 1
     )
     assert not list((root / "out").glob("*.whl"))
+
+
+@pytest.mark.parametrize("rpath", ["$ORIGIN/../../../symmetrix_xl.libs", "$ORIGIN"])
+def test_injected_stage_must_resolve_private_runtime(wheel_inputs, rpath):
+    from test_wheel_stage_package import _entry
+
+    stages = importlib.import_module("_symmetrix_build.stage_package")
+    root, _, elf = wheel_inputs
+    wheel = _repair(wheel_inputs)
+    # Link a real consumer and keep the producer bytes immutable after hashing.
+    plugin = root / "stage.so"
+    shutil.copyfile(elf["native"], plugin)
+    subprocess.run(
+        [
+            elf["patcher"],
+            "--replace-needed",
+            elf["private"],
+            "libgomp.so.1",
+            "--set-rpath",
+            rpath,
+            str(plugin),
+        ],
+        check=True,
+    )
+    package = root / "stages"
+    entry = _entry(package, artifact=plugin.read_bytes())
+    output = root / "injected" / wheel.name
+    if rpath == "$ORIGIN":
+        with pytest.raises(BuildError, match="missing private RPATH"):
+            stages.inject_stage_package(wheel, package, output)
+        assert not output.exists()
+        return
+
+    stages.inject_stage_package(wheel, package, output)
+    _module().audit_cpu_wheel_runtime(output)
+    with zipfile.ZipFile(output) as archive:
+        stages.verify_wheel_stage_package(archive, package)
+        manifest = json.loads(
+            archive.read("symmetrix_xl-0.2.0.dist-info/cpu-runtime.json")
+        )
+        assert (
+            f"symmetrix/_stage_artifacts/{entry.name}/stage.so" in manifest["consumers"]
+        )

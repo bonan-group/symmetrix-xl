@@ -1262,17 +1262,32 @@ def test_full_operator_prebuild_is_manifest_tracked_and_forwarded(tmp_path):
     )
 
 
-def test_publication_builds_pin_r0_until_full_budgets_are_accepted():
-    publication_builds = (
-        "tools/build_cpu_manylinux_in_container.sh",
-        "tools/build_cuda_manylinux_in_container.sh",
-        ".github/workflows/release-backend-wheels.yaml",
-    )
+def test_publication_builds_use_full_operators_only_for_explicit_mh0():
+    for backend in ("cpu", "cuda"):
+        workflow = (
+            REPOSITORY_ROOT / f".github/workflows/release-{backend}-wheels.yaml"
+        ).read_text()
+        source = (
+            REPOSITORY_ROOT / f"tools/build_{backend}_manylinux_in_container.sh"
+        ).read_text()
+        if "MH0_AOT_MODEL:" not in workflow:
+            assert "--prebuilt-operator-artifacts r0" in source
+            assert "--prebuilt-operator-artifacts full" not in source
+            continue
+        assert "canonical-model-json/mace-mpa-0-medium.json" in workflow
+        if backend == "cuda":
+            assert "matrix.cuda_major == '13' && matrix.target == 'sm120'" in workflow
+        default = source.index("operator_args=(--prebuilt-operator-artifacts r0)")
+        opt_in = source.index('if [[ -n "${MH0_AOT_MODEL:-}" ]]; then', default)
+        full = source.index("operator_args=(--prebuilt-operator-artifacts full)")
+        assert default < opt_in < full < source.index('"${operator_args[@]}"')
+        assert "--prebuilt-operator-artifacts full" not in source[:opt_in]
 
-    for relative_path in publication_builds:
-        source = (REPOSITORY_ROOT / relative_path).read_text()
-        assert "--prebuilt-operator-artifacts r0" in source, relative_path
-        assert "--prebuilt-operator-artifacts full" not in source, relative_path
+    addon = (
+        REPOSITORY_ROOT / ".github/workflows/release-backend-wheels.yaml"
+    ).read_text()
+    assert "--prebuilt-operator-artifacts r0" in addon
+    assert "--prebuilt-operator-artifacts full" not in addon
 
 
 def test_avx512_release_audits_and_probes_repaired_wheel_before_upload():

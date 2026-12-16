@@ -298,6 +298,10 @@ def _update_sbom(files: dict[str, bytes], changed: list[str]) -> None:
     sbom.setdefault("metadata", {}).setdefault("tools", []).append(
         {"name": "symmetrix-cpu-runtime-repair", "version": "1"}
     )
+    _record_sbom_files(files, name, sbom, changed)
+
+
+def _record_sbom_files(files, name, sbom, changed):
     for member in changed:
         sbom.setdefault("components", []).append(
             {
@@ -308,6 +312,39 @@ def _update_sbom(files: dict[str, bytes], changed: list[str]) -> None:
             }
         )
     files[name] = (json.dumps(sbom, indent=2, sort_keys=True) + "\n").encode()
+
+
+def extend_stage_runtime_closure(
+    wheel: Path, files: dict[str, bytes], members: dict[str, bytes]
+) -> None:
+    """Include newly linked OpenMP consumers without patching any ELF bytes."""
+    dist = _dist_info(files)
+    manifest_name = dist + "/" + _MANIFEST
+    if manifest_name not in files:
+        return
+
+    # Never bless stale metadata or an invalid runtime from the input wheel.
+    audit_cpu_wheel_runtime(wheel)
+    manifest = json.loads(files[manifest_name])
+    with tempfile.TemporaryDirectory(prefix=".stage-runtime-") as directory:
+        elfs = _extract_elfs(files, Path(directory))
+        runtime, consumers = _closure(elfs, manifest["native_member"], _CANONICAL)
+    old = set(manifest["consumers"])
+    added = set(consumers) - old
+    if (
+        runtime != manifest["runtime_member"]
+        or not old.issubset(consumers)
+        or not added.issubset(members)
+    ):
+        raise BuildError("stage injection changed the existing CPU runtime closure")
+    if not added:
+        return
+    manifest["consumers"] = consumers
+    files[manifest_name] = (
+        json.dumps(manifest, indent=2, sort_keys=True) + "\n"
+    ).encode()
+    name = dist + "/sboms/auditwheel.cdx.json"
+    _record_sbom_files(files, name, json.loads(files[name]), sorted(added))
 
 
 def canonicalize_cpu_gomp_wheel(

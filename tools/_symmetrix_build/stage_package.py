@@ -317,6 +317,7 @@ def inject_stage_package(
         raise BuildError(f"wheel already carries installed stage entries: {stage_root}")
     members = {f"{stage_root}/{name}": data for name, data in payload.items()}
     files.update(members)
+    cpu_wheel_runtime.extend_stage_runtime_closure(Path(wheel), files, members)
     cpu_wheel_runtime._rewrite_record(files)
     cpu_wheel_runtime._verify_record(files)
 
