@@ -4,6 +4,37 @@ All notable changes to Symmetrix-XL are documented in this file.
 
 ## 0.3.0 - Unreleased
 
+### Breaking changes and migration
+
+The usual `Symmetrix(model_file)` ASE call still uses whole-module
+execution. Staged execution is opt-in.
+
+- **Execution routing.** Replace `streamed_edges="reference"` and its former
+  spellings `non-compiled`, `materialized`, `generic`, and `all_interactions`
+  with `streamed_edges="direct"` for Symmetrix-XL evaluation. Use mace-torch
+  when you need the reference implementation. Custom policies should use
+  `whole-module` for the whole-model pipeline value.
+- **Tiled execution.** Replace the Python keyword
+  `allow_fixed_workspace=True` with `use_tiled_execution=True`. In LAMMPS
+  input, replace `allow_fixed_workspace yes` with `use_tiled_execution yes`.
+  Tiling requires the capacity profile and a supported model and backend.
+- **Model export.** Remove `--radial-format` from export commands and
+  `radial_format=` from calls to `extract_mace_data`. Compact is now the only
+  export format. Re-export format-1 pair-spline models from their checkpoints
+  with `symmetrix_extract_mace`. To upgrade an existing format-2 compact
+  file without the checkpoint, use
+  `symmetrix_recompose_mace_json --input old.json --output new.json`.
+- **LAMMPS communication.** Replace `no_mpi_message_passing` with
+  `no_domain_decomposition` for single-rank jobs that own the full system,
+  or `mpi_message_passing` for domain-decomposed execution. See the
+  [pair-style guide](pair_symmetrix/README.md) for model and MPI restrictions.
+- **Low-level Python bindings.** The native MH-1 evaluator's node energies
+  and force and stress reduction methods return NumPy arrays. Code that
+  expects Python lists can convert the arrays with `.tolist()`.
+- **Optional export dependency.** The `mace` extra now installs
+  `mace-field-torch==1.1.0` in place of `mace-torch`. Evaluation of compact
+  JSON models still requires neither extra.
+
 ### Staged execution
 
 - Added opt-in staged execution in ASE (`execution_pipeline="staged"`) and the
@@ -30,7 +61,7 @@ All notable changes to Symmetrix-XL are documented in this file.
 
 - Reduced temporary edge storage, kernel launches, and host-device transfers
   in staged MH-0 and MH-1. Warm FP32 ASE evaluation on the 5,000-atom SrTiO3
-  workload reaches 120.828 µs/atom on one CPU core and 0.769 µs/atom on an
+  workload reaches 104.217 µs/atom on one CPU core and 0.479 µs/atom on an
   RTX 5090. The [README](README.md#demonstrated-speed) compares these staged
   timings with the published v0.2.0 direct-execution results.
 - Added the A100 opt-in `SYMMETRIX_STAGED_FUSED_FP16_GEMM=1` for eligible
@@ -38,21 +69,8 @@ All notable changes to Symmetrix-XL are documented in this file.
   results are returned.
 - Fixed neighbor-list reuse when a larger cutoff or skin requires more
   candidate edges and improved cache admission for fully periodic cells.
-  Native result accessors now return NumPy arrays.
 - Enabled fixed-workspace MH-0 plans on HIP. The support matrix describes
   architecture and route qualification.
-
-### Migration
-
-- Re-export models that use the retired format-1 pair spline with the current
-  exporter. Remove `--radial-format` from export commands.
-- Use the prepared `direct` route in place of the removed `reference` and
-  `non-compiled` routings. Update custom execution policies to use
-  `whole-module` for the whole-model pipeline value.
-- LAMMPS users can select single-rank `no_domain_decomposition` or
-  `mpi_message_passing` in place of the removed `no_mpi_message_passing`
-  mode. See the [pair-style guide](pair_symmetrix/README.md) for current
-  stage-package and execution keywords.
 
 ## 0.2.0 - 2026-11-17
 
