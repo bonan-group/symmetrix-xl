@@ -813,6 +813,34 @@ def test_prepare_cli_cuda_evaluator_refuses_default_host_bundle(
     assert "target does not match the CUDA device" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("already_initialized", [False, True])
+def test_prepare_console_finalizes_only_its_own_runtime(
+    monkeypatch, already_initialized
+):
+    import sys
+
+    from symmetrix import backend_loader
+    from symmetrix.cli import main as cli
+
+    finalized = []
+    native = SimpleNamespace(
+        _kokkos_is_initialized=lambda: True,
+        _finalize_kokkos=lambda: finalized.append(True),
+    )
+    monkeypatch.setattr(
+        backend_loader, "_native_module", native if already_initialized else None
+    )
+
+    def prepare_stages(args, parser):
+        monkeypatch.setattr(backend_loader, "_native_module", native)
+        return 0
+
+    monkeypatch.setattr(cli, "_prepare_command", prepare_stages)
+    monkeypatch.setattr(sys, "argv", ["symmetrix", "prepare", "model.json", "--stages"])
+    assert cli.main() == 0
+    assert finalized == ([] if already_initialized else [True])
+
+
 def test_prepare_cli_dry_run_accepts_hip_backend(tmp_path, capsys):
     model = tmp_path / "model.json"
     model.write_text(json.dumps({"model_type": "MACE"}))
