@@ -9,6 +9,8 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
 import check_mh0_aot as gate  # noqa: E402
+from _symmetrix_build.command import BuildError  # noqa: E402
+from _symmetrix_build.wheel_audit import verify_cpu_v3_disassembly  # noqa: E402
 
 
 def test_cpu_release_injects_portable_stages_after_repair():
@@ -43,6 +45,28 @@ def test_cpu_qualification_checks_the_preserved_wheel_with_independent_inputs():
         < qualify.index("Install wheel and release test dependencies")
     )
     assert "--fixtures mh0-fixtures" in qualify[cold:]
+
+
+def test_cpu_v3_gate_checks_avx512_and_fallback_in_dispatched_r1():
+    owner = "(anonymous namespace)::r1_forward_owner(SymmetrixJitHostR1ForwardArgsV2 const*, int, int)"
+    default = f"00000000 <{owner} [clone .default]>:\n   0: vmovaps %ymm0,%ymm1\n"
+    wide = f"00000010 <{owner} [clone .arch_x86_64_v4]>:\n  10: vmovaps %zmm0,%zmm1\n"
+    resolver = f"00000020 <{owner} [clone .resolver]>:\n  20: ret\n"
+    module = "r1-standard-l1-float32.so"
+    verify_cpu_v3_disassembly(
+        default + wide + resolver, module=module, r1_dispatch=True
+    )
+
+    with pytest.raises(BuildError, match="AVX-512 instruction found"):
+        verify_cpu_v3_disassembly(default + wide + resolver, module=module)
+    with pytest.raises(BuildError, match="outside an R1 v4 clone"):
+        verify_cpu_v3_disassembly(
+            default.replace("%ymm", "%zmm") + wide + resolver,
+            module=module,
+            r1_dispatch=True,
+        )
+    with pytest.raises(BuildError, match="missing a baseline clone or resolver"):
+        verify_cpu_v3_disassembly(wide + resolver, module=module, r1_dispatch=True)
 
 
 def test_cpu_trace_allows_workers_but_no_child_or_network_attempts():

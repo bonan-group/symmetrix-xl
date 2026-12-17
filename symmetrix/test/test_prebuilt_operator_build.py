@@ -564,6 +564,51 @@ def test_host_prebuilt_target_binds_ambient_isa_flags(tmp_path):
     assert all("-march=x86-64-v3" in command for command in generated_commands)
 
 
+def test_portable_fp32_r1_uses_runtime_host_isa_dispatch(tmp_path):
+    cmake = shutil.which("cmake")
+    gxx = shutil.which("g++")
+    if cmake is None or gxx is None or sys.platform != "linux":
+        pytest.skip("Linux, CMake and GCC are required")
+    version = _run(gxx, "-dumpfullversion").stdout.strip()
+    if not version or not version[0].isdigit() or int(version.split(".")[0]) < 12:
+        pytest.skip("GCC 12 or newer is required")
+    if not _run(gxx, "-dumpmachine").stdout.startswith("x86_64-"):
+        pytest.skip("An x86-64 GCC target is required")
+
+    source = tmp_path / "source"
+    build = tmp_path / "build"
+    _write_host_target_fixture(
+        source,
+        target="x86-64-v3",
+        host_arch="x86-64-v3",
+        extra="set(SYMMETRIX_PREBUILT_OPERATOR_ARTIFACTS full)",
+    )
+    configured = _run(
+        cmake,
+        "-S",
+        source,
+        "-B",
+        build,
+        f"-DCMAKE_CXX_COMPILER={gxx}",
+        "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON",
+    )
+    assert configured.returncode == 0, configured.stderr
+
+    plan = json.loads((build / "generated-operator-artifacts/plan.json").read_text())
+    expected = {
+        item["stem"]
+        for item in plan["artifacts"]
+        if item["operator"] == "R1" and item["precision"] == "float32"
+    }
+    commands = json.loads((build / "compile_commands.json").read_text())
+    dispatched = {
+        Path(entry["file"]).stem
+        for entry in commands
+        if "-DSYMMETRIX_R1_HOST_ISA_DISPATCH" in shlex.split(entry["command"])
+    }
+    assert expected and dispatched == expected
+
+
 def test_host_prebuilt_rejects_config_dependent_compile_flags(tmp_path):
     cmake = shutil.which("cmake")
     if cmake is None:

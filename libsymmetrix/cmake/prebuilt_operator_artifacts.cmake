@@ -525,6 +525,15 @@ function(symmetrix_add_prebuilt_operator_artifacts)
             if(_symmetrix_operator STREQUAL "R1")
                 target_compile_options(${_symmetrix_binary_target} PRIVATE
                     "$<$<COMPILE_LANG_AND_ID:CXX,GNU,Clang>:-Wno-pragma-once-outside-header>")
+                if(SYMMETRIX_PREBUILT_OPERATOR_TARGET STREQUAL "host-isa-x86-64-v3"
+                        AND _symmetrix_precision STREQUAL "float32"
+                        AND CMAKE_SYSTEM_NAME STREQUAL "Linux"
+                        AND CMAKE_CXX_COMPILER_ID STREQUAL "GNU"
+                        AND CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 12)
+                    # GCC selects the v4 bodies only on capable hosts.
+                    target_compile_definitions(${_symmetrix_binary_target} PRIVATE
+                        SYMMETRIX_R1_HOST_ISA_DISPATCH)
+                endif()
             endif()
             if(CMAKE_CXX_COMPILER_ID MATCHES "^(GNU|Clang|AppleClang)$")
                 # Generated host modules contain only omp simd directives.

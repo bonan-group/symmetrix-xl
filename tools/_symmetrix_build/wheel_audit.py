@@ -84,6 +84,47 @@ _OPENMP_RUNTIME = re.compile(
 )
 _CUFFT_LIBRARY = re.compile(r"(?:^|/)(?:lib)?cufft(?:w)?(?:[-.]|$)", re.I)
 _CUFFT_SYMBOL = re.compile(r"^(?:cufft[A-Z]|cufftw)")
+_ZMM_REGISTER = re.compile(r"\bzmm\d+\b")
+_OBJDUMP_SYMBOL = re.compile(r"^[0-9a-f]+ <(.+)>:$")
+_R1_HOST_CLONE = re.compile(
+    r"((?:void )?\(anonymous namespace\)::r1_"
+    r"(?:forward_owner|edge_owner|source_owner_impl<(?:true|false)>)\(.*\))"
+    r" \[clone \.(arch_x86_64_v4|default|resolver)\]"
+)
+
+
+def verify_cpu_v3_disassembly(
+    disassembly: str, *, module: str, r1_dispatch: bool = False
+) -> None:
+    """Allow wide vectors only in the guarded bodies of the FP32 R1 plugin."""
+    if not r1_dispatch:
+        if _ZMM_REGISTER.search(disassembly):
+            raise BuildError(f"{module}: AVX-512 instruction found")
+        return
+
+    clones: dict[str, set[str]] = {}
+    wide_owners: set[str] = set()
+    clone = None
+    for line in disassembly.splitlines():
+        symbol = _OBJDUMP_SYMBOL.fullmatch(line)
+        if symbol:
+            clone = _R1_HOST_CLONE.fullmatch(symbol[1])
+            if clone:
+                clones.setdefault(clone[1], set()).add(clone[2])
+        elif line.startswith("Disassembly of section "):
+            clone = None
+        elif _ZMM_REGISTER.search(line):
+            if not clone or clone[2] != "arch_x86_64_v4":
+                raise BuildError(
+                    f"{module}: AVX-512 instruction outside an R1 v4 clone"
+                )
+            wide_owners.add(clone[1])
+
+    for owner in wide_owners:
+        if not {"default", "resolver"} <= clones[owner]:
+            raise BuildError(
+                f"{module}: {owner} is missing a baseline clone or resolver"
+            )
 
 
 def audit_external_cufft_boundary(path: Path) -> None:
