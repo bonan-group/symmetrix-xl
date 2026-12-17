@@ -118,14 +118,17 @@ fi
 "$build_python" - "${repaired_wheels[0]}" "$CPU_TARGET" "${MH0_AOT_MODEL:-}" <<'PY'
 import json
 import pathlib
-import re
 import subprocess
 import sys
 import tempfile
 import zipfile
 
+sys.path.insert(0, "tools")
+from _symmetrix_build.wheel_audit import verify_cpu_v3_disassembly
+
 wheel = pathlib.Path(sys.argv[1])
 cpu_target = sys.argv[2]
+dispatch_modules = set()
 with tempfile.TemporaryDirectory() as directory:
     root = pathlib.Path(directory)
     with zipfile.ZipFile(wheel) as archive:
@@ -154,6 +157,15 @@ with tempfile.TemporaryDirectory() as directory:
                 assert provenance["host_jit_policy"]["selected"] == "portable"
             catalog = json.loads(archive.read("symmetrix/_operator_artifacts/catalog.json"))
             assert len(catalog["artifacts"]) == 32
+            dispatch_modules = {
+                "symmetrix/_operator_artifacts/" + entry["installed_relative_path"]
+                for entry in catalog["artifacts"]
+                if entry["operator"] == "R1"
+                and entry["identity"]["backend"] == "host"
+                and entry["identity"]["precision"] == "float32"
+                and entry["identity"]["target"] == "host-isa-x86-64-v3"
+                and entry["build_provenance"]["compiler_id"] == "GNU"
+            }
             for name in names:
                 if name.startswith(("symmetrix/_stage_artifacts/", "symmetrix/_operator_artifacts/")):
                     data = archive.read(name)
@@ -162,12 +174,20 @@ with tempfile.TemporaryDirectory() as directory:
                         archive.extract(name, root)
                         modules.append(name)
     disassembly = subprocess.run(
-        ["objdump", "-d", "--no-show-raw-insn", *(root / name for name in modules)],
+        ["objdump", "-d", "--no-show-raw-insn", *(root / name for name in modules if name not in dispatch_modules)],
         check=True,
         capture_output=True,
         text=True,
     ).stdout
-    assert not re.search(r"\bzmm\d+\b", disassembly), "AVX-512 instruction found"
+    verify_cpu_v3_disassembly(disassembly, module=wheel.name)
+    for name in sorted(dispatch_modules):
+        disassembly = subprocess.run(
+            ["objdump", "-d", "-C", "--no-show-raw-insn", root / name],
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+        verify_cpu_v3_disassembly(disassembly, module=name, r1_dispatch=True)
 print("CPU wheel layout and x86-64-v3 gates passed:", wheel.name)
 PY
 
