@@ -70,6 +70,13 @@ execution. Staged execution is opt-in.
   workload reaches 104.217 µs/atom on one CPU core and 0.479 µs/atom on an
   RTX 5090. The [README](README.md#demonstrated-speed) compares these staged
   timings with the published Symmetrix-XL v0.2.0 direct-execution results.
+- A matched test of the published portable CPU wheels found higher
+  whole-module latency in v0.3.0 on one Ryzen 9 9950X3D2 core. On the same
+  5,000-atom FP32 SrTiO₃ workload, latency increased from 225.2 to
+  278.0 µs/atom with the default `capacity` profile and from 333.0 to
+  371.4 µs/atom with `speed`. See the
+  [v0.3.0 release notes](https://github.com/bonan-group/symmetrix-xl/releases/tag/v0.3.0)
+  for the matched CPU and RTX 5090 results.
 - Added the A100 opt-in `SYMMETRIX_STAGED_FUSED_FP16_GEMM=1` for eligible
   FP32 staged MH-0 products. Out-of-range operands raise an error before
   results are returned.
