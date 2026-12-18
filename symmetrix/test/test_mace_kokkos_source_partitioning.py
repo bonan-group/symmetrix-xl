@@ -18,6 +18,7 @@ OWNERS = (
     "mace_kokkos_runtime.cpp",
     "mace_kokkos_evaluate.cpp",
     "mace_kokkos_foundation_pipeline.cpp",
+    "mace_kokkos_staged_training.cpp",
 )
 
 MACE_BASE_OWNERS = (

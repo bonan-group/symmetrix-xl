@@ -186,6 +186,10 @@ NATIVE_UNPREFIXED = frozenset(
         "radial_function_set_kokkos.cpp",
         "radial_function_set_kokkos.hpp",
         "sha256.hpp",
+        # Batched simulation driver shared across model families.
+        "simulation.cpp",
+        "simulation.hpp",
+        "simulation_math.hpp",
         "sphericart_device.hpp",
         "spherical_harmonic.cpp",
         "spherical_harmonic.hpp",
@@ -336,7 +340,11 @@ PYTHON_UNPREFIXED = frozenset(
         "prediction_heads.py",
         "r0_reporting.py",
         "runtime_diagnostics.py",
+        # Batched simulation and staged fine-tuning frontends shared across models.
+        "simulation.py",
         "symmetrix.py",
+        "training.py",
+        "_training_replay.py",
         # Source-keyed stage execution frontend: the shared prepare CLI, the
         # execution schemas it publishes, and the MH-0/MH-1 stage pipelines
         # every family stages through. The family's own frontend modules keep
@@ -733,6 +741,16 @@ SHARED_FAMILY_DEFERRED = {
         "macro spellings are the pinned emitted-body ABI that keeps the host "
         "and device renders byte-identical, while the plan and statement "
         "sequence are family-neutral"
+    ),
+    "simulation.cpp": (
+        "batched simulation driver currently bound to MACEKokkos<Precision> "
+        "for resident staged periodic batches until a family-neutral evaluator "
+        "handle is extracted"
+    ),
+    "simulation.hpp": (
+        "batched simulation driver header currently bound to "
+        "MACEKokkos<Precision> until a family-neutral evaluator handle is "
+        "extracted"
     ),
     **{name: STAGE_PIPELINE_DEFERRAL for name in STAGE_PIPELINE_FAMILY_TOKENS},
 }

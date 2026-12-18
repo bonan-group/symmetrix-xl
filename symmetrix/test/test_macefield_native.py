@@ -844,7 +844,7 @@ def test_generated_host_r0_matches_builtin_execution(
             graph = evaluator._prepare_factorized_graph(*inputs[:5])
             with pytest.raises(
                 ValueError,
-                match="require a loaded direct RTC artifact without fallback",
+                match="does not support pre_linear_up H1 maps on non-field models",
             ):
                 evaluator._set_alchemical_weights(graph, node_weights, edge_weights)
         return

@@ -46,7 +46,7 @@ COMPACT_STAGE_KEYS = {
     "m1_forward": "0ebbe3e85dd6d39390fcc121bda651aacc03d8adcdf776e49385051a21713f1c",
     "readout": "d822a5a965928e4c028c1b571da9b744591c2652211d20fd2fee900cb9a2bb73",
     "m1_reverse": "773e27094a25abf758f65445199a992976a69e28a31672b1f2da2ca2f857710d",
-    "r1_reverse": "37db49be4418fe90d3505c68efbab6a1a31277b321b8886a93da13c25aaf4094",
+    "r1_reverse": "ce71da452229e5b3d5f0388ed63e0061733aeac972bf870bf8c306030fec63b5",
     "m0_reverse": "0c29a4e580304efee41a5ff0e3745547b2ae8940e38cdb4dc9e7c534e97aa964",
     "r0_reverse": "1e34c69912633499e9c56e664f65028392189e3f2a9b21748c68d2b1fa18f967",
 }
@@ -68,7 +68,7 @@ MPA_STAGE_KEYS = {
     "m1_forward": "371245dde761cbb291c773e2906fccf0e8b799cdf7b031c79d58ade76b049903",
     "readout": COMPACT_STAGE_KEYS["readout"],
     "m1_reverse": "bed179964259cdf3a1ede89f327bc5b89bffff687a144eeaacf785b5202c04bf",
-    "r1_reverse": "15089176709401c532868c67910b2239d3af254587fd28575a04347ca4a32e76",
+    "r1_reverse": "86a0531823f19acfe464163e6c8e0a179fefedf84f85136e04e32bf43de2e273",
     "m0_reverse": "2dbe5a1a2d8570715c9c6113b1014dc7bc1115ff6ca0657c2c3cb829353ea92c",
     "r0_reverse": COMPACT_STAGE_KEYS["r0_reverse"],
 }
