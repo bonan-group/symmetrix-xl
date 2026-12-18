@@ -1114,11 +1114,10 @@ class Symmetrix(Calculator):
         is available as :attr:`execution_plan` after graph preparation.
     use_tiled_execution : bool, default=False
         Permit capacity planning to select bounded tiled workspace execution.
-        This can increase the maximum graph size for qualified ordinary MH0
-        standard MACE models on CUDA and HIP, but must be enabled explicitly.
-        MACEField and MACE-MH-1 do not support fixed-workspace plans.
-        ``execution_pipeline='staged'`` refuses the option by name. The option
-        does not force a tiled plan.
+        For staged MACE_Nonlinear this requests the native node tile grid.
+        Pin its row count with execution_staged={"tile_rows": ...}.
+        For staged standard MACE this selects the tiled foundation walk.
+        Whole-module planning may still choose an untiled plan.
     corrections : sequence, optional
         Add native corrections such as :class:`symmetrix.D3Correction` through
         the loaded Kokkos backend.
@@ -1224,10 +1223,8 @@ class Symmetrix(Calculator):
     execution_mh1_l0_route : {"auto", "legacy"}, default="auto"
         Deprecated alias of ``execution_staged={"l0_route": ...}``.
         Staged MH-1 layer-0 route. ``auto`` uses the prepared factored entry
-        when one is available; ``legacy`` never does. A tiled walk currently
-        needs ``legacy``: the staged reverse refuses the factored route over a
-        tile grid, and ``low_memory=True`` rewrites the node-state policy, so
-        a tiled walk also needs ``low_memory=False`` and a retained policy.
+        when one is available. The tiled cursor uses the staged layer-0
+        entry for both ``auto`` and ``legacy``.
     execution_mh0_state_policy : {"full-retention-v1", "reuse-adjoints-v1"}, optional
         Deprecated alias of ``execution_staged={"state_policy": ...}``.
         State-storage policy for ordinary direct MH-0 inference. An explicit
@@ -1531,17 +1528,32 @@ class Symmetrix(Calculator):
                 "the single Kokkos evaluator stack. Pass "
                 "streamed_edges='direct' for the one generated (T3) routing."
             )
+        normalized_execution_pipeline = self._normalize_execution_pipeline(
+            execution_pipeline
+        )
         if alchemical is not None:
             alchemical = normalize_alchemical(alchemical)
+            if kwargs.get("first_interaction_residual"):
+                raise ValueError(
+                    "Alchemical execution does not support first_interaction_residual=True."
+                )
             if metal:
                 raise ValueError("Alchemical execution does not support Metal.")
             if dispersion:
                 raise ValueError(
                     "Alchemical execution does not support dispersion corrections."
                 )
-            if use_tiled_execution:
+            if _debug_execution_plan in _FIXED_WORKSPACE_TILED_PLANS or (
+                normalized_execution_pipeline != _EXECUTION_PIPELINE_STAGED
+                and (
+                    use_tiled_execution
+                    or _debug_execution_plan == "foundation-pipeline-v3-tiled"
+                )
+            ):
                 raise ValueError(
-                    "Alchemical execution does not support fixed workspace plans."
+                    "Alchemical execution does not support fixed workspace plans "
+                    "(use_tiled_execution or a tiled execution plan) on "
+                    "whole-module execution."
                 )
         self._alchemical = alchemical
         self._alchemical_evaluated_version = None
@@ -1884,7 +1896,13 @@ class Symmetrix(Calculator):
             self._refuse_pair_spline_radials(identity_model_data)
         json_metadata = self._json_metadata(model_file)
         if alchemical is not None and json_metadata is not None:
-            validate_alchemical_model(self._read_json_model(model_file))
+            validate_alchemical_model(
+                identity_model_data,
+                head=head,
+                allow_field_coupling=(
+                    normalized_execution_pipeline == _EXECUTION_PIPELINE_STAGED
+                ),
+            )
         self._model_has_field_coupling = (
             bool(json_metadata.get("has_field_coupling", False))
             if json_metadata is not None
@@ -1965,7 +1983,13 @@ class Symmetrix(Calculator):
                 os.replace(temporary, extracted_path)
             identity_model_data = data
             if alchemical is not None:
-                validate_alchemical_model(data)
+                validate_alchemical_model(
+                    data,
+                    head=head,
+                    allow_field_coupling=(
+                        normalized_execution_pipeline == _EXECUTION_PIPELINE_STAGED
+                    ),
+                )
             jit_model_data = data
             self._native_model_type = data.get("model_type", "MACE")
             self._model_single_layer_readout = bool(
@@ -2182,6 +2206,24 @@ class Symmetrix(Calculator):
             )
             if release_model_json is not None:
                 release_model_json()
+        mh1_tiled_request = (
+            self.use_tiled_execution
+            and self.execution_pipeline == _EXECUTION_PIPELINE_STAGED
+            and self._native_model_type == "MACE_Nonlinear"
+        )
+        if mh1_tiled_request:
+            if self.mh1_pipeline_walk != _MH1_WALK_NATIVE:
+                raise ValueError(
+                    "use_tiled_execution=True requires the native MH1 walk"
+                )
+            if (
+                "tile_mode" in supplied_staged_keys
+                and self.execution_mh1_tile_mode != "tiled"
+            ):
+                raise ValueError(
+                    "use_tiled_execution=True conflicts with tile_mode='untiled'"
+                )
+            self.execution_mh1_tile_mode = "tiled"
         self._configure_staged_pipeline_selection(jit_model_data)
         if (
             self._native_model_type == "MACE_Nonlinear"
@@ -2332,7 +2374,10 @@ class Symmetrix(Calculator):
                     raise ValueError(
                         "low_memory=True for MACE_Nonlinear requires dtype 'float32'."
                     )
-                self.execution_mh1_node_state_policy = "retain-interaction-v1"
+                if not (
+                    mh1_tiled_request and "node_state_policy" in supplied_staged_keys
+                ):
+                    self.execution_mh1_node_state_policy = "retain-interaction-v1"
                 self.execution_mh1_node_arena_policy = "capacity-v1"
             else:
                 # An explicit argument is a pinned request: it survives this
@@ -2396,7 +2441,11 @@ class Symmetrix(Calculator):
         fixed_workspace_setter = getattr(
             self.evaluator, "_set_use_tiled_execution", None
         )
-        if self.use_tiled_execution:
+        # MH1 sizes its node tiles on the staged workspace at begin_walk.
+        # Only MH0 has a fixed-workspace plan on the evaluator itself.
+        if (
+            self.use_tiled_execution and not mh1_tiled_request
+        ) or self._debug_execution_plan == "foundation-pipeline-v3-tiled":
             if not callable(fixed_workspace_setter):
                 raise RuntimeError(
                     "use_tiled_execution=True requires a compatible Kokkos evaluator."
@@ -2632,10 +2681,8 @@ class Symmetrix(Calculator):
 
         Availability is the only admission rule: a family or backend whose
         staged machinery does not exist is refused by name, and missing parity
-        evidence is never a refusal. Correctness boundaries (FP32 stage ABI,
-        alchemical/joined weights the staged graph does not carry, the host
-        graph, an absent target, and the bounded-workspace plans the cursor
-        has no tile window for) are refused here too.
+        evidence is never a refusal. The selected family also checks the
+        target, precision, and workspace plan before loading a bundle.
         """
 
         if self.execution_pipeline != _EXECUTION_PIPELINE_STAGED:
@@ -2663,6 +2710,11 @@ class Symmetrix(Calculator):
         backend = _policy_backend_key(True)
 
         if family in ("MACE_Nonlinear", "MACE_Polar"):
+            if self.use_tiled_execution and family == "MACE_Polar":
+                raise PolicyAdmissionError(
+                    "use_tiled_execution=True is unavailable for the staged "
+                    "MACE_Polar backbone transaction"
+                )
             if self.execution_deterministic:
                 # The MH-1 stage set has no deterministic variants, and the
                 # ordered finalize/stress fold is an MH-0 staged selection.
@@ -2745,7 +2797,7 @@ class Symmetrix(Calculator):
             )
         # The staged tiled plan (foundation-pipeline-v3-tiled) is the route's
         # one bounded-workspace request: explicit (the fixed-workspace
-        # opt-in or its debug-plan spelling), device-only, full-retention,
+        # opt-in or its debug-plan spelling), full-retention,
         # and one- or two-layer field-free standard MACE. Every other
         # combination keeps a named refusal, exactly as T1 left the rest.
         tiled_request = (
@@ -2756,7 +2808,15 @@ class Symmetrix(Calculator):
             if (
                 family != "MACE"
                 or model_data.get("num_interactions", 2) not in (1, 2)
-                or self.alchemical is not None
+                or (
+                    self.alchemical is not None
+                    and (
+                        model_data.get("num_interactions", 2) != 2
+                        or model_data.get("single_layer_readout", False)
+                        or model_data.get("has_field_coupling", False)
+                        or model_data.get("first_interaction_residual", False)
+                    )
+                )
             ):
                 raise PolicyAdmissionError(
                     "the staged tiled walk serves one- and two-layer "
@@ -2769,14 +2829,6 @@ class Symmetrix(Calculator):
                     "foundation-pipeline-v3-tiled requires full-retention-v1; "
                     "leave execution_mh0_state_policy unset or pass "
                     "'full-retention-v1'"
-                )
-            execution_space = getattr(
-                symmetrix, "_kokkos_default_execution_space", lambda: None
-            )()
-            if execution_space in (None, "Serial", "OpenMP"):
-                raise PolicyAdmissionError(
-                    "foundation-pipeline-v3-tiled requires a device backend; "
-                    "the staged tiled walk runs on an accelerator only"
                 )
             # The walk refuses adjoint reuse, so the plan pins the retained
             # layout over the staged route's implied reuse default.
@@ -4931,6 +4983,10 @@ class Symmetrix(Calculator):
             hasattr(model, "field_feats") and hasattr(model, "field_linear")
         )
         if is_macefield:
+            if self.alchemical is not None:
+                raise ValueError(
+                    "Alchemical execution does not support MACEField models."
+                )
             raise RuntimeError(
                 "MACEField PyTorch checkpoints cannot be used directly with Symmetrix. "
                 "Convert/extract the model to Symmetrix JSON first, then pass the JSON file."
@@ -5745,11 +5801,22 @@ class Symmetrix(Calculator):
                     "SYMMETRIX_NEIGHBOR_BACKEND=kokkos requires fully periodic "
                     "direct Kokkos execution with native geometry support."
                 )
+            space = getattr(
+                symmetrix, "_kokkos_default_execution_space", lambda: None
+            )()
+            # A host-built Polar graph resubmits topology and reference vectors
+            # on every step. Keep them resident on staged CUDA even below 512.
+            minimum_atoms = (
+                neighbor_graph.STAGED_AUTOMATIC_KOKKOS_NEIGHBOR_MIN_ATOMS
+                if getattr(self, "_polar_pipeline_active", False) and space == "Cuda"
+                else neighbor_graph.AUTOMATIC_KOKKOS_NEIGHBOR_MIN_ATOMS
+            )
             use_device_graph = _use_device_neighbor_graph(
                 neighbor_backend,
                 device_graph_eligible and device_profile_supported,
                 len(atomic_numbers),
-                getattr(symmetrix, "_kokkos_default_execution_space", lambda: None)(),
+                space,
+                minimum_atoms=minimum_atoms,
             )
             if use_device_graph:
                 device_graph = device_builder(
@@ -6174,30 +6241,22 @@ class Symmetrix(Calculator):
         ):
             if not rebuild and identity == self._mh1_session_identity:
                 try:
-                    session.update_geometry(
-                        np.ascontiguousarray(atoms.positions, dtype=np.float64),
-                        np.ascontiguousarray(atoms.cell.array, dtype=np.float64),
-                        volume=_mace_stress_volume(atoms, self.cutoff),
-                    )
+                    # The identity includes the cell. A zero-volume cell can
+                    # still have a position-dependent stress denominator.
+                    if abs(np.linalg.det(atoms.cell.array)) > 0.0:
+                        session.update_geometry(atoms.positions)
+                    else:
+                        session.update_geometry(
+                            atoms.positions,
+                            atoms.cell.array,
+                            volume=_mace_stress_volume(atoms, self.cutoff),
+                        )
                     return session
                 except NeighborGraphStaleError:
                     pass
             spline_tables = session._handle.mh1_layer_tables
         self._retire_mh1_session()
         return self._build_mh1_session(atoms, identity, spline_tables)
-
-    @staticmethod
-    def _mh1_session_extents(session):
-        """The retained session's node and candidate-edge extents.
-
-        ``candidate_edges`` is the graph the walk consumes before the
-        cutoff/skin split, which is the honest per-call workload size for the
-        size regime and the launch-tuning key; ``active_edges`` is only known
-        after an evaluation.
-        """
-
-        extents = session.state_summary()["logical_extents"]
-        return int(extents["nodes"]), int(extents["candidate_edges"])
 
     def _compute_mh1_pipeline_session(self, session, properties):
         """Run the retained staged session and publish the reductions it owns."""
@@ -7305,7 +7364,12 @@ class Symmetrix(Calculator):
                         )
                     )
             if self.alchemical is not None:
-                weight_identity = (graph_generation, self.alchemical.version)
+                weight_identity = (
+                    graph_generation,
+                    self._alchemical_topology_generation,
+                    self.alchemical.version,
+                    tuple(self.alchemical.weights),
+                )
                 if weight_identity != self._alchemical_native_weight_identity:
                     topology = self._alchemical_topology
                     node_weights, edge_weights = topology.resolve_weights(
@@ -7865,9 +7929,29 @@ class Symmetrix(Calculator):
             species = {
                 int(z): index for index, z in enumerate(self.evaluator.atomic_numbers)
             }
-            node_types = np.asarray([species[int(z)] for z in atoms.numbers], dtype=int)
             atomic_energies = np.asarray(self.evaluator.atomic_energies, dtype=float)
-            results["node_energy"] = node_energies - atomic_energies[node_types]
+            if alchemical is not None:
+                node_weights, _ = self._alchemical_topology.resolve_weights(
+                    alchemical.slot_weights
+                )
+                virtual_types = np.asarray(
+                    [
+                        species[int(z)]
+                        for z in self._alchemical_topology.node_atomic_numbers
+                    ],
+                    dtype=int,
+                )
+                reference_energies = np.bincount(
+                    self._alchemical_topology.node_to_original_atom,
+                    weights=node_weights * atomic_energies[virtual_types],
+                    minlength=len(atoms),
+                )
+            else:
+                node_types = np.asarray(
+                    [species[int(z)] for z in atoms.numbers], dtype=int
+                )
+                reference_energies = atomic_energies[node_types]
+            results["node_energy"] = node_energies - reference_energies
             if "polarization" in properties:
                 results["polarization"] = np.asarray(
                     reduced["polarization"], dtype=np.float64
@@ -7877,10 +7961,16 @@ class Symmetrix(Calculator):
                 # every key above stays the value at the applied field.
                 results.update(
                     self._staged_field_differences(
-                        atoms, electric_field, properties, neighbor_backend
+                        atoms,
+                        electric_field,
+                        properties,
+                        neighbor_backend,
+                        alchemical=alchemical,
                     )
                 )
             self._macefield_electric_field = np.array(electric_field, copy=True)
+        if self.alchemical is not None:
+            self._alchemical_evaluated_version = self.alchemical.version
         if "stress" in properties:
             stress_tensor = np.asarray(reduced["stress"], dtype=np.float64).reshape(
                 (3, 3)
@@ -7898,7 +7988,9 @@ class Symmetrix(Calculator):
         self._refresh_diagnostics()
         return results
 
-    def _staged_field_differences(self, atoms, field, properties, neighbor_backend):
+    def _staged_field_differences(
+        self, atoms, field, properties, neighbor_backend, alchemical=None
+    ):
         """Field responses of the staged route by central field differences.
 
         The staged cursor returns the field adjoint only, so each response
@@ -7913,15 +8005,21 @@ class Symmetrix(Calculator):
         whole-module field derivative of the force. Both are flattened as
         whole-module publishes them: component and perturbed axis for
         ``polarizability``, atom, field component and cartesian direction for
-        ``becs``. A field change prepares no new graph, and the whole-module
-        response entries are never called.
+        ``becs``. With alchemical weights, all six perturbed evaluations carry
+        the exact same expanded topology and weights, and virtual forces are
+        reduced onto physical atoms before differencing. A field change
+        prepares no new graph, and the whole-module response entries are never
+        called.
 
         Returns one entry per requested property among ``polarizability``
         and ``becs``.
         """
 
         session = self._mh0_session_for(
-            atoms, electric_field=field, neighbor_backend=neighbor_backend
+            atoms,
+            electric_field=field,
+            neighbor_backend=neighbor_backend,
+            alchemical=alchemical,
         )
         field = np.asarray(field, dtype=np.float64).reshape(3)
         step = float(_STAGED_RESPONSE_FIELD_STEP)
@@ -7937,7 +8035,10 @@ class Symmetrix(Calculator):
                 probe[axis] += sign * step
                 probes.append(
                     session.evaluate(
-                        atoms, electric_field=probe, neighbor_backend=neighbor_backend
+                        atoms,
+                        electric_field=probe,
+                        neighbor_backend=neighbor_backend,
+                        alchemical=alchemical,
                     )
                 )
             if "polarizability" in differences:
@@ -7949,12 +8050,20 @@ class Symmetrix(Calculator):
                     2.0 * step * self._macefield_eps0
                 )
             if "becs" in differences:
-                forces = [
-                    np.asarray(reduced["atom_forces"], dtype=np.float64).reshape(
-                        (-1, 3)
-                    )
-                    for reduced in probes
-                ]
+                forces = []
+                for reduced in probes:
+                    probe_forces = np.asarray(
+                        reduced["atom_forces"], dtype=np.float64
+                    ).reshape((-1, 3))
+                    if alchemical is not None:
+                        physical_forces = np.zeros((len(atoms), 3), dtype=np.float64)
+                        np.add.at(
+                            physical_forces,
+                            alchemical.topology.node_to_original_atom,
+                            probe_forces,
+                        )
+                        probe_forces = physical_forces
+                    forces.append(probe_forces)
                 differences["becs"][:, axis, :] = (forces[0] - forces[1]) / (2.0 * step)
         if "polarizability" in differences:
             differences["polarizability"] = differences["polarizability"].reshape(9)
@@ -8194,15 +8303,21 @@ class Symmetrix(Calculator):
 
         Returns a ``list`` of ``dict``, one per input structure in input order.
         Each dict carries ``energy``, ``free_energy``, ``energies`` and
-        ``forces``; ``stress`` (ASE Voigt 6) is present only when requested.
-        Caller ``Atoms`` are never mutated and never retain batch state.
+        ``forces``; ``stress`` (ASE Voigt 6) is present only when requested,
+        and family-specific outputs (``polarization`` / ``node_energy`` for
+        ``MACEField``, ``les_energy`` / ``mace_les_energy`` / ``latent_charges``
+        for ``MACELES``, and ``dipole`` for ``MACE_Polar``) are published for
+        those families. Caller ``Atoms`` are never mutated and never retain
+        batch state.
 
-        Serves the whole-module direct route (MH-0 ``MACE`` and MH-1
-        ``MACE_Nonlinear``) and the MH-0 staged foundation route
-        (``execution_pipeline='staged'``). MH-1 staged, polar, LES,
-        field-coupled, alchemical, dispersion corrections, fixed-workspace
-        tiled plans, and per-structure charge, spin or electric-field inputs
-        refuse by name.
+        Serves whole-module direct and staged routes across MH-0 ``MACE``,
+        MH-1 ``MACE_Nonlinear`` (untiled staged ``mh1-bundle`` on host and
+        CUDA ``sm_120``), ``MACEField``, ``MACELES``, and ``MACE_Polar``
+        (joined backbone with per-segment polar delta chain, including
+        per-structure charge, spin, fermi level, and electric field).
+        Alchemical models, dispersion corrections, fixed-workspace tiled plans,
+        ``polarizability`` / ``becs`` requests, and incompatible multi-graph
+        configurations refuse by name.
         """
         from .batch import evaluate_batch
 
@@ -8216,6 +8331,15 @@ class Symmetrix(Calculator):
     ):
         """Evaluate ``atoms``; the results are published to ``results``."""
 
+        # Stateful requests can change after construction. Name the conflict
+        # before the native execution profile reports a secondary R0 refusal.
+        if self.alchemical is not None and (
+            getattr(self.evaluator, "factorized_observer_enabled", False)
+            or getattr(self.evaluator, "execution_parameter_gradients_enabled", False)
+        ):
+            raise ValueError(
+                "Alchemical execution does not support parameter gradients or execution observers."
+            )
         if self._is_mace_les and atoms is not None and not isinstance(atoms, Atoms):
             raise ValueError("MACELES evaluates one ASE Atoms structure at a time")
         Calculator.calculate(self, atoms, properties, system_changes)
@@ -8244,7 +8368,9 @@ class Symmetrix(Calculator):
         mh1_session = None
         if self._mh1_pipeline_active and self.mh1_pipeline_walk == _MH1_WALK_NATIVE:
             mh1_session = self._mh1_session_for(self.atoms)
-            num_nodes, graph_edges = self._mh1_session_extents(mh1_session)
+            # Launch tuning needs only the retained candidate extent.
+            # state_summary() additionally downloads active receiver offsets.
+            num_nodes, graph_edges = len(self.atoms), mh1_session.graph_edges
             self._resolve_size_regime(num_nodes, graph_edges)
             if self._apply_kernel_launch_tuning(
                 num_nodes, graph_edges, evaluation_properties
@@ -8401,6 +8527,13 @@ class FieldContributionCalculator(Calculator):
     implemented_properties = _FIELD_ADDITIVE_PROPERTIES + _FIELD_RESPONSE_PROPERTIES
 
     def __init__(self, field_calculator, **kwargs):
+        if kwargs.get("alchemical") is not None or (
+            isinstance(field_calculator, Symmetrix)
+            and getattr(field_calculator, "alchemical", None) is not None
+        ):
+            raise ValueError(
+                "FieldContributionCalculator does not support alchemical execution."
+            )
         electric_field = kwargs.pop("electric_field", None)
         Calculator.__init__(self, **kwargs)
         if not isinstance(field_calculator, Symmetrix):
@@ -8533,6 +8666,34 @@ class FieldAwareCalculator(Calculator):
     """Add an exact MACEField contribution to an arbitrary ASE calculator."""
 
     def __init__(self, base_calculator, field_calculator, **kwargs):
+        from .ensemble import SymmetrixEnsemble
+
+        # The finite-field correction sees the original species only.
+        members = (
+            base_calculator.calculators
+            if isinstance(base_calculator, SymmetrixEnsemble)
+            else (base_calculator,)
+        )
+        field_owner = (
+            field_calculator.field_calculator
+            if isinstance(field_calculator, FieldContributionCalculator)
+            else field_calculator
+        )
+        if (
+            kwargs.get("alchemical") is not None
+            or any(
+                isinstance(member, Symmetrix)
+                and getattr(member, "alchemical", None) is not None
+                for member in members
+            )
+            or (
+                isinstance(field_owner, Symmetrix)
+                and getattr(field_owner, "alchemical", None) is not None
+            )
+        ):
+            raise ValueError(
+                "FieldAwareCalculator does not support alchemical execution."
+            )
         electric_field = kwargs.pop("electric_field", _FIELD_NOT_SET)
         Calculator.__init__(self, **kwargs)
         self.base_calculator = base_calculator

@@ -102,6 +102,7 @@ void MACELESKokkos<Precision>::set_les_geometry(
         throw std::invalid_argument("LES PBC must be all false or all true.");
 
     les_.geometry_ready = false;
+    les_.segmented_geometry_active = false;
     les_.geometry_active_nodes = 0;
     les_.results_ready = false;
     les_.geometry_execution_space_selected = true;
@@ -173,6 +174,118 @@ void MACELESKokkos<Precision>::set_les_geometry(
             les_.monopole->prepare_periodic(execution_space, cell_values);
         }
     }
+    les_.geometry_active_nodes = geometry_nodes;
+    les_.geometry_ready = true;
+    les_.results_ready = false;
+}
+
+template <typename Precision>
+void MACELESKokkos<Precision>::set_les_segmented_geometry(
+    const std::span<const double> positions,
+    const std::span<const std::int64_t> atom_offsets,
+    const std::span<const double> cells,
+    const std::span<const int> pbcs)
+{
+    if (!is_mace_les())
+        throw std::logic_error("LES segmented geometry requires a MACELES model.");
+    les_.charge_readouts_ready = false;
+    les_.charge_readout_nodes = 0;
+    if (positions.size()%3 != 0 || atom_offsets.size() < 2
+        || atom_offsets.front() != 0)
+        throw std::invalid_argument(
+            "LES segmented geometry requires positions [N,3] and monotonic atom offsets.");
+    const int geometry_nodes = validate_les_position_count(positions.size());
+    if (atom_offsets.back() != static_cast<std::int64_t>(geometry_nodes))
+        throw std::invalid_argument(
+            "LES segmented atom offsets do not span the supplied positions.");
+    const std::size_t graph_count = atom_offsets.size()-1;
+    for (std::size_t graph=0; graph<graph_count; ++graph)
+        if (atom_offsets[graph] < 0
+            || atom_offsets[graph] > atom_offsets[graph+1])
+            throw std::invalid_argument(
+                "LES segmented atom offsets must be monotonic.");
+    if (cells.size() != 9*graph_count || pbcs.size() != 3*graph_count)
+        throw std::invalid_argument(
+            "LES segmented geometry requires cells [B,3,3] and PBCs [B,3].");
+    if (std::any_of(positions.begin(), positions.end(),
+            [] (const double value) { return !std::isfinite(value); })
+        || std::any_of(cells.begin(), cells.end(),
+            [] (const double value) { return !std::isfinite(value); }))
+        throw std::invalid_argument(
+            "LES segmented geometry values must be finite.");
+
+    std::vector<std::array<double, 9>> segment_cells(graph_count);
+    std::vector<bool> segment_periodic(graph_count, false);
+    for (std::size_t graph=0; graph<graph_count; ++graph) {
+        for (int k=0; k<9; ++k)
+            segment_cells[graph][k] = cells[9*graph+k];
+        for (int axis=0; axis<3; ++axis) {
+            const int flag = pbcs[3*graph+axis];
+            if (flag != 0 && flag != 1)
+                throw std::invalid_argument(
+                    "LES segmented PBC entries must be boolean values.");
+        }
+        const bool periodic = pbcs[3*graph] != 0;
+        if ((pbcs[3*graph+1] != 0) != periodic
+            || (pbcs[3*graph+2] != 0) != periodic)
+            throw std::invalid_argument(
+                "LES PBC must be all false or all true for every batch structure.");
+        segment_periodic[graph] = periodic;
+    }
+
+    les_.geometry_ready = false;
+    les_.geometry_active_nodes = 0;
+    les_.results_ready = false;
+    les_.geometry_execution_space_selected = true;
+    les_.geometry_execution_space_factorized =
+        uses_prepared_execution(this->streamed_edges);
+    const auto execution_space = les_.geometry_execution_space_factorized
+        ? this->factorized_execution_space : Kokkos::DefaultExecutionSpace();
+
+    const bool any_periodic = std::any_of(
+        segment_periodic.begin(), segment_periodic.end(),
+        [] (const bool flag) { return flag; });
+    if (any_periodic
+        && les_.periodic_algorithm
+            == symmetrix::les::LESPeriodicAlgorithm::particle_mesh) {
+        const std::uint32_t instance_id = execution_space.impl_instance_id();
+        if (!les_.particle_mesh_owner_valid
+            || les_.particle_mesh_owner_mode != this->streamed_edges
+            || les_.particle_mesh_execution_instance_id != instance_id) {
+            fence_les_particle_mesh_owner(
+                "Replace LES particle-mesh execution instance");
+            les_.monopole->configure_particle_mesh_for_testing(
+                les_.particle_mesh_shape[0],
+                les_.particle_mesh_shape[1],
+                les_.particle_mesh_shape[2],
+                les_.particle_mesh_spline_order);
+            les_.particle_mesh_owner_valid = true;
+            les_.particle_mesh_owner_mode = this->streamed_edges;
+            les_.particle_mesh_owner_execution_space = execution_space;
+            les_.particle_mesh_execution_instance_id =
+                les_.particle_mesh_owner_execution_space.impl_instance_id();
+            ++les_.particle_mesh_owner_generation;
+        }
+    }
+
+    if (les_.positions.extent(0) < positions.size())
+        Kokkos::realloc(
+            Kokkos::WithoutInitializing, les_.positions, positions.size());
+    auto positions_host = Kokkos::create_mirror_view(les_.positions);
+    std::copy(positions.begin(), positions.end(), positions_host.data());
+    Kokkos::deep_copy(
+        execution_space,
+        Kokkos::subview(
+            les_.positions, Kokkos::make_pair(std::size_t(0), positions.size())),
+        Kokkos::subview(
+            positions_host, Kokkos::make_pair(std::size_t(0), positions.size())));
+
+    les_.segment_atom_offsets.assign(atom_offsets.begin(), atom_offsets.end());
+    les_.segment_cells = std::move(segment_cells);
+    les_.segment_periodic = std::move(segment_periodic);
+    les_.segmented_positions_host.assign(positions.begin(), positions.end());
+    les_.segmented_geometry_active = true;
+    les_.periodic = any_periodic;
     les_.geometry_active_nodes = geometry_nodes;
     les_.geometry_ready = true;
     les_.results_ready = false;
@@ -398,6 +511,12 @@ template void MACELESKokkos<float>::set_les_geometry(
     std::span<const double>, std::span<const double>, std::span<const int>);
 template void MACELESKokkos<double>::set_les_geometry(
     std::span<const double>, std::span<const double>, std::span<const int>);
+template void MACELESKokkos<float>::set_les_segmented_geometry(
+    std::span<const double>, std::span<const std::int64_t>,
+    std::span<const double>, std::span<const int>);
+template void MACELESKokkos<double>::set_les_segmented_geometry(
+    std::span<const double>, std::span<const std::int64_t>,
+    std::span<const double>, std::span<const int>);
 template void MACELESKokkos<float>::configure_les_particle_mesh_for_testing(
     std::int64_t, std::int64_t, std::int64_t, std::int64_t);
 template void MACELESKokkos<double>::configure_les_particle_mesh_for_testing(

@@ -24,6 +24,7 @@ PairStyle(symmetrix/mace/polar/float32/kk/device,PairSymmetrixMACEPolarKokkosDev
 #include "neigh_list_kokkos.h"
 #include "pair_kokkos.h"
 
+#include "jit_stage_set_native.hpp"
 #include "mace_polar_consumer.hpp"
 #include "pair_symmetrix_mace_polar_admission.hpp"
 
@@ -53,11 +54,17 @@ class PairSymmetrixMACEPolarKokkos : public Pair, public KokkosBase {
  private:
   using Consumer=symmetrix::mace_polar::MacePolarConsumerT<Precision>;
 
+  symmetrix::stagebundle::NativeStageSet prepare_staged_set(
+    const std::string &model_path);
+  void load_staged_mh1_set(symmetrix::stagebundle::NativeStageSet &staged);
+
   symmetrix::lammps::PolarGraphSettings graph_settings_;
+  symmetrix::lammps::PolarStagePipelineSettings stage_settings_;
   std::string prediction_head_;
   std::string jit_artifact_;
   std::vector<symmetrix::lammps::PolarJitProductArtifact> jit_product_artifacts_;
   bool jit_execution_reported_=false;
+  bool staged_execution_reported_=false;
   std::string jit_target_="host";
   // The head and artifact of the last settings() call and of the one the
   // model was loaded with in coeff().
@@ -114,6 +121,11 @@ class PairSymmetrixMACEPolarKokkos : public Pair, public KokkosBase {
   double reciprocal_table_elements_=0.0;
   double active_nodes_=0.0;
   double active_edges_=0.0;
+  double staged_active_=0.0;
+  double mh1_walk_evaluation_count_=0.0;
+  double mh1_walk_stage_launch_count_=0.0;
+  double mh1_factored_r0_launches_=0.0;
+  double mh1_factored_r0_reverse_launches_=0.0;
 };
 
 using PairSymmetrixMACEPolarKokkosDeviceDouble =

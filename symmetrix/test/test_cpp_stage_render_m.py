@@ -347,12 +347,12 @@ def test_cpp_render_rejects_unserviceable_shapes(models, tmp_path):
 
     model = _load_model(models["c128"])
     wide = dict(model)
-    wide["foundation_pipeline"] = dict(model["foundation_pipeline"], channels=192)
+    wide["foundation_pipeline"] = dict(model["foundation_pipeline"], channels=288)
     path = tmp_path / "cpp-render-m-wide.json"
     path.write_text(json.dumps(wide))
     result = _cpp_render("m0_reverse", "baseline", path, "sm_120")
     assert result.returncode != 0
-    assert "exceeds the 128-thread stage launch bound" in result.stderr
+    assert "exceeds the 256-thread stage launch bound" in result.stderr
 
     wide["foundation_pipeline"] = dict(model["foundation_pipeline"], channels=100)
     path = tmp_path / "cpp-render-m-nonblock.json"

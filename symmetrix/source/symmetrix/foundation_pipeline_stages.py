@@ -1223,6 +1223,8 @@ def effective_launch_topology(
         field.name: getattr(spec.launch, field.name) for field in fields(spec.launch)
     }
     topology = _derived_topology(spec.topology, model_data)
+    if topology.get("channels", 0) > 128:
+        launch["threads"] = topology["channels"]
     effective_edge_tile = edge_tile
     if stage in ("r1_forward", "r1_reverse") and variant == "packed_edge":
         effective_edge_tile = 128

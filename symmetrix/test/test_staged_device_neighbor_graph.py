@@ -959,3 +959,30 @@ def test_staged_route_kokkos_names_a_stateful_execution_profile(monkeypatch):
         route.evaluate(_periodic_atoms(4), neighbor_backend="kokkos")
 
     assert evaluator.graph_calls == []
+
+
+def test_device_position_refresh_skips_species_download_only_for_current_graph(
+    monkeypatch,
+):
+    evaluator = _FakeEvaluator()
+    route = _fake_route(evaluator)
+    atoms = _periodic_atoms(4)
+    monkeypatch.setattr(artifacts, "make_foundation_cursor", _stub_cursors([]))
+    route.evaluate(atoms, neighbor_backend="kokkos")
+    original = artifacts._graph_node_types
+    calls = []
+
+    def record(handle, numbers):
+        calls.append(numbers.copy())
+        return original(handle, numbers)
+
+    monkeypatch.setattr(artifacts, "_graph_node_types", record)
+    atoms.positions[0, 0] += 0.01
+    route.evaluate(atoms, neighbor_backend="kokkos")
+    assert not calls
+    assert len(evaluator.position_calls) == 2
+    assert route.graph_edges == 16
+    evaluator.generation += 1
+    route.evaluate(atoms, neighbor_backend="kokkos")
+    assert len(calls) == 1
+    assert len(evaluator.graph_calls) == 2

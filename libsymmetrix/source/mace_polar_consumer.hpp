@@ -194,6 +194,59 @@ public:
     }
 
     double cutoff() const { return evaluator_.polar_cutoff(); }
+    int interaction_count() const
+    {
+        return evaluator_.polar_delta_ready()
+            ?evaluator_.polar_deltas().interaction_count():0;
+    }
+    int execution_cuda_compute_capability() const
+    {
+        return evaluator_.execution_cuda_compute_capability();
+    }
+    void load_mh1_pipeline_bundle(
+        const nlohmann::json& bundle,const nlohmann::json& packet_extents,
+        const nlohmann::json& model_topology)
+    {
+        evaluator_.load_mh1_pipeline_bundle(
+            bundle,packet_extents,model_topology);
+    }
+    bool mh1_pipeline_bundle_ready() const
+    {
+        return evaluator_.mh1_pipeline_bundle_ready();
+    }
+    std::size_t mh1_pipeline_module_count() const
+    {
+        return evaluator_.mh1_pipeline_module_count();
+    }
+    std::uint64_t mh1_pipeline_table_generation() const
+    {
+        return evaluator_.mh1_pipeline_table_generation();
+    }
+    void set_mh1_pipeline_walk(const std::string& mode)
+    {
+        evaluator_.set_mh1_pipeline_walk(mode);
+    }
+    std::string mh1_pipeline_walk() const
+    {
+        return evaluator_.mh1_pipeline_walk();
+    }
+    bool mh1_staged_walk_active() const
+    {
+        return evaluator_.mh1_pipeline_bundle_ready()
+            &&evaluator_.mh1_pipeline_walk()!="whole-module";
+    }
+    std::size_t mh1_walk_evaluation_count() const
+    {
+        return evaluator_.mh1_walk_evaluation_count();
+    }
+    std::size_t mh1_walk_stage_launch_count() const
+    {
+        return evaluator_.mh1_walk_stage_launch_count();
+    }
+    nlohmann::json mh1_l0_diagnostics() const
+    {
+        return evaluator_.mh1_l0_diagnostics();
+    }
     std::string streamed_edges_mode() const {
         const auto mode=evaluator_.polar_streamed_edges_mode();
         return mode=="direct"?"direct_streamed":mode;

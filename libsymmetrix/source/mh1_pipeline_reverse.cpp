@@ -1,4 +1,5 @@
 #include "mh1_pipeline_reverse.hpp"
+#include "cblas.hpp"
 
 #include <algorithm>
 #include <limits>
@@ -129,6 +130,13 @@ void require_count(const std::size_t value, const char* name)
 template <typename Value>
 void zero_range(Value* pointer, const std::size_t elements)
 {
+    if (elements == 0)
+        return;
+#if defined(KOKKOS_ENABLE_CUDA)
+    cudaMemsetAsync(pointer, 0, elements * sizeof(Value),
+        Kokkos::DefaultExecutionSpace{}.cuda_stream());
+    return;
+#endif
     Kokkos::parallel_for("mh1 reverse zero", elements,
         KOKKOS_LAMBDA(const std::size_t index) { pointer[index] = Value(0); });
 }
@@ -221,6 +229,91 @@ void fold_node(const Mh1PipelineReverseLinearT<Scalar>& linear,
         }
         if (covered)
             correction[target] = value;
+    }
+}
+
+template <typename Scalar>
+void fold_host_blas(const Mh1PipelineReverseLinearT<Scalar>& linear,
+    const Scalar* parameters, const Scalar* adjoint, Scalar* correction,
+    const std::size_t nodes)
+{
+    constexpr std::size_t columns = mh1_pipeline_fold_instruction_columns;
+    std::fill(correction, correction + nodes * linear.input_dimension, Scalar(0));
+    std::vector<Scalar> masked_weight;
+    for (std::size_t path = 0; path < linear.num_paths; ++path) {
+        const std::int32_t* instruction = linear.instructions + path * columns;
+        const int input_mult = instruction[2];
+        const int output_mult = instruction[3];
+        const int rows = instruction[4];
+        const int weight_offset = instruction[5];
+        const int mask_offset = instruction[6];
+        const std::size_t in_prefix = static_cast<std::size_t>(instruction[7]);
+        const int in_row_width = instruction[8];
+        const std::size_t in_within = static_cast<std::size_t>(instruction[9]);
+        const std::size_t out_prefix = static_cast<std::size_t>(instruction[10]);
+        const int out_row_width = instruction[11];
+        const std::size_t out_within = static_cast<std::size_t>(instruction[12]);
+        const Scalar path_weight = linear.path_weights[path];
+        if (input_mult <= 0 || output_mult <= 0 || rows <= 0 || nodes == 0)
+            continue;
+        const Scalar* weight = parameters + weight_offset;
+        const Scalar* mask_base = parameters + mask_offset;
+        // Check if mask is uniform across components so we can GEMM all
+        // `nodes * rows` rows in a single BLAS call!
+        bool mask_uniform = true;
+        for (int comp = 1; comp < rows && mask_uniform; ++comp) {
+            for (int t = 0; t < output_mult; ++t) {
+                if (mask_base[t * rows + comp] != mask_base[t * rows]) {
+                    mask_uniform = false;
+                    break;
+                }
+            }
+        }
+        masked_weight.resize(
+            static_cast<std::size_t>(input_mult) * static_cast<std::size_t>(output_mult));
+        const auto run_gemm = [&](const Scalar* A, int M, int lda,
+                                  Scalar* C, int ldc, const Scalar* B_mat) {
+            if constexpr (std::is_same_v<Scalar, float>) {
+                cblas_sgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
+                    M, input_mult, output_mult,
+                    path_weight, A, lda, B_mat, output_mult,
+                    1.0f, C, ldc);
+            } else {
+                cblas_dgemm(CblasRowMajor, CblasNoTrans, CblasTrans,
+                    M, input_mult, output_mult,
+                    path_weight, A, lda, B_mat, output_mult,
+                    1.0, C, ldc);
+            }
+        };
+        if (mask_uniform) {
+            for (int s = 0; s < input_mult; ++s) {
+                const Scalar* w_row = weight + static_cast<std::size_t>(s) * output_mult;
+                Scalar* mw_row = masked_weight.data()
+                    + static_cast<std::size_t>(s) * output_mult;
+                for (int t = 0; t < output_mult; ++t)
+                    mw_row[t] = w_row[t] * mask_base[t * rows];
+            }
+            const Scalar* A = adjoint + nodes * out_prefix + out_within;
+            Scalar* C = correction + nodes * in_prefix + in_within;
+            run_gemm(A, static_cast<int>(nodes) * rows, out_row_width,
+                C, in_row_width, masked_weight.data());
+        } else {
+            for (int comp = 0; comp < rows; ++comp) {
+                for (int s = 0; s < input_mult; ++s) {
+                    const Scalar* w_row = weight + static_cast<std::size_t>(s) * output_mult;
+                    Scalar* mw_row = masked_weight.data()
+                        + static_cast<std::size_t>(s) * output_mult;
+                    for (int t = 0; t < output_mult; ++t)
+                        mw_row[t] = w_row[t] * mask_base[t * rows + comp];
+                }
+                const Scalar* A = adjoint + nodes * out_prefix
+                    + static_cast<std::size_t>(comp) * out_row_width + out_within;
+                Scalar* C = correction + nodes * in_prefix
+                    + static_cast<std::size_t>(comp) * in_row_width + in_within;
+                run_gemm(A, static_cast<int>(nodes), rows * out_row_width,
+                    C, rows * in_row_width, masked_weight.data());
+            }
+        }
     }
 }
 
@@ -344,15 +437,21 @@ void execute_mh1_pipeline_reverse_layer_part(
                     + std::to_string(expected_tiles) + " tiles for "
                     + std::to_string(nodes) + " nodes");
         }
-        if (tiled) {
-            // The full-N boundary adjoints the untiled fold and r reverse
-            // still consume are gathered per tile; layer 0 leaves the
-            // previous-layer one untouched, so it starts at the sentinel.
-            fill_range(scratch.previous_adjoint.device_data(),
-                nodes * widths.layer_input,
-                mh1_pipeline_reverse_sentinel_v<Scalar>);
-        } else {
-            fill_reverse_outputs(scratch, nodes, widths);
+        const bool needs_sentinel_validation = layer == 0
+            && (scratch.reverse_h_validated_generation != bundle_generation
+                || scratch.reverse_h_validated_artifact_generation
+                    != artifact_generation);
+        if (needs_sentinel_validation) {
+            if (tiled) {
+                // The full-N boundary adjoints the untiled fold and r reverse
+                // still consume are gathered per tile; layer 0 leaves the
+                // previous-layer one untouched, so it starts at the sentinel.
+                fill_range(scratch.previous_adjoint.device_data(),
+                    nodes * widths.layer_input,
+                    mh1_pipeline_reverse_sentinel_v<Scalar>);
+            } else {
+                fill_reverse_outputs(scratch, nodes, widths);
+            }
         }
 
 
@@ -960,6 +1059,51 @@ namespace {
 // receiver. The host arm is serial with respect to the shared source rows
 // (ordinary additions); the device arm scatters with atomicAdd. No source CSR
 // exists.
+#if defined(KOKKOS_ENABLE_CUDA)
+__global__ void reduce_node_forces_cuda_kernel(
+    const double* __restrict__ directed,
+    const std::int32_t* __restrict__ sources,
+    const std::int32_t* __restrict__ receiver_offsets,
+    double* __restrict__ atom_forces,
+    const std::size_t nodes)
+{
+    constexpr int warps_per_block = 4;
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const std::size_t receiver =
+        static_cast<std::size_t>(blockIdx.x) * warps_per_block + warp;
+    double l0 = 0.0, l1 = 0.0, l2 = 0.0;
+    if (receiver < nodes) {
+        const std::size_t begin =
+            static_cast<std::size_t>(receiver_offsets[receiver]);
+        const std::size_t end =
+            static_cast<std::size_t>(receiver_offsets[receiver + 1]);
+        for (std::size_t edge = begin + lane; edge < end; edge += 32) {
+            const std::size_t source = static_cast<std::size_t>(sources[edge]);
+            const double f0 = directed[3 * edge];
+            const double f1 = directed[3 * edge + 1];
+            const double f2 = directed[3 * edge + 2];
+            atomicAdd(&atom_forces[3 * source], f0);
+            atomicAdd(&atom_forces[3 * source + 1], f1);
+            atomicAdd(&atom_forces[3 * source + 2], f2);
+            l0 += f0;
+            l1 += f1;
+            l2 += f2;
+        }
+    }
+    for (int off = 16; off > 0; off >>= 1) {
+        l0 += __shfl_down_sync(0xffffffffu, l0, off);
+        l1 += __shfl_down_sync(0xffffffffu, l1, off);
+        l2 += __shfl_down_sync(0xffffffffu, l2, off);
+    }
+    if (receiver < nodes && lane == 0) {
+        atomicAdd(&atom_forces[3 * receiver], -l0);
+        atomicAdd(&atom_forces[3 * receiver + 1], -l1);
+        atomicAdd(&atom_forces[3 * receiver + 2], -l2);
+    }
+}
+#endif
+
 void reduce_node_forces_impl(const double* directed,
     const std::int32_t* sources, const std::int32_t* receiver_offsets,
     double* atom_forces, const std::size_t nodes)
@@ -988,6 +1132,18 @@ void reduce_node_forces_impl(const double* directed,
         }
         return;
     } else {
+#if defined(KOKKOS_ENABLE_CUDA)
+        if (nodes == 0)
+            return;
+        auto stream = Kokkos::DefaultExecutionSpace().cuda_stream();
+        cudaMemsetAsync(atom_forces, 0, 3 * nodes * sizeof(double), stream);
+        constexpr int warps_per_block = 4;
+        const unsigned int blocks = static_cast<unsigned int>(
+            (nodes + warps_per_block - 1) / warps_per_block);
+        reduce_node_forces_cuda_kernel<<<blocks, 32 * warps_per_block, 0,
+            stream>>>(directed, sources, receiver_offsets, atom_forces, nodes);
+        return;
+#endif
         Kokkos::parallel_for("mh1 reverse node forces zero", nodes,
             KOKKOS_LAMBDA(const std::size_t node) {
                 for (std::size_t component = 0; component < 3; ++component)
@@ -1026,6 +1182,65 @@ void reduce_node_forces_impl(const double* directed,
 // radius and unit direction (no full-candidate xyz array exists); the
 // qualification harness, which still owns its candidate displacement table,
 // passes `candidate_xyz` so its pinned FP32-product bytes are unchanged.
+#if defined(KOKKOS_ENABLE_CUDA)
+template <typename Scalar>
+__global__ void reduce_compact_stress_cuda_kernel(
+    const double* __restrict__ directed,
+    const double* __restrict__ radius,
+    const Scalar* __restrict__ unit_xyz,
+    const std::int32_t* __restrict__ receiver_offsets,
+    const std::size_t nodes,
+    const double scale,
+    double* __restrict__ output)
+{
+    constexpr int warps_per_block = 4;
+    __shared__ double block_partials[9][warps_per_block];
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const std::size_t receiver =
+        static_cast<std::size_t>(blockIdx.x) * warps_per_block + warp;
+    double local[9] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+    if (receiver < nodes) {
+        const std::size_t begin =
+            static_cast<std::size_t>(receiver_offsets[receiver]);
+        const std::size_t end =
+            static_cast<std::size_t>(receiver_offsets[receiver + 1]);
+        for (std::size_t edge = begin + lane; edge < end; edge += 32) {
+            const double r = radius[edge];
+            const Scalar f0 = static_cast<Scalar>(directed[3 * edge]);
+            const Scalar f1 = static_cast<Scalar>(directed[3 * edge + 1]);
+            const Scalar f2 = static_cast<Scalar>(directed[3 * edge + 2]);
+            const Scalar v0 = static_cast<Scalar>(r * static_cast<double>(unit_xyz[3 * edge]));
+            const Scalar v1 = static_cast<Scalar>(r * static_cast<double>(unit_xyz[3 * edge + 1]));
+            const Scalar v2 = static_cast<Scalar>(r * static_cast<double>(unit_xyz[3 * edge + 2]));
+            local[0] += static_cast<double>(f0 * v0);
+            local[1] += static_cast<double>(f0 * v1);
+            local[2] += static_cast<double>(f0 * v2);
+            local[3] += static_cast<double>(f1 * v0);
+            local[4] += static_cast<double>(f1 * v1);
+            local[5] += static_cast<double>(f1 * v2);
+            local[6] += static_cast<double>(f2 * v0);
+            local[7] += static_cast<double>(f2 * v1);
+            local[8] += static_cast<double>(f2 * v2);
+        }
+    }
+    for (int c = 0; c < 9; ++c) {
+        double sum = local[c];
+        for (int offset = 16; offset > 0; offset >>= 1)
+            sum += __shfl_down_sync(0xffffffffu, sum, offset);
+        if (lane == 0)
+            block_partials[c][warp] = sum;
+    }
+    __syncthreads();
+    if (threadIdx.x < 9) {
+        double total = 0.0;
+        for (int w = 0; w < warps_per_block; ++w)
+            total += block_partials[threadIdx.x][w];
+        atomicAdd(&output[threadIdx.x], scale * total);
+    }
+}
+#endif
+
 template <typename Scalar>
 void reduce_compact_stress_impl(const double* directed, const double* radius,
     const Scalar* unit_xyz, const double* candidate_xyz,
@@ -1060,6 +1275,18 @@ void reduce_compact_stress_impl(const double* directed, const double* radius,
             tensor[component] = scale * values[component];
         return;
     }
+#if defined(KOKKOS_ENABLE_CUDA)
+    cudaStream_t stream = Kokkos::DefaultExecutionSpace{}.cuda_stream();
+    cudaMemsetAsync(tensor, 0, 9 * sizeof(double), stream);
+    if (nodes > 0) {
+        constexpr std::size_t warps_per_block = 4;
+        const std::size_t blocks = (nodes + warps_per_block - 1) / warps_per_block;
+        reduce_compact_stress_cuda_kernel<Scalar>
+            <<<static_cast<unsigned int>(blocks), 128, 0, stream>>>(
+                directed, radius, unit_xyz, receiver_offsets, nodes, scale, tensor);
+    }
+    return;
+#endif
     double* output = tensor;
     Kokkos::parallel_for("mh1 reverse stress zero", Kokkos::RangePolicy<>(0, 9),
         KOKKOS_LAMBDA(const std::size_t component) {
@@ -1090,6 +1317,29 @@ void reduce_compact_stress_impl(const double* directed, const double* radius,
             output[component] = scale * output[component];
         });
 }
+
+#if defined(KOKKOS_ENABLE_CUDA)
+__global__ void fold_combine_float4_cuda_kernel(
+    const float4* __restrict__ readout_seed,
+    const float4* __restrict__ previous,
+    const float4* __restrict__ correction,
+    float4* __restrict__ seed,
+    const std::size_t vec_count)
+{
+    const std::size_t idx =
+        static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (idx < vec_count) {
+        const float4 r = readout_seed[idx];
+        const float4 p = previous[idx];
+        const float4 c = correction[idx];
+        seed[idx] = make_float4(
+            (r.x + p.x) + c.x,
+            (r.y + p.y) + c.y,
+            (r.z + p.z) + c.z,
+            (r.w + p.w) + c.w);
+    }
+}
+#endif
 
 } // namespace
 
@@ -1449,19 +1699,34 @@ void execute_mh1_pipeline_reverse_fold(
         return;
     }
     if (fold.device == nullptr) {
-        // Host arm: the vectorized `_linear_reverse` elementwise loop over the
-        // host mirrors (M7-A Task 7A keeps it byte-identical).
-
+        // Host arm: dispatch large path GEMMs (input_mult * output_mult >= 256)
+        // to OpenBLAS while keeping tiny path matrices on the inline per-node
+        // loop to avoid BLAS call/packing overhead.
         scratch.source_adjoint.sync_to_host();
         Scalar* correction_host = scratch.correction.host_data();
-        if (scratch.fold_requires_zero_fill)
-            std::fill(correction_host, correction_host + nodes * input_width,
-                Scalar(0));
-        for (std::size_t node = 0; node < nodes; ++node)
-            fold_node(fold,
+        bool use_blas = false;
+        for (std::size_t path = 0; path < fold.num_paths; ++path) {
+            const std::int32_t* inst =
+                fold.instructions + path * mh1_pipeline_fold_instruction_columns;
+            if (static_cast<std::int64_t>(inst[2]) * inst[3] >= 256) {
+                use_blas = true;
+                break;
+            }
+        }
+        if (use_blas) {
+            fold_host_blas(fold,
                 workspace.forward.layers[1].linear_parameters.host_data(),
-                scratch.source_adjoint.host_data(), correction_host, node,
-                nodes);
+                scratch.source_adjoint.host_data(), correction_host, nodes);
+        } else {
+            if (scratch.fold_requires_zero_fill)
+                std::fill(correction_host, correction_host + nodes * input_width,
+                    Scalar(0));
+            for (std::size_t node = 0; node < nodes; ++node)
+                fold_node(fold,
+                    workspace.forward.layers[1].linear_parameters.host_data(),
+                    scratch.source_adjoint.host_data(), correction_host, node,
+                    nodes);
+        }
         scratch.correction.sync_to_device();
     } else {
         // The h1 reverse artifact's linear_up GEMM is this transpose, with
@@ -1489,7 +1754,26 @@ void execute_mh1_pipeline_reverse_fold(
         workspace.layer_scratch[1].previous_adjoint.device_data();
     const Scalar* correction = scratch.correction.device_data();
     Scalar* seed = scratch.previous_seed.device_data();
-    Kokkos::parallel_for("mh1 reverse fold combine", nodes * input_width,
+    const std::size_t total_elems = nodes * input_width;
+#if defined(KOKKOS_ENABLE_CUDA)
+    if constexpr (std::is_same_v<Scalar, float>) {
+        if (total_elems > 0 && (total_elems & 3u) == 0u) {
+            const std::size_t vec_count = total_elems >> 2;
+            constexpr unsigned int threads = 256;
+            const unsigned int blocks = static_cast<unsigned int>(
+                (vec_count + threads - 1) / threads);
+            fold_combine_float4_cuda_kernel<<<blocks, threads, 0,
+                Kokkos::DefaultExecutionSpace().cuda_stream()>>>(
+                reinterpret_cast<const float4*>(readout_seed),
+                reinterpret_cast<const float4*>(previous),
+                reinterpret_cast<const float4*>(correction),
+                reinterpret_cast<float4*>(seed), vec_count);
+            fold_observation.stop();
+            return;
+        }
+    }
+#endif
+    Kokkos::parallel_for("mh1 reverse fold combine", total_elems,
         KOKKOS_LAMBDA(const std::size_t flat) {
             seed[flat] = (readout_seed[flat] + previous[flat])
                 + correction[flat];
@@ -1629,16 +1913,76 @@ std::vector<double> reduce_mh1_segmented_stress(
         if (!(volume > 0.0 && volume < 1.0e300))
             reject("segmented stress needs positive finite volumes");
 
+    const std::size_t graphs = volumes.size();
     // Compact edge offsets remain absolute when slicing the receiver CSR.
     // Reuse the single walk's product precision, accumulation and scaling.
-    Kokkos::View<double*> tensors("mh1 segmented stress", 9 * volumes.size());
-    for (std::size_t i = 0; i < volumes.size(); ++i)
-        reduce_compact_stress_impl<Scalar>(compact.directed_forces.data(),
-            compact.radius.data(), compact.unit_xyz.data(), nullptr,
-            compact.candidate_of_edge.data(),
-            compact.receiver_offsets.data() + atom_offsets[i],
-            atom_offsets[i + 1] - atom_offsets[i], volumes[i],
-            tensors.data() + 9 * i);
+    if constexpr (is_host_execution_space()) {
+        std::vector<double> result(9 * graphs, 0.0);
+        for (std::size_t i = 0; i < graphs; ++i)
+            reduce_compact_stress_impl<Scalar>(compact.directed_forces.data(),
+                compact.radius.data(), compact.unit_xyz.data(), nullptr,
+                compact.candidate_of_edge.data(),
+                compact.receiver_offsets.data() + atom_offsets[i],
+                atom_offsets[i + 1] - atom_offsets[i], volumes[i],
+                result.data() + 9 * i);
+        return result;
+    }
+
+    // Single-launch GPU segmented stress reduction: avoids 2*B per-segment
+    // kernel launches for small-cell batches.
+    Kokkos::View<double*> tensors("mh1 segmented stress", 9 * graphs);
+    Kokkos::View<std::size_t*> dev_offsets(
+        Kokkos::view_alloc("mh1 seg offsets", Kokkos::WithoutInitializing),
+        graphs + 1);
+    Kokkos::View<double*> dev_scales(
+        Kokkos::view_alloc("mh1 seg scales", Kokkos::WithoutInitializing),
+        graphs);
+    auto host_offsets = Kokkos::create_mirror_view(dev_offsets);
+    auto host_scales = Kokkos::create_mirror_view(dev_scales);
+    for (std::size_t i = 0; i <= graphs; ++i)
+        host_offsets(i) = atom_offsets[i];
+    for (std::size_t i = 0; i < graphs; ++i)
+        host_scales(i) = -1.0 / volumes[i];
+    Kokkos::deep_copy(dev_offsets, host_offsets);
+    Kokkos::deep_copy(dev_scales, host_scales);
+    Kokkos::deep_copy(tensors, 0.0);
+
+    const double* directed = compact.directed_forces.data();
+    const double* radius = compact.radius.data();
+    const Scalar* unit_xyz = compact.unit_xyz.data();
+    const std::int32_t* receiver_offsets = compact.receiver_offsets.data();
+    const std::size_t nodes = compact.evaluated_num_nodes;
+    double* output = tensors.data();
+    Kokkos::parallel_for("mh1 reverse segmented stress", nodes,
+        KOKKOS_LAMBDA(const std::size_t receiver) {
+            std::size_t lo = 0;
+            std::size_t hi = graphs;
+            while (lo + 1 < hi) {
+                const std::size_t mid = (lo + hi) / 2;
+                if (receiver < dev_offsets(mid))
+                    hi = mid;
+                else
+                    lo = mid;
+            }
+            const double scale = dev_scales(lo);
+            double local[9] = {0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+            const std::size_t begin =
+                static_cast<std::size_t>(receiver_offsets[receiver]);
+            const std::size_t end =
+                static_cast<std::size_t>(receiver_offsets[receiver + 1]);
+            for (std::size_t edge = begin; edge < end; ++edge)
+                for (std::size_t component = 0; component < 9; ++component) {
+                    const Scalar force = static_cast<Scalar>(
+                        directed[3 * edge + component / 3]);
+                    const Scalar vector = static_cast<Scalar>(
+                        radius[edge]
+                        * static_cast<double>(unit_xyz[3 * edge + component % 3]));
+                    local[component] += static_cast<double>(force * vector);
+                }
+            for (std::size_t component = 0; component < 9; ++component)
+                Kokkos::atomic_add(&output[9 * lo + component],
+                    scale * local[component]);
+        });
     const auto host = Kokkos::create_mirror_view_and_copy(
         Kokkos::HostSpace(), tensors);
     return {host.data(), host.data() + host.extent(0)};

@@ -313,7 +313,10 @@ def test_factored_r0_forward_emits_the_warp_per_node_decomposition(case):
     # The logical Phi0 store index and density semantics are unchanged.
     assert "+ (static_cast<std::size_t>(receiver) * 1 + 0) * k0" in body
     assert "+ column] = acc[" in body
-    assert "if (lane == 0 && blockIdx.y == 0) {" in body
+    assert (
+        "atomicAdd(static_cast<Scalar*>(args->node_density) + receiver, density_type);"
+        in body
+    )
     assert "args->radial.functions) - 1" in body
 
 
@@ -358,10 +361,10 @@ def test_factored_r0_reverse_emits_the_two_group_decomposition(case):
         "for (std::int64_t slot_begin"
     )
 
-    # Warp reduction (warp_add3 semantics) into the same directed-force store.
-    assert "mh1_factored_r0_reverse_add_force(" in body
-    assert "__shfl_down_sync(0xffffffffu, force_x, offset, 32)" in source
-    assert "atomicAdd(destination, -static_cast<double>(force_x));" in source
+    # Warp-group reduction into shared memory followed by one non-atomic write
+    # per edge (avoids 3-warp contended FP64 atomicAdd on directed_forces).
+    assert "__shfl_down_sync(0xffffffffu, force_x, offset, 32)" in body
+    assert "fp_tile[" in body
     assert "edge_args.directed_forces" in body
 
     # The type range is an exact partition, so no per-edge guard mixes the
@@ -373,8 +376,8 @@ def test_factored_r0_reverse_emits_the_two_group_decomposition(case):
     assert "mh1_factored_r0_reverse_density(" in body
     assert "if (f == 0)" in body
 
-    # Upstream's tile has the leading and post-staging barriers only.
-    assert body.count("__syncthreads();") == 2
+    # Staging barriers plus the shared-memory force-partial fold barrier.
+    assert body.count("__syncthreads();") == 3
 
     # The unfactored production reverse and r1_reverse stay untouched.
     unfactored = source.split("void symmetrix_mh1_r0_reverse_unfactored(", 1)[1]

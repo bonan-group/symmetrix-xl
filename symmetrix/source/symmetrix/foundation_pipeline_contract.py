@@ -552,7 +552,7 @@ def validate_foundation_pipeline(
                 raise ValueError(
                     f"foundation_pipeline.correlation does not match model {field}"
                 )
-        if model.get("num_interactions") == 1 and model.get("L_max", 1) in (1, 2):
+        if model.get("num_interactions") == 1 and model.get("L_max", 1) in (0, 1, 2):
             num_lm = model.get("num_LM")
             if num_lm is None and isinstance(model.get("L_max"), int):
                 num_lm = (model["L_max"] + 1) ** 2

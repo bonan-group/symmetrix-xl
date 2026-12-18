@@ -233,9 +233,11 @@ def upstream_alchemical_model_path(tmp_path_factory):
     """Rebuild the deterministic foundation used for the frozen upstream oracle."""
 
     import json
-    import torch
+
+    torch = pytest.importorskip("torch")
     import torch.nn.functional as F
 
+    pytest.importorskip("mace")
     o3 = _e3nn_o3()
     from mace import modules
     from mace.modules import ScaleShiftMACE
@@ -553,41 +555,17 @@ def test_alchemical_model_admits_omat0_features(omat0_alchemical_model_path):
     validate_alchemical_model(model)
 
 
-@pytest.mark.parametrize("unsupported", ["field", "multihead", "soft_transform"])
+@pytest.mark.parametrize("unsupported", ["field", "soft_transform"])
 def test_alchemical_model_retains_unsupported_feature_guards(
     omat0_alchemical_model_path, unsupported
 ):
-    import copy
     import json
 
     model = json.loads(omat0_alchemical_model_path.read_text())
     if unsupported == "field":
         model["has_field_coupling"] = True
-    elif unsupported == "soft_transform":
-        model["compact_radial"]["distance_transform"]["type"] = "soft"
     else:
-        readout_key = (
-            "readout_1_weights_for_M0"
-            if "readout_1_weights_for_M0" in model
-            else "readout_1_weights"
-        )
-        fields = [
-            "atomic_energies",
-            readout_key,
-            "readout_2_weights_1",
-            "readout_2_weights_2",
-            "zbl_c",
-        ]
-        payload = {field: copy.deepcopy(model[field]) for field in fields}
-        model["prediction_heads"] = {
-            "schema_version": 1,
-            "names": ["first", "second"],
-            "default": "first",
-            "parameters": {
-                "first": copy.deepcopy(payload),
-                "second": copy.deepcopy(payload),
-            },
-        }
+        model["compact_radial"]["distance_transform"]["type"] = "soft"
     with pytest.raises(ValueError, match="does not support"):
         validate_alchemical_model(model)
 
@@ -1090,6 +1068,9 @@ def test_mixed_coordinate_and_strain_derivatives(
         ),
         ({"use_tiled_execution": True}, "Alchemical execution"),
         ({"metal": True}, "Alchemical execution"),
+        ({"dispersion": True}, "dispersion"),
+        ({"first_interaction_residual": True}, "first_interaction_residual"),
+        ({"_debug_execution_plan": "mh0-dual-layer-tiled-v1"}, "tiled"),
     ],
 )
 def test_alchemical_execution_rejects_unsupported_paths(
@@ -1101,14 +1082,20 @@ def test_alchemical_execution_rejects_unsupported_paths(
         Symmetrix(alchemical_model_path, alchemical=_config([0.3, 0.7]), **options)
 
 
-def test_alchemical_execution_rejects_native_corrections(alchemical_model_path):
-    from symmetrix import D3Correction, Symmetrix
+@pytest.mark.parametrize("mode", ["whole-module", "staged"])
+@pytest.mark.parametrize("correction", ["D2Correction", "D3Correction"])
+def test_alchemical_execution_rejects_native_corrections(
+    alchemical_model_path, mode, correction
+):
+    import symmetrix
+    from symmetrix import Symmetrix
 
     with pytest.raises(ValueError, match="additive corrections"):
         Symmetrix(
             alchemical_model_path,
             alchemical=_config([0.3, 0.7]),
-            corrections=[D3Correction()],
+            execution_pipeline=mode,
+            corrections=[getattr(symmetrix, correction)()],
         )
 
 
@@ -1644,3 +1631,1180 @@ def test_staged_alchemical_with_device_neighbor_backend_matches_host(
                 )
     finally:
         _release(*calculators.values())
+
+
+# --- Full MH-0 staged alchemical parity matrix (FP32 & FP64, CPU & CUDA) -----
+
+
+def _staged_precision_supported(dtype: str) -> bool:
+    from symmetrix import symmetrix as native
+
+    if dtype == "float32":
+        return True
+    if not native._kokkos_is_initialized():
+        native._init_kokkos()
+    return native._kokkos_default_execution_space() not in ("Hip", "HIP")
+
+
+def _staged_target_for_backend() -> str:
+    from symmetrix.pipeline_artifacts import _loaded_pipeline_target
+
+    return _loaded_pipeline_target()
+
+
+@pytest.fixture(scope="module")
+def alchemical_staged_full_model_path(staged_capture_path, tmp_path_factory):
+    """Two-layer staged-admissible model with A0, A1, and ZBL all active."""
+
+    from test_staged_alchemical_native import _scaled_model
+
+    return _scaled_model(
+        staged_capture_path,
+        tmp_path_factory.mktemp("staged-alchemical-full") / "full.json",
+        a0=True,
+        a1=True,
+        zbl=True,
+        radial_scale=15.0,
+        hidden_scale=30.0,
+        linear_readout=0.05,
+    )
+
+
+@pytest.fixture(scope="module")
+def alchemical_off_small_model_path(tmp_path_factory):
+    """Two-layer L_max=0 (OFF-small shape, C=96, l_max=3, L_max=0) model."""
+
+    import json
+
+    from foundation_shape_matrix import make_shape_model
+
+    model = make_shape_model(96, 3, 0, num_interactions=2)
+    for name in ("R0", "R1"):
+        model["compact_radial"]["networks"][name]["weights"] = [
+            [15.0 * value for value in row]
+            for row in model["compact_radial"]["networks"][name]["weights"]
+        ]
+    model["readout_1_weights"] = [0.05 * (1 + i % 5) for i in range(96)]
+    model["readout_2_weights_1"] = [
+        30.0 * value for value in model["readout_2_weights_1"]
+    ]
+    path = tmp_path_factory.mktemp("staged-alchemical-off-small") / "off_small.json"
+    path.write_text(json.dumps(model, separators=(",", ":")))
+    return path
+
+
+def _assert_fd_derivatives(atoms, *, step, force_atol, stress_atol):
+    forces = atoms.get_forces().copy()
+    stress = atoms.get_stress().copy()
+    volume = atoms.get_volume()
+    for atom, axis in [(0, 0), (1, 1), (2, 2)]:
+        original = atoms.positions[atom, axis]
+        atoms.positions[atom, axis] = original + step
+        plus = atoms.get_potential_energy()
+        atoms.positions[atom, axis] = original - step
+        minus = atoms.get_potential_energy()
+        atoms.positions[atom, axis] = original
+        assert forces[atom, axis] == pytest.approx(
+            -(plus - minus) / (2.0 * step), abs=force_atol
+        )
+    cell = atoms.cell.copy()
+    for axis in range(3):
+        plus_cell, minus_cell = cell.copy(), cell.copy()
+        plus_cell[:, axis] *= 1.0 + step
+        minus_cell[:, axis] *= 1.0 - step
+        atoms.set_cell(plus_cell, scale_atoms=True)
+        plus = atoms.get_potential_energy()
+        atoms.set_cell(minus_cell, scale_atoms=True)
+        minus = atoms.get_potential_energy()
+        atoms.set_cell(cell, scale_atoms=True)
+        assert stress[axis] == pytest.approx(
+            (plus - minus) / (2.0 * step * volume), abs=stress_atol
+        )
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+def test_staged_alchemical_full_model_parity_endpoints_and_fd(
+    alchemical_staged_full_model_path, dtype
+):
+    """A0 + A1 + ZBL staged alchemical matches whole-module & FD in FP32/FP64."""
+
+    from symmetrix import Symmetrix
+
+    if not _staged_precision_supported(dtype):
+        pytest.skip("FP64 staged is not served on HIP")
+
+    atol = 1e-4 if dtype == "float32" else 1e-8
+    fd_step = 1e-3 if dtype == "float32" else 2e-5
+    # Central-difference O(h^2) truncation of the 1/r ZBL pair at r=0.96 A is
+    # ~1.3e-4 eV/A at h=1e-3 A.
+    fd_f_atol = 5e-4 if dtype == "float32" else 5e-7
+    fd_s_atol = 5e-6 if dtype == "float32" else 5e-9
+
+    wm_mix = Symmetrix(
+        str(alchemical_staged_full_model_path),
+        dtype=dtype,
+        execution_pipeline="whole-module",
+        alchemical={"O": {"O": 1.0, "H": 0.0}},
+    )
+    st_mix = Symmetrix(
+        str(alchemical_staged_full_model_path),
+        dtype=dtype,
+        execution_pipeline="staged",
+        alchemical={"O": {"O": 1.0, "H": 0.0}},
+    )
+    pure_calcs = []
+    try:
+        a_wm = _staged_water()
+        a_wm.calc = wm_mix
+        a_st = _staged_water()
+        a_st.calc = st_mix
+
+        # Pure endpoints via set_fractions without rebuilding the graph.
+        _assert_observables_match(a_st, a_wm, atol=atol)
+        g_wm = wm_mix.evaluator.factorized_prepared_graph_count
+        g_st = st_mix.evaluator.factorized_prepared_graph_count
+
+        for fractions, atomic_number in (
+            ({"O": 1.0, "H": 0.0}, 8),
+            ({"O": 0.0, "H": 1.0}, 1),
+        ):
+            wm_mix.alchemical.set_fractions(fractions)
+            st_mix.alchemical.set_fractions(fractions)
+            pure = _staged_water()
+            pure.numbers[0] = atomic_number
+            pure.calc = Symmetrix(
+                str(alchemical_staged_full_model_path),
+                dtype=dtype,
+                execution_pipeline="whole-module",
+            )
+            pure_calcs.append(pure.calc)
+            _assert_observables_match(a_wm, pure, atol=atol)
+            _assert_observables_match(a_st, pure, atol=atol)
+
+        # Interior fractions: staged vs whole-module + finite-difference F/S.
+        wm_mix.alchemical.set_fractions({"O": 0.35, "H": 0.65})
+        st_mix.alchemical.set_fractions({"O": 0.35, "H": 0.65})
+        _assert_observables_match(a_st, a_wm, atol=atol)
+        assert wm_mix.evaluator.factorized_prepared_graph_count == g_wm
+        assert st_mix.evaluator.factorized_prepared_graph_count == g_st
+        assert st_mix.evaluator.alchemical_weights_active
+        assert st_mix.evaluator.factorized_fallback_evaluation_count == 0
+        _assert_fd_derivatives(
+            a_st, step=fd_step, force_atol=fd_f_atol, stress_atol=fd_s_atol
+        )
+    finally:
+        _release(wm_mix, st_mix, *pure_calcs)
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+def test_staged_alchemical_coupled_slots_match_whole_module(
+    alchemical_staged_full_model_path, dtype
+):
+    """Coupled multi-atom and site-specific AlchemicalConfig slots match whole-module."""
+
+    from ase import Atoms
+    from symmetrix import Symmetrix
+
+    if not _staged_precision_supported(dtype):
+        pytest.skip("FP64 staged is not served on HIP")
+
+    atoms = Atoms(
+        numbers=[8, 1, 1, 8, 1],
+        positions=[
+            [0.1, 0.2, 0.1],
+            [1.05, 0.25, 0.15],
+            [0.18, 1.15, 0.22],
+            [2.4, 1.9, 0.6],
+            [3.25, 2.1, 0.8],
+        ],
+        cell=[8.0, 8.0, 8.0],
+        pbc=True,
+    )
+    groups = [
+        [AlchemicalPair(0, 8), AlchemicalPair(3, 8)],
+        [AlchemicalPair(0, 1), AlchemicalPair(3, 1)],
+        [AlchemicalPair(1, 1)],
+        [AlchemicalPair(1, 8)],
+    ]
+    weights = [0.3, 0.7, 0.8, 0.2]
+    wm = Symmetrix(
+        str(alchemical_staged_full_model_path),
+        dtype=dtype,
+        execution_pipeline="whole-module",
+        alchemical=AlchemicalConfig(groups=groups, weights=weights),
+    )
+    st = Symmetrix(
+        str(alchemical_staged_full_model_path),
+        dtype=dtype,
+        execution_pipeline="staged",
+        alchemical=AlchemicalConfig(groups=groups, weights=weights),
+    )
+    try:
+        a_wm = atoms.copy()
+        a_wm.calc = wm
+        a_st = atoms.copy()
+        a_st.calc = st
+        atol = 1e-4 if dtype == "float32" else 1e-8
+        _assert_observables_match(a_st, a_wm, atol=atol)
+    finally:
+        _release(wm, st)
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+def test_staged_alchemical_zbl_only_parity_and_fd_across_precisions(
+    staged_capture_path, tmp_path, dtype
+):
+    """Weighted ZBL-only staged matches whole-module & FD in FP32 and FP64."""
+
+    from symmetrix import Symmetrix
+    from test_staged_alchemical_native import _zbl_only_model
+
+    if not _staged_precision_supported(dtype):
+        pytest.skip("FP64 staged is not served on HIP")
+
+    model_path = _zbl_only_model(
+        staged_capture_path, tmp_path / f"staged-zbl-only-{dtype}.json"
+    )
+    wm = Symmetrix(
+        str(model_path),
+        dtype=dtype,
+        execution_pipeline="whole-module",
+        alchemical=_staged_config([0.35, 0.65]),
+    )
+    st = Symmetrix(
+        str(model_path),
+        dtype=dtype,
+        execution_pipeline="staged",
+        alchemical=_staged_config([0.35, 0.65]),
+    )
+    try:
+        a_wm = _staged_water()
+        a_wm.calc = wm
+        a_st = _staged_water()
+        a_st.calc = st
+        assert abs(a_wm.get_potential_energy()) > 1e-2
+        atol = 1e-4 if dtype == "float32" else 1e-12
+        _assert_observables_match(a_st, a_wm, atol=atol)
+        fd_step = 1e-3 if dtype == "float32" else 2e-5
+        _assert_fd_derivatives(
+            a_st,
+            step=fd_step,
+            force_atol=5e-4 if dtype == "float32" else 5e-8,
+            stress_atol=5e-6 if dtype == "float32" else 5e-9,
+        )
+    finally:
+        _release(wm, st)
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+def test_staged_alchemical_off_small_scalar_hidden_parity_and_fd(
+    alchemical_off_small_model_path, dtype
+):
+    """Scalar hidden L_max=0 (OFF-small shape) alchemical matches whole-module & FD."""
+
+    from symmetrix import Symmetrix
+
+    if not _staged_precision_supported(dtype):
+        pytest.skip("FP64 staged is not served on HIP")
+
+    wm = Symmetrix(
+        str(alchemical_off_small_model_path),
+        dtype=dtype,
+        execution_pipeline="whole-module",
+        alchemical=_staged_config([0.35, 0.65]),
+    )
+    st = Symmetrix(
+        str(alchemical_off_small_model_path),
+        dtype=dtype,
+        execution_pipeline="staged",
+        alchemical=_staged_config([0.35, 0.65]),
+    )
+    try:
+        a_wm = _staged_water()
+        a_wm.calc = wm
+        a_st = _staged_water()
+        a_st.calc = st
+        atol = 1e-5 if dtype == "float32" else 1e-10
+        _assert_observables_match(a_st, a_wm, atol=atol)
+        fd_step = 1e-3 if dtype == "float32" else 2e-5
+        _assert_fd_derivatives(
+            a_st,
+            step=fd_step,
+            force_atol=5e-5 if dtype == "float32" else 5e-8,
+            stress_atol=1e-7 if dtype == "float32" else 5e-10,
+        )
+    finally:
+        _release(wm, st)
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+def test_staged_alchemical_deterministic_is_bitwise_across_precisions(
+    alchemical_staged_full_model_path, dtype
+):
+    """execution_staged={'deterministic': True} is 10x bitwise in FP32 and FP64."""
+
+    from ase import Atoms
+    from symmetrix import Symmetrix
+
+    if not _staged_precision_supported(dtype):
+        pytest.skip("FP64 staged is not served on HIP")
+
+    # Dense periodic multi-atom cell so multiple OpenMP threads scatter into
+    # shared source atoms and exercise ordered force/stress reduction.
+    atoms = Atoms(
+        numbers=[8, 1, 1, 8, 1],
+        positions=[
+            [0.1, 0.2, 0.1],
+            [1.05, 0.25, 0.15],
+            [0.18, 1.15, 0.22],
+            [2.0, 1.4, 0.5],
+            [2.8, 1.6, 0.7],
+        ],
+        cell=[4.5, 4.5, 4.5],
+        pbc=True,
+    )
+    wm = Symmetrix(
+        str(alchemical_staged_full_model_path),
+        dtype=dtype,
+        execution_pipeline="whole-module",
+        alchemical={"O": {"O": 0.35, "H": 0.65}},
+    )
+    st = Symmetrix(
+        str(alchemical_staged_full_model_path),
+        dtype=dtype,
+        execution_pipeline="staged",
+        execution_staged={"deterministic": True},
+        alchemical={"O": {"O": 0.35, "H": 0.65}},
+    )
+    try:
+        assert st.staged_stage_variants["r0_reverse"] == "deterministic"
+        assert st.staged_stage_variants["r1_reverse"] == "deterministic"
+        a_wm = atoms.copy()
+        a_wm.calc = wm
+        ref_e = a_wm.get_potential_energy()
+        ref_f = a_wm.get_forces().copy()
+        ref_s = a_wm.get_stress().copy()
+
+        samples = []
+        for _ in range(10):
+            st.calculate(atoms, properties=["energy", "forces", "stress"])
+            samples.append(
+                (
+                    float(st.results["energy"]),
+                    np.array(st.results["forces"], copy=True),
+                    np.array(st.results["stress"], copy=True),
+                )
+            )
+        first = samples[0]
+        for idx, (energy, forces, stress) in enumerate(samples[1:], start=2):
+            assert energy == first[0], f"energy drift at round {idx}"
+            np.testing.assert_array_equal(
+                forces, first[1], err_msg=f"force round {idx}"
+            )
+            np.testing.assert_array_equal(
+                stress, first[2], err_msg=f"stress round {idx}"
+            )
+
+        atol = 1e-4 if dtype == "float32" else 1e-8
+        assert first[0] == pytest.approx(ref_e, abs=atol)
+        np.testing.assert_allclose(first[1], ref_f, rtol=0, atol=atol)
+        np.testing.assert_allclose(first[2], ref_s, rtol=0, atol=atol)
+    finally:
+        _release(wm, st)
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+def test_staged_alchemical_dynamic_md_trajectory_matches_whole_module(
+    alchemical_staged_full_model_path, dtype
+):
+    """Moving atoms, cell strain, re-neighboring, fraction updates, and resize."""
+
+    from symmetrix import Symmetrix
+
+    if not _staged_precision_supported(dtype):
+        pytest.skip("FP64 staged is not served on HIP")
+
+    atol = 1e-4 if dtype == "float32" else 1e-8
+    mix_wm = ElementMixture("O", {"O": 0.4, "H": 0.6})
+    mix_st = ElementMixture("O", {"O": 0.4, "H": 0.6})
+    wm = Symmetrix(
+        str(alchemical_staged_full_model_path),
+        dtype=dtype,
+        execution_pipeline="whole-module",
+        alchemical=mix_wm,
+        neighbor_skin=0.5,
+    )
+    st = Symmetrix(
+        str(alchemical_staged_full_model_path),
+        dtype=dtype,
+        execution_pipeline="staged",
+        alchemical=mix_st,
+        neighbor_skin=0.5,
+    )
+    try:
+        a_wm = _staged_water()
+        a_wm.calc = wm
+        a_st = _staged_water()
+        a_st.calc = st
+
+        # Step 0: initial
+        _assert_observables_match(a_st, a_wm, atol=atol)
+        # Step 1: small displacement inside skin
+        delta = np.array([[0.04, -0.02, 0.01], [-0.02, 0.03, 0.0], [0.01, -0.01, 0.02]])
+        a_wm.positions += delta
+        a_st.positions += delta
+        _assert_observables_match(a_st, a_wm, atol=atol)
+        # Step 2: mid-trajectory fraction update
+        mix_wm.set_fractions({"O": 0.75, "H": 0.25})
+        mix_st.set_fractions({"O": 0.75, "H": 0.25})
+        _assert_observables_match(a_st, a_wm, atol=atol)
+        # Step 3: cell deformation
+        cell = a_wm.cell.array.copy()
+        cell[0, 0] *= 0.95
+        cell[1, 2] += 0.15
+        a_wm.set_cell(cell, scale_atoms=True)
+        a_st.set_cell(cell, scale_atoms=True)
+        _assert_observables_match(a_st, a_wm, atol=atol)
+        # Step 4: large displacement along z forcing re-neighboring without
+        # colliding O into H1 along x.
+        a_wm.positions[0, 2] += 0.9
+        a_st.positions[0, 2] += 0.9
+        _assert_observables_match(a_st, a_wm, atol=atol)
+        # Step 5: post-reneighbor fraction update
+        mix_wm.set_fractions({"O": 0.2, "H": 0.8})
+        mix_st.set_fractions({"O": 0.2, "H": 0.8})
+        _assert_observables_match(a_st, a_wm, atol=atol)
+        # Step 6: supercell resize (new atom count)
+        big_wm = _staged_water().repeat((2, 1, 1))
+        big_wm.calc = wm
+        big_st = _staged_water().repeat((2, 1, 1))
+        big_st.calc = st
+        _assert_observables_match(big_st, big_wm, atol=atol)
+    finally:
+        _release(wm, st)
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+def test_pipeline_api_alchemical_parity_and_unweighted_transition(
+    alchemical_staged_full_model_path, dtype
+):
+    """Pipeline.prepare/evaluate supports alchemical and clears 1-slot weights on None."""
+
+    from ase.stress import full_3x3_to_voigt_6_stress
+    from symmetrix import Symmetrix
+    from symmetrix.pipeline import Pipeline
+    from symmetrix.pipeline_artifacts import AlchemicalGraph
+
+    if not _staged_precision_supported(dtype):
+        pytest.skip("FP64 staged is not served on HIP")
+
+    atol = 1e-4 if dtype == "float32" else 1e-8
+    atoms = _staged_water()
+    # 1-slot config preserves the exact physical node/edge topology, exercising
+    # the same-topology alchemical -> unweighted transition in PipelineSession.
+    cfg = AlchemicalConfig(groups=[[(0, 8)]], weights=[0.5])
+    wm_alch = Symmetrix(
+        str(alchemical_staged_full_model_path),
+        dtype=dtype,
+        execution_pipeline="whole-module",
+        alchemical=cfg,
+        neighbor_skin=0.0,
+    )
+    wm_pure = Symmetrix(
+        str(alchemical_staged_full_model_path),
+        dtype=dtype,
+        execution_pipeline="whole-module",
+        neighbor_skin=0.0,
+    )
+    pipe = Pipeline(
+        alchemical_staged_full_model_path,
+        target=_staged_target_for_backend(),
+        precision=dtype,
+        neighbor_skin=0.0,
+    )
+    try:
+        inputs = wm_alch._alchemical_inputs(atoms)
+        topology = wm_alch._alchemical_topology
+        graph = AlchemicalGraph(
+            inputs=inputs,
+            topology=topology,
+            slot_weights=tuple(cfg.weights),
+            version=cfg.version,
+        )
+        a_alch = atoms.copy()
+        a_alch.calc = wm_alch
+        ref_alch_e = a_alch.get_potential_energy()
+        ref_alch_f = a_alch.get_forces().copy()
+        ref_alch_s = a_alch.get_stress().copy()
+
+        a_pure = atoms.copy()
+        a_pure.calc = wm_pure
+        ref_pure_e = a_pure.get_potential_energy()
+        ref_pure_f = a_pure.get_forces().copy()
+        ref_pure_s = a_pure.get_stress().copy()
+        assert abs(ref_alch_e - ref_pure_e) > 1e-3
+
+        with pipe.prepare(atoms, alchemical=graph) as session:
+            out_alch = session.evaluate(atoms, alchemical=graph)
+            assert session._handle.evaluator.alchemical_weights_active
+            assert float(np.sum(out_alch["node_energies"])) == pytest.approx(
+                ref_alch_e, abs=atol
+            )
+            np.testing.assert_allclose(
+                np.asarray(out_alch["atom_forces"]).reshape(-1, 3),
+                ref_alch_f,
+                rtol=0,
+                atol=atol,
+            )
+            np.testing.assert_allclose(
+                full_3x3_to_voigt_6_stress(
+                    np.asarray(out_alch["stress"]).reshape(3, 3)
+                ),
+                ref_alch_s,
+                rtol=0,
+                atol=atol,
+            )
+
+            # Transition back to unweighted on the exact same node/edge topology.
+            out_pure = session.evaluate(atoms, alchemical=None)
+            assert not session._handle.evaluator.alchemical_weights_active
+            assert float(np.sum(out_pure["node_energies"])) == pytest.approx(
+                ref_pure_e, abs=atol
+            )
+            np.testing.assert_allclose(
+                np.asarray(out_pure["atom_forces"]).reshape(-1, 3),
+                ref_pure_f,
+                rtol=0,
+                atol=atol,
+            )
+            np.testing.assert_allclose(
+                full_3x3_to_voigt_6_stress(
+                    np.asarray(out_pure["stress"]).reshape(3, 3)
+                ),
+                ref_pure_s,
+                rtol=0,
+                atol=atol,
+            )
+    finally:
+        pipe.close()
+        _release(wm_alch, wm_pure)
+
+
+def test_alchemical_fail_closed_unsupported_routes(
+    alchemical_staged_model_path, tmp_path
+):
+    """Unsupported models and routes fail closed by name before compiling."""
+
+    import json
+
+    from ase import Atoms
+    from symmetrix import Symmetrix
+    from symmetrix.pipeline import Pipeline
+    from symmetrix.pipeline_artifacts import AlchemicalGraph
+    from test_single_layer_foundation_pipeline import _executable_single_layer_model
+
+    single_layer_path = tmp_path / "single-layer.json"
+    single_layer_path.write_text(
+        json.dumps(_executable_single_layer_model(), separators=(",", ":"))
+    )
+    target = _staged_target_for_backend()
+    dummy_graph = AlchemicalGraph(
+        inputs=(), topology=None, slot_weights=(0.5, 0.5), version=0
+    )
+
+    # Single-layer MACE refuses on whole-module, staged, and Pipeline.prepare.
+    for mode in ("whole-module", "staged"):
+        with pytest.raises(ValueError, match="two-interaction"):
+            Symmetrix(
+                str(single_layer_path),
+                dtype="float32",
+                execution_pipeline=mode,
+                alchemical={"O": {"O": 0.5, "H": 0.5}},
+            )
+    pipe_sl = Pipeline(single_layer_path, target=target, precision="float32")
+    try:
+        with pytest.raises(ValueError, match="single_layer"):
+            pipe_sl.prepare(_staged_water(), alchemical=dummy_graph)
+    finally:
+        pipe_sl.close()
+
+    # Pipeline.prepare refuses non-AlchemicalGraph values by TypeError.
+    pipe_two = Pipeline(
+        alchemical_staged_model_path, target=target, precision="float32"
+    )
+    try:
+        with pytest.raises(TypeError, match="AlchemicalGraph"):
+            pipe_two.prepare(_staged_water(), alchemical=_staged_config())
+    finally:
+        pipe_two.close()
+
+    # A tiled single evaluation is supported, but joined tiles are not.
+    tiled = Symmetrix(
+        str(alchemical_staged_model_path),
+        dtype="float32",
+        execution_pipeline="staged",
+        execution_profile="capacity",
+        use_tiled_execution=True,
+        alchemical=_staged_config(),
+    )
+    try:
+        with pytest.raises(ValueError, match="tiled"):
+            tiled.evaluate_batch([_staged_water(), _staged_water()])
+    finally:
+        _release(tiled)
+
+    calc = Symmetrix(
+        str(alchemical_staged_model_path),
+        dtype="float32",
+        execution_pipeline="staged",
+        alchemical=_staged_config(),
+    )
+    try:
+        calc.evaluator._set_factorized_observer(True)
+        with pytest.raises(ValueError, match="observers"):
+            calc.evaluate_batch([_staged_water(), _staged_water()])
+        with pytest.raises(ValueError, match="Alchemical"):
+            atoms = _staged_water()
+            atoms.calc = calc
+            atoms.get_potential_energy()
+    finally:
+        _release(calc)
+
+    # Pipeline.prepare on MH1 refuses alchemical before compiling.
+    pytest.importorskip("torch")
+    from test_mh1 import _make_generalized_mh1
+
+    _, mh1_model = _make_generalized_mh1((8, 4, 8, 2, [7, 9]))
+    mh1_path = tmp_path / "mh1.json"
+    mh1_path.write_text(json.dumps(mh1_model, separators=(",", ":")))
+    mh1_atoms = Atoms(
+        numbers=[1, 14, 1],
+        positions=[[0.0, 0.0, 0.0], [1.5, 0.0, 0.0], [0.0, 1.5, 0.0]],
+        cell=[10.0, 10.0, 10.0],
+        pbc=True,
+    )
+    pipe_mh1 = Pipeline(mh1_path, target=target, precision="float32")
+    try:
+        with pytest.raises(ValueError, match="mh1"):
+            pipe_mh1.prepare(mh1_atoms, alchemical=dummy_graph)
+    finally:
+        pipe_mh1.close()
+
+    # MACELES refuses alchemical on both whole-module and staged.
+    from test_staged_les_d3 import _mace_les_model
+
+    les_path = tmp_path / "les.json"
+    les_path.write_text(json.dumps(_mace_les_model(), separators=(",", ":")))
+    for mode in ("whole-module", "staged"):
+        with pytest.raises(ValueError, match="MACELES"):
+            Symmetrix(
+                str(les_path),
+                dtype="float32",
+                execution_pipeline=mode,
+                alchemical={"O": {"O": 0.5, "H": 0.5}},
+            )
+
+
+@pytest.mark.parametrize("mode", ["whole-module", "staged"])
+@pytest.mark.parametrize(
+    "family", ["MACE_Nonlinear", "MACE_Polar", "MACELES", "MACEField"]
+)
+def test_alchemical_family_refusal_precedes_native_loading(tmp_path, mode, family):
+    import json
+    from symmetrix import Symmetrix
+
+    path = tmp_path / "family.json"
+    path.write_text(
+        json.dumps({"model_type": family, "has_field_coupling": family == "MACEField"})
+    )
+    # Staged field models still require a two-layer export with R1.
+    match = "two-interaction" if family == "MACEField" and mode == "staged" else family
+    with pytest.raises(ValueError, match=f"Alchemical.*{match}"):
+        Symmetrix(path, execution_pipeline=mode, alchemical=_config([0.3, 0.7]))
+
+
+@pytest.mark.parametrize(
+    "model,match",
+    [
+        ({"model_type": "MACE_Nonlinear"}, "MACE_Nonlinear"),
+        ({"num_interactions": 1, "single_layer_readout": True}, "single_layer"),
+        ({"num_interactions": 2, "has_field_coupling": True}, "AlchemicalGraph"),
+        ({"num_interactions": 2}, "AlchemicalGraph"),
+    ],
+)
+def test_pipeline_refuses_unsupported_alchemical_request_before_compile(
+    tmp_path, model, match
+):
+    from symmetrix.pipeline import Pipeline
+
+    pipeline = Pipeline(
+        tmp_path / "unused.json", model_data=model, target="host", precision="float32"
+    )
+    error = TypeError if match == "AlchemicalGraph" else ValueError
+    with pytest.raises(error, match=match):
+        pipeline.prepare(_atoms(), alchemical=_config([0.3, 0.7]))
+
+
+def test_session_rebinds_independent_alchemical_configurations(
+    alchemical_staged_model_path,
+):
+    from test_mh0_staged_route import _admitted_session, _backend_key
+
+    path = alchemical_staged_model_path
+    atoms = _staged_water()
+    first, second = [
+        _whole_module_alchemical_graph(path, atoms, _staged_config(weights))
+        for weights in [(1.0, 0.0), (0.0, 1.0)]
+    ]
+    assert first.version == second.version
+    with _admitted_session(path, atoms, backend_key=_backend_key()) as (session, _, _):
+        original = session.evaluate(atoms, alchemical=first)
+        updated = session.evaluate(atoms, alchemical=second)
+    with _admitted_session(path, atoms, backend_key=_backend_key()) as (session, _, _):
+        fresh = session.evaluate(atoms, alchemical=second)
+    assert not np.array_equal(original["node_energies"], updated["node_energies"])
+    for key in ("node_energies", "atom_forces", "stress"):
+        np.testing.assert_allclose(updated[key], fresh[key], rtol=2e-5, atol=2e-5)
+
+
+def test_session_refuses_failed_weight_clear(alchemical_staged_model_path, monkeypatch):
+    from test_mh0_staged_route import _admitted_session, _backend_key
+
+    atoms = _staged_water()
+    config = AlchemicalConfig(groups=[[(0, 8)]], weights=[0.3])
+    expanded = _whole_module_alchemical_graph(
+        alchemical_staged_model_path, atoms, config
+    )
+    with _admitted_session(
+        alchemical_staged_model_path,
+        atoms,
+        backend_key=_backend_key(),
+        neighbor_skin=0.5,
+    ) as (session, _, _):
+        session.evaluate(atoms, alchemical=expanded)
+        evaluator = session._handle.evaluator
+        assert evaluator.alchemical_weights_active
+        monkeypatch.setattr(
+            type(evaluator), "_clear_alchemical_weights", lambda self: None
+        )
+        with pytest.raises(ValueError, match="still carries alchemical weights"):
+            session.evaluate(atoms)
+
+
+@pytest.mark.parametrize("mode", ["whole-module", "staged"])
+def test_ensemble_tracks_alchemical_updates_after_member_evaluation(
+    alchemical_staged_model_path, mode
+):
+    from symmetrix import SymmetrixEnsemble
+
+    atoms = _staged_water()
+    ensemble = SymmetrixEnsemble(
+        [alchemical_staged_model_path] * 2,
+        execution_pipeline=mode,
+        alchemical={"O": {"O": 1.0, "H": 0.0}},
+    )
+    a, b = ensemble.calculators
+    try:
+        assert a.alchemical is b.alchemical
+        atoms.calc = ensemble
+        before = atoms.get_potential_energy()
+        a.alchemical.set_fractions({"O": 0.0, "H": 1.0})
+        for member in ensemble.calculators:
+            member.calculate(atoms, ["energy", "forces", "stress"])
+        assert atoms.get_potential_energy() != before
+        for prop in ("energy", "forces", "stress"):
+            np.testing.assert_allclose(
+                ensemble.get_property(prop, atoms),
+                a.results[prop],
+                rtol=2e-5,
+                atol=2e-5,
+            )
+    finally:
+        _release(a, b)
+
+
+def test_ensemble_refuses_divergent_alchemical_members(alchemical_staged_model_path):
+    from symmetrix import SymmetrixEnsemble
+
+    a, b = [
+        _mode_calculator(
+            alchemical_staged_model_path, "whole-module", alchemical=_staged_config()
+        )
+        for _ in range(2)
+    ]
+    try:
+        ensemble = SymmetrixEnsemble(calculators=[a, b])
+        b.alchemical.set_weights([0.5, 0.5])
+        with pytest.raises(ValueError, match="incompatible alchemical"):
+            ensemble.get_potential_energy(_staged_water())
+        with pytest.raises(ValueError, match="incompatible alchemical"):
+            SymmetrixEnsemble(calculators=[a, b])
+    finally:
+        _release(a, b)
+
+
+@pytest.mark.parametrize("mode", ["whole-module", "staged"])
+@pytest.mark.parametrize("observer", [False, True])
+def test_alchemical_refuses_stateful_requests(
+    alchemical_staged_model_path, mode, observer
+):
+    calc = _mode_calculator(
+        alchemical_staged_model_path,
+        mode,
+        alchemical=_staged_config(),
+        execution_profile="speed",
+    )
+    try:
+        if observer:
+            calc.evaluator._set_factorized_observer(True)
+        else:
+            calc.evaluator.set_execution_parameter_gradients(True, 1 << 30)
+        with pytest.raises(
+            ValueError, match="Alchemical.*parameter gradients or execution observers"
+        ):
+            calc.calculate(_staged_water(), ["energy", "forces", "stress"])
+    finally:
+        _release(calc)
+
+
+@pytest.mark.parametrize("mode", ["whole-module", "staged"])
+@pytest.mark.parametrize(
+    "field,value",
+    [("first_interaction_residual", True), ("h1_affine_mode", "pre_linear_up")],
+)
+def test_alchemical_refuses_residual_first_model(
+    alchemical_model_path, tmp_path, mode, field, value
+):
+    import json
+    from symmetrix import Symmetrix
+
+    model = json.loads(alchemical_model_path.read_text())
+    model[field] = value
+    path = tmp_path / "residual.json"
+    path.write_text(json.dumps(model))
+    with pytest.raises(
+        ValueError, match="Alchemical.*(first_interaction_residual|pre_linear_up)"
+    ):
+        Symmetrix(path, execution_pipeline=mode, alchemical=_config([0.0, 1.0]))
+
+
+@pytest.fixture(scope="module")
+def alchemical_heads(alchemical_staged_model_path, tmp_path_factory):
+    import json
+
+    directory = tmp_path_factory.mktemp("weighted-heads")
+    model = json.loads(alchemical_staged_model_path.read_text())
+    model.update(has_zbl=True, atomic_energies=[0.03, -0.6])
+    fields = (
+        "atomic_energies",
+        "readout_1_weights",
+        "readout_2_weights_1",
+        "readout_2_weights_2",
+        "zbl_c",
+    )
+    first = {key: model[key] for key in fields}
+    # Keep the ZBL signal resolvable without overwhelming the readout.
+    first["zbl_c"] = (np.asarray(first["zbl_c"]) * 0.01).tolist()
+    second = {key: (np.asarray(values) * 0.8).tolist() for key, values in first.items()}
+    model.update(second)
+    single = directory / "second.json"
+    single.write_text(json.dumps(model))
+    model.update(first)
+    model["prediction_heads"] = {
+        "schema_version": 1,
+        "names": ["first", "second"],
+        "default": "first",
+        "parameters": {"first": first, "second": second},
+    }
+    multi = directory / "multi.json"
+    multi.write_text(json.dumps(model))
+    return multi, single
+
+
+def test_alchemical_head_admission(alchemical_heads):
+    import json
+
+    data = json.loads(alchemical_heads[0].read_text())
+    with pytest.raises(ValueError, match="head.*unavailable"):
+        validate_alchemical_model(data, head="unknown")
+    del data["prediction_heads"]["default"]
+    with pytest.raises(ValueError, match="prediction_heads.default"):
+        validate_alchemical_model(data)
+
+
+def _require_alchemical_precision(mode, dtype):
+    from test_mh0_staged_route import _backend_key
+
+    if mode == "staged" and dtype == "float64" and _backend_key() == "hip":
+        pytest.skip("FP64 staged is not admitted on HIP device targets")
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+def test_alchemical_selected_head_parity(alchemical_heads, dtype):
+    from symmetrix import Symmetrix
+    from test_staged_alchemical_native import (
+        _assert_mixed_coordinate_and_strain_derivatives,
+    )
+
+    _require_alchemical_precision("staged", dtype)
+    multi, single = alchemical_heads
+    pure, default, whole, staged = [_staged_water() for _ in range(4)]
+    pure.calc = Symmetrix(single, dtype=dtype)
+    default.calc = Symmetrix(multi, dtype=dtype, alchemical=_staged_config())
+    atol = 2e-5 if dtype == "float32" else 2e-10
+    try:
+        for mixed, mode in ((whole, "whole-module"), (staged, "staged")):
+            mixed.calc = Symmetrix(
+                multi,
+                head="second",
+                dtype=dtype,
+                execution_pipeline=mode,
+                alchemical=_staged_config(),
+            )
+            assert mixed.calc.head == "second"
+            for weights, number in [([1, 0], 8), ([0, 1], 1)]:
+                pure.numbers[0] = number
+                mixed.calc.alchemical.set_weights(weights)
+                _assert_observables_match(mixed, pure, atol=atol)
+            mixed.calc.alchemical.set_weights([0.35, 0.65])
+            _assert_mixed_coordinate_and_strain_derivatives(
+                mixed, force_atol=5e-5, stress_atol=4e-8
+            )
+            assert mixed.calc.evaluator.factorized_fallback_evaluation_count == 0
+        _assert_observables_match(whole, staged, atol=atol)
+        assert default.calc.head == "first"
+        assert abs(default.get_potential_energy() - whole.get_potential_energy()) > 1e-3
+        assert np.max(abs(default.get_forces() - whole.get_forces())) > 1e-3
+    finally:
+        _release(pure.calc, default.calc, whole.calc, staged.calc)
+
+
+def _assert_alchemical_batch(results, structures, reference, dtype):
+    for result, atoms in zip(results, structures, strict=True):
+        reference.calculate(atoms, ["energy", "forces", "stress"])
+        for key in ("energy", "free_energy", "energies", "forces", "stress"):
+            atol = 2e-5 if dtype == "float32" else 2e-10
+            if key == "stress":
+                atol /= 100
+            np.testing.assert_allclose(
+                result[key], reference.results[key], rtol=0, atol=atol, err_msg=key
+            )
+
+
+@pytest.mark.parametrize("mode", ["whole-module", "staged"])
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+def test_alchemical_joined_trajectory(alchemical_heads, mode, dtype):
+    from symmetrix import Symmetrix
+    from symmetrix.batch import JoinedBatchEvaluator, SOURCE_KEY, Source
+
+    _require_alchemical_precision(mode, dtype)
+    multi, single = alchemical_heads
+    fractions = {"O": 0.35, "H": 0.65}
+    calculator = Symmetrix(
+        multi,
+        head="second",
+        dtype=dtype,
+        execution_pipeline=mode,
+        alchemical={"O": fractions},
+        joined_neighbor_skin=1.0,
+    )
+    reference = Symmetrix(
+        single, dtype=dtype, alchemical={"O": fractions}, neighbor_skin=0.0
+    )
+    props = ("energy", "forces", "stress")
+    periodic = _staged_water()
+    periodic.positions[1, 0] -= periodic.cell[0, 0]
+    open_cell = _staged_water()
+    open_cell.pbc = False
+    open_cell.set_cell([10, 11, 14])
+    open_cell += open_cell[:1]
+    structures = [open_cell, periodic]
+    for atoms in structures:
+        atoms.info[SOURCE_KEY] = Source()
+    open_cell.positions[-1] = [0, 0, calculator.cutoff + 0.1]
+    joined = JoinedBatchEvaluator(calculator)
+    try:
+        for fraction in (0.0, 0.35, 1.0, 0.7):
+            for calc in (calculator, reference):
+                calc.alchemical.set_fractions({"O": fraction, "H": 1 - fraction})
+            open_cell.positions[-1, 2] = calculator.cutoff + (
+                0.1 if fraction == 0 else -0.2
+            )
+            results = joined.evaluate(structures, props)
+            _assert_alchemical_batch(results, structures, reference, dtype)
+            assert joined.joined_graph_prepare_count == 1
+        for fraction in (0.0, 0.35, 1.0):
+            for calc in (calculator, reference):
+                calc.alchemical.set_fractions({"O": fraction, "H": 1 - fraction})
+            _assert_alchemical_batch(
+                calculator.evaluate_batch(structures, props),
+                structures,
+                reference,
+                dtype,
+            )
+        calculator.calculate(periodic, props)
+        _assert_alchemical_batch([calculator.results], [periodic], reference, dtype)
+        _assert_alchemical_batch(
+            joined.evaluate(structures, props), structures, reference, dtype
+        )
+        assert calculator.evaluator.factorized_fallback_evaluation_count == 0
+        # A different copy layout at fixed coordinates must invalidate the
+        # digest cache. All-isolated structures also exercise empty edge slots.
+        isolated = [periodic[:1], open_cell[:2]]
+        for atoms in isolated:
+            atoms.info.clear()
+        isolated[1].positions[1, 0] = 2 * calculator.cutoff
+        for number in (1, 8):
+            isolated[1].numbers[1] = number
+            _assert_alchemical_batch(
+                joined.evaluate(isolated, props), isolated, reference, dtype
+            )
+        periodic.info["head"] = "first"
+        with pytest.raises(ValueError, match="head"):
+            joined.evaluate_joined(structures, props, mode)
+    finally:
+        _release(calculator, reference)
+
+
+@pytest.mark.parametrize("mode", ["whole-module", "staged"])
+def test_alchemical_batch_shared_indices(alchemical_staged_model_path, mode):
+    from symmetrix.batch import JoinedBatchEvaluator
+
+    calculator = _mode_calculator(
+        alchemical_staged_model_path, mode, alchemical=_staged_config()
+    )
+    structures = [_staged_water(), _staged_water()]
+    structures[1].positions[1, 0] += 0.1
+    joined = JoinedBatchEvaluator(calculator)
+    try:
+        results = joined.evaluate(structures, ("energy", "forces", "stress"))
+        _assert_alchemical_batch(results, structures, calculator, "float32")
+        with pytest.raises(ValueError, match="AlchemicalConfig.*equal atom counts"):
+            joined.evaluate([structures[0], structures[1][:2]])
+    finally:
+        _release(calculator)
+
+
+@pytest.mark.parametrize("mode", ["whole-module", "staged"])
+def test_alchemical_joined_geometry_owner(alchemical_staged_model_path, mode):
+    """Different shifts can share identical expanded CSR connectivity."""
+    from symmetrix.batch import JoinedBatchEvaluator
+
+    calculator = _mode_calculator(
+        alchemical_staged_model_path, mode, alchemical=_staged_config()
+    )
+    reference = _mode_calculator(
+        alchemical_staged_model_path, mode, alchemical=_staged_config()
+    )
+    first, second = JoinedBatchEvaluator(calculator), JoinedBatchEvaluator(calculator)
+    original = [_staged_water(), _staged_water()]
+    wrapped = [atoms.copy() for atoms in original]
+    wrapped[0].positions[1, 0] -= wrapped[0].cell[0, 0]
+    props = ("energy", "forces", "stress")
+    try:
+        for batch, structures in [
+            (first, original),
+            (second, wrapped),
+            (first, original),
+        ]:
+            _assert_alchemical_batch(
+                batch.evaluate(structures, props), structures, reference, "float32"
+            )
+    finally:
+        _release(calculator, reference)
+
+
+@pytest.mark.parametrize("family", ["MACE_Nonlinear", "MACE_Polar", "MACELES"])
+def test_alchemical_refuses_other_families_by_name(family):
+    with pytest.raises(ValueError, match=family):
+        validate_alchemical_model({"model_type": family})
+
+
+@pytest.mark.parametrize("backend", ["host", "automatic"])
+def test_alchemical_to_plain_session_never_retains_coefficients(
+    alchemical_staged_model_path, backend
+):
+    from test_mh0_staged_route import _admitted_session, _backend_key
+
+    path = alchemical_staged_model_path
+    atoms = _staged_water()
+    expanded = _whole_module_alchemical_graph(
+        path, atoms, AlchemicalConfig(groups=[[(0, 8)]], weights=[0.3])
+    )
+    with _admitted_session(
+        path, atoms, backend_key=_backend_key(), neighbor_skin=0.5
+    ) as (session, _, _):
+        reference = session.evaluate(atoms, neighbor_backend=backend)
+        weighted = session.evaluate(atoms, alchemical=expanded)
+        assert not np.array_equal(reference["node_energies"], weighted["node_energies"])
+        plain = session.evaluate(atoms, neighbor_backend=backend)
+        assert not session._handle.evaluator.alchemical_weights_active
+        for key in ("node_energies", "atom_forces", "stress"):
+            np.testing.assert_allclose(plain[key], reference[key], rtol=0, atol=2e-5)
+
+
+def test_alchemical_model_admission_and_a2_safety_guards(
+    alchemical_staged_model_path,
+):
+    """Preserve A2 safety invariants and name unsupported families explicitly."""
+    import copy
+    import json
+    from symmetrix.mace_alchemical import AlchemicalConfig, validate_alchemical_model
+    from symmetrix.pipeline import Pipeline
+    from symmetrix.pipeline_artifacts import AlchemicalGraph
+
+    base = json.loads(alchemical_staged_model_path.read_text())
+
+    # Unsupported model families are explicitly refused by name.
+    for family in ("MACE_Nonlinear", "MACE_Polar", "MACELES"):
+        bad = copy.deepcopy(base)
+        bad["model_type"] = family
+        with pytest.raises(ValueError, match=f"does not support {family} models"):
+            validate_alchemical_model(bad, allow_field_coupling=True)
+        with pytest.raises(ValueError, match=f"does not support {family} models"):
+            validate_alchemical_model(bad, allow_field_coupling=False)
+
+    # first_interaction_residual and non-field pre_linear_up remain refused.
+    residual = copy.deepcopy(base)
+    residual["first_interaction_residual"] = True
+    with pytest.raises(ValueError, match="first_interaction_residual=True"):
+        validate_alchemical_model(residual, allow_field_coupling=True)
+
+    non_field_pre = copy.deepcopy(base)
+    non_field_pre["h1_affine_mode"] = "pre_linear_up"
+    with pytest.raises(ValueError, match="pre_linear_up"):
+        validate_alchemical_model(non_field_pre, allow_field_coupling=True)
+
+    # MACEField is refused on whole-module and admitted on staged with pre_linear_up.
+    field_model = copy.deepcopy(base)
+    field_model["model_type"] = "MACEField"
+    field_model["has_field_coupling"] = True
+    field_model["h1_affine_mode"] = "pre_linear_up"
+    with pytest.raises(ValueError, match="does not support field coupling"):
+        validate_alchemical_model(field_model, allow_field_coupling=False)
+    validate_alchemical_model(field_model, allow_field_coupling=True)
+
+    # A session prepared with weights must clear them even on identical CSR.
+    atoms = _staged_water()
+    config = AlchemicalConfig(groups=[[(0, 8)]], weights=[0.4])
+    helper = _mode_calculator(alchemical_staged_model_path, "staged", alchemical=config)
+    try:
+        mace_inputs = helper._mace_inputs(atoms)
+        alch_graph = AlchemicalGraph(
+            inputs=mace_inputs,
+            topology=helper._alchemical_topology,
+            slot_weights=tuple(config.weights),
+            version=config.version,
+        )
+    finally:
+        _release(helper)
+
+    with Pipeline(
+        alchemical_staged_model_path,
+        target=_staged_target_for_backend(),
+        precision="float32",
+        neighbor_skin=0.0,
+    ).prepare(atoms, alchemical=alch_graph) as session:
+        session.evaluate(atoms, alchemical=alch_graph)
+        session.evaluate(atoms, alchemical=None)
+        assert not session._handle.evaluator.alchemical_weights_active

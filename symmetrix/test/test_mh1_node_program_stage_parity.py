@@ -3764,7 +3764,7 @@ def test_device_reverse_density_is_repeatable(
 
 @pytest.mark.parametrize("stage", ["h0_reverse", "h1_reverse"])
 def test_device_density_phase_is_block_cooperative(node_program_setup, stage):
-    """Both layers' retained-seam dot rides in normalize, not density."""
+    """The gate and normalization phases reduce the retained-seam dot."""
     source = render_mh1_pipeline_stage(
         node_program_setup["data"],
         stage,
@@ -3777,18 +3777,10 @@ def test_device_density_phase_is_block_cooperative(node_program_setup, stage):
         start = source.index(marker)
         return source[start : source.index("\n}\n\n", start) + 3]
 
-    def density_body(text):
-        body_start = "        __shared__ Scalar mh1_density_reduction[128];"
-        body_end = "        __syncthreads();\n"
-        start = text.index(body_start)
-        end = text.index(body_end, start) + len(body_end)
-        return text[start:end]
-
     monolithic = kernel(f'extern "C" __global__ void symmetrix_mh1_{stage}(')
     assert "density_path_values" not in monolithic
     # M2.4: a bias-free residual emits no density kernel at all (on either
-    # layer); the retained-seam dot rides in the phase that divides
-    # pre_gate_adjoint, reduced by the same 128-lane tree.
+    # layer). Each warp contributes one partial sum to the block.
     assert not re.search(
         rf"symmetrix_mh1_{stage}_phase\d+_density\b", source
     ), "a bias-free residual must emit no density phase"
@@ -3804,35 +3796,43 @@ def test_device_density_phase_is_block_cooperative(node_program_setup, stage):
         gate = kernel("symmetrix_mh1_h0_reverse_phase2_gate")
         assert "mh1_node_program_linear_res_reverse(" not in gate
         assert "args->h0_residual" in gate
-        assert "pre_gate_adjoint[offset] /= normalization;" in gate
-        assert "__shared__ Scalar mh1_density_reduction[128];" in gate
-        assert "for (std::int32_t offset = 64; offset > 0; offset >>= 1)" in gate
-        assert density_body(gate) == density_body(monolithic)
-        density = density_body(gate)
-        assert "h0_residual_row" in density
-        assert "pre_gate_row" in density
-        assert "up_adjoint_row" not in density
-        assert "messages_row" not in density
-        assert "parameter_base" not in density
+        assert "const Scalar ba_scaled = ba * scale;" in gate
+        assert "__shared__ Scalar mh1_dot_warps[32];" in gate
+        assert "h0_residual_row" in gate
+        assert "pre_gate_row" in gate
+        assert "up_adjoint_row" not in gate
+        assert "messages_row" not in gate
+        assert "parameter_base" not in gate
         return
     # M2.2 h1_reverse: product_contract, linear_2_gemm, gate, linear_res_gemm,
     # normalize (index 4), linear_1_gemm, linear_up_gemm, add_previous.
     normalize = kernel(f"symmetrix_mh1_{stage}_phase4_normalize")
-    assert "__shared__ Scalar mh1_density_reduction[128];" in normalize
-    assert "for (std::int32_t offset = 64; offset > 0; offset >>= 1)" in normalize
-    assert density_body(normalize) == density_body(monolithic)
-    density = density_body(normalize)
-    # The residual transpose is already available as up_adjoint. Reuse the
-    # retained seam identity instead of rebuilding linear_1(messages) for
-    # every node in the density reverse.
-    assert "up_adjoint_row" in density
-    assert "pre_gate_row" in density
-    assert "messages_row" not in density
-    assert "parameter_base" not in density
-    if stage == "h0_reverse":
-        # Layer 0's residual transpose is its own phase, before normalize.
-        residual = kernel("symmetrix_mh1_h0_reverse_phase4_linear_res_gemm")
-        assert "up_adjoint" in residual
+    # The phased gate scales the pre-gate adjoint before the residual
+    # transpose. Normalize restores the up adjoint and adds its correction.
+    gate = kernel("symmetrix_mh1_h1_reverse_phase2_gate")
+    assert "pre_gate_row" in gate
+    assert "dot_sum += ba_scaled" in gate
+    assert "-density_scale * total_dot" in gate
+    assert "up_adjoint_row[offset] = u_adj * normalization;" in normalize
+    assert "up_dot += u_adj * up_row[offset];" in normalize
+    assert "density_adjoint[node] += density_scale * total_up;" in normalize
+    # The monolithic kernel still combines both terms before the reduction.
+    assert "dot_sum += adj * pre_gate_row[offset];" in monolithic
+    assert (
+        "dot_sum -= (up_adjoint_row[offset] * up_row[offset]) * inv_norm;" in monolithic
+    )
+    for body, partial, accumulator in (
+        (monolithic, "mh1_dot_warps", "dot_sum"),
+        (gate, "mh1_dot_warps", "dot_sum"),
+        (normalize, "mh1_up_warps", "up_dot"),
+    ):
+        assert f"__shared__ Scalar {partial}[32];" in body
+        assert f"__shfl_down_sync(mh1_warp_mask, {accumulator}, off)" in body
+        assert f"{partial}[mh1_warp] = {accumulator};" in body
+        assert f"+= {partial}[w];" in body
+    for body in (gate, normalize):
+        assert "messages_row" not in body
+        assert "parameter_base" not in body
 
 
 def _module_phase_names(record):
@@ -6681,6 +6681,9 @@ def test_rendered_h_stage_body_has_no_mask_load(qualified_model, stage, target):
     body = _native()._render_mh1_stage_source(
         stage, "baseline", payload, target, "float32"
     )
+    # CUDA shuffle participation is independent of the projected output mask.
+    if target == "sm_120":
+        body = re.sub(r"\b(?:mh1_warp_mask|__activemask)\b", "", body)
     assert "mask" not in body.lower(), stage
 
 
@@ -6776,9 +6779,8 @@ def test_m24_h0_reverse_gate_fuses_residual_reverse_and_normalize(
     start = source.index(marker)
     gate_body = source[start : source.index("\n}\n\n", start) + 3]
     assert "mh1_node_program_linear_res_reverse(" not in gate_body
-    assert "__shared__ Scalar mh1_norm_reduction[128];" in gate_body
-    assert "__shared__ Scalar mh1_density_reduction[128];" in gate_body
-    assert "pre_gate_adjoint[offset] /= normalization;" in gate_body
+    assert "__shared__ Scalar mh1_dot_warps[32];" in gate_body
+    assert "const Scalar ba_scaled = ba * scale;" in gate_body
     assert "h0_residual_row" in gate_body
     assert "up_adjoint_row" not in gate_body
 

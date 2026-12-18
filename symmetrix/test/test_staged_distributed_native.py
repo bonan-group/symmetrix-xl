@@ -802,7 +802,8 @@ def test_weighted_staged_zbl_has_no_ghost_feature_source_to_type(
             feature_types=node_types,
         )
         with pytest.raises(
-            ValueError, match="standard compact two-interaction MACE model"
+            ValueError,
+            match="standard compact two-interaction MACE or MACEField model",
         ):
             evaluator._set_alchemical_weights(
                 evaluator.factorized_graph_generation,

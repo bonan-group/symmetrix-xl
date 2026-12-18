@@ -2281,6 +2281,170 @@ std::string mh1_node_program_density_adjoint_body_lmajor(
     return text;
 }
 
+std::string mh1_node_program_host_density_adjoint_rows_helper(
+    const Mh1NodeLinear& linear_1, const std::string& qualifier)
+{
+    // Bit-exact 6-node x 16-target SIMD-tiled version of
+    // `mh1_node_program_density_adjoint`: evaluates the exact same
+    // (bias, path, component, target, source) IEEE-754 accumulation order per
+    // node while keeping weight accesses contiguous along `target` and reusing
+    // each weight panel across `mh1_tile_rows` nodes.
+    std::string text = qualifier + "void mh1_node_program_density_adjoint_rows(\n"
+        "    const Scalar* __restrict__ pre_gate_adjoint,\n"
+        "    const Scalar* __restrict__ messages,\n"
+        "    const Scalar* __restrict__ density,\n"
+        "    Scalar density_scale,\n"
+        "    std::int32_t nodes,\n"
+        "    const Scalar* __restrict__ parameters,\n"
+        "    Scalar* __restrict__ density_adjoint)\n"
+        "{\n"
+        "    for (std::int32_t node = 0; node < nodes; ++node)\n"
+        "        density_adjoint[node] = Scalar(0);\n";
+    if (linear_1.bias_count != 0) {
+        text += "    for (std::int32_t node = 0; node < nodes; ++node) {\n"
+                "        Scalar bias_sum = Scalar(0);\n";
+        for (std::size_t block_index = 0;
+             block_index < linear_1.output_blocks.size(); ++block_index) {
+            const Mh1NodeLinearBlock& block =
+                linear_1.output_blocks[block_index];
+            if (!mh1_node_program_written(linear_1, static_cast<int>(block_index))
+                || !mh1_node_program_block_has_bias(linear_1, block))
+                continue;
+            const Mh1LmajorSlot slot = mh1_node_program_lmajor_block_slot(
+                linear_1.output_blocks, linear_1.output_levels,
+                static_cast<int>(block_index), "a linear output block");
+            const std::string base = mh1_node_program_lmajor_base_m(
+                slot, "pre_gate_adjoint", "node", "nodes", "component");
+            const std::string parameter_index =
+                "(" + std::to_string(mh1_node_program_packed_base(
+                    linear_1.output_blocks, static_cast<int>(block_index)))
+                + " + channel * " + std::to_string(block.components)
+                + " + component)";
+            text += "        for (std::int32_t component = 0; component < "
+                + std::to_string(slot.rows_per_node) + "; ++component)\n"
+                "            for (std::int32_t channel = 0; channel < "
+                + std::to_string(block.multiplicity) + "; ++channel)\n"
+                "                bias_sum += " + base + "[channel]\n"
+                "                    * parameters["
+                + std::to_string(linear_1.bias_offset) + " + "
+                + parameter_index + "];\n";
+        }
+        text += "        density_adjoint[node] = bias_sum;\n"
+                "    }\n";
+    }
+    for (const Mh1NodeLinearPath& path : linear_1.paths) {
+        const Mh1LmajorSlot input_slot = mh1_node_program_lmajor_block_slot(
+            linear_1.input_blocks, linear_1.input_levels, path.input_block,
+            "a linear input block");
+        const Mh1LmajorSlot output_slot = mh1_node_program_lmajor_block_slot(
+            linear_1.output_blocks, linear_1.output_levels, path.output_block,
+            "a linear output block");
+        const std::string pw = mh1_node_program_scalar(path.path_weight);
+        const std::string w_off = std::to_string(
+            linear_1.weight_offset + path.weight_offset);
+        const std::string in_m = std::to_string(path.input_multiplicity);
+        const std::string out_m = std::to_string(path.output_multiplicity);
+        const std::string width_s = std::to_string(path.width);
+        const int tiled_targets = (path.output_multiplicity / 16) * 16;
+        text += "    {\n"
+                "        const Scalar* const __restrict__ weight = parameters + "
+            + w_off + ";\n"
+                "        std::int32_t base_node = 0;\n";
+        if (tiled_targets > 0) {
+            text += "        for (; base_node + mh1_tile_rows <= nodes;\n"
+                    "             base_node += mh1_tile_rows) {\n"
+                    "            for (std::int32_t component = 0; component < "
+                + width_s + "; ++component) {\n"
+                    "                const Scalar* in_rows[mh1_tile_rows];\n"
+                    "                const Scalar* out_rows[mh1_tile_rows];\n"
+                    "                for (std::int32_t row = 0; row < mh1_tile_rows; ++row) {\n"
+                    "                    const std::int32_t node = base_node + row;\n"
+                    "                    in_rows[row] = "
+                + mh1_node_program_lmajor_base_m(
+                    input_slot, "messages", "node", "nodes", "component")
+                + ";\n"
+                    "                    out_rows[row] = "
+                + mh1_node_program_lmajor_base_m(
+                    output_slot, "pre_gate_adjoint", "node", "nodes", "component")
+                + ";\n"
+                    "                }\n"
+                    "                for (std::int32_t target_base = 0; target_base < "
+                + std::to_string(tiled_targets) + "; target_base += mh1_tile_lanes) {\n"
+                "                    Scalar tile[mh1_tile_rows][mh1_tile_lanes];\n"
+                "                    for (std::int32_t row = 0; row < mh1_tile_rows; ++row)\n"
+                "                        for (std::int32_t lane = 0; lane < mh1_tile_lanes; ++lane)\n"
+                "                            tile[row][lane] = Scalar(0);\n"
+                "                    for (std::int32_t source = 0; source < "
+                + in_m + "; ++source) {\n"
+                "                        const Scalar* const panel = weight\n"
+                "                            + static_cast<std::int64_t>(source) * "
+                + out_m + " + target_base;\n"
+                "                        for (std::int32_t row = 0; row < mh1_tile_rows; ++row) {\n"
+                "                            const Scalar value = in_rows[row][source];\n"
+                "#pragma omp simd\n"
+                "                            for (std::int32_t lane = 0; lane < mh1_tile_lanes; ++lane)\n"
+                "                                tile[row][lane] += " + pw + " * panel[lane] * value;\n"
+                "                        }\n"
+                "                    }\n"
+                "                    for (std::int32_t row = 0; row < mh1_tile_rows; ++row) {\n"
+                "                        Scalar acc = density_adjoint[base_node + row];\n"
+                "                        const Scalar* const out_row = out_rows[row] + target_base;\n"
+                "                        for (std::int32_t lane = 0; lane < mh1_tile_lanes; ++lane)\n"
+                "                            acc += out_row[lane] * tile[row][lane];\n"
+                "                        density_adjoint[base_node + row] = acc;\n"
+                "                    }\n"
+                "                }\n";
+            if (tiled_targets < path.output_multiplicity) {
+                text += "                for (std::int32_t target = "
+                    + std::to_string(tiled_targets) + "; target < " + out_m + "; ++target) {\n"
+                    "                    for (std::int32_t row = 0; row < mh1_tile_rows; ++row) {\n"
+                    "                        Scalar lv = Scalar(0);\n"
+                    "                        for (std::int32_t source = 0; source < "
+                    + in_m + "; ++source)\n"
+                    "                            lv += " + pw + " * weight[source * "
+                    + out_m + " + target] * in_rows[row][source];\n"
+                    "                        density_adjoint[base_node + row] += out_rows[row][target] * lv;\n"
+                    "                    }\n"
+                    "                }\n";
+            }
+            text += "            }\n"
+                    "        }\n";
+        }
+        text += "        for (std::int32_t node = base_node; node < nodes; ++node) {\n"
+                "            Scalar acc = density_adjoint[node];\n"
+                "            for (std::int32_t component = 0; component < "
+            + width_s + "; ++component) {\n"
+                "                const Scalar* const in_row = "
+            + mh1_node_program_lmajor_base_m(
+                input_slot, "messages", "node", "nodes", "component")
+            + ";\n"
+                "                const Scalar* const out_row = "
+            + mh1_node_program_lmajor_base_m(
+                output_slot, "pre_gate_adjoint", "node", "nodes", "component")
+            + ";\n"
+                "                for (std::int32_t target = 0; target < "
+            + out_m + "; ++target) {\n"
+                "                    Scalar lv = Scalar(0);\n"
+                "                    for (std::int32_t source = 0; source < "
+            + in_m + "; ++source)\n"
+                "                        lv += " + pw + " * weight[source * "
+            + out_m + " + target] * in_row[source];\n"
+                "                    acc += out_row[target] * lv;\n"
+                "                }\n"
+                "            }\n"
+                "            density_adjoint[node] = acc;\n"
+                "        }\n"
+                "    }\n";
+    }
+    text += "    for (std::int32_t node = 0; node < nodes; ++node) {\n"
+            "        const Scalar normalization = Scalar(1) + density_scale * density[node];\n"
+            "        density_adjoint[node] = -density_scale * density_adjoint[node]\n"
+            "            / (normalization * normalization);\n"
+            "    }\n"
+            "}\n\n";
+    return text;
+}
+
 std::string mh1_node_program_host_density_adjoint_helper(
     const Mh1NodeLinear& linear_1, const std::string& qualifier,
     bool tiled = false)
@@ -2470,6 +2634,8 @@ std::string mh1_node_program_host_helpers(
             + "}\n\n";
     }
     text += mh1_node_program_host_density_adjoint_helper(
+        contract.linear_1, qualifier);
+    text += mh1_node_program_host_density_adjoint_rows_helper(
         contract.linear_1, qualifier);
     text += mh1_node_program_host_linear_reverse_rows_helper(
         contract.linear_1, "linear_1", qualifier);
@@ -2788,21 +2954,16 @@ std::string mh1_node_program_host_node_reverse_body(
                 "            ? -density_scale * dot_sum : Scalar(0);\n"
                 "    }\n";
     } else {
-    text += "    if (density_scale != Scalar(0)) {\n";
-    text += "        for (std::int32_t node = 0; node < nodes; ++node) {\n"
-            "            const Scalar normalization = Scalar(1)\n"
-            "                + density_scale * density[node];\n"
-            "            const Scalar density_value = mh1_node_program_density_adjoint(\n"
-            "                pre_gate_adjoint, messages, node, nodes,\n"
-            "                linear_parameters + "
-        + std::to_string(contract.linear_1.pack_offset) + ");\n"
-            "            density_adjoint[node] = -density_scale * density_value\n"
-            "                / (normalization * normalization);\n"
-            "        }\n";
-    text += "    } else {\n";
-    text += "        for (std::int32_t node = 0; node < nodes; ++node)\n"
-            "            density_adjoint[node] = Scalar(0);\n";
-    text += "    }\n";
+        text += "    if (density_scale != Scalar(0)) {\n";
+        text += "        mh1_node_program_density_adjoint_rows(\n"
+                "            pre_gate_adjoint, messages, density, density_scale,\n"
+                "            nodes, linear_parameters + "
+            + std::to_string(contract.linear_1.pack_offset)
+            + ", density_adjoint);\n";
+        text += "    } else {\n";
+        text += "        for (std::int32_t node = 0; node < nodes; ++node)\n"
+                "            density_adjoint[node] = Scalar(0);\n";
+        text += "    }\n";
     }
     text += "    for (std::int32_t node = 0; node < nodes; ++node) {\n";
     text += "        const Scalar normalization = Scalar(1)\n"
@@ -5012,16 +5173,386 @@ std::string mh1_node_program_density_dot_seam_body(
 // is available here.
 // Called by the monolithic body and by the phased normalize node kernel.
 // Expects density_scale, density, and normalization to be in scope.
+std::string mh1_node_program_gate_reverse_register_fused_body(
+    const Mh1NodeProgram& contract, const std::string& indent,
+    bool tiled = false)
+{
+    const std::string i1 = indent;
+    const std::string i2 = indent + "    ";
+    const std::string i3 = indent + "        ";
+    const std::string pg_node = tiled ? "(node + pre_gate_first)" : "node";
+    const std::string pg_nodes = tiled ? "pre_gate_stride" : "nodes";
+    std::string text = i1 + "const Scalar density_scale = linear_parameters["
+        + std::to_string(contract.normalization_offset + 1) + "];\n"
+        + i1 + "const Scalar scale = Scalar(1)\n"
+        + i1 + "    / (Scalar(1) + density_scale * density);\n"
+        + i1 + "const int32_t* const h0_species = args->node_species;\n"
+        + i1 + "const Scalar* const h0_residual_table =\n"
+        + i1 + "    static_cast<const Scalar*>(args->h0_residual);\n"
+        + i1 + "const Scalar* const h0_residual_row = h0_residual_table\n"
+        + i1 + "    + static_cast<std::int64_t>(h0_species[node])\n"
+        + i1 + "        * args->h0_residual_width;\n"
+        + i1 + "Scalar dot_sum = Scalar(0);\n";
+    const auto emit_pregate_split = [&](const Mh1LmajorSlot& slot,
+                                        const std::string& component,
+                                        const std::string& channel,
+                                        const std::string& scaled_name,
+                                        const std::string& val_name,
+                                        const std::string& pad) {
+        const Mh1PregateBlock owner =
+            mh1_node_program_pregate_block(contract.linear_1, slot.prefix, "linear_1");
+        const std::string global = slot.within == 0
+            ? channel
+            : "(" + channel + " + " + std::to_string(slot.within) + ")";
+        std::string s = pad + "Scalar " + scaled_name + " = "
+            + (owner.written
+                   ? "scale * " + mh1_node_program_lmajor_base_m(
+                         slot, "pre_gate_row", pg_node, pg_nodes, component)
+                         + "[" + channel + "];\n"
+                   : "Scalar(0);\n");
+        if (owner.written
+            && mh1_node_program_block_has_bias(contract.linear_1, *owner.block))
+            s += pad + scaled_name + " += scale * linear_parameters["
+                + std::to_string(contract.linear_1.pack_offset
+                    + contract.linear_1.bias_offset)
+                + " + " + std::to_string(owner.packed_base) + " + " + global
+                + " * " + std::to_string(owner.block->components) + " + "
+                + component + "];\n";
+        s += pad + "Scalar " + val_name + " = " + scaled_name + ";\n";
+        if (slot.prefix == contract.linear_res.output_levels.front().prefix_elems) {
+            const std::string flat = "(" + component + ") * "
+                + std::to_string(slot.row_width) + " + " + global;
+            s += pad + "if (" + flat + " < args->h0_residual_width)\n"
+                + pad + "    " + val_name + " += h0_residual_row[" + flat + "];\n";
+        }
+        return s;
+    };
+    int scalar_offset = 0;
+    for (const Mh1GateScalarBlock& block : contract.gate.scalar_blocks) {
+        const Mh1LmajorSlot slot_in = mh1_node_program_lmajor_slot(
+            contract.linear_res.output_levels, scalar_offset, "a gate scalar block");
+        const Mh1LmajorSlot slot_out = mh1_node_program_lmajor_slot(
+            contract.linear_2.input_levels, scalar_offset, "a gate scalar block");
+        const std::string adj =
+            mh1_node_program_lmajor_base(slot_out, "gated_adjoint", "node", "nodes");
+        const std::string out =
+            mh1_node_program_lmajor_base(slot_in, "pre_gate_adjoint", "node", "nodes");
+        const std::string constant = mh1_node_program_scalar(block.constant);
+        text += mh1_node_program_block_loop_header(
+            i1, "channel", std::to_string(block.multiplicity));
+        text += emit_pregate_split(slot_in, std::to_string(slot_in.m), "channel",
+            "scaled_val", "value", i2);
+        text += mh1_node_program_sigmoid_declaration("value", "sigmoid");
+        text += i2 + "const Scalar ba = " + adj + "[channel] * " + constant
+            + " * (sigmoid + value * sigmoid * (Scalar(1) - sigmoid));\n";
+        text += i2 + "const Scalar ba_scaled = ba * scale;\n";
+        text += i2 + out + "[channel] = ba_scaled;\n";
+        text += i2 + "dot_sum += ba_scaled * scaled_val;\n";
+        text += i1 + "}\n";
+        scalar_offset += block.multiplicity;
+    }
+    for (const Mh1GatePairing& pairing : contract.gate.pairings) {
+        const Mh1LmajorSlot gate_slot = mh1_node_program_lmajor_slot(
+            contract.linear_res.output_levels, pairing.gate_offset, "a gate pairing");
+        const Mh1LmajorSlot gated_slot = mh1_node_program_lmajor_slot(
+            contract.linear_res.output_levels, pairing.gated_offset, "a gate pairing");
+        const Mh1LmajorSlot output_slot = mh1_node_program_lmajor_slot(
+            contract.linear_2.input_levels, pairing.output_offset, "a gate pairing");
+        const std::string gate_adj = mh1_node_program_lmajor_base(
+            gate_slot, "pre_gate_adjoint", "node", "nodes");
+        const std::string gated_adj = mh1_node_program_lmajor_base_m(
+            gated_slot, "pre_gate_adjoint", "node", "nodes", "component");
+        const std::string output_adj = mh1_node_program_lmajor_base_m(
+            output_slot, "gated_adjoint", "node", "nodes", "component");
+        const std::string constant = mh1_node_program_scalar(pairing.constant);
+        text += mh1_node_program_block_loop_header(
+            i1, "channel", std::to_string(pairing.multiplicity));
+        text += emit_pregate_split(gate_slot, std::to_string(gate_slot.m), "channel",
+            "scaled_gate", "gate_input", i2);
+        text += mh1_node_program_sigmoid_declaration("gate_input", "sigmoid");
+        text += i2 + "const Scalar gate_value = " + constant + " * sigmoid;\n";
+        text += i2 + "Scalar gate_adjoint = Scalar(0);\n";
+        text += i2 + "for (std::int32_t component = 0; component < "
+            + std::to_string(pairing.width) + "; ++component) {\n";
+        text += i3 + "const Scalar adjoint = " + output_adj + "[channel];\n";
+        const std::string component_expression =
+            "static_cast<std::int32_t>(" + std::to_string(gated_slot.m)
+            + " + component)";
+        text += emit_pregate_split(gated_slot, component_expression, "channel",
+            "scaled_gated", "gated_value", i3);
+        text += i3 + "const Scalar ba = adjoint * gate_value;\n";
+        text += i3 + "const Scalar ba_scaled = ba * scale;\n";
+        text += i3 + gated_adj + "[channel] = ba_scaled;\n";
+        text += i3 + "dot_sum += ba_scaled * scaled_gated;\n";
+        text += i3 + "gate_adjoint += adjoint * gated_value;\n";
+        text += i2 + "}\n";
+        text += i2 + "const Scalar gate_ba = gate_adjoint * " + constant
+            + " * sigmoid * (Scalar(1) - sigmoid);\n";
+        text += i2 + "const Scalar gate_ba_scaled = gate_ba * scale;\n";
+        text += i2 + gate_adj + "[channel] = gate_ba_scaled;\n";
+        text += i2 + "dot_sum += gate_ba_scaled * scaled_gate;\n";
+        text += i1 + "}\n";
+    }
+    text += i1 + "#if defined(__CUDACC__) || defined(__CUDACC_RTC__)\n"
+        + i1 + "__shared__ Scalar mh1_dot_warps[32];\n"
+        + i1 + "const std::int32_t mh1_lane = static_cast<std::int32_t>(threadIdx.x) & 31;\n"
+        + i1 + "const std::int32_t mh1_warp = static_cast<std::int32_t>(threadIdx.x) >> 5;\n"
+        + i1 + "const std::int32_t mh1_nwarps = (static_cast<std::int32_t>(blockDim.x) + 31) >> 5;\n"
+        + i1 + "const unsigned int mh1_warp_mask = __activemask();\n"
+        + i1 + "for (std::int32_t off = 16; off > 0; off >>= 1)\n"
+        + i2 + "dot_sum += __shfl_down_sync(mh1_warp_mask, dot_sum, off);\n"
+        + i1 + "if (mh1_lane == 0) mh1_dot_warps[mh1_warp] = dot_sum;\n"
+        + i1 + "__syncthreads();\n"
+        + i1 + "if (threadIdx.x == 0) {\n"
+        + i2 + "Scalar total_dot = Scalar(0);\n"
+        + i2 + "for (std::int32_t w = 0; w < mh1_nwarps; ++w) total_dot += mh1_dot_warps[w];\n"
+        + i2 + "density_adjoint[node] = density_scale != Scalar(0) ? -density_scale * total_dot : Scalar(0);\n"
+        + i1 + "}\n"
+        + i1 + "#else\n"
+        + i1 + "__shared__ Scalar mh1_dot_all[1024];\n"
+        + i1 + "mh1_dot_all[threadIdx.x] = dot_sum;\n"
+        + i1 + "__syncthreads();\n"
+        + i1 + "if (threadIdx.x == 0) {\n"
+        + i2 + "Scalar total_dot = Scalar(0);\n"
+        + i2 + "for (std::int32_t t = 0; t < static_cast<std::int32_t>(blockDim.x); ++t) total_dot += mh1_dot_all[t];\n"
+        + i2 + "density_adjoint[node] = density_scale != Scalar(0) ? -density_scale * total_dot : Scalar(0);\n"
+        + i1 + "}\n"
+        + i1 + "#endif\n"
+        + i1 + "__syncthreads();\n";
+    return text;
+}
+
+std::string mh1_node_program_gate_reverse_fused_l1_body(
+    const Mh1NodeProgram& contract, const std::string& indent)
+{
+    const std::string i1 = indent;
+    const std::string i2 = indent + "    ";
+    const std::string i3 = indent + "        ";
+    std::string text = i1 + "const Scalar density_scale = linear_parameters["
+        + std::to_string(contract.normalization_offset + 1) + "];\n"
+        + i1 + "const Scalar inv_norm = Scalar(1)\n"
+        + i1 + "    / (Scalar(1) + density_scale * density);\n"
+        + i1 + "Scalar dot_sum = Scalar(0);\n";
+    int scalar_offset = 0;
+    for (const Mh1GateScalarBlock& block : contract.gate.scalar_blocks) {
+        const Mh1LmajorSlot slot_in = mh1_node_program_lmajor_slot(
+            contract.linear_res.output_levels, scalar_offset, "a gate scalar block");
+        const Mh1LmajorSlot slot_out = mh1_node_program_lmajor_slot(
+            contract.linear_2.input_levels, scalar_offset, "a gate scalar block");
+        const std::string in =
+            mh1_node_program_lmajor_base(slot_in, "pre_gate_row", "node", "nodes");
+        const std::string adj =
+            mh1_node_program_lmajor_base(slot_out, "gated_adjoint", "node", "nodes");
+        const std::string out =
+            mh1_node_program_lmajor_base(slot_in, "pre_gate_adjoint", "node", "nodes");
+        const std::string constant = mh1_node_program_scalar(block.constant);
+        text += mh1_node_program_block_loop_header(
+            i1, "channel", std::to_string(block.multiplicity));
+        text += i2 + "const Scalar value = " + in + "[channel];\n";
+        text += mh1_node_program_sigmoid_declaration("value", "sigmoid");
+        text += i2 + "const Scalar ba_scaled = (" + adj + "[channel] * " + constant
+            + " * (sigmoid + value * sigmoid * (Scalar(1) - sigmoid))) * inv_norm;\n";
+        text += i2 + out + "[channel] = ba_scaled;\n";
+        text += i2 + "dot_sum += ba_scaled * value;\n";
+        text += i1 + "}\n";
+        scalar_offset += block.multiplicity;
+    }
+    for (const Mh1GatePairing& pairing : contract.gate.pairings) {
+        const Mh1LmajorSlot gate_slot = mh1_node_program_lmajor_slot(
+            contract.linear_res.output_levels, pairing.gate_offset, "a gate pairing");
+        const Mh1LmajorSlot gated_slot = mh1_node_program_lmajor_slot(
+            contract.linear_res.output_levels, pairing.gated_offset, "a gate pairing");
+        const Mh1LmajorSlot output_slot = mh1_node_program_lmajor_slot(
+            contract.linear_2.input_levels, pairing.output_offset, "a gate pairing");
+        const std::string gate_in = mh1_node_program_lmajor_base(
+            gate_slot, "pre_gate_row", "node", "nodes");
+        const std::string gate_adj = mh1_node_program_lmajor_base(
+            gate_slot, "pre_gate_adjoint", "node", "nodes");
+        const std::string gated_in = mh1_node_program_lmajor_base_m(
+            gated_slot, "pre_gate_row", "node", "nodes", "component");
+        const std::string gated_adj = mh1_node_program_lmajor_base_m(
+            gated_slot, "pre_gate_adjoint", "node", "nodes", "component");
+        const std::string output_adj = mh1_node_program_lmajor_base_m(
+            output_slot, "gated_adjoint", "node", "nodes", "component");
+        const std::string constant = mh1_node_program_scalar(pairing.constant);
+        text += mh1_node_program_block_loop_header(
+            i1, "channel", std::to_string(pairing.multiplicity));
+        text += i2 + "const Scalar gate_input = " + gate_in + "[channel];\n";
+        text += mh1_node_program_sigmoid_declaration("gate_input", "sigmoid");
+        text += i2 + "const Scalar gate_value = " + constant + " * sigmoid;\n";
+        text += i2 + "Scalar gate_adjoint = Scalar(0);\n";
+        text += i2 + "for (std::int32_t component = 0; component < "
+            + std::to_string(pairing.width) + "; ++component) {\n";
+        text += i3 + "const Scalar adjoint = " + output_adj + "[channel];\n";
+        text += i3 + "const Scalar gated_value = " + gated_in + "[channel];\n";
+        text += i3 + "const Scalar ba_scaled = (adjoint * gate_value) * inv_norm;\n";
+        text += i3 + gated_adj + "[channel] = ba_scaled;\n";
+        text += i3 + "dot_sum += ba_scaled * gated_value;\n";
+        text += i3 + "gate_adjoint += adjoint * gated_value;\n";
+        text += i2 + "}\n";
+        text += i2 + "const Scalar gate_ba_scaled = (gate_adjoint * " + constant
+            + " * sigmoid * (Scalar(1) - sigmoid)) * inv_norm;\n";
+        text += i2 + gate_adj + "[channel] = gate_ba_scaled;\n";
+        text += i2 + "dot_sum += gate_ba_scaled * gate_input;\n";
+        text += i1 + "}\n";
+    }
+    text += i1 + "#if defined(__CUDACC__) || defined(__CUDACC_RTC__)\n"
+        + i1 + "__shared__ Scalar mh1_dot_warps[32];\n"
+        + i1 + "const std::int32_t mh1_lane = static_cast<std::int32_t>(threadIdx.x) & 31;\n"
+        + i1 + "const std::int32_t mh1_warp = static_cast<std::int32_t>(threadIdx.x) >> 5;\n"
+        + i1 + "const std::int32_t mh1_nwarps = (static_cast<std::int32_t>(blockDim.x) + 31) >> 5;\n"
+        + i1 + "const unsigned int mh1_warp_mask = __activemask();\n"
+        + i1 + "for (std::int32_t off = 16; off > 0; off >>= 1)\n"
+        + i2 + "dot_sum += __shfl_down_sync(mh1_warp_mask, dot_sum, off);\n"
+        + i1 + "if (mh1_lane == 0) mh1_dot_warps[mh1_warp] = dot_sum;\n"
+        + i1 + "__syncthreads();\n"
+        + i1 + "if (threadIdx.x == 0) {\n"
+        + i2 + "Scalar total_dot = Scalar(0);\n"
+        + i2 + "for (std::int32_t w = 0; w < mh1_nwarps; ++w) total_dot += mh1_dot_warps[w];\n"
+        + i2 + "density_adjoint[node] = density_scale != Scalar(0) ? -density_scale * total_dot : Scalar(0);\n"
+        + i1 + "}\n"
+        + i1 + "#else\n"
+        + i1 + "__shared__ Scalar mh1_dot_all[1024];\n"
+        + i1 + "mh1_dot_all[threadIdx.x] = dot_sum;\n"
+        + i1 + "__syncthreads();\n"
+        + i1 + "if (threadIdx.x == 0) {\n"
+        + i2 + "Scalar total_dot = Scalar(0);\n"
+        + i2 + "for (std::int32_t t = 0; t < static_cast<std::int32_t>(blockDim.x); ++t) total_dot += mh1_dot_all[t];\n"
+        + i2 + "density_adjoint[node] = density_scale != Scalar(0) ? -density_scale * total_dot : Scalar(0);\n"
+        + i1 + "}\n"
+        + i1 + "#endif\n"
+        + i1 + "__syncthreads();\n";
+    return text;
+}
+
 std::string mh1_node_program_normalize_phase_body(
-    const Mh1NodeProgram& contract, const std::string& indent, bool layer_zero)
+    const Mh1NodeProgram& contract, const std::string& indent, bool layer_zero,
+    bool fused_l1_gate = false)
 {
     const std::string body_indent = indent + "    ";
     const std::string reduction_indent = body_indent + "    ";
-    // Layer 0's reduced residual slab carries its bias, so the retained
-    // identity always applies there. Layer 1 keeps the direct arm only for a
-    // residual that carries a bias the retained seam cannot see.
     const bool direct_density =
         !layer_zero && contract.linear_res.bias_count != 0;
+    if (!direct_density && !layer_zero && fused_l1_gate) {
+        // Companion to `mh1_node_program_gate_reverse_fused_l1_body`: gate
+        // already scaled `pre_gate_adjoint *= inv_norm` and accumulated the
+        // pre_gate dot into `density_adjoint[node]`. `linear_res_gemm` then
+        // produced `up_adjoint = W_res^T (ba * inv_norm)`. Here we only scan
+        // `up_adjoint` and `up` (~9x smaller than `pre_gate_adjoint`), adding
+        // `+density_scale * <up_adjoint, up>` to `density_adjoint[node]` and
+        // rescaling `up_adjoint *= normalization` before `linear_up_gemm`.
+        std::string text = indent + "Scalar up_dot = Scalar(0);\n";
+        for (const Mh1LmajorLevel& level : contract.linear_up.output_levels) {
+            const int extent = level.rows_per_node * level.row_width;
+            text += mh1_node_program_block_loop_header(
+                indent, "index", std::to_string(extent));
+            text += body_indent
+                + "const std::int64_t offset = static_cast<std::int64_t>(nodes) * "
+                + std::to_string(level.prefix_elems)
+                + " + static_cast<std::int64_t>(node) * "
+                + std::to_string(extent) + " + index;\n";
+            text += body_indent + "const Scalar u_adj = up_adjoint_row[offset];\n";
+            text += body_indent + "up_adjoint_row[offset] = u_adj * normalization;\n";
+            text += body_indent + "if (density_scale != Scalar(0))\n";
+            text += reduction_indent + "up_dot += u_adj * up_row[offset];\n";
+            text += indent + "}\n";
+        }
+        text += indent + "if (density_scale != Scalar(0)) {\n";
+        text += body_indent + "#if defined(__CUDACC__) || defined(__CUDACC_RTC__)\n"
+            + body_indent + "__shared__ Scalar mh1_up_warps[32];\n"
+            + body_indent + "const std::int32_t mh1_lane = static_cast<std::int32_t>(threadIdx.x) & 31;\n"
+            + body_indent + "const std::int32_t mh1_warp = static_cast<std::int32_t>(threadIdx.x) >> 5;\n"
+            + body_indent + "const std::int32_t mh1_nwarps = (static_cast<std::int32_t>(blockDim.x) + 31) >> 5;\n"
+            + body_indent + "const unsigned int mh1_warp_mask = __activemask();\n"
+            + body_indent + "for (std::int32_t off = 16; off > 0; off >>= 1)\n"
+            + reduction_indent + "up_dot += __shfl_down_sync(mh1_warp_mask, up_dot, off);\n"
+            + body_indent + "if (mh1_lane == 0) mh1_up_warps[mh1_warp] = up_dot;\n"
+            + body_indent + "__syncthreads();\n"
+            + body_indent + "if (threadIdx.x == 0) {\n"
+            + reduction_indent + "Scalar total_up = Scalar(0);\n"
+            + reduction_indent + "for (std::int32_t w = 0; w < mh1_nwarps; ++w) total_up += mh1_up_warps[w];\n"
+            + reduction_indent + "density_adjoint[node] += density_scale * total_up;\n"
+            + body_indent + "}\n"
+            + body_indent + "#else\n"
+            + body_indent + "__shared__ Scalar mh1_up_all[1024];\n"
+            + body_indent + "mh1_up_all[threadIdx.x] = up_dot;\n"
+            + body_indent + "__syncthreads();\n"
+            + body_indent + "if (threadIdx.x == 0) {\n"
+            + reduction_indent + "Scalar total_up = Scalar(0);\n"
+            + reduction_indent + "for (std::int32_t t = 0; t < static_cast<std::int32_t>(blockDim.x); ++t) total_up += mh1_up_all[t];\n"
+            + reduction_indent + "density_adjoint[node] += density_scale * total_up;\n"
+            + body_indent + "}\n"
+            + body_indent + "#endif\n";
+        text += indent + "}\n";
+        text += indent + "__syncthreads();\n";
+        return text;
+    }
+    if (!direct_density && !layer_zero) {
+        // Single-pass fused normalize + retained-seam density dot: reads
+        // pre_gate_adjoint once, scales by inv_norm, accumulates dot in
+        // registers, then subtracts <up_adjoint, up> * inv_norm and reduces
+        // with warp shuffles (eliminates the dead zero reduction, second
+        // pre_gate_adjoint pass, and per-element FP32 divisions).
+        std::string text = indent + "const Scalar inv_norm = Scalar(1) / normalization;\n";
+        text += indent + "Scalar dot_sum = Scalar(0);\n";
+        for (const Mh1LmajorLevel& level : contract.linear_res.output_levels) {
+            const int extent = level.rows_per_node * level.row_width;
+            text += mh1_node_program_block_loop_header(
+                indent, "index", std::to_string(extent));
+            text += body_indent
+                + "const std::int64_t offset = static_cast<std::int64_t>(nodes) * "
+                + std::to_string(level.prefix_elems)
+                + " + static_cast<std::int64_t>(node) * "
+                + std::to_string(extent) + " + index;\n";
+            text += body_indent + "const Scalar adj = pre_gate_adjoint[offset] * inv_norm;\n";
+            text += body_indent + "pre_gate_adjoint[offset] = adj;\n";
+            text += body_indent + "if (density_scale != Scalar(0))\n";
+            text += reduction_indent + "dot_sum += adj * pre_gate_row[offset];\n";
+            text += indent + "}\n";
+        }
+        text += indent + "if (density_scale != Scalar(0)) {\n";
+        for (const Mh1LmajorLevel& level : contract.linear_up.output_levels) {
+            const int extent = level.rows_per_node * level.row_width;
+            text += mh1_node_program_block_loop_header(
+                body_indent, "index", std::to_string(extent));
+            text += reduction_indent
+                + "const std::int64_t offset = static_cast<std::int64_t>(nodes) * "
+                + std::to_string(level.prefix_elems)
+                + " + static_cast<std::int64_t>(node) * "
+                + std::to_string(extent) + " + index;\n";
+            text += reduction_indent
+                + "dot_sum -= (up_adjoint_row[offset] * up_row[offset]) * inv_norm;\n";
+            text += body_indent + "}\n";
+        }
+        text += indent + "}\n";
+        text += indent + "#if defined(__CUDACC__) || defined(__CUDACC_RTC__)\n"
+            + indent + "__shared__ Scalar mh1_dot_warps[32];\n"
+            + indent + "const std::int32_t mh1_lane = static_cast<std::int32_t>(threadIdx.x) & 31;\n"
+            + indent + "const std::int32_t mh1_warp = static_cast<std::int32_t>(threadIdx.x) >> 5;\n"
+            + indent + "const std::int32_t mh1_nwarps = (static_cast<std::int32_t>(blockDim.x) + 31) >> 5;\n"
+            + indent + "const unsigned int mh1_warp_mask = __activemask();\n"
+            + indent + "for (std::int32_t off = 16; off > 0; off >>= 1)\n"
+            + body_indent + "dot_sum += __shfl_down_sync(mh1_warp_mask, dot_sum, off);\n"
+            + indent + "if (mh1_lane == 0) mh1_dot_warps[mh1_warp] = dot_sum;\n"
+            + indent + "__syncthreads();\n"
+            + indent + "if (threadIdx.x == 0) {\n"
+            + body_indent + "Scalar total_dot = Scalar(0);\n"
+            + body_indent + "for (std::int32_t w = 0; w < mh1_nwarps; ++w) total_dot += mh1_dot_warps[w];\n"
+            + body_indent + "density_adjoint[node] = density_scale != Scalar(0) ? -density_scale * total_dot : Scalar(0);\n"
+            + indent + "}\n"
+            + indent + "#else\n"
+            + indent + "__shared__ Scalar mh1_dot_all[1024];\n"
+            + indent + "mh1_dot_all[threadIdx.x] = dot_sum;\n"
+            + indent + "__syncthreads();\n"
+            + indent + "if (threadIdx.x == 0) {\n"
+            + body_indent + "Scalar total_dot = Scalar(0);\n"
+            + body_indent + "for (std::int32_t t = 0; t < static_cast<std::int32_t>(blockDim.x); ++t) total_dot += mh1_dot_all[t];\n"
+            + body_indent + "density_adjoint[node] = density_scale != Scalar(0) ? -density_scale * total_dot : Scalar(0);\n"
+            + indent + "}\n"
+            + indent + "#endif\n"
+            + indent + "__syncthreads();\n";
+        return text;
+    }
     // --- density_adjoint from the bias partial (before pre_gate_adjoint is divided) ---
     std::string text = indent + "__shared__ Scalar mh1_norm_reduction[128];\n";
     text += indent + "Scalar bias_sum = Scalar(0);\n";
@@ -5048,6 +5579,7 @@ std::string mh1_node_program_normalize_phase_body(
     text += indent + "}\n";
     text += indent + "__syncthreads();\n";
     // --- divide pre_gate_adjoint by normalization ---
+    text += indent + "const Scalar inv_norm = Scalar(1) / normalization;\n";
     for (const Mh1LmajorLevel& level : contract.linear_res.output_levels) {
         const int extent = level.rows_per_node * level.row_width;
         text += mh1_node_program_block_loop_header(
@@ -5057,7 +5589,7 @@ std::string mh1_node_program_normalize_phase_body(
             + std::to_string(level.prefix_elems)
             + " + static_cast<std::int64_t>(node) * "
             + std::to_string(extent) + " + index;\n";
-        text += body_indent + "pre_gate_adjoint[offset] /= normalization;\n";
+        text += body_indent + "pre_gate_adjoint[offset] *= inv_norm;\n";
         text += indent + "}\n";
     }
     // --- retained-seam density dot, on the divided pre_gate_adjoint (M2.4) ---
@@ -6121,19 +6653,24 @@ std::string mh1_node_program_forward_phase_kernels(
     // value in registers, so no seam-finalize phase runs there; layer 1 keeps
     // its residual GEMM, which now owns a row of its own, and the same
     // register gate (it stores the scaled row back for the reverse).
+    const int gate_threads = 32 * ((std::min(
+        1024, std::max(mh1_node_program_launch_threads,
+            static_cast<int>(contract.product.channels))) + 31) / 32);
     if (!factored)
         append_gemm("linear_1_gemm", contract.linear_1, true, false, false,
             "messages", "pre_gate");
     if (layer_zero) {
         append_node("gate",
             "    mh1_node_program_gate_forward_register(\n"
-            "        args, pre_gate, gated, node, nodes, density, linear_parameters);\n");
+            "        args, pre_gate, gated, node, nodes, density, linear_parameters);\n",
+            gate_threads);
     } else {
         append_gemm("linear_res_gemm", contract.linear_res, true, false,
             false, "up", "residual_output");
         append_node("gate",
             "    mh1_node_program_gate_forward_register(\n"
-            "        args, pre_gate, gated, node, nodes, density, linear_parameters);\n");
+            "        args, pre_gate, gated, node, nodes, density, linear_parameters);\n",
+            gate_threads);
     }
     append_gemm("linear_2_gemm", contract.linear_2, true, false, true,
         "gated", "interaction_output");
@@ -7124,6 +7661,7 @@ std::string mh1_node_program_normalize_phase_body_tile(
         + reduction_indent + "    : Scalar(0);\n";
     text += indent + "}\n";
     text += indent + "__syncthreads();\n";
+    text += indent + "const Scalar inv_norm = Scalar(1) / normalization;\n";
     for (const Mh1LmajorLevel& level : contract.linear_res.output_levels) {
         const int extent = level.rows_per_node * level.row_width;
         text += mh1_node_program_block_loop_header(
@@ -7133,7 +7671,7 @@ std::string mh1_node_program_normalize_phase_body_tile(
             + std::to_string(level.prefix_elems)
             + " + static_cast<std::int64_t>(node) * "
             + std::to_string(extent) + " + index;\n";
-        text += body_indent + "pre_gate_adjoint[offset] /= normalization;\n";
+        text += body_indent + "pre_gate_adjoint[offset] *= inv_norm;\n";
         text += indent + "}\n";
     }
     if (!direct_density)
@@ -7267,12 +7805,8 @@ std::string mh1_node_program_node_block_reverse_body_tile(
         "        const Scalar normalization = Scalar(1)\n"
         "            + density_scale * density;\n";
     if (layer_zero) {
-        text += "        mh1_node_program_gate_reverse_register_tile(\n"
-                "            args, pre_gate_row, gated_adjoint, pre_gate_adjoint,\n"
-                "            node, nodes, density, linear_parameters);\n";
-        text += density_line + normalization_line
-            + mh1_node_program_normalize_phase_body_tile(
-                  contract, "        ", true);
+        text += mh1_node_program_gate_reverse_register_fused_body(
+            contract, "        ", true);
     } else {
         text += "        mh1_node_program_gate_reverse_tile(\n"
                 "            pre_gate_row, gated_adjoint, node, nodes,\n"
@@ -7317,11 +7851,11 @@ std::string mh1_node_program_node_block_reverse_body_tile(
 // moves (R4/R15). The entry name is the host tile entry's, resolved on a
 // device module as this kernel.
 std::string mh1_node_program_fold_tile_entry(
-    const std::string& stage, const Mh1NodeProgram& contract)
+    const std::string& stage, const Mh1NodeProgram& contract, bool simt)
 {
     std::ostringstream text;
     text << "extern \"C\" __global__ void symmetrix_mh1_" << stage
-         << "_fold_tile(\n"
+         << (simt ? "_fold_tile_simt" : "_fold_tile") << "(\n"
             "    const SymmetrixMh1NodeProgramReverseArgsV1 args_value)\n"
             "{\n"
             "    const SymmetrixMh1NodeProgramReverseArgsV1* const args = &args_value;\n"
@@ -7342,6 +7876,18 @@ std::string mh1_node_program_fold_tile_entry(
             "        static_cast<const Scalar*>(args->up_input_adjoint);\n"
             "    Scalar* const seed =\n"
             "        static_cast<Scalar*>(args->previous_layer_adjoint);\n";
+    // The SIMT artifact has no SGEMM executor. Reuse the reverse
+    // block helper at the global row of each tile, with the full l-major
+    // prefix stride. Its final barrier makes the correction visible to
+    // the join below without another launch or a second tile buffer.
+    if (simt)
+        text << "    mh1_node_program_linear_up_reverse(\n"
+                "        static_cast<const Scalar*>(args->up_adjoint),\n"
+                "        static_cast<const Scalar*>(args->linear_parameters) + "
+             << contract.linear_up.pack_offset << ",\n"
+                "        static_cast<Scalar*>(args->up_input_adjoint),\n"
+                "        static_cast<std::int32_t>(node + tile_first),\n"
+                "        static_cast<std::int32_t>(resident_stride));\n";
     for (const Mh1LmajorLevel& level : contract.linear_up.input_levels) {
         const int extent = level.rows_per_node * level.row_width;
         text << "    for (std::int64_t index = static_cast<std::int64_t>(threadIdx.x);\n"
@@ -7439,14 +7985,14 @@ std::string mh1_node_program_reverse_tile_entries(
             mh1_node_program_launch_threads));
     append_gemm("linear_2_gemm", contract.linear_2, "interaction_adjoint",
         "gated_adjoint");
+    const int gate_threads = 32 * ((std::min(
+        1024, std::max(mh1_node_program_launch_threads,
+            static_cast<int>(contract.product.channels))) + 31) / 32);
     if (layer_zero) {
         append_node("gate",
-            "        mh1_node_program_gate_reverse_register_tile(\n"
-            "            args, pre_gate_row, gated_adjoint, pre_gate_adjoint,\n"
-            "            node, nodes, density, linear_parameters);\n"
-            + density_line + normalization_line
-            + mh1_node_program_normalize_phase_body_tile(
-                  contract, "        ", true));
+            mh1_node_program_gate_reverse_register_fused_body(
+                contract, "        ", true),
+            gate_threads);
     } else {
         append_node("gate",
             "        mh1_node_program_gate_reverse_tile(\n"
@@ -7578,16 +8124,12 @@ std::string mh1_node_program_factored_h0_reverse_source(
         counts.push_back(static_cast<int>(waves[wave].size()));
         threads.push_back(mh1_node_program_launch_threads);
     }
-    const std::string norm_body =
-        "        const Scalar density_scale = linear_parameters["
-        + std::to_string(contract.normalization_offset + 1) + "];\n"
-        + "        const Scalar normalization = Scalar(1)\n"
-        + "            + density_scale * density;\n"
-        + mh1_node_program_normalize_phase_body(contract, "        ", true);
+    const int gate_threads = 32 * ((std::min(
+        1024, std::max(mh1_node_program_launch_threads,
+            static_cast<int>(contract.product.channels))) + 31) / 32);
     append_node("gate",
-        "        mh1_node_program_gate_reverse_register(\n"
-        "            args, pre_gate_row, gated_adjoint, pre_gate_adjoint,\n"
-        "            node, nodes, density, linear_parameters);\n" + norm_body);
+        mh1_node_program_gate_reverse_register_fused_body(contract, "        "),
+        gate_threads);
     text << "extern \"C\" __device__ __constant__ int "
             "symmetrix_mh1_h0_reverse_phase_count_v1 = " << names.size() << ";\n"
             "extern \"C\" __device__ __constant__ int "
@@ -7955,32 +8497,40 @@ std::string render_mh1_node_program_stage_source(
             static_cast<int>(contract.product.channels));
         append_gemm("linear_2_gemm", contract.linear_2,
             "interaction_adjoint", "gated_adjoint");
+        const int gate_threads = 32 * ((std::min(
+            1024, std::max(mh1_node_program_launch_threads,
+                static_cast<int>(contract.product.channels))) + 31) / 32);
+        const bool direct_density_l1 =
+            !layer_zero && contract.linear_res.bias_count != 0;
+        const bool fused_l1_gate = !layer_zero && !direct_density_l1;
         const std::string norm_body =
             "        const Scalar density_scale = linear_parameters["
             + std::to_string(contract.normalization_offset + 1) + "];\n"
             + "        const Scalar normalization = Scalar(1)\n"
             + "            + density_scale * density;\n"
-            + mh1_node_program_normalize_phase_body(contract, "        ", layer_zero);
+            + mh1_node_program_normalize_phase_body(
+                contract, "        ", layer_zero, fused_l1_gate);
         if (layer_zero) {
-            // Route (ii): keep the fused gate kernel. Layer 0 divides G and
-            // folds the reduced-residual density identity in the same launch,
-            // so h0_reverse stays at 5 phases without a linear_res producer.
             append_node("gate",
-                std::string(
-                    "        mh1_node_program_gate_reverse_register(\n"
-                    "            args, pre_gate_row, gated_adjoint, pre_gate_adjoint,\n"
-                    "            node, nodes, density, linear_parameters);\n")
-                + norm_body);
+                mh1_node_program_gate_reverse_register_fused_body(contract, "        "),
+                gate_threads);
         } else {
             // Layer 1 keeps the h1 shape: its residual transpose is a whole-
-            // node cuBLAS phase before normalize.
+            // node cuBLAS phase before normalize. When linear_res is bias-free,
+            // gate scales pre_gate_adjoint by inv_norm and accumulates the
+            // pre_gate dot in registers, so normalize only rescales up_adjoint.
             append_node("gate",
-                "        mh1_node_program_gate_reverse(\n"
-                "            pre_gate_row, gated_adjoint, pre_gate_adjoint,\n"
-                "            node, nodes);\n");
+                fused_l1_gate
+                    ? mh1_node_program_gate_reverse_fused_l1_body(contract, "        ")
+                    : std::string(
+                        "        mh1_node_program_gate_reverse(\n"
+                        "            pre_gate_row, gated_adjoint, pre_gate_adjoint,\n"
+                        "            node, nodes);\n"),
+                gate_threads);
             append_gemm("linear_res_gemm", contract.linear_res,
                 "pre_gate_adjoint", "up_adjoint");
-            append_node("normalize", norm_body);
+            append_node("normalize", norm_body,
+                direct_density_l1 ? mh1_node_program_launch_threads : gate_threads);
         }
         append_gemm("linear_1_gemm", contract.linear_1,
             "pre_gate_adjoint", "message_adjoint");
@@ -8049,9 +8599,17 @@ std::string render_mh1_node_program_stage_source(
         // Task 6e: the fold shares this artifact, so its tile join kernel is
         // emitted beside the reverse tile family. Layer 1 only; the untiled
         // text above is untouched (R4/R15).
-        if (!layer_zero)
+        if (!layer_zero) {
+            if (backend_armed)
+                text << "#if MH1_GEMM_CUBLAS\n"
+                     << mh1_node_program_fold_tile_entry(
+                            legacy_reverse_stage, contract, false)
+                     << "#else\n";
             text << mh1_node_program_fold_tile_entry(
-                legacy_reverse_stage, contract);
+                legacy_reverse_stage, contract, true);
+            if (backend_armed)
+                text << "#endif\n";
+        }
     } else {
         text << "extern \"C\" void symmetrix_mh1_" << legacy_reverse_stage << "(\n"
                 "    const SymmetrixMh1NodeProgramReverseArgsV1* args)\n"

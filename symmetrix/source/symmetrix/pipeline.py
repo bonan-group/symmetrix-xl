@@ -79,6 +79,25 @@ _UNCONSUMED_STAGED_OPTIONS = frozenset(
 )
 
 
+def _validate_alchemical_request(
+    route: RouteInfo,
+    model_data: Mapping[str, Any],
+    alchemical: artifacts.AlchemicalGraph | None,
+) -> None:
+    """Refuse alchemical graphs on unsupported routes before any compilation."""
+
+    if alchemical is None:
+        return
+    artifacts.validate_alchemical_graph(route, alchemical)
+    from .mace_alchemical import validate_alchemical_model
+
+    validate_alchemical_model(
+        model_data,
+        head=model_data.get("selected_head"),
+        allow_field_coupling=route.route == "macefield",
+    )
+
+
 class Pipeline:
     """One frozen development configuration.
 
@@ -98,6 +117,7 @@ class Pipeline:
         cache_root: str | Path | None = None,
         neighbor_skin: float = 0.0,
         staged: Mapping[str, Any] | None = None,
+        use_tiled_execution: bool = False,
         mh0_state_policy: str | None = None,
         mh1_node_state_policy: str | None = None,
         model_data: Mapping[str, Any] | None = None,
@@ -165,12 +185,22 @@ class Pipeline:
                     "the canonical key once."
                 )
             warnings.warn(
-                f"{keyword} is deprecated; pass {canonical!r} through staged "
-                "instead.",
+                f"{keyword} is deprecated; pass {canonical!r} through staged instead.",
                 DeprecationWarning,
                 stacklevel=2,
             )
             request[canonical] = value
+        if not isinstance(use_tiled_execution, bool):
+            raise ValueError("use_tiled_execution must be a bool.")
+        if use_tiled_execution:
+            if self._route.cursor_family != "mh1":
+                raise ValueError(
+                    "Pipeline use_tiled_execution=True requires an MH1 cursor"
+                )
+            if request.setdefault("tile_mode", "tiled") != "tiled":
+                raise ValueError(
+                    "use_tiled_execution=True conflicts with tile_mode='untiled'"
+                )
         entry = family_registry.declared_registry().by_key(self._route.family_key)
         self._entry = entry
         resolved = resolve_staged_options(entry, request, aliases={})
@@ -293,6 +323,7 @@ class Pipeline:
         with self._lock:
             if self._closed:
                 raise RuntimeError("this Pipeline is closed")
+            _validate_alchemical_request(self._route, self._model_data, alchemical)
             if handle is None and (prepared is not None or packet_extents is not None):
                 raise ValueError(
                     "prepare accepts prepared artifacts and packet extents only "
@@ -760,7 +791,7 @@ class _GuardedStateArray(np.lib.mixins.NDArrayOperatorsMixin):
         return getattr(ufunc, method)(*unwrapped, **kwargs)
 
 
-@dataclass(frozen=True)
+@dataclass
 class _CandidateVectors:
     """Materialize the diagnostic candidate rows only when inspected."""
 
@@ -839,16 +870,7 @@ class PipelineSession:
         self._prepared_alchemical: artifacts.AlchemicalGraph | None = alchemical
         self._graph_backend = self._prepared_backend
         self._graph_edges = int(graph.candidate_edges)
-        self._device_topology: NeighborTopologyReference | None = (
-            _topology_reference(
-                graph.atoms,
-                self._prepared_positions,
-                self._prepared_cell,
-                self._prepared_pbc,
-            )
-            if graph.positions_geometry
-            else None
-        )
+        self._set_device_topology(graph)
         self._device_generation = (
             int(graph.generation)
             if graph.positions_geometry and graph.generation is not None
@@ -896,6 +918,14 @@ class PipelineSession:
             topology_cell = np.array(payload["cell"], dtype=np.float64, copy=True)
             topology_inverse_cell = np.asarray(
                 payload["inverse_cell"], dtype=np.float64
+            )
+            payload["reference_positions"] = reference_positions
+            payload["reference_xyz"] = _CandidateVectors(
+                reference_positions,
+                topology_cell,
+                payload["candidate_receivers"],
+                payload["candidate_sources"],
+                payload["candidate_shifts"],
             )
             self._reuse_reference_positions = reference_positions
             self._reuse_cell = topology_cell.copy()
@@ -1036,26 +1066,28 @@ class PipelineSession:
                     f"requested geometry ({displacement}half-skin bound "
                     f"{bound:.6g} A); prepare a new session"
                 )
-            # Keep the periodic translation in the native reference buffer.
-            # Sending only positions between cell changes avoids a host gather
-            # and a candidate-sized copy on every in-skin step.
-            shifts = payload["candidate_shifts"]
+            # A fixed cell needs only the positions after the initial
+            # translation upload. Align periodic images per atom so the
+            # retained candidate shifts remain valid across boundary moves.
             translations = None
             if decision.cell_changed or not self._cartesian_shifts_ready:
-                translations = np.ascontiguousarray(shifts @ current_cell).reshape(-1)
-            new_reference_positions = np.array(positions, order="C", copy=True)
-            new_reference_xyz = _CandidateVectors(
-                new_reference_positions,
-                current_cell.copy(),
-                payload["candidate_receivers"],
-                payload["candidate_sources"],
-                shifts,
-            )
+                translations = np.ascontiguousarray(
+                    payload["candidate_shifts"] @ current_cell
+                ).reshape(-1)
             new_reuse_reference_positions = self._reuse_reference_positions
             if decision.cell_changed:
                 new_reuse_reference_positions = np.ascontiguousarray(
                     decision.geometry_reference_positions, dtype=np.float64
                 )
+            current_positions = np.array(positions, order="C", copy=True)
+            if pbc.any():
+                images = np.rint(
+                    (current_positions - new_reuse_reference_positions)
+                    @ current_inverse_cell
+                )
+                images[:, ~pbc] = 0
+                if images.any():
+                    current_positions -= images @ current_cell
             if volume is None:
                 current_volume = (
                     float(abs(np.linalg.det(current_cell))) if cell is not None else 0.0
@@ -1069,7 +1101,7 @@ class PipelineSession:
             if self._cursor.position() != "initial":
                 self._cursor.reset()
             self._cursor.update_geometry(
-                new_reference_positions,
+                current_positions,
                 (
                     None
                     if cell is None
@@ -1086,10 +1118,12 @@ class PipelineSession:
                 cartesian_shifts=True,
             )
             self._cartesian_shifts_ready = True
-            payload["reference_positions"] = new_reference_positions
-            payload["reference_xyz"] = new_reference_xyz
+            payload["positions"] = current_positions
+            payload["reference_positions"] = current_positions
+            payload["reference_xyz"].positions = current_positions
             if cell is not None:
-                payload["cell"] = new_reference_xyz.cell
+                payload["cell"] = current_cell.copy()
+                payload["reference_xyz"].cell = payload["cell"]
                 payload["inverse_cell"] = np.ascontiguousarray(
                     current_inverse_cell, dtype=np.float64
                 )
@@ -1181,6 +1215,9 @@ class PipelineSession:
         configure_launch: Callable[[int], bool] | None = None,
     ) -> dict[str, Any]:
         with self._operation():
+            _validate_alchemical_request(
+                self._route, self._pipeline._model_data, alchemical
+            )
             if self._route.cursor_family != "foundation":
                 raise RuntimeError(
                     "PipelineSession.evaluate serves the staged foundation "
@@ -1262,7 +1299,15 @@ class PipelineSession:
             return True
         if backend != self._prepared_backend:
             return True
-        return alchemical is not self._prepared_alchemical
+        if alchemical is None and self._prepared_alchemical is None:
+            return False
+        if alchemical is None or self._prepared_alchemical is None:
+            return True
+        return not (
+            alchemical.topology is self._prepared_alchemical.topology
+            and alchemical.slot_weights == self._prepared_alchemical.slot_weights
+            and alchemical.version == self._prepared_alchemical.version
+        )
 
     def _geometry_matches(self, atoms: Any) -> bool:
         """Report whether ``atoms`` is the geometry the prepared graph holds."""
@@ -1322,6 +1367,27 @@ class PipelineSession:
         self._host_topology = _topology_reference(atoms, positions, cell, pbc)
         return graph
 
+    def _set_device_topology(self, graph: artifacts.CursorGraph) -> None:
+        atoms = graph.atoms
+        reference = (
+            _topology_reference(
+                atoms,
+                np.asarray(atoms.positions, dtype=np.float64),
+                np.asarray(atoms.cell, dtype=np.float64).reshape(3, 3),
+                np.asarray(atoms.pbc, dtype=bool),
+            )
+            if graph.positions_geometry
+            else None
+        )
+        self._device_topology = reference
+        self._device_reuse_limit = (
+            neighbor_graph.fixed_cell_reuse_limit(
+                reference, cutoff=graph.cutoff, skin=graph.neighbor_skin
+            )
+            if reference is not None
+            else None
+        )
+
     def _prepare_device_graph(
         self,
         atoms: Any,
@@ -1334,6 +1400,29 @@ class PipelineSession:
 
         reference = self._device_topology
         reuse_generation = None
+        evaluator = self._handle.evaluator
+        if (
+            reference is not None
+            and self._graph.positions_geometry
+            and self._device_generation == self._graph.generation
+            and self._device_generation == evaluator.factorized_graph_generation
+            and neighbor_graph.fixed_cell_reuse_holds(
+                self._device_reuse_limit,
+                reference=reference,
+                atomic_numbers=numbers,
+                positions=positions,
+                cell=cell,
+                pbc=pbc,
+                cutoff=float(evaluator.r_cut),
+                skin=self._graph.neighbor_skin,
+            )
+        ):
+            # The generation binds the device topology and species table.
+            # Reading evaluator.atomic_numbers again would synchronize the GPU.
+            evaluator._prepare_prepared_factorized_positions(
+                np.ascontiguousarray(positions).reshape(-1)
+            )
+            return replace(self._graph, atoms=atoms)
         if reference is not None:
             reuse = neighbor_topology_reuse(
                 reference=reference,
@@ -1360,7 +1449,7 @@ class PipelineSession:
                 int(graph.generation) if graph.generation is not None else 0
             )
             self._graph_edges = graph.candidate_edges
-            self._device_topology = _topology_reference(atoms, positions, cell, pbc)
+            self._set_device_topology(graph)
         return graph
 
     def _bind_alchemical_weights(
@@ -1369,7 +1458,16 @@ class PipelineSession:
         """Bind slot weights once per (prepared-graph generation, version)."""
 
         identity = (graph.generation, graph.alchemical_version)
-        if identity == self._alchemical_weight_identity:
+        # Versions are local to a configuration. Independent mixtures can
+        # share a native graph generation and version but assign different slots.
+        previous = self._prepared_alchemical
+        if (
+            identity == self._alchemical_weight_identity
+            and previous is not None
+            and previous.topology is alchemical.topology
+            and previous.slot_weights == alchemical.slot_weights
+            and getattr(self._handle.evaluator, "alchemical_weights_active", False)
+        ):
             return
         node_weights, edge_weights = alchemical.topology.resolve_weights(
             alchemical.slot_weights
@@ -1407,23 +1505,38 @@ class PipelineSession:
             )
             self._graph_edges = graph.candidate_edges
             self._bind_alchemical_weights(graph, alchemical)
-        elif backend == "device":
-            self._graph_backend = "device"
-            graph = self._prepare_device_graph(atoms, positions, cell, pbc, numbers)
         else:
-            self._graph_backend = "host"
-            host_graph = self._host_candidate_graph(
-                atoms, positions, cell, pbc, numbers
-            )
-            graph = artifacts.prepare_graph(
-                self._handle,
-                self._pipeline._model_data,
-                self._route,
-                atoms,
-                neighbor_skin=self._graph.neighbor_skin,
-                host_neighbor_graph=host_graph,
-            )
-            self._graph_edges = graph.candidate_edges
+            if self._alchemical_weight_identity is not None or bool(
+                getattr(self._handle.evaluator, "alchemical_weights_active", False)
+            ):
+                clear = getattr(
+                    self._handle.evaluator, "_clear_alchemical_weights", None
+                )
+                if callable(clear):
+                    clear()
+                if getattr(self._handle.evaluator, "alchemical_weights_active", False):
+                    raise ValueError(
+                        "The prepared graph still carries alchemical weights. "
+                        "Prepare a fresh Pipeline session for unweighted evaluation."
+                    )
+                self._alchemical_weight_identity = None
+            if backend == "device":
+                self._graph_backend = "device"
+                graph = self._prepare_device_graph(atoms, positions, cell, pbc, numbers)
+            else:
+                self._graph_backend = "host"
+                host_graph = self._host_candidate_graph(
+                    atoms, positions, cell, pbc, numbers
+                )
+                graph = artifacts.prepare_graph(
+                    self._handle,
+                    self._pipeline._model_data,
+                    self._route,
+                    atoms,
+                    neighbor_skin=self._graph.neighbor_skin,
+                    host_neighbor_graph=host_graph,
+                )
+                self._graph_edges = graph.candidate_edges
         if getattr(self._handle.evaluator, "use_tiled_execution", False):
             self._cursor = None
             self._carrier = None

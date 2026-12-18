@@ -203,10 +203,13 @@ derives its stage target from the loaded device and surfaces any build or run
 failure. Malformed `gfx<arch>` targets, backend mismatches, and unavailable
 rocBLAS kind-2/3 stages fail by name; no staged request falls back to host,
 whole-module, or another device. The staged HIP routes cover the MH0 foundation
-bundle (`MACE`), the FP32 MACELES monopole bundle, MH1 (`MACE_Nonlinear`), and
-LAMMPS staged pair styles; a MACELES model in a pipeline session refuses by
-name (the calculator route owns LES geometry), and an FP64 staged request
-refuses before any compile.
+bundle (`MACE` and `MACEField`), the MACELES monopole bundle, MH1
+(`MACE_Nonlinear`), two-layer Polar and LAMMPS staged pair styles.
+The foundation and LES bundles refuse FP64 on HIP before compilation.
+The calculator owns LES geometry, so a pipeline session refuses MACELES
+by name. MH1 runs FP32 and FP64 with unfactored R0. A factored R0 request
+records the HIP refusal in the cursor report and uses the unfactored
+staged entry.
 
 The HIP executor's kind-2/3 GEMM dispatch follows upstream Symmetrix v0.3.x:
 at or below a tile-count threshold one call's descriptors run as one custom
@@ -229,7 +232,8 @@ pytest -n 0 benchmarks/tests/test_pipeline_lockstep.py
 ```
 
 The manifest covers MH1 forward/reverse/cursor/device execution, node-program
-parity, foundation, MACEField, and MACELES stages (staged/whole-module parity
+parity, two-layer Polar energy, forces, stress and dipole on periodic graphs,
+foundation, MACEField, and MACELES stages (staged/whole-module parity
 including the LES particle-mesh arm, frozen monopole-oracle agreement, both
 affine bases of the staged LES H2 reconstruction (legacy and format-4
 `m0_composite`), and the KokkosFFT provider probe), and reference/reference

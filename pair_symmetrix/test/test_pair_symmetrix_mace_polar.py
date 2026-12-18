@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import subprocess
 from pathlib import Path
 
@@ -349,6 +350,120 @@ int main() {
     assert "product_artifacts_ready" in coeff_body
 
 
+def test_polar_lammps_stage_pipeline_admission_rules(tmp_path):
+    """Staged Polar settings fail closed for unsupported options and layer counts."""
+
+    source = tmp_path / "stage_admission.cpp"
+    executable = tmp_path / "stage_admission"
+    source.write_text(
+        r"""
+#include <cassert>
+#include <stdexcept>
+#include <string>
+#include "pair_symmetrix_mace_polar_admission.hpp"
+
+template <typename Call>
+bool rejected(Call call, const std::string& text) {
+  try {
+    call();
+  } catch (const std::invalid_argument& error) {
+    return std::string(error.what()).find(text) != std::string::npos;
+  }
+  return false;
+}
+
+int main() {
+  namespace polar = symmetrix::lammps;
+
+  // Default whole-module passes with or without whole-module JIT artifacts.
+  polar::PolarStagePipelineSettings defaults;
+  polar::PolarJitArtifactSelection no_artifacts;
+  assert(defaults.execution_stage_pipeline == "whole-module");
+  polar::validate_polar_stage_pipeline_settings(defaults, no_artifacts);
+
+  // Environment-seeded package roots / compile policy without explicit keywords
+  // must not turn whole-module into a staged error.
+  polar::PolarStagePipelineSettings env_seeded;
+  env_seeded.stage_compile_policy = "package-only";
+  env_seeded.stage_package_roots.push_back("/tmp/pkg");
+  polar::validate_polar_stage_pipeline_settings(env_seeded, no_artifacts);
+
+  // Explicit staged-only keywords require execution_stage_pipeline staged.
+  {
+    polar::PolarStagePipelineSettings bad = defaults;
+    bad.stage_compile_on_miss_set = true;
+    assert(rejected([&] {
+      polar::validate_polar_stage_pipeline_settings(bad, no_artifacts);
+    }, "require execution_stage_pipeline staged"));
+  }
+  {
+    polar::PolarStagePipelineSettings bad = defaults;
+    bad.stage_prepare_request_set = true;
+    assert(rejected([&] {
+      polar::validate_polar_stage_pipeline_settings(bad, no_artifacts);
+    }, "require execution_stage_pipeline staged"));
+  }
+  {
+    polar::PolarStagePipelineSettings bad = defaults;
+    bad.stage_package_roots_set = true;
+    assert(rejected([&] {
+      polar::validate_polar_stage_pipeline_settings(bad, no_artifacts);
+    }, "require execution_stage_pipeline staged"));
+  }
+
+  // Invalid execution_stage_pipeline literal fails closed.
+  {
+    polar::PolarStagePipelineSettings bad = defaults;
+    bad.execution_stage_pipeline = "invalid";
+    assert(rejected([&] {
+      polar::validate_polar_stage_pipeline_settings(bad, no_artifacts);
+    }, "requires staged or whole-module"));
+  }
+
+  // Staged cannot be combined with whole-module JIT artifacts.
+  polar::PolarStagePipelineSettings staged;
+  staged.execution_stage_pipeline = "staged";
+  staged.execution_stage_pipeline_set = true;
+  polar::validate_polar_stage_pipeline_settings(staged, no_artifacts);
+  {
+    polar::PolarJitArtifactSelection host_artifact;
+    polar::select_polar_jit_artifact(host_artifact, "jit_host_artifact", "/tmp/h.so");
+    assert(rejected([&] {
+      polar::validate_polar_stage_pipeline_settings(staged, host_artifact);
+    }, "cannot be combined with jit_host_artifact"));
+  }
+
+  // Only two-layer MACE_Polar models are admitted for staged execution.
+  polar::admit_polar_staged_layer_count(2);
+  assert(rejected([&] {
+    polar::admit_polar_staged_layer_count(1);
+  }, "requires a two-layer MACE_Polar model (got 1 interaction layer)"));
+  assert(rejected([&] {
+    polar::admit_polar_staged_layer_count(3);
+  }, "requires a two-layer MACE_Polar model (got 3 interaction layers)"));
+}
+"""
+    )
+    compile_result = subprocess.run(
+        [
+            "c++",
+            "-std=c++20",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            f"-I{SOURCE_ROOT}",
+            str(source),
+            "-o",
+            str(executable),
+        ],
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert compile_result.returncode == 0, compile_result.stderr
+    subprocess.run([executable], check=True)
+
+
 def test_polar_lammps_force_and_virial_mapping_is_load_bearing(tmp_path):
     source = tmp_path / "mapping.cpp"
     executable = tmp_path / "mapping"
@@ -552,8 +667,6 @@ def test_polar_pair_style_rejects_hybrid_before_model_metadata_and_factory():
 
 
 def test_polar_lammps_nonzero_fermi_is_inert_with_qualified_fixture(tmp_path):
-    import os
-
     executable = os.environ.get("SYMMETRIX_LAMMPS_POLAR_EXECUTABLE")
     model = os.environ.get("SYMMETRIX_LAMMPS_POLAR_MODEL")
     artifact = os.environ.get("SYMMETRIX_LAMMPS_POLAR_ARTIFACT")
@@ -670,11 +783,14 @@ print "POLAR_FERMI_RESULT ${{result_e}} ${{result_fx1}} ${{result_fy1}} ${{resul
     assert evaluate(7.5) == evaluate(0.0)
 
 
+def _kokkos_launch_args():
+    device = os.environ.get("SYMMETRIX_BACKEND", "").startswith(("cuda", "hip", "rocm"))
+    return ["-k", "on", "g" if device else "t", "1"]
+
+
 def test_polar_lammps_changed_head_requires_pair_coeff_with_qualified_fixture(
     tmp_path,
 ):
-    import os
-
     executable = os.environ.get("SYMMETRIX_LAMMPS_POLAR_EXECUTABLE")
     model = os.environ.get("SYMMETRIX_LAMMPS_POLAR_MODEL")
     missing = [
@@ -717,7 +833,7 @@ run 0
 """
     )
     completed = subprocess.run(
-        [executable, "-k", "on", "t", "1", "-log", "none", "-in", str(input_path)],
+        [executable, *_kokkos_launch_args(), "-log", "none", "-in", str(input_path)],
         text=True,
         capture_output=True,
         check=False,
@@ -729,8 +845,6 @@ run 0
 
 
 def test_polar_lammps_requires_metal_units_with_qualified_fixture(tmp_path):
-    import os
-
     executable = os.environ.get("SYMMETRIX_LAMMPS_POLAR_EXECUTABLE")
     model = os.environ.get("SYMMETRIX_LAMMPS_POLAR_MODEL")
     missing = [
@@ -766,7 +880,7 @@ run 0
 """
     )
     completed = subprocess.run(
-        [executable, "-k", "on", "t", "1", "-log", "none", "-in", str(input_path)],
+        [executable, *_kokkos_launch_args(), "-log", "none", "-in", str(input_path)],
         text=True,
         capture_output=True,
         check=False,

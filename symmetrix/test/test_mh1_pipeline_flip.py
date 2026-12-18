@@ -288,14 +288,15 @@ def test_bundle_zbl_repeated_evaluations_match_whole_module(
     assert whole.evaluator.mh1_pipeline_bundle_ready is False
 
 
-@pytest.mark.cuda
+@pytest.mark.gpu
 def test_mh1_staged_on_device_matches_whole_module(tmp_path, monkeypatch):
     """The same staged/whole-module parity body runs on the device backend."""
 
+    from mh1_stage_set_utils import device_stage_target
     from symmetrix import symmetrix as native
 
-    if native._kokkos_default_execution_space() != "Cuda":
-        pytest.skip("requires a CUDA build")
+    if native._backend_build_info()["backend"] not in {"cuda", "hip"}:
+        pytest.skip("requires a CUDA or HIP build")
     _mace()
     from test_mh1 import _generalized_mh1_atoms, _make_generalized_mh1
     from symmetrix import Symmetrix
@@ -323,7 +324,13 @@ def test_mh1_staged_on_device_matches_whole_module(tmp_path, monkeypatch):
     )
     staged.calculate(atoms.copy(), properties=properties)
     assert staged.staged_mechanism == "mh1-bundle"
-    assert staged.staged_target == "sm_120"
+    assert staged.staged_target == device_stage_target()
+    # The calculator drives a retained cursor directly. The evaluator's
+    # whole-model walk counters belong to a different entry point.
+    state = staged._mh1_session.state_summary()
+    assert state["backend"] == staged.staged_target
+    assert state["finished"]
+    assert state["logical_extents"]["active_edges"] > 0
     assert staged.evaluator.mh1_pipeline_bundle_ready is True
     assert staged.evaluator.mh1_pipeline_module_count == 17
     for name in properties:
@@ -513,8 +520,11 @@ def test_flip_parity_bundle_default_vs_whole_module(tmp_path):
 STAGED_ROUTE_ENERGIES_SHA256_CPU = (
     "664f88ae825994600387903a9a6359e84f6558347a52883778980a1b0f6fba41"
 )
+# Re-pinned after vectorizing host `mh1_reverse_edge_body` with register-kept
+# `source_acc` accumulators (bit-exact under IEEE `-fno-fast-math`; `-ffast-math`
+# reassociates by ~1 ULP, max|dF| = 2.48e-7 vs whole-module).
 STAGED_ROUTE_FORCES_SHA256_CPU = (
-    "c1cb1700fcc699a279adf58c7a52a0b70194ae057c50ff852d306bcb1cf5b729"
+    "3055a2098ba5f460fbfa14a38122e5fcd34abf063d52e5aa315af802468ef82c"
 )
 
 
@@ -1448,7 +1458,7 @@ def test_padded_candidates_contribute_nothing_on_the_device_whole_module_route(
     )
     environment = dict(
         os.environ,
-        SYMMETRIX_BACKEND="cuda13-sm120",
+        SYMMETRIX_BACKEND=os.environ.get("SYMMETRIX_BACKEND", "cuda13-sm120"),
         SYMMETRIX_JIT_CACHE=str(cache),
         SYMMETRIX_JIT_CUDA_JIT_BACKEND="nvrtc",
     )
@@ -1569,14 +1579,6 @@ def test_padded_candidates_contribute_nothing_on_the_device_kokkos_spline_fallba
         pytest.skip("Symmetrix was built without Float32 Kokkos support")
     if native_symmetrix._kokkos_default_execution_space() not in ("Cuda", "HIP"):
         pytest.skip("the direct UVU fallback arm requires a device execution space")
-    if str(native_symmetrix._backend_build_info()["backend"]) == "hip":
-        # The fallback still executes the whole-module backbone kernel, which
-        # aborts on qualified HIP builds; see the deferred-defect ledger in
-        # the staged HIP qualification report.
-        pytest.skip(
-            "the whole-module compute_node_energies_forces kernel is not "
-            "qualified on HIP"
-        )
 
     cache = tmp_path / "jit-cache"
     cache.mkdir(mode=0o700)

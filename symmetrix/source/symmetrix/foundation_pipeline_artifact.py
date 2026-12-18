@@ -395,7 +395,7 @@ def validate_foundation_pipeline_model(model_data):
     Standard field-free ``MACE`` admits the declared angular matrix:
     any ``l_max`` in (0, 1, 2, 3), ``L_max`` in (0, 1, 2) for both layer
     counts, and a channel count that is a positive multiple of 32 no greater
-    than 128.  ``MACEField``/``MACELES`` keep their historical admitted
+    than 256.  ``MACEField``/``MACELES`` keep their historical admitted
     shapes (l_max=3; two-layer L_max=1, single-layer L_max in (1, 2)) so the
     shared gate never widens their admission as a side effect.  The channel
     count is declared topology (the M1 second-shape gate is channel-delta
@@ -440,7 +440,7 @@ def validate_foundation_pipeline_model(model_data):
     if standard:
         # Standard field-free MACE admits the declared angular matrix:
         # edge l_max 0..3, hidden L_max 0..2, and a channel count that is a
-        # positive multiple of 32 no greater than 128 (the stage launch bound
+        # positive multiple of 32 no greater than 256 (the stage launch bound
         # and warp-complete reverse reduction).  The family gate stays split:
         # MACEField/MACELES keep their historical admitted shapes below.
         angular_ok = (
@@ -452,7 +452,7 @@ def validate_foundation_pipeline_model(model_data):
             and 0 <= hidden_l_max <= 2
             and isinstance(num_channels, int)
             and not isinstance(num_channels, bool)
-            and 0 < num_channels <= 128
+            and 0 < num_channels <= 256
             and num_channels % 32 == 0
         )
         if not angular_ok:
@@ -460,7 +460,7 @@ def validate_foundation_pipeline_model(model_data):
                 "Standard field-free MACE staged admission requires an edge "
                 "l_max in (0, 1, 2, 3), a hidden L_max in (0, 1, 2), and a "
                 "positive channel count that is a multiple of 32 no greater "
-                "than 128 (got l_max="
+                "than 256 (got l_max="
                 f"{l_max!r}, L_max={hidden_l_max!r}, "
                 f"num_channels={num_channels!r})."
             )
@@ -469,7 +469,8 @@ def validate_foundation_pipeline_model(model_data):
         if (
             isinstance(num_channels, bool)
             or not isinstance(num_channels, int)
-            or num_channels < 1
+            or not 0 < num_channels <= 256
+            or num_channels % 32 != 0
             or l_max != 3
             or not l_max_rule
         ):
@@ -477,7 +478,7 @@ def validate_foundation_pipeline_model(model_data):
             raise ValueError(
                 f"Foundation pipeline requires l_max=3, {harmonic_rule} MACE or "
                 "MACELES with a "
-                f"declared positive channel count (got num_channels={num_channels!r})."
+                f"positive channel count divisible by 32 up to 256 (got num_channels={num_channels!r})."
             )
     payload = model_data.get("foundation_pipeline")
     payload_channels = payload.get("channels") if isinstance(payload, dict) else None
@@ -507,17 +508,21 @@ def validate_foundation_pipeline_model(model_data):
             )
         if model_data.get("Phi1_l") != []:
             raise ValueError("Single-layer foundation pipeline requires Phi1_l == [].")
-        if num_channels > 128 or num_channels % 32 != 0:
-            raise ValueError(
-                "Single-layer foundation pipeline channel topology must be a "
-                "multiple of 32 no greater than 128."
-            )
     elif model_data.get("num_interactions") != 2 or model_data.get(
         "single_layer_readout", False
     ):
         raise ValueError("Foundation pipeline requires exactly two interactions.")
-    if model_data.get("first_interaction_residual", False):
-        raise ValueError("Foundation pipeline does not support a first-layer residual.")
+    residual = model_data.get("first_interaction_residual", False)
+    if residual and field_coupling:
+        raise ValueError("A first-layer residual requires a field-free model.")
+    if residual and "H1_first_residual_weights" not in model_data:
+        raise ValueError("Missing first-layer residual weights.")
+    if (
+        residual
+        and not single_layer
+        and model_data.get("h1_affine_mode") != "pre_linear_up"
+    ):
+        raise ValueError("A first-layer residual requires pre_linear_up.")
     if field_coupling:
         # Field coupling and the v4 basis are admitted together or not at all:
         # the readout consumes the post-field, pre-linear-up scalar block, and
@@ -528,7 +533,9 @@ def validate_foundation_pipeline_model(model_data):
                 "Foundation pipeline requires h1_affine_mode='pre_linear_up' "
                 "for a field model."
             )
-    elif model_data.get("h1_affine_mode", "legacy") not in ("legacy", "m0_composite"):
+    elif (single_layer or not residual) and model_data.get(
+        "h1_affine_mode", "legacy"
+    ) not in ("legacy", "m0_composite"):
         raise ValueError("Foundation pipeline does not support pre_linear_up.")
     compact = model_data.get("compact_radial")
     networks = compact.get("networks") if isinstance(compact, dict) else None

@@ -150,6 +150,7 @@ jobs:
       run: |
         uv venv --clear
         source .venv/bin/activate
+        uv pip install --index-url https://download.pytorch.org/whl/cpu "torch==2.5.*"
         uv pip install pip pytest "./symmetrix" \
           "mace-torch @ git+https://github.com/mdi-group/mace-field.git@1.0.2"
         deactivate

@@ -406,30 +406,77 @@ def _staged(path, **request):
     )
 
 
-def _kokkos_space():
-    if not native._kokkos_is_initialized():
-        native._init_kokkos()
-    return native._kokkos_default_execution_space()
+@pytest.mark.parametrize("layers", [1, 2])
+@pytest.mark.parametrize("precision", ["float32", "float64"])
+def test_scalar_hidden_tiled_calculator(tmp_path, layers, precision):
+    """Exercise the OFF-small channel and angular widths, including a partial tile."""
+    from foundation_shape_matrix import make_shape_model
+    from symmetrix import Symmetrix
 
-
-def test_tiled_plan_request_on_host_is_refused_by_name(single_layer_path):
-    # Both spellings of the explicit request (the fixed-workspace opt-in
-    # and the debug-plan id) are refused by name on a host backend; the
-    # device arm of the served case is the CUDA selection test's.
-    if _kokkos_space() not in ("Serial", "OpenMP"):
-        pytest.skip(
-            "the host refusal pins the host-backend contract; the served "
-            "device arm is the CUDA selection test's"
-        )
-    for request in (
-        {"use_tiled_execution": True},
-        {"_debug_execution_plan": TILED_PLAN},
+    _init_kokkos()
+    if precision == "float64" and native._kokkos_default_execution_space() in (
+        "Hip",
+        "HIP",
     ):
-        with pytest.raises(
-            PolicyAdmissionError,
-            match="foundation-pipeline-v3-tiled requires a device backend",
-        ):
-            _staged(single_layer_path, **request)
+        pytest.skip("FP64 foundation stages require host or CUDA")
+    model = tmp_path / "scalar.json"
+    model.write_text(json.dumps(make_shape_model(96, 3, 0, layers)))
+    atoms = _wide_dimer_atoms()
+
+    def evaluate(pipeline, rows=None, **request):
+        calc = Symmetrix(
+            str(model), dtype=precision, execution_pipeline=pipeline, **request
+        )
+        try:
+            if rows:
+                calc.evaluator._set_single_layer_workspace_receiver_limit_for_testing(
+                    rows
+                )
+            calc.calculate(atoms.copy(), properties=["energy", "forces", "stress"])
+            if rows:
+                report = calc.evaluator.foundation_pipeline_report
+                assert calc.execution_plan["selected_id"] == TILED_PLAN
+                assert int(report["workspace_nodes"]) == min(len(atoms), rows)
+                assert (
+                    int(report["workspace_estimate_bytes"])
+                    == int(report["measured_workspace_bytes"])
+                    > 0
+                )
+            return {
+                key: np.array(calc.results[key])
+                for key in ("energy", "energies", "forces", "stress")
+            }
+        finally:
+            _release(calc)
+
+    whole = evaluate("whole-module")
+    staged = evaluate("staged")
+    for rows in (1, 4, 8):
+        request = (
+            {"_debug_execution_plan": TILED_PLAN}
+            if rows == 8
+            else {"use_tiled_execution": True}
+        )
+        tiled = evaluate("staged", rows, **request)
+        for key, values in tiled.items():
+            rtol, atol = (
+                (1e-9, 1e-10)
+                if precision == "float64"
+                else {
+                    "energy": (1e-5, 1e-6),
+                    "energies": (1e-4, 1e-5),
+                    "forces": (1e-4, 1e-5),
+                    "stress": (2e-4, 2e-7),
+                }[key]
+            )
+            for reference in (whole, staged):
+                np.testing.assert_allclose(
+                    values,
+                    reference[key],
+                    rtol=rtol,
+                    atol=atol,
+                    err_msg=f"{key}, rows={rows}",
+                )
 
 
 @pytest.fixture(scope="module")

@@ -468,31 +468,24 @@ def test_two_layer_tiled_walk_launch_counts(two_layer_path, dimer_atoms):
         assert counts["stage_launches"] == 12 * tiles
 
 
-# Forces carry the phase-C regression on every backend; the stress
-# comparison stays on the host.  On the device the tiled walk's learned
-# stress differs from the untiled route's by the FP32 fold's cancellation
-# floor of this synthetic model family, deterministically and at every tile
-# limit: stock capture model, six-row dimer without ZBL, 1.626e-12 of an
-# 8.775e-12 learned stress (18.5 percent); sensitive model, doubled dimer,
-# 8.250e-13 of 1.346e-11 (6.1 percent).  There is no defect behind either
-# (the same cells' forces differ by 4.4e-16 of 1.099e-08 and 1.1e-15 of
-# 1.777e-08, and repeated tiled runs are bitwise identical), while the
-# pre-fix native's forces are off by 19 to 37 percent of their scale.  The
-# host's double accumulators agree to 1e-8 relative, so the host comparison
-# keeps stress at its own scale without an absolute floor.  Device evidence:
-# evidence2/logs/final-device-gate.log and
-# two-layer/logs/probe-device-noise.log; the real-scale tiled stress is
-# right on the device (README model, nine tile limits: 3.4e-09 to 1.4e-08
-# of 0.28 to 0.33, evidence2/logs/final-acceptance-device.log).
 def _assert_forces_and_stress_match_at_their_own_scale(actual, desired, *, err_msg):
     """Allclose with the tolerance tied to each field's own magnitude."""
 
-    keys = ("forces",) if _device_backend() else ("forces", "stress")
-    for key in keys:
+    for key in ("forces", "stress"):
+        value = np.asarray(actual[key], dtype=float)
+        # The tiled fold returns all nine virial entries. The untiled device
+        # kernel averages each shear pair, which matters for tiny stresses.
+        if key == "stress" and native._kokkos_default_execution_space() in (
+            "Cuda",
+            "HIP",
+            "Hip",
+        ):
+            tensor = value.reshape(3, 3)
+            value = (0.5 * (tensor + tensor.T)).reshape(value.shape)
         reference = np.asarray(desired[key], dtype=float)
         scale = float(np.abs(reference).max()) if reference.size else 0.0
         np.testing.assert_allclose(
-            np.asarray(actual[key], dtype=float),
+            value,
             reference,
             rtol=1.0e-5,
             atol=1.0e-5 * scale,
@@ -833,21 +826,17 @@ def test_tiled_walk_refuses_unserved_models_by_name(maceles_path, dimer_atoms):
         _release(calculator)
 
 
-def test_tiled_walk_refuses_an_alchemical_model_by_name(
+def test_tiled_walk_refuses_unserved_alchemical_combinations_by_name(
     two_layer_path, single_layer_path, dimer_atoms
 ):
-    """The walk's alchemical refusal arm, pinned with weights bound.
+    """Unserved tiled alchemical combinations stay explicitly refused by name.
 
-    The coefficient setter and the compact family's model validation both
-    refuse single-layer alchemical, so the constructible alchemical state
-    -- active weights, the arm's own input -- lives on the two-layer model
-    the setter serves: the walk refuses it by the family message. The
-    calculator refuses the alchemical route together with the tiled
-    request by name under both spellings (the fixed-workspace opt-in at
-    the alchemical admission, the debug-plan id at the tiled gate's
-    family check), and the single-layer alchemical request is refused by
-    the model's own admission, so no single-layer model ever carries
-    active weights into the walk.
+    Two-layer field-free standard MACE admits the staged tiled walk with
+    alchemical weights (both ``use_tiled_execution=True`` and
+    ``_debug_execution_plan='foundation-pipeline-v3-tiled'``). Whole-module
+    tiled execution, single-layer alchemical, distributed tiled alchemical,
+    adjoint-reuse tiled alchemical, and deterministic tiled alchemical keep
+    their named refusals.
     """
 
     from symmetrix import Symmetrix
@@ -855,8 +844,76 @@ def test_tiled_walk_refuses_an_alchemical_model_by_name(
     from symmetrix.neighbor_graph import build_host_neighbor_graph
     from symmetrix.policy import PolicyAdmissionError
 
-    # The walk: weights bound on the served (two-layer) model, refused by
-    # the family gate that includes alchemical_weights_active().
+    config = AlchemicalConfig(
+        groups=[(AlchemicalPair(0, 7), AlchemicalPair(1, 6))],
+        weights=[0.5],
+    )
+
+    # Whole-module fixed-workspace tiled plan with alchemical: refused by name.
+    with pytest.raises(
+        ValueError,
+        match="Alchemical execution does not support fixed workspace plans",
+    ):
+        Symmetrix(
+            str(two_layer_path),
+            dtype="float32",
+            streamed_edges="direct",
+            execution_profile="capacity",
+            neighbor_skin=0.0,
+            execution_pipeline="whole-module",
+            use_tiled_execution=True,
+            alchemical=config,
+        )
+
+    # Staged tiled + adjoint reuse + alchemical: refused by name.
+    with pytest.raises(
+        PolicyAdmissionError,
+        match="foundation-pipeline-v3-tiled requires full-retention-v1",
+    ):
+        Symmetrix(
+            str(two_layer_path),
+            dtype="float32",
+            streamed_edges="direct",
+            execution_profile="capacity",
+            neighbor_skin=0.0,
+            execution_pipeline="staged",
+            use_tiled_execution=True,
+            execution_mh0_state_policy="reuse-adjoints-v1",
+            alchemical=config,
+        )
+
+    # Staged tiled + deterministic + alchemical: refused by name.
+    with pytest.raises(ValueError, match="does not take a fixed-workspace tiled plan"):
+        Symmetrix(
+            str(two_layer_path),
+            dtype="float32",
+            streamed_edges="direct",
+            execution_profile="capacity",
+            neighbor_skin=0.0,
+            execution_pipeline="staged",
+            use_tiled_execution=True,
+            execution_deterministic=True,
+            alchemical=config,
+        )
+
+    # Single-layer alchemical request (with or without tiling): refused by name.
+    with pytest.raises(
+        ValueError,
+        match="Alchemical execution requires a standard two-interaction "
+        "compact MACE model",
+    ):
+        Symmetrix(
+            str(single_layer_path),
+            dtype="float32",
+            streamed_edges="direct",
+            execution_profile="capacity",
+            neighbor_skin=0.0,
+            execution_pipeline="staged",
+            use_tiled_execution=True,
+            alchemical=config,
+        )
+
+    # Distributed tiled walk with active alchemical weights: refused by name.
     _init_kokkos()
     calculator = _calculator(str(two_layer_path))
     try:
@@ -872,9 +929,9 @@ def test_tiled_walk_refuses_an_alchemical_model_by_name(
         )
         assert evaluator.alchemical_weights_active
         with pytest.raises(
-            ValueError, match="one- and two-layer field-free standard MACE only"
+            ValueError, match="Staged distributed execution requires a two-layer model"
         ):
-            native.compute_tiled_foundation_pipeline_evaluation(
+            native.begin_tiled_foundation_pipeline_evaluation_for_testing(
                 evaluator,
                 xyz,
                 radii,
@@ -883,62 +940,6 @@ def test_tiled_walk_refuses_an_alchemical_model_by_name(
             )
     finally:
         _release(calculator)
-
-    # The calculator, fixed-workspace spelling: the alchemical admission
-    # refuses the tiled request by name ahead of the tiled gate.
-    config = AlchemicalConfig(
-        groups=[(AlchemicalPair(0, 7), AlchemicalPair(1, 6))],
-        weights=[0.5],
-    )
-    with pytest.raises(
-        ValueError,
-        match="Alchemical execution does not support fixed workspace plans",
-    ):
-        Symmetrix(
-            str(two_layer_path),
-            dtype="float32",
-            streamed_edges="direct",
-            execution_profile="capacity",
-            neighbor_skin=0.0,
-            execution_pipeline="staged",
-            use_tiled_execution=True,
-            alchemical=config,
-        )
-
-    # The calculator, debug-plan spelling: the request reaches the tiled
-    # gate, whose family check (ahead of the device-backend check, so
-    # host-observable) refuses the alchemical model by the walk's message.
-    with pytest.raises(
-        PolicyAdmissionError, match="one- and two-layer field-free standard MACE only"
-    ):
-        Symmetrix(
-            str(two_layer_path),
-            dtype="float32",
-            streamed_edges="direct",
-            execution_profile="capacity",
-            neighbor_skin=0.0,
-            execution_pipeline="staged",
-            _debug_execution_plan="foundation-pipeline-v3-tiled",
-            alchemical=config,
-        )
-
-    # The single-layer alchemical request: the compact family's model
-    # admission refuses it by name before the tiled gate is reached, so no
-    # single-layer model ever carries active weights into the walk.
-    with pytest.raises(
-        ValueError,
-        match="Alchemical execution requires a standard two-interaction "
-        "compact MACE model",
-    ):
-        Symmetrix(
-            str(single_layer_path),
-            dtype="float32",
-            streamed_edges="direct",
-            execution_profile="capacity",
-            neighbor_skin=0.0,
-            execution_pipeline="staged",
-            alchemical=config,
-        )
 
 
 def test_three_interaction_model_is_refused_before_the_walk_by_name(
@@ -1475,4 +1476,210 @@ def test_tiled_walk_matches_the_whole_module_tiled_reference(
     for name in ("energy", "energies", "forces", "stress"):
         np.testing.assert_allclose(
             actual[name], expected[name], atol=5.0e-4, err_msg=name
+        )
+
+
+def test_two_layer_tiled_alchemical_matches_untiled_staged_across_precisions_and_tiles(
+    two_layer_path, two_layer_no_zbl_path, dimer_atoms
+):
+    """Two-layer staged tiled walk matches untiled staged under alchemical weights.
+
+    Sweeps receiver tile limits (2, 4, 8), precisions (float32, float64),
+    ZBL on/off, interior mixtures, zero-weight endpoints, live
+    ``set_fractions(...)`` updates, physical-atom reduction, and exact
+    workspace estimate vs measured bytes accounting.
+    """
+
+    from symmetrix import Symmetrix
+    from symmetrix.mace_alchemical import ElementMixture
+
+    _init_kokkos()
+    device = _device_backend()
+    # Two-layer capture model species are H (1) and O (8); dimer_atoms has
+    # 6 atoms (2 O + 4 H), so mixing O -> {O, H} expands to 8 virtual nodes
+    # (2 O + 6 H), guaranteeing multiple tiles at limits 2 and 4 and one tile
+    # per species group or whole graph at 8.
+    properties = ["energy", "energies", "forces", "stress"]
+    for label, model_path in (
+        ("zbl", two_layer_path),
+        ("no-zbl", two_layer_no_zbl_path),
+    ):
+        for dtype in ("float32", "float64"):
+            if dtype == "float64" and native._kokkos_default_execution_space() == "HIP":
+                continue
+            atol = 1.0e-11 if dtype == "float64" else (5.0e-4 if device else 5.0e-5)
+            rtol = 1.0e-10 if dtype == "float64" else (2.0e-4 if device else 5.0e-5)
+            mixture_ref = ElementMixture("O", {"O": 0.35, "H": 0.65})
+            untiled = Symmetrix(
+                str(model_path),
+                dtype=dtype,
+                streamed_edges="direct",
+                execution_profile="capacity",
+                neighbor_skin=0.0,
+                execution_pipeline="staged",
+                alchemical=mixture_ref,
+            )
+            try:
+                untiled.calculate(dimer_atoms, properties=properties)
+                ref_interior = {
+                    k: np.array(untiled.results[k], copy=True) for k in properties
+                }
+                mixture_ref.set_fractions({"O": 0.0, "H": 1.0})
+                untiled.calculate(dimer_atoms, properties=properties)
+                ref_zero_o = {
+                    k: np.array(untiled.results[k], copy=True) for k in properties
+                }
+            finally:
+                _release(untiled)
+
+            # Pure-H reference to confirm zero-weight virtual copy matches pure species.
+            pure_h_atoms = dimer_atoms.copy()
+            pure_h_atoms.numbers[pure_h_atoms.numbers == 8] = 1
+            pure_calc = Symmetrix(
+                str(model_path),
+                dtype=dtype,
+                streamed_edges="direct",
+                execution_profile="capacity",
+                neighbor_skin=0.0,
+                execution_pipeline="staged",
+            )
+            try:
+                pure_calc.calculate(pure_h_atoms, properties=properties)
+                ref_pure_h = {
+                    k: np.array(pure_calc.results[k], copy=True) for k in properties
+                }
+            finally:
+                _release(pure_calc)
+
+            for receiver_limit in (2, 4, 8):
+                # Exercise both use_tiled_execution=True and the debug-plan spelling.
+                tiled_kw = (
+                    {"use_tiled_execution": True}
+                    if receiver_limit != 4
+                    else {"_debug_execution_plan": "foundation-pipeline-v3-tiled"}
+                )
+                mixture = ElementMixture("O", {"O": 0.35, "H": 0.65})
+                tiled = Symmetrix(
+                    str(model_path),
+                    dtype=dtype,
+                    streamed_edges="direct",
+                    execution_profile="capacity",
+                    neighbor_skin=0.0,
+                    execution_pipeline="staged",
+                    alchemical=mixture,
+                    **tiled_kw,
+                )
+                try:
+                    tiled.evaluator._set_single_layer_workspace_receiver_limit_for_testing(
+                        receiver_limit
+                    )
+                    tiled.calculate(dimer_atoms, properties=properties)
+                    report = dict(tiled.evaluator.foundation_pipeline_report)
+                    assert report["plan"] == "foundation-pipeline-v3-tiled"
+                    assert report["weights_active"] == "true"
+                    estimate = int(report["workspace_estimate_bytes"])
+                    measured = int(report["measured_workspace_bytes"])
+                    assert estimate > 0
+                    assert estimate == measured, (
+                        f"{label} {dtype} limit={receiver_limit}: "
+                        f"estimate={estimate} != measured={measured}"
+                    )
+                    # Physical reduction check: outputs match physical atom count.
+                    assert tiled.results["energies"].shape == (len(dimer_atoms),)
+                    assert tiled.results["forces"].shape == (len(dimer_atoms), 3)
+                    for key in properties:
+                        np.testing.assert_allclose(
+                            tiled.results[key],
+                            ref_interior[key],
+                            rtol=rtol,
+                            atol=atol,
+                            err_msg=f"{label} {dtype} limit={receiver_limit} interior {key}",
+                        )
+                    # Live set_fractions update to zero-weight O copy.
+                    mixture.set_fractions({"O": 0.0, "H": 1.0})
+                    tiled.calculate(dimer_atoms, properties=properties)
+                    report_after = dict(tiled.evaluator.foundation_pipeline_report)
+                    assert int(report_after["workspace_estimate_bytes"]) == int(
+                        report_after["measured_workspace_bytes"]
+                    )
+                    for key in properties:
+                        np.testing.assert_allclose(
+                            tiled.results[key],
+                            ref_zero_o[key],
+                            rtol=rtol,
+                            atol=atol,
+                            err_msg=f"{label} {dtype} limit={receiver_limit} zero-weight {key}",
+                        )
+                        np.testing.assert_allclose(
+                            tiled.results[key],
+                            ref_pure_h[key],
+                            rtol=rtol,
+                            atol=atol,
+                            err_msg=f"{label} {dtype} limit={receiver_limit} pure-H {key}",
+                        )
+                finally:
+                    _release(tiled)
+
+
+def test_two_layer_tiled_alchemical_poisoned_slabs_match_untiled(
+    two_layer_path, dimer_atoms
+):
+    """NaN-poisoned slabs cannot leak into a weighted two-layer tiled walk."""
+
+    from symmetrix.neighbor_graph import build_host_neighbor_graph
+
+    _init_kokkos()
+    graph = build_host_neighbor_graph(dimer_atoms, 4.5)
+    node_weights = np.linspace(0.25, 0.95, len(dimer_atoms), dtype=np.float64)
+    edge_weights = np.linspace(0.2, 1.0, len(graph.sources), dtype=np.float64)
+
+    ref_calc = _calculator(str(two_layer_path))
+    try:
+        ev = ref_calc.evaluator
+        _full_retention(ev)
+        _prepare_graph(ev, dimer_atoms)
+        ev._set_alchemical_weights(
+            ev.factorized_graph_generation, node_weights, edge_weights
+        )
+        xyz, radii = _cursor_inputs(ev, dimer_atoms)
+        cursor = native._make_foundation_pipeline_cursor(ev, xyz, radii, None)
+        cursor.run_all()
+        reference = _reduced_results(
+            cursor.reduce_results(float(dimer_atoms.get_volume()))
+        )
+    finally:
+        _release(ref_calc)
+
+    tiled_calc = _calculator(str(two_layer_path))
+    try:
+        ev = tiled_calc.evaluator
+        _full_retention(ev)
+        ev._set_single_layer_workspace_receiver_limit_for_testing(2)
+        _prepare_graph(ev, dimer_atoms)
+        ev._set_alchemical_weights(
+            ev.factorized_graph_generation, node_weights, edge_weights
+        )
+        xyz, radii = _cursor_inputs(ev, dimer_atoms)
+        decoy = native._make_foundation_pipeline_cursor(ev, xyz, radii, None)
+        decoy._poison_dynamic_outputs_for_testing()
+        del decoy
+        tiled = _reduced_results(
+            native.compute_tiled_foundation_pipeline_evaluation(
+                ev, xyz, radii, 2, float(dimer_atoms.get_volume())
+            )
+        )
+        report = dict(ev.foundation_pipeline_report)
+        assert report["weights_active"] == "true"
+        assert (
+            int(report["stage_launch_count"]) == 12 * (-(-len(dimer_atoms) // 2))
+            or int(report["stage_launch_count"]) >= 12 * 2
+        )
+    finally:
+        _release(tiled_calc)
+
+    for key in ("energy", "energies", "forces", "stress"):
+        _assert_staged_results_match(
+            tiled[key],
+            reference[key],
+            err_msg=f"weighted poisoned {key}",
         )

@@ -81,6 +81,10 @@ def test_staged_mh1_batch_admission(matrix):
     batch = batch.split("\n## ")[0]
     assert "`mh1-bundle`" in batch
     assert 'mh1_pipeline_walk="native"' in batch
+    assert "alchemical batches" in batch
+    assert "one selected prediction head" in batch
+    assert "`ElementMixture`" in batch
+    assert "`AlchemicalConfig`" in batch
     assert "untiled" in batch
     assert "host-built neighbor lists" in batch
     assert "`float32` or `float64` where admitted" in batch
@@ -88,6 +92,11 @@ def test_staged_mh1_batch_admission(matrix):
     assert "SYMMETRIX_NEIGHBOR_BACKEND=kokkos" in refused
     assert "use_tiled_execution=True" in refused
     assert "MH-1 staged," not in refused
+    assert "`MACEField`" in batch
+    assert "`MACELES`" in batch
+    assert "`MACE_Polar`" in batch
+    assert "polarizability" in refused
+    assert "mixed-axis PBC" in refused
 
 
 def test_check_mode_reports_a_drifted_document(matrix, tmp_path, monkeypatch):
@@ -317,9 +326,12 @@ def test_generated_matrix_documents_lammps_staged_execution_space(matrix):
     assert "## LAMMPS staged execution" in generated
     assert (
         "`execution_stage_pipeline staged` is admitted on host CPU, HIP, "
-        "and CUDA builds for MH0 and MH1, with the device stage target "
-        "derived from the loaded device's architecture" in generated
+        "and CUDA builds for MH0, MH1, and two-layer `MACE_Polar`, with "
+        "the device stage target derived from the loaded device's "
+        "architecture" in generated
     )
+    assert "`symmetrix/mace/polar/kk`" in generated
+    assert "`symmetrix/mace/polar/float32/kk`" in generated
     assert (
         "Development and qualification happen on `sm_120`, `sm_80`, and "
         "`gfx1151`; those are the architectures with recorded evidence, not "

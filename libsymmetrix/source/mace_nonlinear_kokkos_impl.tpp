@@ -3356,7 +3356,8 @@ void MaceBackboneKokkosT<Precision>::merge_mh1_pipeline_product_seed(
     auto& adjoint=
         symmetrix::mh1_pipeline::mh1_pipeline_layer_output_adjoint(
             workspace,layer);
-    if(width==0||adjoint.size()!=static_cast<std::size_t>(nodes)*width)
+    // The workspace retains capacity when a later batch has fewer nodes.
+    if(width==0||adjoint.size()<static_cast<std::size_t>(nodes)*width)
         throw std::logic_error(
             "the walk's layer adjoint extent disagrees with its declared "
             "width.");
@@ -3394,7 +3395,7 @@ void MaceBackboneKokkosT<Precision>::publish_retained_layer_products(
             workspace.widths.layers[layer].layer_output;
         if(width==0)
             continue;
-        if(state.node_program.size()!=static_cast<std::size_t>(nodes)*width)
+        if(state.node_program.size()<static_cast<std::size_t>(nodes)*width)
             throw std::logic_error(
                 "the walk's layer output extent disagrees with its declared "
                 "width.");
@@ -3498,13 +3499,7 @@ void MaceBackboneKokkosT<Precision>::execute_mh1_pipeline_zbl(
             // species, and the displacement is reconstructed from the FP64
             // radius and unit direction (no candidate xyz array exists).
             auto& compact=workspace.compact;
-            // The ZBL arm is the only reader of the reconstructed candidate
-            // displacement; allocate it here (growth-only) so a non-ZBL staged
-            // walk retains nothing for it.
-            if(compact.zbl_xyz.extent(0)<3*compact.capacity)
-                compact.zbl_xyz=decltype(compact.zbl_xyz)(
-                    "mh1 compact zbl displacement",3*compact.capacity);
-            mh1::fill_mh1_pipeline_zbl_displacements(compact);
+            auto& payload=*workspace.slot;
             const std::size_t zbl_edges=compact.capacity;
             int_view node_types(compact.global_node_types.data(),
                 static_cast<std::size_t>(graph.num_nodes));
@@ -3514,6 +3509,30 @@ void MaceBackboneKokkosT<Precision>::execute_mh1_pipeline_zbl(
                 static_cast<std::size_t>(graph.num_nodes)+1);
             int_view neigh_types(compact.global_neigh_types.data(),zbl_edges);
             double_view radius(compact.radius.data(),zbl_edges);
+            const double energy_scale=static_cast<Precision>(scale);
+            if constexpr(std::is_same_v<Precision,float>) {
+                using float_view=Kokkos::View<const float*,memory_space,
+                    Kokkos::MemoryUnmanaged>;
+                float_view unit_direction(
+                    compact.unit_xyz.data(),3*zbl_edges);
+                ++factorized_zbl_evaluator_stream_launches;
+                zbl.compute_ZBL(
+                    Kokkos::DefaultExecutionSpace{},
+                    static_cast<int>(graph.num_nodes),
+                    node_types,num_neigh,neigh_types,atomic_numbers,
+                    first_neigh,radius,unit_direction,
+                    payload.node_energies.view,compact.directed_forces,
+                    0,{},{},energy_scale);
+                zbl_observation.stop();
+                return;
+            }
+            // The ZBL arm is the only reader of the reconstructed candidate
+            // displacement; allocate it here (growth-only) so a non-ZBL staged
+            // walk retains nothing for it.
+            if(compact.zbl_xyz.extent(0)<3*compact.capacity)
+                compact.zbl_xyz=decltype(compact.zbl_xyz)(
+                    "mh1 compact zbl displacement",3*compact.capacity);
+            mh1::fill_mh1_pipeline_zbl_displacements(compact);
             double_view xyz(compact.zbl_xyz.data(),3*zbl_edges);
             ensure_view(zbl_energies,zbl_energies_storage,graph.num_nodes);
             ensure_view(zbl_forces,zbl_forces_storage,3*zbl_edges);
@@ -3524,12 +3543,10 @@ void MaceBackboneKokkosT<Precision>::execute_mh1_pipeline_zbl(
                 factorized_execution_space,static_cast<int>(graph.num_nodes),
                 node_types,num_neigh,neigh_types,atomic_numbers,
                 first_neigh,radius,xyz,zbl_energies,zbl_forces);
-            auto& payload=*workspace.slot;
             auto walk_energies=payload.node_energies.view;
             auto walk_forces=compact.directed_forces;
             const auto zbl_e=zbl_energies;
             const auto zbl_f=zbl_forces;
-            const double energy_scale=static_cast<Precision>(scale);
             Kokkos::parallel_for("add mh1 pipeline zbl energy",
                 Kokkos::RangePolicy<decltype(factorized_execution_space),
                     Kokkos::IndexType<std::size_t>>(
@@ -3633,6 +3650,47 @@ struct Mh1WalkDeviceMirror {
     }
     const Value* data() const { return view.data(); }
 };
+
+template <typename IntView>
+bool topology_matches(
+    const Mh1WalkDeviceMirror<std::int32_t>& prev_nodes_m,
+    const Mh1WalkDeviceMirror<std::int32_t>& prev_counts_m,
+    const Mh1WalkDeviceMirror<std::int32_t>& prev_neigh_m,
+    const Mh1WalkDeviceMirror<std::int32_t>& prev_sources_m,
+    const IntView& node_types,
+    const IntView& num_neigh,
+    const IntView& neigh_types,
+    const IntView& neigh_indices,
+    const std::size_t nodes,
+    const std::size_t edges)
+{
+    if (static_cast<std::size_t>(prev_nodes_m.view.extent(0)) != nodes
+        || static_cast<std::size_t>(prev_counts_m.view.extent(0)) != nodes
+        || static_cast<std::size_t>(prev_neigh_m.view.extent(0)) != edges
+        || static_cast<std::size_t>(prev_sources_m.view.extent(0)) != edges)
+        return false;
+    int different = 0;
+    const auto prev_nodes = prev_nodes_m.view;
+    const auto prev_counts = prev_counts_m.view;
+    const auto prev_neigh = prev_neigh_m.view;
+    const auto prev_sources = prev_sources_m.view;
+    const std::size_t span = std::max(nodes, edges);
+    Kokkos::parallel_reduce(
+        "mh1 walk topology comparison fused",
+        Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace, std::size_t>(0, span),
+        KOKKOS_LAMBDA(const std::size_t idx, int& update) {
+            if (idx < nodes
+                && (node_types(idx) != prev_nodes(idx)
+                    || num_neigh(idx) != prev_counts(idx)))
+                update = 1;
+            if (idx < edges
+                && (neigh_types(idx) != prev_neigh(idx)
+                    || neigh_indices(idx) != prev_sources(idx)))
+                update = 1;
+        },
+        Kokkos::Sum<int>(different));
+    return different == 0;
+}
 
 } // namespace symmetrix_mh1_walk_detail
 
@@ -3808,6 +3866,27 @@ const double* MaceBackboneKokkosT<Precision>::mh1_walk_stress_tensor() const
     if(!mh1_walk_plan_)
         return nullptr;
     return mh1_walk_plan_->workspace->reverse.stress_tensor.host_data();
+}
+
+template<typename Precision>
+std::vector<double>
+MaceBackboneKokkosT<Precision>::reduce_mh1_walk_segmented_stress(
+    const std::span<const std::size_t> atom_offsets,
+    const std::span<const double> volumes,
+    const std::uint64_t graph_generation) const
+{
+    if(graph_generation==0
+        ||graph_generation!=factorized_prepared_graph_generation
+        ||graph_generation!=factorized_completed_evaluation_graph_generation)
+        throw std::invalid_argument(
+            "MH-1 staged segmented stress requires the current completed graph.");
+    if(!mh1_last_walk_||!mh1_walk_plan_||!mh1_walk_plan_->workspace)
+        throw std::logic_error(
+            "MH-1 staged segmented stress requires a completed staged walk.");
+    return symmetrix::mh1_pipeline::reduce_mh1_segmented_stress(
+        *mh1_walk_plan_->workspace,
+        std::vector<std::size_t>(atom_offsets.begin(),atom_offsets.end()),
+        std::vector<double>(volumes.begin(),volumes.end()));
 }
 
 template<typename Precision>
@@ -4814,7 +4893,8 @@ void MaceBackboneKokkosT<Precision>::compute_mh1_pipeline_walk_geometry(
     Kokkos::View<const int*> neigh_types,
     const symmetrix::mh1_pipeline::Mh1PipelineCompactGeometryT<Precision>&
         geometry,
-    const std::size_t capacity)
+    const std::size_t capacity,
+    const std::function<bool()>& after_forward)
 {
     using namespace symmetrix::mh1_pipeline;
     {
@@ -4834,12 +4914,12 @@ void MaceBackboneKokkosT<Precision>::compute_mh1_pipeline_walk_geometry(
         auto& plan=*mh1_walk_plan_;
         plan.topology_reused=false;
         if constexpr(Mh1PipelineWalkPlan::device_mirrored) {
-            const bool same_nodes=plan.node_types_device.matches(node_types);
-            const bool same_counts=plan.num_neigh_device.matches(num_neigh);
-            const bool same_neigh=plan.neigh_types_device.matches(neigh_types);
-            const bool same_sources=plan.sources_device.matches(neigh_indices);
-            plan.topology_reused=plan.derived_graph_valid
-                &&same_nodes&&same_counts&&same_neigh&&same_sources;
+            plan.topology_reused = plan.derived_graph_valid
+                && symmetrix_mh1_walk_detail::topology_matches(
+                    plan.node_types_device, plan.num_neigh_device,
+                    plan.neigh_types_device, plan.sources_device,
+                    node_types, num_neigh, neigh_types, neigh_indices,
+                    nodes, edges);
             if(plan.topology_reused)
                 ++execution_mh1_walk_topology_reuses;
             if(!plan.topology_reused)
@@ -4964,6 +5044,27 @@ void MaceBackboneKokkosT<Precision>::compute_mh1_pipeline_walk_geometry(
             mh1_prepared_factored_active_&&workspace.factored_l0.requested;
         plan.forward_report=execute_mh1_pipeline_forward(workspace,forward_graph,
             embedding,plan.forward_tables);
+
+        if(after_forward&&!after_forward()) {
+            const auto walk_energies=workspace.slot->node_energies.view;
+            if(node_energies.extent(0)!=nodes)
+                Kokkos::realloc(node_energies,nodes);
+            Kokkos::deep_copy(node_energies,
+                Kokkos::subview(walk_energies,std::make_pair(
+                    std::size_t{0},nodes)));
+            factorized_execution_space.fence(
+                "MH1 bundle walk forward energy evaluation");
+            plan.derived_graph_valid=true;
+            mh1_last_walk_=true;
+            ++mh1_walk_evaluations_;
+            mh1_walk_stage_launches_+=
+                plan.forward_report.radial_block_launches
+                +plan.forward_report.node_program_launches
+                +plan.forward_report.readout_launches;
+            mh1_l0_route_=plan.forward_report.l0_route;
+            mh1_l0_fallback_reason_=plan.forward_report.l0_fallback_reason;
+            return;
+        }
 
         Mh1PipelineReverseGraphT<Precision> reverse_graph;
         reverse_graph.num_nodes=nodes;
@@ -6399,6 +6500,10 @@ MaceBackboneKokkosT<Precision>::prepare_periodic_factorized_graph(
     factorized_prepared_graph_generation=factorized_graph_generation_counter;
     factorized_prepared_geometry_graph_generation=
         factorized_prepared_graph_generation;
+    // Every periodic source indexes a local node, so the host node types
+    // already cover the active species without downloading any edges.
+    if(mh1_walk_selected()&&mh1_pipeline_ready_)
+        prepare_mh1_factorized_l0(factorized_prepared_graph_generation);
     ++factorized_prepared_graphs;
     return {factorized_prepared_graph_generation,graph.num_edges};
 }
@@ -7016,6 +7121,15 @@ void MaceBackboneKokkosT<Precision>::compute_prepared_factorized_positions(
     const std::uint64_t graph_generation,
     const std::span<const double> positions)
 {
+    compute_prepared_positions_with_consumer(graph_generation,positions,{});
+}
+
+template<typename Precision>
+void MaceBackboneKokkosT<Precision>::compute_prepared_positions_with_consumer(
+    const std::uint64_t graph_generation,
+    const std::span<const double> positions,
+    const std::function<bool()>& after_forward)
+{
     if(graph_generation==0
         ||graph_generation!=factorized_prepared_graph_generation
         ||graph_generation!=factorized_prepared_geometry_graph_generation
@@ -7036,6 +7150,65 @@ void MaceBackboneKokkosT<Precision>::compute_prepared_factorized_positions(
     // so it never materializes the whole-candidate displacement/radius
     // arrays; the whole-module algorithm keeps the materializing route.
     const bool use_walk=mh1_walk_selected()&&mh1_pipeline_ready_;
+    if(after_forward&&!use_walk)
+        throw std::logic_error("A backbone consumer requires a staged walk.");
+    const auto run_positions_walk=[&](
+            const symmetrix::mh1_pipeline::Mh1PipelineCompactGeometryT<Precision>&
+                geometry) {
+        const bool prepared_factored=mh1_factorized_l0_ready(graph_generation);
+        if(prepared_factored) {
+            mh1_l0_route_="factored";
+            mh1_l0_fallback_reason_.clear();
+        } else {
+            mh1_l0_route_="legacy";
+            const std::string workspace_reason=mh1_walk_plan_
+                ?mh1_walk_plan_->workspace->factored_l0.unavailable_reason
+                :std::string();
+            mh1_l0_fallback_reason_=!mh1_l0_prepare_reason_.empty()
+                ?mh1_l0_prepare_reason_
+                :!workspace_reason.empty()
+                    ?workspace_reason
+                    :"l0_token_missing: no prepared table selection matches this graph";
+            if(mh1_walk_plan_)
+                symmetrix::mh1_pipeline::set_mh1_pipeline_factored_l0_unavailable(
+                    *mh1_walk_plan_->workspace,mh1_l0_fallback_reason_);
+        }
+        const std::string prepared_fallback_reason=mh1_l0_fallback_reason_;
+        const std::size_t factored_workspace_before=prepared_factored
+            ?mh1_walk_plan_->workspace->bytes():0;
+        if(prepared_factored) {
+            mh1_l0_table_cache().acquire(mh1_l0_selection_);
+            mh1_prepared_factored_active_=true;
+        }
+        try {
+            compute_mh1_pipeline_walk_geometry(num_nodes,
+                execution_prepared_node_types,execution_prepared_num_neigh,
+                execution_prepared_neigh_indices,
+                execution_prepared_neigh_types,geometry,
+                static_cast<std::size_t>(num_edges),after_forward);
+            if(mh1_l0_route_=="factored") {
+                ++mh1_l0_factored_evaluations_;
+            } else {
+                if(mh1_l0_fallback_reason_.empty())
+                    mh1_l0_fallback_reason_=prepared_fallback_reason;
+                ++mh1_l0_fallback_evaluations_;
+            }
+            if(prepared_factored) {
+                mh1_prepared_factored_active_=false;
+                mh1_l0_table_cache().release(mh1_l0_selection_);
+                const std::size_t after=mh1_walk_plan_->workspace->bytes();
+                if(after>factored_workspace_before)
+                    mh1_l0_timed_workspace_growth_bytes_+=
+                        after-factored_workspace_before;
+            }
+        } catch(...) {
+            if(prepared_factored) {
+                mh1_prepared_factored_active_=false;
+                mh1_l0_table_cache().release(mh1_l0_selection_);
+            }
+            throw;
+        }
+    };
 
     auto xyz=Kokkos::subview(execution_prepared_xyz,
         std::make_pair(std::size_t(0),3*static_cast<std::size_t>(num_edges)));
@@ -7072,11 +7245,7 @@ void MaceBackboneKokkosT<Precision>::compute_prepared_factorized_positions(
                 execution_prepared_batch_edge_offsets.extent(0);
             geometry.segment_count=segment_extent>0
                 ?static_cast<std::int64_t>(segment_extent)-1:0;
-            compute_mh1_pipeline_walk_geometry(num_nodes,
-                execution_prepared_node_types,execution_prepared_num_neigh,
-                execution_prepared_neigh_indices,
-                execution_prepared_neigh_types,geometry,
-                static_cast<std::size_t>(num_edges));
+            run_positions_walk(geometry);
             ++factorized_evaluation_fences;
             factorized_completed_evaluation_graph_generation=graph_generation;
             execution_prepared_positions_host.assign(
@@ -7187,10 +7356,7 @@ void MaceBackboneKokkosT<Precision>::compute_prepared_factorized_positions(
         geometry.cell=execution_prepared_cell.data();
         geometry.inverse_cell=execution_prepared_inverse_cell.data();
         geometry.pbc=execution_prepared_pbc.data();
-        compute_mh1_pipeline_walk_geometry(num_nodes,
-            execution_prepared_node_types,execution_prepared_num_neigh,
-            execution_prepared_neigh_indices,execution_prepared_neigh_types,
-            geometry,static_cast<std::size_t>(num_edges));
+        run_positions_walk(geometry);
         ++factorized_evaluation_fences;
         factorized_completed_evaluation_graph_generation=graph_generation;
         execution_prepared_positions_host.assign(
@@ -7611,10 +7777,13 @@ void MaceBackboneKokkosT<Precision>::retain_layer_output(
     const int vector_offset=layout.vector_offset;
     const int vector_multiplicity=layout.vector_multiplicity;
     const int vector_components=layout.vector_components;
+    const std::size_t retain_total=nodes*row_stride;
     Kokkos::parallel_for("mh1 retain layer features",
-        Kokkos::MDRangePolicy<Kokkos::Rank<2>>(
-            {0,0},{num_nodes,width}),
-        KOKKOS_LAMBDA(const int node,const int retained) {
+        Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace,
+            Kokkos::IndexType<std::size_t>>(0,retain_total),
+        KOKKOS_LAMBDA(const std::size_t flat) {
+            const int node=static_cast<int>(flat/row_stride);
+            const int retained=static_cast<int>(flat%row_stride);
             int primary=source_indices(retained);
             const int secondary=secondary_source_indices(retained);
             if(level_major) {
@@ -7725,10 +7894,14 @@ void MaceBackboneKokkosT<Precision>::set_layer_product_seed_flat(
         auto destination=storage;
         auto source=seeds;
         const std::size_t source_offset=offset;
+        const std::size_t flat_total=
+            seeds.extent(0)*static_cast<std::size_t>(width);
         Kokkos::parallel_for("mh1 adopt flat layer product seed",
-            Kokkos::MDRangePolicy<Kokkos::Rank<2>>(
-                {0,0},{static_cast<int>(seeds.extent(0)),width}),
-            KOKKOS_LAMBDA(const int node,const int column) {
+            Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace,
+                Kokkos::IndexType<std::size_t>>(0,flat_total),
+            KOKKOS_LAMBDA(const std::size_t flat) {
+                const int node=static_cast<int>(flat/width);
+                const int column=static_cast<int>(flat%width);
                 destination(node,column)=source(
                     node,source_offset+static_cast<std::size_t>(column));
             });
@@ -7829,6 +8002,35 @@ void MaceBackboneKokkosT<Precision>::add_layer_product_seed(
         });
 }
 
+namespace {
+// A tiny structure uses scalar E3 linears, but joining it can select packed
+// GEMM. A last-bit change in the retained features can be amplified by the
+// Polar response. Keep each structure's FP64 dispatch in both directions
+// when the join crosses that boundary. The backbone itself stays joined.
+template<typename Precision,typename Input,typename Output,typename Apply>
+void apply_retained_linear(const E3LinearKokkosT<Precision>& linear,
+    std::span<const std::int64_t> offsets,const Input& input,
+    const Output& output,Apply apply)
+{
+    if constexpr(std::is_same_v<Precision,double>) {
+        if(offsets.size()>2) {
+            const auto joined=linear.selected_backend(input.extent(0));
+            for(std::size_t g=1;g<offsets.size();++g) {
+                if(linear.selected_backend(offsets[g]-offsets[g-1])==joined)
+                    continue;
+                for(std::size_t i=1;i<offsets.size();++i) {
+                    const auto rows=std::make_pair(offsets[i-1],offsets[i]);
+                    apply(Kokkos::subview(input,rows,Kokkos::ALL),
+                        Kokkos::subview(output,rows,Kokkos::ALL));
+                }
+                return;
+            }
+        }
+    }
+    apply(input,output);
+}
+} // namespace
+
 template<typename Precision>
 void MaceBackboneKokkosT<Precision>::materialize_retained_layer_product(
     const int layer,const int num_nodes,
@@ -7889,9 +8091,14 @@ void MaceBackboneKokkosT<Precision>::materialize_retained_layer_product(
     const auto within=layout.level_major_within;
     const auto level_width=layout.level_major_width;
     auto native_contraction=contraction_storage;
+    const std::size_t contraction_total=
+        static_cast<std::size_t>(num_nodes)*static_cast<std::size_t>(width);
     Kokkos::parallel_for("mh1 decode retained product contraction",
-        Kokkos::MDRangePolicy<Kokkos::Rank<2>>({0,0},{num_nodes,width}),
-        KOKKOS_LAMBDA(const int node,const int native) {
+        Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace,
+            Kokkos::IndexType<std::size_t>>(0,contraction_total),
+        KOKKOS_LAMBDA(const std::size_t flat) {
+            const int node=static_cast<int>(flat/width);
+            const int native=static_cast<int>(flat%width);
             const std::size_t address=contraction_level_major
                 ?static_cast<std::size_t>(num_nodes)
                         *static_cast<std::size_t>(prefix(native))
@@ -7908,10 +8115,15 @@ void MaceBackboneKokkosT<Precision>::materialize_retained_layer_product(
     if(input_ir_mul) {
         auto input_storage_values=input_storage;
         const auto ir_mul_indices=layout.skip_input_ir_mul_indices;
+        const std::size_t input_total=
+            static_cast<std::size_t>(num_nodes)
+            *static_cast<std::size_t>(input_width);
         Kokkos::parallel_for("mh1 decode retained product input",
-            Kokkos::MDRangePolicy<Kokkos::Rank<2>>(
-                {0,0},{num_nodes,input_width}),
-            KOKKOS_LAMBDA(const int node,const int native) {
+            Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace,
+                Kokkos::IndexType<std::size_t>>(0,input_total),
+            KOKKOS_LAMBDA(const std::size_t flat) {
+                const int node=static_cast<int>(flat/input_width);
+                const int native=static_cast<int>(flat%input_width);
                 input_storage_values(node,native)=input[
                     static_cast<std::size_t>(node)
                         *static_cast<std::size_t>(input_width)
@@ -7919,7 +8131,10 @@ void MaceBackboneKokkosT<Precision>::materialize_retained_layer_product(
             });
         native_input=input_storage.data();
     }
-    product_linear.evaluate(native_contraction,product);
+    apply_retained_linear(product_linear,retained_product_atom_offsets_,
+        native_contraction,product,[&](auto in,auto out) {
+            product_linear.evaluate(in,out);
+        });
     const int skip_width=skip.output_dimension();
     int active=skip.active_output_prefix_dimension();
     if(active<0)
@@ -7940,11 +8155,20 @@ void MaceBackboneKokkosT<Precision>::materialize_retained_layer_product(
             Kokkos::MemoryUnmanaged> input_view(
                 native_input,static_cast<std::size_t>(num_nodes),
                 static_cast<std::size_t>(input_width));
-        skip.evaluate(input_view,skip_values);
+        apply_retained_linear(skip,retained_product_atom_offsets_,
+            input_view,skip_values,[&](auto in,auto out) {
+                skip.evaluate(in,out);
+            });
         auto product_values=product;
+        const std::size_t skip_total=
+            static_cast<std::size_t>(num_nodes)
+            *static_cast<std::size_t>(active);
         Kokkos::parallel_for("mh1 add retained product skip",
-            Kokkos::MDRangePolicy<Kokkos::Rank<2>>({0,0},{num_nodes,active}),
-            KOKKOS_LAMBDA(const int node,const int column) {
+            Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace,
+                Kokkos::IndexType<std::size_t>>(0,skip_total),
+            KOKKOS_LAMBDA(const std::size_t flat) {
+                const int node=static_cast<int>(flat/active);
+                const int column=static_cast<int>(flat%active);
                 product_values(node,column)+=
                     skip_values(node,column);
             });
@@ -7994,9 +8218,14 @@ void MaceBackboneKokkosT<Precision>::fold_layer_product_seed(
                 "retained product width.");
         auto seed_values=seed;
         auto propagated_values=propagated;
+        const std::size_t seed_total=
+            static_cast<std::size_t>(num_nodes)*static_cast<std::size_t>(width);
         Kokkos::parallel_for("mh1 add propagated layer product seed",
-            Kokkos::MDRangePolicy<Kokkos::Rank<2>>({0,0},{num_nodes,width}),
-            KOKKOS_LAMBDA(const int node,const int column) {
+            Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace,
+                Kokkos::IndexType<std::size_t>>(0,seed_total),
+            KOKKOS_LAMBDA(const std::size_t flat) {
+                const int node=static_cast<int>(flat/width);
+                const int column=static_cast<int>(flat%width);
                 seed_values(node,column)+=propagated_values(node,column);
             });
         layer_product_seed_propagation_valid=false;
@@ -8006,15 +8235,22 @@ void MaceBackboneKokkosT<Precision>::fold_layer_product_seed(
         ||contraction.extent(1)!=static_cast<std::size_t>(width))
         contraction=Kokkos::View<Precision**,Kokkos::LayoutRight>(
             "mh1 layer product seed contraction",num_nodes,width);
-    product_linear.reverse(seed,contraction);
+    apply_retained_linear(product_linear,retained_product_atom_offsets_,
+        seed,contraction,[&](auto in,auto out) {
+            product_linear.reverse(in,out);
+        });
     const std::size_t nodes=static_cast<std::size_t>(num_nodes);
     const auto prefix=layout.level_major_prefix;
     const auto within=layout.level_major_within;
     const auto level_width=layout.level_major_width;
     auto contraction_values=contraction;
+    const std::size_t fold_total=nodes*static_cast<std::size_t>(width);
     Kokkos::parallel_for("mh1 fold layer product seed",
-        Kokkos::MDRangePolicy<Kokkos::Rank<2>>({0,0},{num_nodes,width}),
-        KOKKOS_LAMBDA(const int node,const int native) {
+        Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace,
+            Kokkos::IndexType<std::size_t>>(0,fold_total),
+        KOKKOS_LAMBDA(const std::size_t flat) {
+            const int node=static_cast<int>(flat/width);
+            const int native=static_cast<int>(flat%width);
             const std::size_t address=carrier_level_major
                 ?nodes*static_cast<std::size_t>(prefix(native))
                     +static_cast<std::size_t>(node)
@@ -8057,7 +8293,10 @@ void MaceBackboneKokkosT<Precision>::fold_layer_product_seed(
         propagated=Kokkos::View<Precision**,Kokkos::LayoutRight>(
             "mh1 layer product seed propagation",num_nodes,skip_input_width);
     ordered_kokkos_deep_copy(propagated,Precision(0));
-    skip.reverse(prefix_seed,propagated,false);
+    apply_retained_linear(skip,retained_product_atom_offsets_,
+        prefix_seed,propagated,[&](auto in,auto out) {
+            skip.reverse(in,out,false);
+        });
     layer_product_seed_propagation_valid=true;
 }
 
@@ -10305,6 +10544,9 @@ void MaceBackboneKokkosT<Precision>::compute_node_energies_forces(int num_nodes,
     auto radii=covalent_radii;
     auto model_z=model_atomic_numbers;
     auto flat_y=Y;
+    // Device lambdas cannot read r_cut through the host evaluator. Keep the
+    // spline cutoff comparison in double, including for an FP32 evaluator.
+    const double spline_cutoff=r_cut;
     const Precision rc=r_cut,prefactor=radial_prefactor,a=agnesi_a,q=agnesi_q,p=agnesi_p;
     const int cp=cutoff_power,nb=num_bessel,nlm=num_lm;
     const bool agnesi=has_agnesi,embed_cutoff=apply_cutoff,
@@ -11134,7 +11376,7 @@ void MaceBackboneKokkosT<Precision>::compute_node_energies_forces(int num_nodes,
                                 const int pair=spline_neigh_types(edge)*type_count
                                     +spline_node_types(local_targets(edge));
                                 weights(local_edge,function)=
-                                    distances(edge)<r_cut
+                                    distances(edge)<spline_cutoff
                                         ?pair_spline.evaluate_function(
                                             pair,distances(edge),function)
                                         :Precision(0);
@@ -11203,7 +11445,7 @@ void MaceBackboneKokkosT<Precision>::compute_node_energies_forces(int num_nodes,
                             const int pair=spline_neigh_types(edge)*type_count
                                 +spline_node_types(local_targets(edge));
                             density_matrix(local_edge,0)=
-                                distances(edge)<r_cut
+                                distances(edge)<spline_cutoff
                                     ?pair_spline.evaluate_function(
                                         pair,distances(edge),density_function)
                                     :Precision(0);
@@ -13356,7 +13598,7 @@ void MaceBackboneKokkosT<Precision>::compute_node_energies_forces(int num_nodes,
                                 const int pair=spline_neigh_types(edge)*type_count
                                     +spline_node_types(local_targets(edge));
                                 weights(local_edge,function)=
-                                    distances(edge)<r_cut
+                                    distances(edge)<spline_cutoff
                                         ?pair_spline.evaluate_function(
                                             pair,distances(edge),function)
                                         :Precision(0);
@@ -13512,7 +13754,7 @@ void MaceBackboneKokkosT<Precision>::compute_node_energies_forces(int num_nodes,
                         "MH-1 pair spline R1 radial reverse",samples,
                         KOKKOS_LAMBDA(int local_edge) {
                             const int edge=first_edge+local_edge;
-                            if(!(distances(edge)<r_cut))return;
+                            if(!(distances(edge)<spline_cutoff))return;
                             const int pair=spline_neigh_types(edge)*type_count
                                 +spline_node_types(local_targets(edge));
                             const auto point=

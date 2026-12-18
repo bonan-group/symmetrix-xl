@@ -10,6 +10,7 @@ from ase.calculators.calculator import (
 )
 
 from .calculator import Symmetrix
+from .mace_alchemical import ElementMixture, normalize_alchemical
 
 
 _ENSEMBLE_PROPERTIES = (
@@ -37,6 +38,15 @@ def _as_member_sequence(value, name):
     if not members:
         raise ValueError(f"{name} must contain at least one member.")
     return members
+
+
+def _alchemical_configuration(member):
+    config = member.alchemical
+    if config is None:
+        return None
+    if isinstance(config, ElementMixture):
+        return config.reference, dict(config.fractions)
+    return config.groups, tuple(config.weights)
 
 
 def _member_configuration(calculator):
@@ -89,6 +99,11 @@ class SymmetrixEnsemble(Calculator):
 
         if model_files is not None:
             paths = _as_member_sequence(model_files, "model_files")
+            if symmetrix_kwargs.get("alchemical") is not None:
+                # A mapping must produce one mutable mixture shared by all members.
+                symmetrix_kwargs["alchemical"] = normalize_alchemical(
+                    symmetrix_kwargs["alchemical"]
+                )
             members = tuple(
                 Symmetrix(model_file, **symmetrix_kwargs) for model_file in paths
             )
@@ -115,6 +130,8 @@ class SymmetrixEnsemble(Calculator):
         self.calculators = members
         self.num_models = len(members)
         self._validate_compatibility()
+        self._validate_alchemical()
+        self._evaluated_versions = self._alchemical_versions()
 
         supported = set(members[0].implemented_properties)
         self.base_properties = tuple(
@@ -142,6 +159,23 @@ class SymmetrixEnsemble(Calculator):
                         f"expected {expected!r}, got {actual!r}."
                     )
 
+    def _alchemical_versions(self):
+        return tuple(
+            None if member.alchemical is None else member.alchemical.version
+            for member in self.calculators
+        )
+
+    def _validate_alchemical(self):
+        reference = _alchemical_configuration(self.calculators[0])
+        for index, member in enumerate(self.calculators[1:], start=1):
+            if member.alchemical is self.calculators[0].alchemical:
+                continue
+            if _alchemical_configuration(member) != reference:
+                raise ValueError(
+                    f"Ensemble member {index} has incompatible alchemical "
+                    "topology or weights. Use the same mixture for all members."
+                )
+
     @staticmethod
     def _base_property(name):
         for suffix in (_COMMITTEE_SUFFIX, _VARIANCE_SUFFIX):
@@ -164,8 +198,11 @@ class SymmetrixEnsemble(Calculator):
 
     def check_state(self, atoms, tol=1e-15):
         state = super().check_state(atoms, tol=tol)
-        if not state and any(
-            member.check_state(atoms, tol=tol) for member in self.calculators
+        # Members may have been evaluated independently since the ensemble
+        # cached its results, so their own ASE state alone is insufficient.
+        if not state and (
+            self._evaluated_versions != self._alchemical_versions()
+            or any(member.check_state(atoms, tol=tol) for member in self.calculators)
         ):
             state.append("calculator")
         return state
@@ -176,7 +213,11 @@ class SymmetrixEnsemble(Calculator):
         properties=("energy",),
         system_changes=all_changes,
     ):
-        retained_results = {} if system_changes else dict(self.results)
+        versions = self._alchemical_versions()
+        changed = versions != self._evaluated_versions
+        if changed:
+            self._validate_alchemical()
+        retained_results = {} if system_changes or changed else dict(self.results)
         Calculator.calculate(self, atoms, properties, system_changes)
         base_properties = list(
             dict.fromkeys(self._base_property(prop) for prop in properties)
@@ -209,3 +250,4 @@ class SymmetrixEnsemble(Calculator):
                 results[f"{prop}{_VARIANCE_SUFFIX}"] = np.array(variance, copy=True)
             results[f"{prop}{_COMMITTEE_SUFFIX}"] = np.array(committee, copy=True)
         self.results = results
+        self._evaluated_versions = versions

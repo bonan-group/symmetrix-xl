@@ -279,9 +279,12 @@ STAGE_RECORDS: tuple[StageRecordRow, ...] = (
     ),
 )
 
-#: LAMMPS stage admission follows the loaded device. The table identifies
-#: backend and rank restrictions alongside the recorded qualification.
-#: Polar has no staged pair style, and MACELES has no LAMMPS pair style.
+#: LAMMPS staged execution spaces. ``host``, ``sm120``, and the qualified HIP
+#: ``gfx1151`` target are implemented and qualified; every other device cell
+#: derives its stage target from the loaded device with no fallback.
+#: Two-layer ``MACE_Polar`` models mount the MH-1 stage set through
+#: ``symmetrix/mace/polar[/float32]/kk``; ``MACELES`` has no LAMMPS pair-style
+#: route despite its native MH0 bundle recipe.
 LAMMPS_STAGED_CELLS: tuple[LammpsStagedCell, ...] = (
     LammpsStagedCell(
         family="MACE",
@@ -339,14 +342,16 @@ LAMMPS_STAGED_CELLS: tuple[LammpsStagedCell, ...] = (
     LammpsStagedCell(
         family="MACE_Polar",
         model_types=("MACE_Polar",),
-        pipeline="none",
-        host="not a staged request",
-        sm120="not a staged request",
-        hip="not a staged request",
-        other_cuda="not a staged request",
+        pipeline="mh1",
+        host="supported",
+        sm120="supported",
+        hip="supported: the stage target derives from the loaded device (gfx1151 qualified)",
+        other_cuda="supported: the stage target derives from the loaded device",
         default=(
             "Native whole-model pair style; exactly one MPI rank owns the "
-            "complete system"
+            "complete system; two-layer models (e.g. MACE-POLAR-1-M) admit "
+            "staged MH-1 backbone opt-in in FP32 and FP64 while single- and "
+            "three-layer models keep whole-module"
         ),
     ),
 )
@@ -358,8 +363,7 @@ LAMMPS_STAGED_CELLS: tuple[LammpsStagedCell, ...] = (
 #: ``MACEField`` and ``MACELES`` are FP32-only: the staged contract refuses an
 #: FP64 request before any compile. The standard ``MACE`` cell serves FP64 on
 #: the host and CUDA ``sm_120`` targets, as an availability route, and
-#: refuses an FP64 request on the HIP device targets or on the single-layer
-#: route by name.
+#: refuses an FP64 request on the HIP device targets by name.
 EXPLICIT_STAGE_CELLS: tuple[ExplicitStageCell, ...] = (
     ExplicitStageCell(
         model_type="MACE",
@@ -371,17 +375,22 @@ EXPLICIT_STAGE_CELLS: tuple[ExplicitStageCell, ...] = (
         notes=(
             "Retained default is the generated R1 direct route; "
             "`stages=True` is explicit opt-in; shapes derive from the model "
-            "(channels 32..128 in steps of 32, edge l_max 1..3, hidden "
-            "L_max 1..2; the qualified width grid is R0 hidden 32, 64, 128, "
+            "(channels 32..256 in steps of 32, edge l_max 0..3, hidden "
+            "L_max 0..2, with scalar edges requiring scalar hidden features). "
+            "HIP `gfx1151` FP32 coverage includes OFF23-small (C96, L_max=0) "
+            "and OFF23-medium (C128, L_max=1). "
+            "First-interaction residuals use the split `pre_linear_up` basis "
+            "for two interactions and a fused addition for one interaction. "
+            "Residual models require an untiled walk. "
+            "The qualified width grid is R0 hidden 32, 64, 128, "
             "or 256 by readout hidden 8, 16, 32, 64, or 128 on host and CUDA "
             "`sm_120`; other admitted widths up to 256 are a feasibility "
-            "bound, not a qualification claim); FP64 (`dtype='float64'`) is "
+            "bound, not a qualification claim. FP64 (`dtype='float64'`) is "
             "served on the host and CUDA `sm_120` targets as an availability "
             "route — staged matches whole-module `MACEKokkos<double>` "
             "within `rtol` 1e-9 / `atol` 1e-10 on the default shape and the "
             "default-profile width grid, with no performance claim — while "
-            "an FP64 request on the HIP device targets or on the "
-            "single-layer route refuses by name; on CUDA `sm_80`, the opt-in "
+            "an FP64 request on the HIP device targets refuses by name; on CUDA `sm_80`, the opt-in "
             "`SYMMETRIX_STAGED_FUSED_FP16_GEMM=1` serves the staged MH-0 "
             "float whole-product GEMMs through the fused 3xFP16 kernel (see "
             "the opt-in section below)"
@@ -397,14 +406,24 @@ EXPLICIT_STAGE_CELLS: tuple[ExplicitStageCell, ...] = (
         notes=(
             "Two-layer field models only; single-layer field coupling has no "
             "staged route and refuses by name. FP32-only: an FP64 request "
-            "refuses by name before any compile. `polarizability` and `becs` are "
+            "refuses by name before any compile. Alchemical message mixing "
+            "(`alchemical=`) is admitted on staged two-layer `MACEField` "
+            "(v4 `pre_linear_up` H1 basis, host and CUDA `sm_120`, FP32): "
+            "each virtual copy receives the same external electric field, "
+            "node-weighted readout seeds flow through `field_reverse`, "
+            "virtual reference energies (`E0s`), energies, forces, stress, "
+            "and total polarization reduce onto physical atoms, and all six "
+            "perturbed-field evaluations carry the expanded alchemical "
+            "topology and weights with physical-atom `becs` reduction "
+            "(whole-module `MACEField` alchemical and unweighted field "
+            "wrappers remain refused by name). `polarizability` and `becs` are "
             "served by central field differences of the staged `polarization` "
             "and forces at six perturbed electric fields with one step (six "
             "further staged evaluations, shared when both are requested) and "
             "meet the oracle tolerances; the native response entries keep "
-            "their refusals. Qualified on host and CUDA `sm_120`; the "
-            "difference runs over the selected stage set (`staged_target`), "
-            "which the device tests assert. Retained default is the generated "
+            "their refusals. Qualified on host, CUDA `sm_120` and HIP `gfx1151`. "
+            "Device tests verify the selected stage target for each field "
+            "difference. Retained default is the generated "
             "R1 direct route; `stages=True` is explicit opt-in"
         ),
     ),
@@ -417,6 +436,7 @@ EXPLICIT_STAGE_CELLS: tuple[ExplicitStageCell, ...] = (
         other_cuda="supported: the stage target derives from the loaded device",
         notes=(
             "FP32-only: an FP64 request refuses by name before any compile. "
+            "Residual-first models use the `pre_linear_up` basis. "
             "Retained default is the generated R1 route; the pipeline-session "
             "route refuses MACELES by name, so parity evidence comes from the "
             "calculator route"
@@ -450,7 +470,13 @@ EXPLICIT_STAGE_CELLS: tuple[ExplicitStageCell, ...] = (
             "half stays native, so the stage target follows the loaded device "
             "exactly as `MACE_Nonlinear`'s does, with `sm_120` the "
             "runtime-qualified reference. Retained default is the native "
-            "whole-model polar route"
+            "whole-model polar route. The staged bundle requires two layers "
+            "(MACE-POLAR-1-M) with both product trees. On HIP `gfx1151`, "
+            "the two-layer FP32 and FP64 tests compare energy, forces, stress "
+            "and dipole against the native whole-model route, including "
+            "periodic graphs. The MH1 v3 packet "
+            "has two layer slots and one reverse fold. Use whole-module for "
+            "S (one interaction) and L (three interactions)."
         ),
     ),
 )
@@ -517,6 +543,39 @@ BATCH_FAMILIES: tuple[BatchFamilyRow, ...] = (
             "tolerances of `1e-5` (float32) and `1e-12` (float64)"
         ),
     ),
+    BatchFamilyRow(
+        family="`MACEField`",
+        dtypes="`float32`, `float64` (whole-module); `float32` (staged)",
+        qualified_backend="host CPU/OpenMP, CUDA `sm_120`",
+        parity=(
+            "whole-module `dE 6.6e-09 eV`, `dF 2.2e-16 eV/A`, `dS 1.7e-18`, "
+            "`dP 8.6e-21` (float32), bit-exact energy, `dF 2.2e-16 eV/A`, "
+            "`dP 2.8e-28` (float64); staged `dE 1.1e-16 eV`, bit-exact "
+            "per-atom energies, `dF 2.2e-16 eV/A`, `dP 4.3e-21` (float32)"
+        ),
+    ),
+    BatchFamilyRow(
+        family="`MACELES`",
+        dtypes="`float32`, `float64` (whole-module); `float32` (staged)",
+        qualified_backend="host CPU/OpenMP, CUDA `sm_120`",
+        parity=(
+            "whole-module `dE 6.5e-07 eV`, `dF 1.4e-14 eV/A`, `dq 5.4e-20` "
+            "(float32), `dE 3.6e-15 eV`, `dF 5.9e-14 eV/A`, `dq 1.6e-19` "
+            "(float64); staged `dE 4.4e-07 eV`, `dF 4.8e-07 eV/A`, "
+            "`dS 5.7e-10`, `dE_les 2.1e-22`, `dq 2.0e-20` (float32)"
+        ),
+    ),
+    BatchFamilyRow(
+        family="`MACE_Polar`",
+        dtypes="`float32`, `float64`",
+        qualified_backend="host CPU/OpenMP, CUDA `sm_120`",
+        parity=(
+            "joined backbone + per-segment polar delta chain: "
+            "`dE 9.7e-07 eV`, `dF 2.3e-06 eV/A`, `dS 4.2e-09`, "
+            "`dmu 1.9e-06` (float32); `dE 9.1e-13 eV`, `dF 4.4e-15 eV/A`, "
+            "`dS 4.3e-18`, `dmu 2.2e-16` (float64)"
+        ),
+    ),
 )
 
 
@@ -568,9 +627,13 @@ FAMILY_REQUESTS: Mapping[str, tuple[RequestRow, ...]] = {
                 "artifact, while the long-range polar program remains native"
             ),
             lammps=(
-                "`symmetrix/mace/polar/kk` uses the artifact-free portable "
-                "`pair_spline_v1` backbone with exactly one MPI rank owning "
-                "the complete system, and domain decomposition is rejected"
+                "`symmetrix/mace/polar/kk` (FP64) and "
+                "`symmetrix/mace/polar/float32/kk` (FP32) default to the "
+                "artifact-free portable `pair_spline_v1` backbone with "
+                "exactly one MPI rank owning the complete system (domain "
+                "decomposition is rejected), and two-layer models admit "
+                "explicit `execution_stage_pipeline staged` opt-in mounting "
+                "the MH-1 backbone stage set"
             ),
         ),
     ),
@@ -623,14 +686,11 @@ FAMILY_CAPABILITIES: Mapping[str, tuple[CapabilityRow, ...]] = {
             "build-dependent",
             "device execution spaces",
             "an accelerator-capable build is required: CUDA, or HIP on a gfx "
-            "target where the family route is qualified (gfx1151 for the "
-            "non-radial MH1 routes today); other HIP architectures remain "
-            "unqualified. The staged MH1 radial set after the R1 merge passes "
-            "`grid.y` and a wavefront-width shuffle mask on HIP, but is "
-            "excluded from that gfx1151 claim until its runtime qualification "
-            "is recorded; the factored r0 forward/reverse bodies keep "
-            "upstream's 32-lane `__syncwarp` staging and are refused by name "
-            "on a HIP build (the legacy unfactored r0 entry is the HIP route)",
+            "target where the family route is qualified. HIP `gfx1151` "
+            "qualifies staged FP32 and FP64 energy, forces and stress with "
+            "unfactored R0 and R1 forward and reverse. HIP refuses factored "
+            "R0 by name because its forward kernel assumes a 32-lane "
+            "`__syncwarp` barrier. Other HIP architectures remain unqualified",
         ),
     ),
     "MACE": (
@@ -1012,13 +1072,23 @@ def render_matrix(entries: Sequence | None = None) -> str:
             "energies), `free_energy` (the same float), `energies` (per-atom, "
             "shape `(n,)`), and `forces` (shape `(n, 3)`); `stress` (ASE "
             'Voigt 6) is present only when `"stress"` is requested. '
-            "The whole-module direct route "
-            "serves the standard `MACE` (MH-0) and `MACE_Nonlinear` (MH-1) "
-            "families. Staged execution uses the MH-0 foundation cursor "
-            "(`foundation-cursor`) or the MH-1 bundle (`mh1-bundle`). "
-            "Admission requires the evaluator's batch surfaces and the "
-            "requested precision on the selected target. There is no backend "
-            "fallback."
+            "Unrequested keys are absent. The whole-module direct route "
+            "serves `MACE` (MH-0), `MACE_Nonlinear` (MH-1), `MACEField`, "
+            "`MACELES`, and `MACE_Polar`. Staged execution uses the MH-0 "
+            "foundation cursor (`foundation-cursor` for `MACE` and "
+            "`MACEField`), the in-evaluator MH-0 bundle "
+            "(`foundation-in-evaluator` for `MACELES`), or the MH-1 bundle "
+            "(`mh1-bundle` for `MACE_Nonlinear` and two-layer `MACE_Polar`). "
+            "`MACEField` batches share the calculator's electric field and "
+            "publish `node_energy` plus per-structure `polarization` when "
+            "requested; `MACELES` publishes `les_energy`, `mace_les_energy`, "
+            "and `latent_charges` with per-segment monopole evaluation; "
+            "`MACE_Polar` shares one joined backbone pass across structures "
+            "while allowing per-structure `total_charge`, `total_spin`, "
+            "`fermi_level`, and `electric_field` and publishing `dipole` when "
+            "requested. Admission requires the evaluator's batch surfaces and "
+            "the requested precision on the selected target. There is no "
+            "backend fallback."
         ),
         "",
         (
@@ -1030,25 +1100,38 @@ def render_matrix(entries: Sequence | None = None) -> str:
             "cell and stress normalization."
         ),
         "",
+        (
+            "Two-layer standard `MACE` also supports alchemical batches on "
+            "both routes with one selected prediction head. `ElementMixture` "
+            "resolves the reference element independently in each structure. "
+            "`AlchemicalConfig` shares site indices across equal-size structures. "
+            "The joined graph retains zero-weight copies across updates and "
+            "reduces energies and forces to physical atoms."
+        ),
+        "",
         *_batch_table(),
         "",
         (
             "Refused by name, each a `ValueError` naming the limit and the "
             "remedy: an inactive MH-1 bundle, a staged MH-1 Python reference "
             "walk or an explicit `SYMMETRIX_NEIGHBOR_BACKEND=kokkos` request "
-            "on staged MH-1; any other staged family; an execution mode that "
-            "is not a prepared direct mode; the alchemical route; an "
-            "electric-field coupled (MACEField) model; the MACE_Polar "
-            "family; MACELES; a configured dispersion correction; a selected "
-            "fixed-workspace tiled plan (`use_tiled_execution=True`); a "
-            "missing evaluator batch surface (the message names the missing "
-            "surface); a structure carrying `atoms.info` keys "
-            "`total_charge`, `total_spin`, or `electric_field`; stress "
-            "requested while a structure has no three-dimensional cell; an "
-            "atomic number the model does not support; a non-invertible cell "
-            "on the whole-module arm or a periodic zero lattice vector on "
-            "the staged arm; and the joined segment-group branch not being "
-            "taken (a defensive refusal rather than a silent fallback)."
+            "on staged MH-1; an unmatched staged mechanism; an execution mode "
+            "that is not a prepared direct mode; mixed prediction heads or "
+            "unequal site counts with indexed alchemical groups; "
+            "second-order field responses (`polarizability`, `becs`) or "
+            "family-mismatched properties (`polarization`, `dipole`, "
+            "`latent_charges`); `MACE_Polar` evaluators without configured "
+            "polar deltas or empty structures; mixed-axis PBC on `MACELES`; "
+            "a configured dispersion correction; a selected fixed-workspace "
+            "tiled plan (`use_tiled_execution=True`); a missing evaluator "
+            "batch surface (the message names the missing surface); a "
+            "non-polar structure carrying `atoms.info` keys `total_charge`, "
+            "`total_spin`, or `electric_field`; stress requested while a "
+            "structure has no three-dimensional cell; an atomic number the "
+            "model does not support; a non-invertible cell on the plain "
+            "whole-module arm or a periodic zero lattice vector on the staged or alchemical "
+            "arm; and the joined segment-group branch not being taken (a "
+            "defensive refusal rather than a silent fallback)."
         ),
         "",
         (
@@ -1089,7 +1172,19 @@ def render_matrix(entries: Sequence | None = None) -> str:
             "MACEKokkos<double> within rtol 1e-9 / atol 1e-10 on the "
             "default shape and the default-profile width grid; no "
             "performance claim), and an FP64 request on the HIP device "
-            "targets or on the single-layer route refuses by name."
+            "targets refuses by name."
+        ),
+        (
+            "For `MACE_Nonlinear`, `use_tiled_execution=True` under staged "
+            "direct capacity execution selects the native MH1 cursor's node "
+            "tiles on host and CUDA `sm_120` in FP32 and FP64. "
+            'Use `execution_staged={"tile_rows": 128}` to pin the grid or '
+            "leave the row count at zero for automatic selection. "
+            "`Pipeline(..., use_tiled_execution=True)` selects the same "
+            "MH1 mode. The tile estimate covers both layers' tile buffers. "
+            "Full-graph state and lazy host mirrors are accounted separately. "
+            "The Python reference walk and the mounted Polar transaction "
+            "refuse the flag."
         ),
         (
             "`Symmetrix(..., execution_pipeline='staged', "
@@ -1099,16 +1194,20 @@ def render_matrix(entries: Sequence | None = None) -> str:
             "plan `foundation-pipeline-v3-tiled` (the "
             "`_debug_execution_plan` spelling of that id translates to "
             "it): the route runs the staged walk tile by tile at the "
-            "workspace receiver limit on a device backend, for one- and "
-            "two-layer field-free standard MACE with "
+            "workspace receiver limit on host and device backends, for one- and "
+            "two-layer field-free standard MACE (including hidden L_max=0, "
+            "and two-layer standard MACE with `alchemical=` in FP32 and FP64 "
+            "on host and CUDA `sm_120`) with "
             "`full-retention-v1`, and the plan's report carries its "
             "workspace estimate beside the accounted peak in exact bytes: "
             "both count the tile's row slabs (`workspace_nodes`, the "
             "tile's row count) and the largest tile's compact active "
-            "stream (`workspace_edges`), plus the graph-sized terms -- "
+            "stream (`workspace_edges`, including per-tile alchemical "
+            "`edge_weights` when active), plus the graph-sized terms -- "
             "the receiver offsets, the per-species neighbour offsets and "
             "active counts, the four density rows (dots and inverses), "
-            "the row/node maps, and, for two layers, the whole-graph "
+            "the row/node maps, graph-sized alchemical `node_weights` when "
+            "active, and, for two layers, the whole-graph "
             "`h1` and `h1_adj` plus the skip-seed carry (one graph-sized "
             "scalar row per node: pass B's readout writes each tile's "
             "`m0_scalar_adj` rows, pass C's `m0_reverse` reads them "
@@ -1126,8 +1225,9 @@ def render_matrix(entries: Sequence | None = None) -> str:
             "20*tiles + 1`. The tile size is the evaluator's "
             "`single_layer_workspace_receiver_limit`; no public calculator "
             "parameter sets it, and the walk refuses a tile size that "
-            "differs from it. Refused by name: a host backend, field "
-            "coupling, MACELES, alchemical weights, execution parameter "
+            "differs from it. Refused by name: field "
+            "coupling, MACELES, single-layer alchemical, MH-1, MACE_Polar, "
+            "execution parameter "
             "gradients, a bound execution observer, adjoint reuse, "
             '`execution_staged={"deterministic": True}`, and a three-interaction '
             "model (by the model-level interaction count). The allocated "
@@ -1190,6 +1290,20 @@ def render_matrix(entries: Sequence | None = None) -> str:
             "deltas are not published on the staged route, and the staged "
             "`MACELES` foundation-in-evaluator route and the staged tiled "
             "request refuse the observer by name."
+        ),
+        "",
+        "## Staged MH-0 fine-tuning",
+        "",
+        (
+            "`DirectMACEEnergyTrainer` uses the staged two-layer ordinary "
+            "compact MACE walk with full retention on CPU and CUDA "
+            "`sm_120` in FP64 or FP32. It trains readouts or the "
+            "`easily-trainable-v1` subset in the coupled product basis. "
+            "Energy gradients use retained adjoints. Force and periodic "
+            "stress losses use separate fixed-graph directional differences. "
+            "Parameter reductions and optimizer updates run on the host. "
+            "Single-layer, residual-first, field, LES, MH-1 and Polar "
+            "training are unsupported."
         ),
         "",
         "## Staged parameter gradients",
@@ -1324,7 +1438,8 @@ def render_matrix(entries: Sequence | None = None) -> str:
             "stress are bitwise equal across repeated evaluations of the "
             "same atoms on the same graph and target, on host and CUDA "
             "`sm_120`, for the single-layer and two-layer `MACE` staged "
-            "routes with alchemical weights; the FP64 host and CUDA "
+            "routes, including alchemical weights on two-layer models only. "
+            "The FP64 host and CUDA "
             "`sm_120` targets render the same deterministic variants. The "
             "LAMMPS spelling is the "
             "pair-style keyword `execution_deterministic yes`, which sets "
@@ -1361,8 +1476,14 @@ def render_matrix(entries: Sequence | None = None) -> str:
         "",
         (
             "`execution_stage_pipeline staged` is admitted on host CPU, HIP, "
-            "and CUDA builds for MH0 and MH1, with the device stage target "
-            "derived from the loaded device's architecture. Development and "
+            "and CUDA builds for MH0, MH1, and two-layer `MACE_Polar`, with "
+            "the device stage target derived from the loaded device's "
+            "architecture. For `MACE_Polar` (`symmetrix/mace/polar/kk` for "
+            "FP64 and `symmetrix/mace/polar/float32/kk` for FP32), staged "
+            "execution mounts the MH-1 backbone stage set on one MPI rank "
+            "while the long-range polar chain stays native; single-layer and "
+            "three-layer Polar models refuse staged by name and keep "
+            "`whole-module`. Development and "
             "qualification happen on `sm_120`, `sm_80`, and `gfx1151`; those "
             "are the architectures with recorded evidence, not an admission "
             "list. Any other CUDA or HIP architecture is not refused by name — "
@@ -1371,9 +1492,10 @@ def render_matrix(entries: Sequence | None = None) -> str:
             "other-device fallback. MH0 retains the nine-stage "
             "two-interaction set and uses five stages for admitted "
             "one-interaction standard MACE. Without `execution_stage_pipeline "
-            "staged`, MH1 executes the whole-module plugin and MH0 executes "
-            "the native monolith direct route; staged is explicit opt-in for "
-            "both one- and two-interaction models. On host CPU a staged "
+            "staged`, MH1 executes the whole-module plugin, MH0 executes "
+            "the native monolith direct route, and `MACE_Polar` executes its "
+            "native whole-model route; staged is explicit opt-in for "
+            "all admitted families. On host CPU a staged "
             "single-layer model is also served under `mpi_message_passing` on "
             "one rank and on two, and a staged two-layer model on one rank "
             "(the serial path) and on two ranks (the staged distributed "

@@ -682,6 +682,13 @@ void require_count(const std::size_t value, const char* name)
 template <typename Value>
 void zero_range(Value* pointer, const std::size_t elements)
 {
+    if (elements == 0)
+        return;
+#if defined(KOKKOS_ENABLE_CUDA)
+    cudaMemsetAsync(pointer, 0, elements * sizeof(Value),
+        Kokkos::DefaultExecutionSpace{}.cuda_stream());
+    return;
+#endif
     Kokkos::parallel_for("mh1 forward zero", elements,
         KOKKOS_LAMBDA(const std::size_t index) { pointer[index] = Value(0); });
 }
@@ -1540,48 +1547,10 @@ void execute_mh1_pipeline_embedding(
     // ---- e interlude: one-hot attributes through the node embedding -------
     {
         auto& forward = workspace.forward;
-        Scalar* attributes = forward.attributes.device_data();
-        const std::size_t attribute_count = embedding.num_attributes;
-        Kokkos::parallel_for("mh1 forward e attributes",
-            nodes * attribute_count, KOKKOS_LAMBDA(const std::size_t flat) {
-                attributes[flat] = Scalar(0);
-            });
-
-        if (embedding.device == nullptr) {
-            // Host arm: the monolith's own seam, unchanged (M7-A Task 7A
-            // keeps the host composition byte-identical).
-            using index_view = Kokkos::View<const int*, Kokkos::LayoutRight,
-                Kokkos::HostSpace, Kokkos::MemoryUnmanaged>;
-            using attribute_view = Kokkos::View<Scalar**, Kokkos::LayoutRight,
-                Kokkos::HostSpace, Kokkos::MemoryUnmanaged>;
-            using product_view = Kokkos::View<int*, Kokkos::HostSpace,
-                Kokkos::MemoryUnmanaged>;
-            index_view node_types(graph.node_types, nodes);
-            index_view model_indices(
-                embedding.model_indices, attribute_count);
-            attribute_view attrs(attributes, nodes, attribute_count);
-            product_view product(
-                forward.product_elements.device_data(), nodes);
-            mh1_seam_embedding_attributes<Scalar>(
-                static_cast<int>(nodes), node_types, model_indices, attrs,
-                product);
-        } else {
-            // Device arm: the SAME one-hot fill as the seam, executed in the
-            // launch side's memory (the seam's views are host-only).
-            const std::int32_t* node_types = selected_node_types(graph);
-            const std::int32_t* model_indices =
-                selected_embedding_model_indices(embedding);
-            int* product = forward.product_elements.device_data();
-            Kokkos::parallel_for("mh1 forward e attributes device", nodes,
-                KOKKOS_LAMBDA(const std::size_t node) {
-                    const int element = model_indices[node_types[node]];
-                    attributes[node * attribute_count
-                        + static_cast<std::size_t>(element)] = Scalar(1);
-                    product[node] = element;
-                });
-
-        }
-
+        const std::int32_t* node_types = selected_node_types(graph);
+        const std::int32_t* model_indices =
+            selected_embedding_model_indices(embedding);
+        int* product = forward.product_elements.device_data();
         Scalar* layer_input = payload.node_embeddings.device_data();
         const std::size_t dimension = embedding.output_dimension;
         const std::int32_t* instructions =
@@ -1591,10 +1560,19 @@ void execute_mh1_pipeline_embedding(
         const Scalar* weights = selected_embedding_weights(embedding);
         const Scalar* output_mask = selected_embedding_output_mask(embedding);
         const std::size_t instruction_count = embedding.num_instructions;
+
+        // Each node carries a single one-hot attribute at
+        // `element = model_indices[node_types[node]]`, so at most one source
+        // column contributes per instruction (skipping the ~88 zero entries).
+        Kokkos::parallel_for("mh1 forward e product_elements", nodes,
+            KOKKOS_LAMBDA(const std::size_t node) {
+                product[node] = model_indices[node_types[node]];
+            });
         Kokkos::parallel_for("mh1 forward e linear", nodes * dimension,
             KOKKOS_LAMBDA(const std::size_t flat) {
                 const std::size_t node = flat / dimension;
                 const std::size_t slot = flat % dimension;
+                const std::int32_t element = product[node];
                 Scalar value = Scalar(0);
                 for (std::size_t index = 0; index < instruction_count;
                      ++index) {
@@ -1612,25 +1590,21 @@ void execute_mh1_pipeline_embedding(
                         || local >= static_cast<std::int64_t>(
                             output_multiplicity) * width)
                         continue;
-                    const std::size_t component =
-                        static_cast<std::size_t>(local) / output_multiplicity;
-                    const std::size_t target =
-                        static_cast<std::size_t>(local) % output_multiplicity;
-                    Scalar term = Scalar(0);
-                    for (std::int32_t source = 0;
-                         source < input_multiplicity; ++source) {
+                    const std::int64_t component =
+                        local / output_multiplicity;
+                    const std::int64_t target =
+                        local % output_multiplicity;
+                    const std::int64_t source =
+                        static_cast<std::int64_t>(element) - input_offset
+                        - component * input_multiplicity;
+                    if (source >= 0 && source < input_multiplicity) {
                         const Scalar weight = weights[weight_offset
                             + source * output_multiplicity + target];
-                        const Scalar factor = attributes[node * attribute_count
-                            + input_offset + component * input_multiplicity
-                            + source];
-                        term = term + (path_weights[index] * weight) * factor;
+                        value = value + (path_weights[index] * weight);
                     }
-                    value = value + term;
                 }
                 layer_input[flat] = value * output_mask[slot];
             });
-
     }
     e_observation.stop();
 }

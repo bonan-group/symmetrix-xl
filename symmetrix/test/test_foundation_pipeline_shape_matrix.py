@@ -10,20 +10,8 @@ The projected R0 radial width is ``(edge_l_max + 1) * C`` (e0 -> C, e1 -> 2C,
 e2 -> 3C, e3 -> 4C); ``E == (edge_l_max + 1)^2`` is the M0 harmonic input
 width, not an R0 width.
 
-Fixture-integrity and negative tests run green on this base.  The
-payload/contract fixture builders and Python model-level admission cover
-every matrix shape; the native staged integration (the R0/R1/registry
-staged install) remains pending beyond the promoted shapes.  The shape
-classes observed green under ``--runxfail`` (two-layer e1..e3-L1/L2,
-single-layer e1..e3-L1/e1..e3-L2) run as unmarked regression tests; every
-other staged integration item keeps its strict-xfail mark.  An xpass
-under ``strict`` is a failure on purpose: an xfail is not qualification
-evidence, and promotion is evidenced only by a green ``--runxfail`` run:
-
-    pytest symmetrix/test/test_foundation_pipeline_shape_matrix.py --runxfail
-
-Under ``--runxfail`` every remaining staged refusal FAILS instead of
-recording xfail, so that run is the per-case promotion command.
+Every physically reachable shape runs numerical parity and reverse
+checkpoint checks under both memory policies.
 """
 
 from __future__ import annotations
@@ -41,7 +29,6 @@ import pytest
 import symmetrix
 from foundation_shape_matrix import (
     MATRIX_POLICIES,
-    PENDING_CORE_INTEGRATION_REASON,
     assert_case_topology,
     case_by_id,
     case_payload_fingerprint,
@@ -68,9 +55,6 @@ def _admitted_at_base(case) -> bool:
     ``test_model_level_base_admission_matches_the_production_validator``.
     This predicate is ordering input, never admission evidence.
 
-    The landed standard-MACE gate admits the whole declared matrix (edge
-    l_max 0..3, hidden L_max 0..2, the C=32n grid), so every included case
-    orders as base-admitted.
     """
 
     return (
@@ -85,9 +69,7 @@ def _ordered_cases(cases):
     """Deterministic representative ordering (base-supported first, then
     channels, then angular axes).
 
-    The first item is the default-profile representative; every integration
-    item carries the same strict-xfail mark on this base, so the ordering is
-    about stable selection, not admission state.
+    The first item is the default-profile representative.
     """
 
     return sorted(
@@ -102,35 +84,8 @@ def _ordered_cases(cases):
 
 
 def _integration_params(cases):
-    """Mark only the not-yet-promoted matrix integration items strict-xfail.
-
-    The payload/contract fixture builders and Python model-level admission
-    cover every matrix shape.  The promoted shapes (observed green under
-    ``--runxfail``, both checkpoint tests and both memory policies) run
-    unmarked as regression tests; the native staged gates still refuse every
-    other shape by construction (the hidden-L rule: two-layer L_max=0 and
-    single-layer L_max=0, with the single-layer L_max at (1, 2)),
-    so those items keep the strict-xfail mark with the
-    pending-native reason.  An xpass after the integration generalizes is
-    a hard failure that forces per-case promotion through a green
-    ``--runxfail`` run (see the module docstring).
-    """
-
     return [
-        pytest.param(
-            case.case_id,
-            marks=(
-                ()
-                if case.case_id in PROMOTED_CASE_IDS
-                else (
-                    pytest.mark.xfail(
-                        strict=True, reason=PENDING_CORE_INTEGRATION_REASON
-                    ),
-                )
-            ),
-            id=case.case_id,
-        )
-        for case in _ordered_cases(cases)
+        pytest.param(case.case_id, id=case.case_id) for case in _ordered_cases(cases)
     ]
 
 
@@ -139,74 +94,6 @@ def _integration_params(cases):
 _ALL_INCLUDED_CASES = tuple(case for case in shape_cases() if case.included) + tuple(
     case for case in single_layer_shape_cases() if case.included
 )
-
-# Shapes observed green under --runxfail on this branch: both checkpoint
-# tests, both memory policies, all four nodes per id (192 integration nodes
-# over 48 shapes).  Every other included shape keeps the strict-xfail mark.
-# Never add an id here without its green --runxfail run as evidence.
-PROMOTED_CASE_IDS = frozenset(
-    {
-        # Two-layer e1..e3-L1: the staged gate's two-interaction admission
-        # class; e1/e2 reached numerical comparison once the capture extents
-        # and admission shape derived from the declared topology.
-        # Two-layer e1..e3-L2: admitted 2026-12-06 once the R1 admission
-        # topology derives source_harmonics from the model's hidden L_max
-        # (the staged R1 record/expectation disagreement refused every
-        # two-layer L2 node at stage load before that fix); green
-        # --runxfail run over all 48 nodes on this branch.
-        "C32-e1-L1-2l",
-        "C64-e1-L1-2l",
-        "C96-e1-L1-2l",
-        "C128-e1-L1-2l",
-        "C32-e2-L1-2l",
-        "C64-e2-L1-2l",
-        "C96-e2-L1-2l",
-        "C128-e2-L1-2l",
-        "C32-e3-L1-2l",
-        "C64-e3-L1-2l",
-        "C96-e3-L1-2l",
-        "C128-e3-L1-2l",
-        "C32-e1-L2-2l",
-        "C64-e1-L2-2l",
-        "C96-e1-L2-2l",
-        "C128-e1-L2-2l",
-        "C32-e2-L2-2l",
-        "C64-e2-L2-2l",
-        "C96-e2-L2-2l",
-        "C128-e2-L2-2l",
-        "C32-e3-L2-2l",
-        "C64-e3-L2-2l",
-        "C96-e3-L2-2l",
-        "C128-e3-L2-2l",
-        # Single-layer e1..e3-L1 and e1..e3-L2: the single-layer admission
-        # class.
-        "C32-e1-L1-1l",
-        "C64-e1-L1-1l",
-        "C96-e1-L1-1l",
-        "C128-e1-L1-1l",
-        "C32-e2-L1-1l",
-        "C64-e2-L1-1l",
-        "C96-e2-L1-1l",
-        "C128-e2-L1-1l",
-        "C32-e3-L1-1l",
-        "C64-e3-L1-1l",
-        "C96-e3-L1-1l",
-        "C128-e3-L1-1l",
-        "C32-e1-L2-1l",
-        "C64-e1-L2-1l",
-        "C96-e1-L2-1l",
-        "C128-e1-L2-1l",
-        "C32-e2-L2-1l",
-        "C64-e2-L2-1l",
-        "C96-e2-L2-1l",
-        "C128-e2-L2-1l",
-        "C32-e3-L2-1l",
-        "C64-e3-L2-1l",
-        "C96-e3-L2-1l",
-        "C128-e3-L2-1l",
-    }
-)
-
 
 # ---------------------------------------------------------------------------
 # Matrix enumeration and fixture integrity (must pass on this base).
@@ -472,11 +359,7 @@ def test_model_level_base_admission_matches_the_production_validator(case_id):
     """Green model-level admission for every included case, both routes.
 
     The production ``validate_foundation_pipeline_model`` is the source of
-    truth.  The landed standard-MACE gate admits every included case (edge
-    l_max 0..3, hidden L_max 0..2, the C=32n grid); the remaining pending
-    refusals are the native staged install's (single-layer L_max gate,
-    fixed M0 input/logical extent), not model-level admission.  The
-    minimal ordering predicate must agree with every validator outcome.
+    truth.  The ordering predicate must agree with every validator outcome.
     """
 
     case = case_by_id(case_id)
@@ -673,7 +556,7 @@ def test_upstream_mace_constructs_single_layer_e3_l2_representative():
     [
         (72, "multiple of the 32-lane"),
         (100, "multiple of the 32-lane"),
-        (160, "exceeds the qualified"),
+        (288, "exceeds the qualified"),
     ],
 )
 def test_out_of_matrix_channel_counts_are_refused(channels, reason_fragment):
@@ -699,7 +582,7 @@ def test_edge_l_max_4_is_out_of_matrix_scope():
 
 
 def test_native_renderer_refuses_unserviceable_channel_counts():
-    """Renderer arithmetic: non-multiples of 32 and C>128 refuse, 32n<=128 serve."""
+    """Renderer arithmetic: non-multiples of 32 and C>256 refuse, 32n<=256 serve."""
 
     for channels in (72, 100):
         with pytest.raises(ValueError, match="must be a multiple of 32"):
@@ -709,15 +592,15 @@ def test_native_renderer_refuses_unserviceable_channel_counts():
                 {"foundation_pipeline": {"channels": channels, "readout_hidden": 16}},
                 "sm_120",
             )
-    with pytest.raises(ValueError, match="exceeds the 128-thread"):
+    with pytest.raises(ValueError, match="exceeds the 256-thread"):
         symmetrix._render_stage_source(
             "readout",
             "baseline",
-            {"foundation_pipeline": {"channels": 160, "readout_hidden": 16}},
+            {"foundation_pipeline": {"channels": 288, "readout_hidden": 16}},
             "sm_120",
         )
     # The matrix's own channel axis renders cleanly at every qualified width.
-    for channels in (32, 64, 96, 128):
+    for channels in (32, 64, 96, 128, 160, 192, 224, 256):
         source = symmetrix._render_stage_source(
             "readout",
             "baseline",
@@ -738,7 +621,7 @@ def test_excluded_combinations_are_refused_with_a_reason():
 
 
 # ---------------------------------------------------------------------------
-# Staged integration: strict-xfail until the core lands.
+# Staged integration.
 # ---------------------------------------------------------------------------
 
 
@@ -771,7 +654,7 @@ def _reference_on_direct_route(model_path):
     """Whole-module direct route on the identical synthetic tables.
 
     An unsupported whole-module route must never act as a false oracle: a
-    route refusal fails the item (strict-xfail captures it pre-core) and
+    route refusal fails the item and
     names the MACE-torch reference as the pending integration.  A skip here
     would mask a post-core preparation failure.
     """
@@ -806,12 +689,23 @@ def _close(calculators):
     gc.collect()
 
 
-def _assert_staged_parity(tmp_path, monkeypatch, case_id, policy):
+@pytest.fixture(scope="module")
+def matrix_cache(tmp_path_factory):
+    # The two policies and two walks use the same immutable kernels. Compile
+    # them once per shape while keeping each evaluator and graph independent.
+    return tmp_path_factory.mktemp("foundation-shapes-jit")
+
+
+@pytest.fixture
+def shape_model(matrix_cache, tmp_path, monkeypatch, case_id):
+    monkeypatch.setenv("SYMMETRIX_JIT_CACHE", str(matrix_cache))
+    monkeypatch.setenv("SYMMETRIX_JIT_POLICY", "required")
+    return _write_model(tmp_path, case_by_id(case_id))
+
+
+def _assert_staged_parity(model_path, policy):
     """Staged route equals the whole-module route on all four quantities."""
 
-    case = case_by_id(case_id)
-    _jit_cache(tmp_path, monkeypatch)
-    model_path = _write_model(tmp_path, case)
     reference, atoms = _reference_on_direct_route(model_path)
     staged = None
     try:
@@ -822,6 +716,10 @@ def _assert_staged_parity(tmp_path, monkeypatch, case_id, policy):
 
         staged = _staged_calculator(model_path, policy)
         energy = staged.get_potential_energy(atoms)
+        report = staged.evaluator.foundation_pipeline_report
+        assert report["ready"] == "true", report["rejection_reason"]
+        assert int(report["stage_launch_count"]) > 0
+        assert staged.evaluator.factorized_fallback_evaluation_count == 0
         forces = np.array(staged.get_forces(atoms))
         stress = np.array(staged.get_stress(atoms))
         energies = np.array(staged.results["energies"])
@@ -846,39 +744,24 @@ SINGLE_LAYER_CASES = _integration_params(
 )
 
 
-def test_integration_items_are_strict_xfail_pending_native_integration():
-    """Promoted shapes run unmarked; every other shape is strict-xfail.
+def test_integration_covers_every_reachable_shape():
+    params = TWO_LAYER_CASES + SINGLE_LAYER_CASES
+    assert {param.id for param in params} == {
+        case.case_id for case in _ALL_INCLUDED_CASES
+    }
+    assert all(not param.marks for param in params)
 
-    Promotion evidence is a green ``pytest <module> --runxfail`` run per
-    node (both checkpoint tests, both memory policies); an xpass is still a
-    hard failure for the shapes that remain marked, forcing per-case
-    promotion through a green ``--runxfail`` run.  The pending reason must
-    name the native R0/R1/registry surfaces without claiming staged support.
-    """
 
-    assert "pending native" in PENDING_CORE_INTEGRATION_REASON
-    for surface in ("R0", "R1", "registry"):
-        assert surface in PENDING_CORE_INTEGRATION_REASON
-    assert "not claimed" in PENDING_CORE_INTEGRATION_REASON
-    for pending in ("16", "R0 projected width", "A0 block count", "single-layer"):
-        assert pending in PENDING_CORE_INTEGRATION_REASON
-    # A typo in a promoted id silently de-promotes that shape: the
-    # misspelled id matches no parametrized item, so the real id falls
-    # back to strict-xfail and only a --runxfail run would notice.
-    # Every promoted id must name a parametrized integration item.
-    parametrized_ids = {param.id for param in (*TWO_LAYER_CASES, *SINGLE_LAYER_CASES)}
-    unparametrized = PROMOTED_CASE_IDS - parametrized_ids
-    assert not unparametrized, sorted(unparametrized)
-    for param in (*TWO_LAYER_CASES, *SINGLE_LAYER_CASES):
-        xfails = [mark for mark in param.marks if mark.mark.name == "xfail"]
-        if param.id in PROMOTED_CASE_IDS:
-            assert not xfails, param.id
-            assert case_by_id(param.id).included, param.id
-            continue
-        assert len(xfails) == 1, param.id
-        (mark,) = xfails
-        assert mark.mark.kwargs.get("strict") is True
-        assert mark.mark.kwargs.get("reason") == PENDING_CORE_INTEGRATION_REASON
+def _refuse_bundle_install(monkeypatch):
+    # Inject after native construction so this lifetime test remains independent
+    # of which model shapes the staged backend admits.
+    def refuse(calculator, *args, **kwargs):
+        assert calculator.evaluator is not None
+        raise ValueError("injected bundle refusal")
+
+    monkeypatch.setattr(
+        "foundation_stage_test_utils.enable_foundation_pipeline", refuse
+    )
 
 
 def _refuse_model_admission_and_assert_no_leak(tmp_path, native):
@@ -916,6 +799,21 @@ def _refuse_model_admission_and_assert_no_leak(tmp_path, native):
     )
 
 
+@pytest.mark.parametrize("truncate", ("degree", "weight"))
+def test_native_loader_rejects_malformed_a1_weights(tmp_path, truncate):
+    model = make_shape_model(32, 3, 1, 2)
+    if truncate == "degree":
+        model["A1_weights"].pop()
+    else:
+        model["A1_weights"][0].pop()
+    path = tmp_path / "malformed-a1.json"
+    path.write_text(json.dumps(model))
+    with pytest.raises(ValueError, match="A1_weights"):
+        symmetrix.Symmetrix(
+            path, dtype="float32", streamed_edges="direct", _defer_direct_jit=True
+        )
+
+
 def test_lifetime_baseline_ignores_an_uncollected_native_cycle(tmp_path, monkeypatch):
     """A worker's leftover native cycle must not read as a refusal leak.
 
@@ -941,33 +839,8 @@ def test_lifetime_baseline_ignores_an_uncollected_native_cycle(tmp_path, monkeyp
 def test_refused_staged_install_leaves_no_live_native_evaluator(tmp_path, monkeypatch):
     """A refused staged install leaks no persistent native evaluator.
 
-    Two defenses keep the leak closed, and both arms are exercised here.
-
-    Arm 1 (model-refused fixture): the landed standard-MACE gate admits the
-    whole declared matrix grid, so the arm mutates one declared field off
-    the 32-lane tiling; ``validate_foundation_pipeline_model`` refuses by
-    name BEFORE any native evaluator exists, so nothing half-built exists
-    to survive in the refusal's traceback.  Without that defense, the
-    retained traceback kept the half-built calculator alive, conftest's
-    session-finalization gate failed with a live-evaluator RuntimeError,
-    and pytest 9 converted that into a second wasxfail teardown report on
-    the marked item.  (The fixture pinned on the pre-integration base,
-    C128-e3-L0-1l, is now admitted at model level; its refusal moved to
-    the native gate, which is arm 2's surface.)
-
-    Arm 2 (admitted fixture, C32-e3-L0-1l): prevalidation passes, the
-    evaluator is created, and the native gate still refuses single-layer
-    L_max=0 by name ("L_max in (1, 2)") inside the
-    enable_foundation_pipeline/configure_direct_jit block, so the
-    except-BaseException cleanup runs and drops the evaluator before
-    re-raising.  While the refusal traceback is alive a production frame
-    local (in install_foundation_staged_bundle) may keep the evaluator
-    rooted (Python 3.12 frame-local writes cannot reach it), which is a
-    documented residual; the enforceable contract is that nothing survives
-    the traceback -- a dropped report's state -- and the count returns to
-    the pre-call baseline.  A Symmetrix constructor failure has no
-    calculator handle at all, so that residual stays documented in
-    _calculator.
+    Exercise both model prevalidation and a bundle installation failure
+    after native construction. Neither may retain the evaluator.
     """
 
     native = symmetrix.load_backend()
@@ -982,12 +855,9 @@ def test_refused_staged_install_leaves_no_live_native_evaluator(tmp_path, monkey
     _jit_cache(tmp_path, monkeypatch)
 
     # Arm 2: admitted model, install refuses after the evaluator exists.
-    # The native gate still requires single-layer L_max in (1, 2) on this
-    # tree; hit that named refusal rather than the JIT-required gate by
-    # restoring the default policy after the cache isolation.
-    monkeypatch.delenv("SYMMETRIX_JIT_POLICY", raising=False)
+    _refuse_bundle_install(monkeypatch)
     model_path = _write_model(tmp_path, case_by_id("C32-e3-L0-1l"))
-    with pytest.raises(ValueError, match=r"L_max in \(1, 2\)") as excinfo:
+    with pytest.raises(ValueError, match="injected bundle refusal") as excinfo:
         _staged_calculator(model_path, "reuse-adjoints-v1")
     # While excinfo is alive a production frame local may legitimately keep
     # the evaluator rooted (baseline+1); only the post-traceback count is
@@ -1003,39 +873,21 @@ def test_refused_staged_install_leaves_no_live_native_evaluator(tmp_path, monkey
 
 
 def test_retained_refusal_traceback_keeps_no_evaluator_alive(tmp_path, monkeypatch):
-    """A retained strict-xfail traceback must not keep the evaluator alive.
-
-    Pytest holds a strict-xfail failure's traceback until session
-    finalization.  A helper that re-raises the original exception with its
-    traceback lets production frame locals along the install path (for
-    example install_foundation_staged_bundle's evaluator handle) root the
-    evaluator: conftest's finalization gate then raises and pytest records
-    a second wasxfail at teardown -- the flaky duplicate xfail.  The helper
-    must reduce the refusal to text and drop the exception frames before
-    re-raising, so even this retained state -- the exception, traceback
-    included, held across a full collection -- returns the live count to
-    the pre-call baseline.
-    """
+    """A retained refusal traceback must release the evaluator too."""
 
     native = symmetrix.load_backend()
     baseline = native._kokkos_live_object_count()
     _jit_cache(tmp_path, monkeypatch)
-    # Default JIT policy: the refusal must be the named native gate raised
-    # after the evaluator exists, not a JIT-policy refusal.
-    monkeypatch.delenv("SYMMETRIX_JIT_POLICY", raising=False)
+    _refuse_bundle_install(monkeypatch)
     model_path = _write_model(tmp_path, case_by_id("C32-e3-L0-1l"))
-    held = None
-    try:
+    with pytest.raises(ValueError, match="injected bundle refusal") as held:
         _staged_calculator(model_path, "reuse-adjoints-v1")
-    except BaseException as caught:  # retained-report shape, not handling
-        held = caught
-    assert held is not None, "the staged install was expected to refuse"
     gc.collect()
     live = native._kokkos_live_object_count()
     assert live == baseline, (
         "a retained refusal traceback kept a native evaluator alive: "
         f"{live} live objects vs baseline {baseline}; refusal was "
-        f"{type(held).__name__}: {held}"
+        f"{held.value}"
     )
 
 
@@ -1095,19 +947,19 @@ def test_prevalidation_judges_the_head_selected_projection(monkeypatch):
 
 @pytest.mark.parametrize("policy", MATRIX_POLICIES)
 @pytest.mark.parametrize("case_id", TWO_LAYER_CASES)
-def test_staged_two_layer_numerical_parity(tmp_path, monkeypatch, case_id, policy):
-    _assert_staged_parity(tmp_path, monkeypatch, case_id, policy)
+def test_staged_two_layer_numerical_parity(shape_model, policy):
+    _assert_staged_parity(shape_model, policy)
 
 
 @pytest.mark.parametrize("policy", MATRIX_POLICIES)
 @pytest.mark.parametrize("case_id", SINGLE_LAYER_CASES)
-def test_staged_single_layer_numerical_parity(tmp_path, monkeypatch, case_id, policy):
-    _assert_staged_parity(tmp_path, monkeypatch, case_id, policy)
+def test_staged_single_layer_numerical_parity(shape_model, policy):
+    _assert_staged_parity(shape_model, policy)
 
 
 @pytest.mark.parametrize("policy", MATRIX_POLICIES)
 @pytest.mark.parametrize("case_id", TWO_LAYER_CASES)
-def test_staged_two_layer_reverse_checkpoints(tmp_path, monkeypatch, case_id, policy):
+def test_staged_two_layer_reverse_checkpoints(shape_model, policy):
     """Reverse cursor checkpoints match retained evaluation under the policy."""
 
     from test_foundation_pipeline_cursor import (
@@ -1123,9 +975,6 @@ def test_staged_two_layer_reverse_checkpoints(tmp_path, monkeypatch, case_id, po
         _stepped_cursor,
     )
 
-    case = case_by_id(case_id)
-    _jit_cache(tmp_path, monkeypatch)
-    model_path = _write_model(tmp_path, case)
     from foundation_stage_test_utils import _calculator
 
     full = stepped = None
@@ -1133,8 +982,8 @@ def test_staged_two_layer_reverse_checkpoints(tmp_path, monkeypatch, case_id, po
         # Construction sits inside the try: a second-calculator failure must
         # not leak the first.
         atoms = _water_atoms()
-        full = _calculator(model_path)
-        stepped = _calculator(model_path)
+        full = _calculator(shape_model)
+        stepped = _calculator(shape_model)
         for calculator in (full, stepped):
             calculator.evaluator._set_mh0_state_policy(policy)
         full.get_potential_energy(atoms)
@@ -1172,9 +1021,7 @@ def test_staged_two_layer_reverse_checkpoints(tmp_path, monkeypatch, case_id, po
 
 @pytest.mark.parametrize("policy", MATRIX_POLICIES)
 @pytest.mark.parametrize("case_id", SINGLE_LAYER_CASES)
-def test_staged_single_layer_reverse_checkpoints(
-    tmp_path, monkeypatch, case_id, policy
-):
+def test_staged_single_layer_reverse_checkpoints(shape_model, policy):
     """Single-layer reverse: five-stage chain under both memory policies."""
 
     from test_foundation_pipeline_cursor import (
@@ -1190,9 +1037,6 @@ def test_staged_single_layer_reverse_checkpoints(
         _stepped_cursor,
     )
 
-    case = case_by_id(case_id)
-    _jit_cache(tmp_path, monkeypatch)
-    model_path = _write_model(tmp_path, case)
     from foundation_stage_test_utils import _calculator
 
     full = stepped = None
@@ -1200,8 +1044,8 @@ def test_staged_single_layer_reverse_checkpoints(
         # Construction sits inside the try: a second-calculator failure must
         # not leak the first.
         atoms = _water_atoms()
-        full = _calculator(model_path)
-        stepped = _calculator(model_path)
+        full = _calculator(shape_model)
+        stepped = _calculator(shape_model)
         for calculator in (full, stepped):
             calculator.evaluator._set_mh0_state_policy(policy)
         full.get_potential_energy(atoms)

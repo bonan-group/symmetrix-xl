@@ -193,11 +193,10 @@ std::size_t Mh1PipelineWorkspaceT<Scalar>::tile_bytes_for_rows(
             tile_field_width(widths.layers[layer], layer, field);
         if (width == 0)
             return;
-        std::size_t bytes = checked_extent({rows, width}, "tile layer");
-        if constexpr (Mh1PipelineBuffer<Scalar>::mirrored)
-            bytes = checked_extent({bytes, sizeof(Scalar), 2}, "tile layer");
-        else
-            bytes = checked_extent({bytes, sizeof(Scalar)}, "tile layer");
+        // The device window pays for the launch allocation once. A lazy
+        // host mirror, if materialised for inspection, lives outside it.
+        const std::size_t bytes =
+            checked_extent({rows, width, sizeof(Scalar)}, "tile layer");
         if (total > std::numeric_limits<std::size_t>::max() - bytes)
             throw std::overflow_error(
                 "MH-1 live tile byte count exceeds size_t.");

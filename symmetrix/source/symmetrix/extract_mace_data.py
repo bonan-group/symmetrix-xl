@@ -1823,6 +1823,7 @@ def _extract_single_head_data(
                     Irreps(irreps_in),
                     [irrep_out],
                     corr,
+                    dtype=torch.float64,
                     use_cueq_cg=use_reduced_cg,
                 )[1]
             except TypeError:
@@ -2311,6 +2312,7 @@ def _extract_single_head_data(
                 irreps_in,
                 irreps_out,
                 corr,
+                dtype=torch.float64,
                 use_cueq_cg=use_reduced_cg,
             )[1]
         except TypeError:
@@ -2397,8 +2399,16 @@ def _extract_single_head_data(
         H2_skip.append(native_skip.flatten().tolist())
     output[h2_skip_key] = H2_skip
     # H2 weights for M1
+    linear = model.products[1].linear
+    h2_weights = linear.weight
+    if _is_maceles(model) and h2_weights.numel() != num_channels**2:
+        # Match the scalar-only M1 program on checkpoints that keep the
+        # vector irreps of the final interaction.
+        if linear.irreps_out[0].ir != Irreps("0e")[0].ir:
+            raise ValueError("MACELES requires a leading scalar H2 block.")
+        h2_weights = linear.weight_view_for_instruction(0).reshape(num_channels**2)
     output["H2_weights_for_M1"] = (
-        model.products[1].linear.weight.numpy(force=True) / np.sqrt(num_channels)
+        h2_weights.numpy(force=True) / np.sqrt(num_channels)
     ).tolist()
 
     ### ----- READOUTS -----

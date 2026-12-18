@@ -17,13 +17,13 @@ namespace symmetrix::render {
 // target; the Python renderer stays the production path and oracle.
 std::string render_m_stage_source(
     const nlohmann::json& model, const std::string& stage,
-    const std::string& variant);
+    const std::string& variant, bool fp64);
 
 // Python: render_m_stage_kernels_host(model_data, stage=..., variant=...)
 // (foundation_pipeline_codegen.py:711-852). Baseline-only host bodies.
 std::string render_m_stage_source_host(
     const nlohmann::json& model, const std::string& stage,
-    const std::string& variant);
+    const std::string& variant, bool fp64);
 
 struct M1ReadoutArithmetic {
     long long input_components = 0;
@@ -38,7 +38,7 @@ struct M1ReadoutArithmetic {
 // Canonical M1 value/basis DAG lines shared by the standalone M stages and
 // the single-layer fused readout. The caller supplies the desired indentation.
 M1ReadoutArithmetic render_m1_readout_arithmetic(
-    const nlohmann::json& model, const std::string& indent);
+    const nlohmann::json& model, const std::string& indent, bool fp64);
 
 // Python: render_pipeline_addressing(target, channels=...)
 // (foundation_pipeline_codegen.py:621-643). ``channels`` absent encodes

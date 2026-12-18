@@ -415,6 +415,8 @@ py::dict foundation_segmented_result(
     output["node_energies"] = foundation_result_array(result.node_energies);
     output["atom_forces"] = foundation_result_array(result.atom_forces);
     output["stresses"] = foundation_result_array(result.stresses);
+    if (!result.polarizations.empty())
+        output["polarizations"] = foundation_result_array(result.polarizations);
     return output;
 }
 
@@ -1087,7 +1089,8 @@ void bind_foundation_pipeline_cursor(py::module_& m, const char* name)
         .def("reduce_segmented_results",
             [](const FoundationPipelineCursorHandle<Precision>& self,
                const py::object& atom_offsets_object,
-               const py::object& volumes_object) {
+               const py::object& volumes_object,
+               const py::object& field_volumes_object) {
                 std::vector<std::int64_t> atom_offsets;
                 if (!atom_offsets_object.is_none()) {
                     const auto array = atom_offsets_object.cast<
@@ -1102,18 +1105,27 @@ void bind_foundation_pipeline_cursor(py::module_& m, const char* name)
                             py::array::c_style | py::array::forcecast>>();
                     volumes.assign(array.data(), array.data()+array.size());
                 }
+                std::vector<double> field_volumes;
+                if (!field_volumes_object.is_none()) {
+                    const auto array = field_volumes_object.cast<
+                        py::array_t<double,
+                            py::array::c_style | py::array::forcecast>>();
+                    field_volumes.assign(array.data(), array.data()+array.size());
+                }
                 symmetrix::foundation_pipeline::FoundationPipelineSegmentedResult result;
                 {
                     py::gil_scoped_release release;
                     result = self.cursor->reduce_segmented_results(
-                        atom_offsets, volumes);
+                        atom_offsets, volumes, field_volumes);
                 }
                 return foundation_segmented_result(result);
             },
             py::arg("atom_offsets"),
             py::arg("volumes") = py::none(),
+            py::arg("field_volumes") = py::none(),
             "Reduce node energies, atom forces, and optional per-segment stresses "
-            "on the execution space without downloading compact edge arrays.")
+            "and polarizations on the execution space without downloading compact "
+            "edge arrays.")
         .def("reset", [](const FoundationPipelineCursorHandle<Precision>& self) {
             ++self.state_access_generation;
             py::gil_scoped_release release;
@@ -1446,6 +1458,56 @@ void bind_pipeline_cursor(py::module_& m)
                             workspace, atom_offsets, volumes);
                     });
             }, py::arg("atom_offsets"), py::arg("volumes"))
+        .def("reduce_segmented_results",
+            [](const Mh1PipelineCursorHandle& self,
+               const std::vector<std::size_t>& atom_offsets,
+               const py::object& volumes_object) {
+                self.require_current_generation();
+                const auto position = self.is_float64()
+                    ? self.cursor64->position() : self.cursor->position();
+                if (position != "finished")
+                    throw py::value_error(
+                        "segmented results require a finished MH1 walk");
+                std::vector<double> volumes;
+                if (!volumes_object.is_none()) {
+                    const auto array = volumes_object.cast<
+                        py::array_t<double,
+                            py::array::c_style | py::array::forcecast>>();
+                    volumes.assign(array.data(), array.data()+array.size());
+                }
+                std::vector<double> node_energies;
+                std::vector<double> node_forces;
+                std::vector<double> stresses;
+                {
+                    py::gil_scoped_release release;
+                    self.workspace.visit(
+                        [&](auto& workspace, const auto&) {
+                            const std::size_t nodes =
+                                workspace.compact.evaluated_num_nodes;
+                            auto& payload = *workspace.slot;
+                            payload.node_energies.sync_to_host();
+                            payload.node_forces.sync_to_host();
+                            node_energies.resize(nodes);
+                            for (std::size_t i = 0; i < nodes; ++i)
+                                node_energies[i] = static_cast<double>(
+                                    payload.node_energies.host_data()[i]);
+                            node_forces.resize(3 * nodes);
+                            for (std::size_t i = 0; i < 3 * nodes; ++i)
+                                node_forces[i] = static_cast<double>(
+                                    payload.node_forces.host_data()[i]);
+                            if (!volumes.empty())
+                                stresses = symmetrix::mh1_pipeline::
+                                    reduce_mh1_segmented_stress(
+                                        workspace, atom_offsets, volumes);
+                        });
+                }
+                py::dict output;
+                output["node_energies"] = foundation_result_array(node_energies);
+                output["atom_forces"] = foundation_result_array(node_forces);
+                if (!stresses.empty())
+                    output["stresses"] = foundation_result_array(stresses);
+                return output;
+            }, py::arg("atom_offsets"), py::arg("volumes") = py::none())
         .def("active_edges", [](const Mh1PipelineCursorHandle& self) {
             self.require_current_generation();
             return self.is_float64() ? self.cursor64->active_edges()

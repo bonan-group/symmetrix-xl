@@ -532,10 +532,9 @@ bool E3LinearKokkosT<Precision>::use_scalar_backend(std::size_t samples) const
     if(backend_==Backend::scalar) return true;
     if(backend_==Backend::packed_gemm) return false;
 #ifdef KOKKOS_ENABLE_CUDA
-    return true;
-#else
-    return samples<=4;
+    if constexpr (std::is_same_v<Precision,double>) return true;
 #endif
+    return samples<=4;
 }
 
 template<typename Precision>
@@ -681,17 +680,23 @@ void E3LinearKokkosT<Precision>::evaluate_impl(Kokkos::View<const Precision**,Ko
                             output(sample,output_index)=value;
                         }
                     });
-            } else
+            } else {
+                const std::size_t block_size=
+                    static_cast<std::size_t>(instruction.output_multiplicity)
+                    *static_cast<std::size_t>(instruction.width);
+                const std::size_t total=
+                    static_cast<std::size_t>(samples)*block_size;
+                const int input_offset=instruction.input_offset;
+                const int output_offset=instruction.output_offset;
                 Kokkos::parallel_for(
                     "e3 linear identity",
-                    Kokkos::MDRangePolicy<Kokkos::Rank<3>>(
-                        {0,0,0},{instruction.output_multiplicity,samples,
-                            instruction.width}),
-                    KOKKOS_LAMBDA(int channel,int sample,int component) {
-                        const int input_index=instruction.input_offset
-                            +channel*instruction.width+component;
-                        const int output_index=instruction.output_offset
-                            +channel*instruction.width+component;
+                    Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace,
+                        Kokkos::IndexType<std::size_t>>(0,total),
+                    KOKKOS_LAMBDA(const std::size_t flat) {
+                        const int sample=static_cast<int>(flat/block_size);
+                        const int local=static_cast<int>(flat%block_size);
+                        const int input_index=input_offset+local;
+                        const int output_index=output_offset+local;
                         Precision value=input(sample,input_index);
                         if(!fuse_finalization||!first)
                             value+=output(sample,output_index);
@@ -701,6 +706,7 @@ void E3LinearKokkosT<Precision>::evaluate_impl(Kokkos::View<const Precision**,Ko
                                 *mask(output_index);
                         output(sample,output_index)=value;
                     });
+            }
             continue;
         }
         const int columns=samples*instruction.width;
@@ -761,17 +767,25 @@ void E3LinearKokkosT<Precision>::evaluate_impl(Kokkos::View<const Precision**,Ko
                                     input(sample,input_offset
                                         +channel*width+component);
                 });
-        } else
+        } else {
+            const std::size_t cols=static_cast<std::size_t>(columns);
+            const std::size_t total=
+                static_cast<std::size_t>(instruction.input_multiplicity)*cols;
+            const int width=instruction.width;
+            const int input_offset=instruction.input_offset;
             Kokkos::parallel_for(
                 "e3 linear pack",
-                Kokkos::MDRangePolicy<Kokkos::Rank<3>>(
-                    {0,0,0},{instruction.input_multiplicity,samples,
-                        instruction.width}),
-                KOKKOS_LAMBDA(int channel,int sample,int component) {
-                    packed_input(channel,sample*instruction.width+component)=
-                        input(sample,instruction.input_offset
-                            +channel*instruction.width+component);
+                Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace,
+                    Kokkos::IndexType<std::size_t>>(0,total),
+                KOKKOS_LAMBDA(const std::size_t flat) {
+                    const int channel=static_cast<int>(flat/cols);
+                    const int col=static_cast<int>(flat%cols);
+                    const int sample=width==1?col:col/width;
+                    const int component=width==1?0:col%width;
+                    packed_input(channel,col)=
+                        input(sample,input_offset+channel*width+component);
                 });
+        }
         using weight_matrix=Kokkos::View<
             const Precision**,Kokkos::LayoutRight,Kokkos::MemoryUnmanaged>;
         weight_matrix weight(
@@ -828,16 +842,26 @@ void E3LinearKokkosT<Precision>::evaluate_impl(Kokkos::View<const Precision**,Ko
                             }
                         }
                 });
-        } else Kokkos::parallel_for(
+        } else {
+            const std::size_t block_size=
+                static_cast<std::size_t>(instruction.output_multiplicity)
+                *static_cast<std::size_t>(instruction.width);
+            const std::size_t total=
+                static_cast<std::size_t>(samples)*block_size;
+            const int width=instruction.width;
+            const int output_offset=instruction.output_offset;
+            Kokkos::parallel_for(
                 "e3 linear unpack",
-                Kokkos::MDRangePolicy<Kokkos::Rank<3>>(
-                    {0,0,0},{instruction.output_multiplicity,samples,
-                        instruction.width}),
-                KOKKOS_LAMBDA(int channel,int sample,int component) {
-                    const int output_index=instruction.output_offset
-                        +channel*instruction.width+component;
+                Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace,
+                    Kokkos::IndexType<std::size_t>>(0,total),
+                KOKKOS_LAMBDA(const std::size_t flat) {
+                    const int sample=static_cast<int>(flat/block_size);
+                    const int local=static_cast<int>(flat%block_size);
+                    const int channel=width==1?local:local/width;
+                    const int component=width==1?0:local%width;
+                    const int output_index=output_offset+local;
                     Precision value=packed_output(
-                        channel,sample*instruction.width+component);
+                        channel,sample*width+component);
                     if(!fuse_finalization||!first)
                         value+=output(sample,output_index);
                     if(fuse_finalization&&last)
@@ -846,6 +870,7 @@ void E3LinearKokkosT<Precision>::evaluate_impl(Kokkos::View<const Precision**,Ko
                             *mask(output_index);
                     output(sample,output_index)=value;
                 });
+        }
     }
     if(!fuse_output_finalization) {
         auto mask=output_mask;
@@ -1657,20 +1682,27 @@ void E3LinearKokkosT<Precision>::reverse_impl(
                                 mask(output_offset+local)
                                 *output_adjoint(sample,output_offset+local);
                     });
-            } else
+            } else {
+                const std::size_t block_size=
+                    static_cast<std::size_t>(instruction.input_multiplicity)
+                    *static_cast<std::size_t>(instruction.width);
+                const std::size_t total=
+                    static_cast<std::size_t>(samples)*block_size;
+                const int input_offset=instruction.input_offset;
+                const int output_offset=instruction.output_offset;
                 Kokkos::parallel_for(
                     "e3 reverse linear identity",
-                    Kokkos::MDRangePolicy<Kokkos::Rank<3>>(
-                        {0,0,0},{instruction.input_multiplicity,samples,
-                            instruction.width}),
-                    KOKKOS_LAMBDA(int channel,int sample,int component) {
-                        const int input_index=instruction.input_offset
-                            +channel*instruction.width+component;
-                        const int output_index=instruction.output_offset
-                            +channel*instruction.width+component;
+                    Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace,
+                        Kokkos::IndexType<std::size_t>>(0,total),
+                    KOKKOS_LAMBDA(const std::size_t flat) {
+                        const int sample=static_cast<int>(flat/block_size);
+                        const int local=static_cast<int>(flat%block_size);
+                        const int input_index=input_offset+local;
+                        const int output_index=output_offset+local;
                         input_adjoint(sample,input_index)+=mask(output_index)
                             *output_adjoint(sample,output_index);
                     });
+            }
             continue;
         }
         const int columns=samples*instruction.width;
@@ -1734,18 +1766,27 @@ void E3LinearKokkosT<Precision>::reverse_impl(
                                     scale*output_adjoint(sample,output_index);
                         }
                 });
-        } else
+        } else {
+            const std::size_t cols=static_cast<std::size_t>(columns);
+            const std::size_t total=
+                static_cast<std::size_t>(instruction.output_multiplicity)*cols;
+            const int width=instruction.width;
+            const int output_offset=instruction.output_offset;
             Kokkos::parallel_for(
                 "e3 reverse linear pack",
-                Kokkos::MDRangePolicy<Kokkos::Rank<3>>(
-                    {0,0,0},{instruction.output_multiplicity,samples,
-                        instruction.width}),
-                KOKKOS_LAMBDA(int channel,int sample,int component) {
-                    const int output_index=instruction.output_offset
-                        +channel*instruction.width+component;
-                    packed_output(channel,sample*instruction.width+component)=
+                Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace,
+                    Kokkos::IndexType<std::size_t>>(0,total),
+                KOKKOS_LAMBDA(const std::size_t flat) {
+                    const int channel=static_cast<int>(flat/cols);
+                    const int col=static_cast<int>(flat%cols);
+                    const int sample=width==1?col:col/width;
+                    const int component=width==1?0:col%width;
+                    const int output_index=
+                        output_offset+channel*width+component;
+                    packed_output(channel,col)=
                         mask(output_index)*output_adjoint(sample,output_index);
                 });
+        }
         using weight_matrix=Kokkos::View<
             const Precision**,Kokkos::LayoutRight,Kokkos::MemoryUnmanaged>;
         weight_matrix weight(
@@ -1787,17 +1828,27 @@ void E3LinearKokkosT<Precision>::reverse_impl(
                                     +=packed_input(
                                         channel,sample*width+component);
                 });
-        } else Kokkos::parallel_for(
+        } else {
+            const std::size_t block_size=
+                static_cast<std::size_t>(instruction.input_multiplicity)
+                *static_cast<std::size_t>(instruction.width);
+            const std::size_t total=
+                static_cast<std::size_t>(samples)*block_size;
+            const int width=instruction.width;
+            const int input_offset=instruction.input_offset;
+            Kokkos::parallel_for(
                 "e3 reverse linear unpack",
-                Kokkos::MDRangePolicy<Kokkos::Rank<3>>(
-                    {0,0,0},{instruction.input_multiplicity,samples,
-                        instruction.width}),
-                KOKKOS_LAMBDA(int channel,int sample,int component) {
-                    input_adjoint(sample,instruction.input_offset
-                        +channel*instruction.width+component)
-                        +=packed_input(
-                            channel,sample*instruction.width+component);
+                Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace,
+                    Kokkos::IndexType<std::size_t>>(0,total),
+                KOKKOS_LAMBDA(const std::size_t flat) {
+                    const int sample=static_cast<int>(flat/block_size);
+                    const int local=static_cast<int>(flat%block_size);
+                    const int channel=width==1?local:local/width;
+                    const int component=width==1?0:local%width;
+                    input_adjoint(sample,input_offset+local)+=
+                        packed_input(channel,sample*width+component);
                 });
+        }
     }
 }
 

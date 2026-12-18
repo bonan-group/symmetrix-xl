@@ -221,11 +221,13 @@ def test_single_structure_refuses_on_both_entries(foundation_model_path, pipelin
 
 def test_evaluate_batch_refuses_unknown_property(batch_calculator):
     atoms = _water_structures()[0]
-    with pytest.raises(ValueError, match="'dipole'") as refused:
-        batch_calculator.evaluate_batch([atoms, atoms], ("energy", "dipole"))
+    with pytest.raises(ValueError, match="'magmoms'") as refused:
+        batch_calculator.evaluate_batch([atoms, atoms], ("energy", "magmoms"))
     assert "energy" in str(refused.value)
     assert "forces" in str(refused.value)
     assert "stress" in str(refused.value)
+    with pytest.raises(ValueError, match="MACE_Polar"):
+        batch_calculator.evaluate_batch([atoms, atoms], ("energy", "dipole"))
 
 
 def test_evaluate_batch_refuses_non_atoms_element(batch_calculator):
@@ -310,13 +312,24 @@ def test_evaluate_batch_refuses_non_direct_execution_mode():
         calculator.evaluate_batch(_two_cu_atoms(), ("energy",))
 
 
-def test_evaluate_batch_refuses_alchemical():
-    calculator = _bare_calculator(_BatchEvaluator(), _alchemical=object())
+@pytest.mark.parametrize("arm", ["whole-module", "staged"])
+def test_evaluate_batch_refuses_invalid_alchemical_config(arm):
+    calculator = _bare_calculator(
+        _BatchEvaluator(),
+        _alchemical=object(),
+        execution_pipeline=arm,
+        staged_mechanism="foundation-cursor",
+    )
     with pytest.raises(ValueError, match="alchemical"):
         calculator.evaluate_batch(_two_cu_atoms(), ("energy",))
+    joined = JoinedBatchEvaluator(calculator, native_atoms=1)
+    with pytest.raises(ValueError, match="alchemical"):
+        joined.evaluate(_two_cu_atoms())
+    with pytest.raises(ValueError, match="alchemical"):
+        joined.evaluate_joined(_two_cu_atoms(), ("energy",), arm)
 
 
-def test_evaluate_batch_refuses_field_coupling():
+def test_evaluate_batch_refuses_field_missing_surface():
     evaluator = _BatchEvaluator()
     evaluator.has_field_coupling = True
     calculator = _bare_calculator(evaluator)
@@ -324,16 +337,63 @@ def test_evaluate_batch_refuses_field_coupling():
         calculator.evaluate_batch(_two_cu_atoms(), ("energy",))
 
 
-def test_evaluate_batch_refuses_polar_family():
+def test_evaluate_batch_refuses_polar_without_deltas():
     calculator = _bare_calculator(_BatchEvaluator(), _family_frontend_adapter=object())
     with pytest.raises(ValueError, match="MACE_Polar"):
         calculator.evaluate_batch(_two_cu_atoms(), ("energy",))
 
 
-def test_evaluate_batch_refuses_les():
+def test_evaluate_batch_refuses_polar_wrong_staged_mechanism():
+    evaluator = _BatchEvaluator()
+    evaluator.polar_delta_ready = True
+    calculator = _bare_calculator(
+        evaluator,
+        _native_model_type="MACE_Polar",
+        _family_frontend_adapter=object(),
+        execution_pipeline="staged",
+        staged_mechanism="foundation-cursor",
+    )
+    with pytest.raises(ValueError, match="MACE_Polar"):
+        calculator.evaluate_batch(_two_cu_atoms(), ("energy",))
+
+
+def test_evaluate_batch_refuses_les_missing_surface():
     calculator = _bare_calculator(_BatchEvaluator(), _is_mace_les=True)
     with pytest.raises(ValueError, match="MACELES"):
         calculator.evaluate_batch(_two_cu_atoms(), ("energy",))
+
+
+def test_evaluate_batch_refuses_les_wrong_staged_mechanism():
+    calculator = _bare_calculator(
+        _BatchEvaluator(),
+        _native_model_type="MACELES",
+        _is_mace_les=True,
+        execution_pipeline="staged",
+        staged_mechanism="foundation-cursor",
+    )
+    with pytest.raises(ValueError, match="foundation-in-evaluator"):
+        calculator.evaluate_batch(_two_cu_atoms(), ("energy",))
+
+
+@pytest.mark.parametrize("prop", ("polarizability", "becs"))
+def test_evaluate_batch_refuses_second_order_field_responses(prop):
+    calculator = _bare_calculator(_BatchEvaluator())
+    with pytest.raises(ValueError, match=prop):
+        calculator.evaluate_batch(_two_cu_atoms(), ("energy", prop))
+
+
+@pytest.mark.parametrize(
+    "prop,match",
+    [
+        ("polarization", "MACEField"),
+        ("dipole", "MACE_Polar"),
+        ("latent_charges", "MACELES"),
+    ],
+)
+def test_evaluate_batch_refuses_mismatched_family_property(prop, match):
+    calculator = _bare_calculator(_BatchEvaluator())
+    with pytest.raises(ValueError, match=match):
+        calculator.evaluate_batch(_two_cu_atoms(), ("energy", prop))
 
 
 def test_evaluate_batch_refuses_dispersion():

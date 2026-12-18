@@ -9,8 +9,9 @@ reverse-checkpoint cursor code path the matrix uses, with the whole-module
 direct route on the identical extracted file as the control.
 
 Shapes proven here are the ones the staged gates admit on extracted models:
-two-layer e3-L1 (C128), single-layer e3-L1 (C32), and single-layer e3-L2
-(C32).  Numerical gates are imported from the shape matrix, not redefined.
+two-layer e3-L0 (C96, the OFF-small shape), two-layer e3-L1 (C128),
+and single-layer e3-L1 and e3-L2 (C32). Numerical gates come from the shape
+matrix.
 """
 
 from __future__ import annotations
@@ -60,6 +61,7 @@ _SHAPE_SEEDS = {
     # Two-layer builder without the nonlinear-readout overrides: with
     # readout_cls=NonLinearReadoutBlock+keep_last_layer_irreps no scanned seed
     # (7, 11, 13, 17, 19) spans the M1 coupling trees for this shape.
+    "C96-e3-L0-2l": ("96x0e", 2, False, 7),
     "C128-e3-L1-2l": ("128x0e+128x1o", 2, False, 7),
     # Single-layer builder mirrors test_single_layer_foundation_pipeline.py
     # (nonlinear readout, keep_last_layer_irreps, readout surgery) at its
@@ -213,6 +215,7 @@ def test_extracted_shape_satisfies_the_matrix_invariants(extracted_models, shape
     assert data["num_interactions"] == num_interactions
     assert data["num_channels"] == int(hidden_irreps.split("x")[0])
     assert data["l_max"] == 3
+    assert data["L_max"] == o3.Irreps(hidden_irreps).lmax
     if single_layer:
         assert data["single_layer_readout"] is True
 

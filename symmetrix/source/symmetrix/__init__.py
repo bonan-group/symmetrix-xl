@@ -13,6 +13,7 @@ from .backend_loader import selected_backend as selected_backend
 __version__ = "0.3.0"
 
 _FRONTEND_EXPORTS = {
+    "DirectMACEEnergyTrainer": (".training", "DirectMACEEnergyTrainer"),
     "AlchemicalConfig": (".mace_alchemical", "AlchemicalConfig"),
     "AlchemicalPair": (".mace_alchemical", "AlchemicalPair"),
     "ElementMixture": (".mace_alchemical", "ElementMixture"),
@@ -119,6 +120,7 @@ __all__ = [
     "BackendError",
     "D2Correction",
     "D3Correction",
+    "DirectMACEEnergyTrainer",
     "ElementMixture",
     "FieldAwareCalculator",
     "FieldContributionCalculator",

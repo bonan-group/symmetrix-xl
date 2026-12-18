@@ -394,25 +394,30 @@ def test_staged_fp64_two_layer_matches_whole_module(tmp_path):
         _assert_grid_point_fp64_matches_whole_module(tmp_path, point, two_layer)
 
 
-def test_staged_fp64_single_layer_is_refused_by_name(tmp_path):
-    """The native seam serves the two-layer FP64 stage set only.
-
-    The single-layer admission keeps its named native refusal
-    (``jit_mh0_stage_registry``), so a single-layer FP64 staged request
-    fails by name at stage-set resolution, before any compile; the
-    single-layer FP64 route stays whole-module until that seam exists.
-    The bundle loader names the host target the FP64 seam serves, so the
-    refusal is the same text on every backend.
-    """
-
-    from symmetrix.staged_bundle import load_foundation_stage_bundle
+def test_staged_fp64_single_layer_matches_whole_module(tmp_path):
     from test_single_layer_foundation_pipeline import _executable_single_layer_model
 
-    path = _write_model(tmp_path, "fp64-single-layer", _executable_single_layer_model())
-    evaluator = _double_evaluator(path)
-    with pytest.raises(
-        ValueError, match="Single-layer foundation pipeline requires float32"
-    ):
-        load_foundation_stage_bundle(
-            evaluator, json.loads(path.read_text()), target="host"
-        )
+    _skip_unless_fp64_staged_is_served()
+    _assert_grid_point_fp64_matches_whole_module(
+        tmp_path, (64, 16), _executable_single_layer_model()
+    )
+
+
+@pytest.mark.parametrize("target", ["host", "sm_120"])
+@pytest.mark.parametrize("stage", ["m0_forward", "m0_reverse", "readout"])
+def test_fp64_products_keep_double_coefficients(target, stage):
+    from symmetrix import symmetrix as native
+    from test_single_layer_foundation_pipeline import _executable_single_layer_model
+
+    model = _executable_single_layer_model()
+    product = "M1" if stage == "readout" else "M0"
+    payload = model["foundation_pipeline"]["stages"][product]
+    value = float(1.0 / np.sqrt(3.0))
+    payload["products"].append([payload["value_count"], 0, 1])
+    payload["value_count"] += 1
+    payload["coefficients"].append(value)
+    variant = "warp_float" if target != "host" and stage == "readout" else "baseline"
+    source = native._render_stage_source(
+        stage, variant, model, target, scalar_kind=2, scalar_size=8
+    )
+    assert format(value, ".17g") in source

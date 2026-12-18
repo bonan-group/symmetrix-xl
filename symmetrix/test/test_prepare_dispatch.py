@@ -722,7 +722,6 @@ def test_prepare_cli_dry_run_keeps_whole_module_mh1_default(tmp_path, capsys):
         ({"model_type": "MACELES"}, [], "generated R1 artifact"),
         ({"model_type": "MACE_Polar"}, [], "non-staged whole-model"),
         ({"model_type": "MACEField"}, ["--stages"], "has no FP64 staged route"),
-        ({"model_type": "MACE", "num_interactions": 1}, ["--stages"], "float32"),
         ({"model_type": "MACE"}, ["--stages", "--backend", "hip"], "float32"),
         ({"model_type": "MACE_Nonlinear"}, ["--backend", "cuda"], "host backend only"),
     ],
@@ -731,7 +730,6 @@ def test_prepare_cli_dry_run_keeps_whole_module_mh1_default(tmp_path, capsys):
         "les-default",
         "polar-default",
         "field-fp64",
-        "single-layer-fp64",
         "hip-fp64",
         "mh1-whole-cuda",
     ],
@@ -775,14 +773,15 @@ def single_layer_prepare_model(tmp_path, monkeypatch):
         pytest.param("cuda", marks=pytest.mark.cuda),
     ],
 )
+@pytest.mark.parametrize("precision", ["float32", "float64"])
 def test_prepare_cli_dry_run_matches_real_single_layer_bundle(
-    tmp_path, capsys, single_layer_prepare_model, backend
+    tmp_path, capsys, single_layer_prepare_model, backend, precision
 ):
     from symmetrix.cli import main as cli
     from symmetrix.jit import stage_package_roots
 
     model, cache = single_layer_prepare_model
-    options = ["--stages", "--precision", "float32", "--backend", backend]
+    options = ["--stages", "--precision", precision, "--backend", backend]
     planned = _dry_run(capsys, model, *options)
     assert list(tmp_path.iterdir()) == [model]
     assert planned.pop("dry_run") is True

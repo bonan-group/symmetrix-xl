@@ -69,6 +69,10 @@ namespace symmetrix::mh1_pipeline {
 inline constexpr std::int32_t mh1_pipeline_launch_threads = 32;
 inline constexpr std::int32_t mh1_pipeline_node_program_threads = 128;
 
+// Factored R0 forward assigns one warp per receiver. Its shared edge
+// tiles bound the number of resident warps independently of channel width.
+inline constexpr std::int32_t mh1_factored_r0_forward_max_threads = 256;
+
 inline constexpr std::int32_t mh1_pipeline_radial_threads(
     const std::int32_t edge_channels)
 {

@@ -7,9 +7,16 @@ import conftest
 
 
 class _CollectedItem:
-    def __init__(self, *keywords: str):
-        self.keywords = {keyword: True for keyword in keywords}
+    def __init__(self, *markers: str, keywords: tuple[str, ...] = ()):
+        self.keywords = {
+            **{marker: True for marker in markers},
+            **{keyword: True for keyword in keywords},
+        }
+        self._applied_markers = [SimpleNamespace(name=marker) for marker in markers]
         self.markers = []
+
+    def iter_markers(self):
+        return iter(self._applied_markers)
 
     def add_marker(self, marker):
         self.markers.append(marker)

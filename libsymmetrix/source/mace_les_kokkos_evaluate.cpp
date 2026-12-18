@@ -76,6 +76,13 @@ void MACELESKokkos<Precision>::compose_model_stress(const double volume)
     this->add_les_explicit_stress(volume);
 }
 
+template <typename Precision>
+void MACELESKokkos<Precision>::compose_model_segmented_stress(
+    const std::span<const double> volumes)
+{
+    this->add_les_segmented_explicit_stress(volumes);
+}
+
 template void MACELESKokkos<float>::begin_model_evaluation(int);
 template void MACELESKokkos<double>::begin_model_evaluation(int);
 template void MACELESKokkos<float>::prepare_model_readouts(int);
@@ -92,6 +99,10 @@ template void MACELESKokkos<float>::compose_model_forces(int);
 template void MACELESKokkos<double>::compose_model_forces(int);
 template void MACELESKokkos<float>::compose_model_stress(double);
 template void MACELESKokkos<double>::compose_model_stress(double);
+template void MACELESKokkos<float>::compose_model_segmented_stress(
+    std::span<const double>);
+template void MACELESKokkos<double>::compose_model_segmented_stress(
+    std::span<const double>);
 
 template <typename Precision>
 void MACELESKokkos<Precision>::compute_les_charges(const int num_nodes)
@@ -305,20 +316,165 @@ void MACELESKokkos<Precision>::evaluate_les_term(const int num_nodes)
         uses_prepared_execution(this->streamed_edges);
     const auto execution_space = les_.evaluation_execution_space_factorized
         ? this->factorized_execution_space : Kokkos::DefaultExecutionSpace();
-    const auto result = les_.periodic
-        ? les_.monopole->compute_periodic_device(
-            execution_space, les_.latent_charges, les_.positions,
-            static_cast<std::size_t>(num_nodes))
-        : les_.monopole->compute_nonperiodic_device(
-            execution_space, les_.latent_charges, les_.positions,
-            static_cast<std::size_t>(num_nodes));
-    les_.atomic_energies = result.atomic_energies;
-    les_.energy_device = result.energy;
-    les_.explicit_forces = result.forces;
-    les_.charge_adjoints = result.charge_adjoints;
-    les_.strain_derivative = result.strain_derivative;
-    if (!this->use_factorized_async_inference())
-        publish_les_energy();
+    if (les_.segmented_geometry_active) {
+        const std::size_t graph_count = les_.segment_cells.size();
+        const std::size_t nodes_size = static_cast<std::size_t>(num_nodes);
+        if (les_.segmented_atomic_energies.extent(0) < nodes_size)
+            Kokkos::realloc(
+                Kokkos::WithoutInitializing,
+                les_.segmented_atomic_energies, nodes_size);
+        if (les_.segmented_explicit_forces.extent(0) < 3*nodes_size)
+            Kokkos::realloc(
+                Kokkos::WithoutInitializing,
+                les_.segmented_explicit_forces, 3*nodes_size);
+        if (les_.segmented_charge_adjoints.extent(0) < nodes_size)
+            Kokkos::realloc(
+                Kokkos::WithoutInitializing,
+                les_.segmented_charge_adjoints, nodes_size);
+        if (les_.segmented_strain_derivatives.extent(0) < 9*graph_count)
+            Kokkos::realloc(
+                Kokkos::WithoutInitializing,
+                les_.segmented_strain_derivatives, 9*graph_count);
+        if (les_.segmented_energies_device.extent(0) < graph_count)
+            Kokkos::realloc(
+                Kokkos::WithoutInitializing,
+                les_.segmented_energies_device, graph_count);
+        if (les_.energy_device.data() == nullptr)
+            les_.energy_device = Kokkos::View<double>("LES segmented energy");
+        les_.segmented_energies.assign(graph_count, 0.0);
+
+        auto seg_energies_dev = les_.segmented_energies_device;
+        auto seg_strain_dev = les_.segmented_strain_derivatives;
+        const bool particle_mesh = les_.periodic_algorithm
+            == symmetrix::les::LESPeriodicAlgorithm::particle_mesh;
+        for (std::size_t graph=0; graph<graph_count; ++graph) {
+            const std::size_t begin = static_cast<std::size_t>(
+                les_.segment_atom_offsets[graph]);
+            const std::size_t end = static_cast<std::size_t>(
+                les_.segment_atom_offsets[graph+1]);
+            const std::size_t count = end-begin;
+            if (count == 0) {
+                Kokkos::parallel_for(
+                    "Zero empty LES segment outputs",
+                    Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(
+                        execution_space, 0, 9),
+                    KOKKOS_LAMBDA (const int c) {
+                        seg_strain_dev(9*graph+c) = 0.0;
+                        if (c == 0)
+                            seg_energies_dev(graph) = 0.0;
+                    });
+                continue;
+            }
+            const auto seg_charges = Kokkos::subview(
+                les_.latent_charges, Kokkos::make_pair(begin, end));
+            const auto seg_positions = Kokkos::subview(
+                les_.positions, Kokkos::make_pair(3*begin, 3*end));
+            symmetrix::les::MonopoleDeviceResult result;
+            if (les_.segment_periodic[graph]) {
+                const std::vector<double> cell_values(
+                    les_.segment_cells[graph].begin(),
+                    les_.segment_cells[graph].end());
+                if (particle_mesh) {
+                    les_.monopole->prepare_particle_count_change(
+                        execution_space, count);
+                    les_.monopole->prepare_periodic_geometry(
+                        execution_space,
+                        cell_values,
+                        std::span<const double>(
+                            les_.segmented_positions_host.data()+3*begin,
+                            3*count),
+                        seg_positions,
+                        count);
+                } else {
+                    les_.monopole->prepare_periodic(execution_space, cell_values);
+                }
+                result = les_.monopole->compute_periodic_device(
+                    execution_space, seg_charges, seg_positions, count);
+            } else {
+                if (particle_mesh)
+                    les_.monopole->prepare_particle_count_change(
+                        execution_space, count);
+                result = les_.monopole->compute_nonperiodic_device(
+                    execution_space, seg_charges, seg_positions, count);
+            }
+            Kokkos::deep_copy(
+                execution_space,
+                Kokkos::subview(
+                    les_.segmented_atomic_energies, Kokkos::make_pair(begin, end)),
+                Kokkos::subview(
+                    result.atomic_energies, Kokkos::make_pair(std::size_t(0), count)));
+            Kokkos::deep_copy(
+                execution_space,
+                Kokkos::subview(
+                    les_.segmented_explicit_forces,
+                    Kokkos::make_pair(3*begin, 3*end)),
+                Kokkos::subview(
+                    result.forces, Kokkos::make_pair(std::size_t(0), 3*count)));
+            Kokkos::deep_copy(
+                execution_space,
+                Kokkos::subview(
+                    les_.segmented_charge_adjoints, Kokkos::make_pair(begin, end)),
+                Kokkos::subview(
+                    result.charge_adjoints, Kokkos::make_pair(std::size_t(0), count)));
+            Kokkos::deep_copy(
+                execution_space,
+                Kokkos::subview(
+                    les_.segmented_strain_derivatives,
+                    Kokkos::make_pair(9*graph, 9*(graph+1))),
+                Kokkos::subview(
+                    result.strain_derivative,
+                    Kokkos::make_pair(std::size_t(0), std::size_t(9))));
+            const auto seg_e_src = result.energy;
+            Kokkos::parallel_for(
+                "Record LES segment energy",
+                Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(
+                    execution_space, 0, 1),
+                KOKKOS_LAMBDA (const int) {
+                    seg_energies_dev(graph) = seg_e_src();
+                });
+        }
+        auto total_e_dev = les_.energy_device;
+        Kokkos::parallel_reduce(
+            "Sum segmented LES energy",
+            Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace,
+                Kokkos::IndexType<std::size_t>>(execution_space, 0, graph_count),
+            KOKKOS_LAMBDA (const std::size_t graph, double& sum) {
+                sum += seg_energies_dev(graph);
+            },
+            total_e_dev);
+        les_.atomic_energies = les_.segmented_atomic_energies;
+        les_.explicit_forces = les_.segmented_explicit_forces;
+        les_.charge_adjoints = les_.segmented_charge_adjoints;
+        les_.strain_derivative = Kokkos::subview(
+            les_.segmented_strain_derivatives,
+            Kokkos::make_pair(std::size_t(0), std::size_t(9)));
+        auto host_seg = Kokkos::View<
+            double*, Kokkos::HostSpace, Kokkos::MemoryUnmanaged>(
+                les_.segmented_energies.data(), graph_count);
+        Kokkos::deep_copy(
+            execution_space,
+            host_seg,
+            Kokkos::subview(
+                les_.segmented_energies_device,
+                Kokkos::make_pair(std::size_t(0), graph_count)));
+        if (!this->use_factorized_async_inference())
+            publish_les_energy();
+    } else {
+        const auto result = les_.periodic
+            ? les_.monopole->compute_periodic_device(
+                execution_space, les_.latent_charges, les_.positions,
+                static_cast<std::size_t>(num_nodes))
+            : les_.monopole->compute_nonperiodic_device(
+                execution_space, les_.latent_charges, les_.positions,
+                static_cast<std::size_t>(num_nodes));
+        les_.atomic_energies = result.atomic_energies;
+        les_.energy_device = result.energy;
+        les_.explicit_forces = result.forces;
+        les_.charge_adjoints = result.charge_adjoints;
+        les_.strain_derivative = result.strain_derivative;
+        if (!this->use_factorized_async_inference())
+            publish_les_energy();
+    }
 
     const auto energies = this->node_energies;
     const auto les_energies = les_.atomic_energies;
@@ -392,6 +548,31 @@ void MACELESKokkos<Precision>::add_les_explicit_stress(const double volume)
             this->factorized_execution_space, 0, 9),
         KOKKOS_LAMBDA (const int component) {
             stress(component) += derivative(component)/volume;
+        });
+}
+
+template <typename Precision>
+void MACELESKokkos<Precision>::add_les_segmented_explicit_stress(
+    const std::span<const double> volumes)
+{
+    if (!is_mace_les() || !les_.segmented_geometry_active)
+        return;
+    const std::size_t graph_count = volumes.size();
+    if (!les_.results_ready
+        || les_.segmented_strain_derivatives.extent(0) < 9*graph_count
+        || this->stress_tensor.extent(0) < 9*graph_count)
+        throw std::logic_error("LES segmented explicit stress is not ready.");
+    const auto stress = this->stress_tensor;
+    const auto derivatives = les_.segmented_strain_derivatives;
+    const auto device_volumes = this->execution_prepared_batch_volumes;
+    Kokkos::parallel_for(
+        "Compose LES segmented explicit stress",
+        Kokkos::RangePolicy<decltype(this->factorized_execution_space),
+            Kokkos::IndexType<std::size_t>>(
+            this->factorized_execution_space, 0, 9*graph_count),
+        KOKKOS_LAMBDA (const std::size_t flat) {
+            const std::size_t graph = flat/9;
+            stress(flat) += derivatives(flat)/device_volumes(graph);
         });
 }
 
@@ -571,6 +752,10 @@ template void MACELESKokkos<float>::add_les_explicit_forces(int);
 template void MACELESKokkos<double>::add_les_explicit_forces(int);
 template void MACELESKokkos<float>::add_les_explicit_stress(double);
 template void MACELESKokkos<double>::add_les_explicit_stress(double);
+template void MACELESKokkos<float>::add_les_segmented_explicit_stress(
+    std::span<const double>);
+template void MACELESKokkos<double>::add_les_segmented_explicit_stress(
+    std::span<const double>);
 template void MACELESKokkos<float>::accumulate_les_charge_readout_adjoints(int);
 template void MACELESKokkos<double>::accumulate_les_charge_readout_adjoints(int);
 template std::size_t MACELESKokkos<float>::les_charge_workspace_active_bytes() const;

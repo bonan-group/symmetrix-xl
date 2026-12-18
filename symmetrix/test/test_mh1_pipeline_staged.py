@@ -92,15 +92,11 @@ def _mace():
 
 
 def _stage_target():
-    """The stage target of the build under test: ``host`` or ``sm_120``.
+    """Resolve the loaded backend's host, CUDA or HIP target."""
 
-    The native evaluator is backend-specific, so its bundle must carry that
-    backend's artifacts. The fixtures below used to hard-code ``host``; on a
-    CUDA build ``MACENonlinearKokkos`` refuses a host manifest (target
-    mismatch), which is a fixture defect rather than a product condition.
-    """
+    from mh1_stage_set_utils import device_stage_target
 
-    return "sm_120" if _native()._backend_build_info()["backend"] == "cuda" else "host"
+    return device_stage_target()
 
 
 def _stage_module():
@@ -206,9 +202,8 @@ def bundle(qualified_model, host_jit_ieee, oracle_binding, tmp_path_factory):
 def native_bundle(qualified_model, host_jit_ieee, bundle, tmp_path_factory):
     """The native evaluator's artifacts: the build's stage target.
 
-    On a host build this is the executor bundle itself. On a CUDA build the
-    evaluator is a device evaluator and refuses a host manifest, so the same
-    seventeen slots are prepared at ``sm_120``.
+    On a host build this is the executor bundle itself. Device builds prepare the
+    same seventeen slots for their loaded architecture.
     """
 
     if _stage_target() == "host":
@@ -219,7 +214,7 @@ def native_bundle(qualified_model, host_jit_ieee, bundle, tmp_path_factory):
     evaluator = _native().MACENonlinearKokkosFloat(str(path))
     prepared = prepare_mh1_stage_set(
         data,
-        target="sm_120",
+        target=_stage_target(),
         cache_root=str(cache_root),
         evaluator=evaluator,
     )

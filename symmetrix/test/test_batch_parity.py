@@ -8,13 +8,14 @@ reproduce the single-structure ``calculate()`` result for total energy,
 per-atom energies, forces and stress, and the joined path must not leak state
 between structures or across calls.
 
-Tolerances are absolute (``rtol=0``). ``float32`` uses ``1e-5`` for every field;
-``float64`` uses ``1e-12``.
+The base matrix uses absolute tolerances of ``1e-5`` for float32 and ``1e-12``
+for float64. The FP32 Polar fixture also accounts for each field's scale.
 """
 
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import numpy as np
@@ -553,3 +554,405 @@ def test_staged_mh1_recompacts_candidates(mh1_model_path, dtype):
         dtype,
         "cutoff crossing",
     )
+
+
+# --- extended model-family batch parity (MACEField, MACELES, MACE_Polar) -----
+
+
+def _synthetic_macefield_v4_model(atomic_numbers=(13, 7)):
+    """Pure-JSON v4 ``pre_linear_up`` MACEField model for whole-module & staged."""
+
+    from foundation_stage_test_utils import _pipeline_capture_model
+
+    model = _pipeline_capture_model(atomic_numbers=atomic_numbers)
+    channels = model["num_channels"]
+    l_max_h = model["L_max"]
+    hidden_size = ((l_max_h + 1) ** 2) * channels
+    hidden_irreps = f"{channels}x0e+{channels}x1o"
+    eye_block = np.eye(channels, dtype=float).reshape(-1).tolist()
+    rng = np.random.default_rng(42)
+    fw = rng.normal(0.0, 0.05, 2 * channels * channels).tolist()
+    lw = rng.normal(0.0, 0.05, 2 * channels * channels).tolist()
+    model["model_type"] = "MACEField"
+    model["symmetrix_format_version"] = 4
+    model["h1_affine_mode"] = "pre_linear_up"
+    model["h1_affine_version"] = 1
+    model["readout_1_weights_for_H1_pre_linear_up"] = model.pop("readout_1_weights")
+    model["H2_weights_for_H1_pre_linear_up"] = model.pop("H2_weights_for_H1")
+    model["has_field_coupling"] = True
+    model["H1_product_weights"] = model["H1_weights"]
+    model["H1_linear_up_weights"] = eye_block * (l_max_h + 1)
+    model["field_couplings"] = [
+        {
+            "field_feats_irreps_in1": hidden_irreps,
+            "field_feats_irreps_in2": "1x1o",
+            "field_feats_irreps_out": hidden_irreps,
+            "field_linear_irreps_in": hidden_irreps,
+            "field_linear_irreps_out": hidden_irreps,
+            "field_feats_output_mask": [1.0] * hidden_size,
+            "field_linear_output_mask": [1.0] * hidden_size,
+            "field_linear_bias": [],
+            "field_feats_weight": fw,
+            "field_linear_weight": lw,
+            "field_feats_instructions": [
+                {
+                    "i_in1": 0,
+                    "i_in2": 0,
+                    "i_out": 1,
+                    "connection_mode": "uvw",
+                    "path_weight": 1.0,
+                    "path_shape": [channels, 1, channels],
+                },
+                {
+                    "i_in1": 1,
+                    "i_in2": 0,
+                    "i_out": 0,
+                    "connection_mode": "uvw",
+                    "path_weight": 1.0,
+                    "path_shape": [channels, 1, channels],
+                },
+            ],
+            "field_linear_instructions": [
+                {
+                    "i_in": 0,
+                    "i_out": 0,
+                    "path_weight": 1.0,
+                    "path_shape": [channels, channels],
+                },
+                {
+                    "i_in": 1,
+                    "i_out": 1,
+                    "path_weight": 1.0,
+                    "path_shape": [channels, channels],
+                },
+            ],
+        }
+    ]
+    return model
+
+
+@pytest.fixture(scope="session")
+def staged_macefield_model_path(tmp_path_factory):
+    path = tmp_path_factory.mktemp("batch-parity-macefield") / "macefield-v4.json"
+    path.write_text(json.dumps(_synthetic_macefield_v4_model(), separators=(",", ":")))
+    return path
+
+
+@pytest.fixture(scope="session")
+def staged_maceles_model_path(tmp_path_factory):
+    from test_staged_les_calculator import _scaled_les_model
+
+    path = tmp_path_factory.mktemp("batch-parity-maceles") / "maceles.json"
+    path.write_text(json.dumps(_scaled_les_model(), separators=(",", ":")))
+    return path
+
+
+def _field_structures():
+    aln1 = Atoms(
+        "Al2N2",
+        positions=[[0, 0, 0], [1.5, 1.5, 1.5], [0.8, 0.8, 0.8], [2.3, 2.3, 2.3]],
+        cell=[6.0, 6.0, 6.0],
+        pbc=True,
+    )
+    aln2 = Atoms(
+        "Al3N2",
+        positions=[
+            [0, 0, 0],
+            [2.0, 0.5, 0.5],
+            [0.5, 2.0, 0.5],
+            [1.5, 1.5, 2.0],
+            [3.0, 3.0, 3.0],
+        ],
+        cell=[6.5, 6.5, 6.5],
+        pbc=True,
+    )
+    return [aln1, aln2]
+
+
+def _water_structures():
+    def cell(side, seed, pbc=True):
+        rng = np.random.default_rng(seed)
+        pos = [
+            [1.5, 1.5, 1.5],
+            [2.46, 1.5, 1.5],
+            [1.26, 2.43, 1.5],
+            [5.0, 5.0, 5.0],
+            [5.96, 5.0, 5.0],
+            [4.76, 5.93, 5.0],
+        ]
+        atoms = Atoms("OH2OH2", positions=pos, cell=[side] * 3, pbc=pbc)
+        atoms.positions += rng.uniform(-0.04, 0.04, atoms.positions.shape)
+        return atoms
+
+    return [cell(8.5, 20, True), cell(9.2, 21, True)]
+
+
+@pytest.mark.parametrize(
+    "pipeline,dtype",
+    [("staged", "float32"), ("whole-module", "float32"), ("whole-module", "float64")],
+)
+def test_macefield_batch_matches_single_structure(
+    staged_macefield_model_path, pipeline, dtype
+):
+    efield = [0.05, -0.03, 0.08]
+    props = ("energy", "forces", "stress", "polarization")
+    keys = ("energy", "energies", "node_energy", "forces", "stress", "polarization")
+    tol = 1e-5 if dtype == "float32" else 1e-12
+
+    def make_calc():
+        return Symmetrix(
+            str(staged_macefield_model_path),
+            dtype=dtype,
+            streamed_edges="direct",
+            execution_pipeline=pipeline,
+            electric_field=efield,
+        )
+
+    structures = _field_structures()
+    batch_results = make_calc().evaluate_batch(structures, props)
+    ref_calc = make_calc()
+    for result, atoms in zip(batch_results, structures, strict=True):
+        expected = _single_reference(ref_calc, atoms, props)
+        for key in keys:
+            np.testing.assert_allclose(
+                result[key], expected[key], rtol=0.0, atol=tol, err_msg=key
+            )
+
+    # JoinedBatchEvaluator reuse with sub-skin displacement
+    tracked = [a.copy() for a in structures]
+    for atoms in tracked:
+        atoms.info[SOURCE_KEY] = Source()
+    evaluator = JoinedBatchEvaluator(make_calc())
+    evaluator.evaluate(tracked, props)
+    tracked[0].positions += 0.02
+    reused = evaluator.evaluate(tracked, props)
+    assert evaluator.joined_graph_prepare_count == 1
+    for result, atoms in zip(reused, tracked, strict=True):
+        expected = _single_reference(make_calc(), atoms, props)
+        for key in keys:
+            np.testing.assert_allclose(
+                result[key], expected[key], rtol=0.0, atol=tol, err_msg=key
+            )
+
+
+@pytest.mark.parametrize(
+    "pipeline,dtype",
+    [("staged", "float32"), ("whole-module", "float32"), ("whole-module", "float64")],
+)
+def test_maceles_batch_matches_single_structure(
+    staged_maceles_model_path, pipeline, dtype
+):
+    props = ("energy", "forces", "stress", "latent_charges")
+    keys = (
+        "energy",
+        "energies",
+        "forces",
+        "stress",
+        "les_energy",
+        "mace_les_energy",
+        "latent_charges",
+    )
+    tol = 1e-5 if dtype == "float32" else 1e-12
+
+    def make_calc():
+        return Symmetrix(
+            str(staged_maceles_model_path),
+            dtype=dtype,
+            streamed_edges="direct",
+            execution_pipeline=pipeline,
+        )
+
+    structures = _water_structures()
+    batch_results = make_calc().evaluate_batch(structures, props)
+    ref_calc = make_calc()
+    for result, atoms in zip(batch_results, structures, strict=True):
+        expected = _single_reference(ref_calc, atoms, props)
+        for key in keys:
+            np.testing.assert_allclose(
+                result[key], expected[key], rtol=0.0, atol=tol, err_msg=key
+            )
+
+    # JoinedBatchEvaluator reuse + mixed periodic/nonperiodic batch
+    tracked = [a.copy() for a in structures]
+    for atoms in tracked:
+        atoms.info[SOURCE_KEY] = Source()
+    evaluator = JoinedBatchEvaluator(make_calc())
+    evaluator.evaluate(tracked, props)
+    tracked[0].positions += 0.02
+    reused = evaluator.evaluate(tracked, props)
+    assert evaluator.joined_graph_prepare_count == 1
+    for result, atoms in zip(reused, tracked, strict=True):
+        expected = _single_reference(make_calc(), atoms, props)
+        for key in keys:
+            np.testing.assert_allclose(
+                result[key], expected[key], rtol=0.0, atol=tol, err_msg=key
+            )
+
+    mixed = _water_structures()
+    mixed[1].pbc = False
+    mixed_props = ("energy", "forces", "latent_charges")
+    mixed_results = make_calc().evaluate_batch(mixed, mixed_props)
+    for result, atoms in zip(mixed_results, mixed, strict=True):
+        expected = _single_reference(make_calc(), atoms, mixed_props)
+        for key in ("energy", "energies", "forces", "les_energy", "latent_charges"):
+            np.testing.assert_allclose(
+                result[key], expected[key], rtol=0.0, atol=tol, err_msg=key
+            )
+
+    # Mixed-axis PBC refuses explicitly by name
+    bad = _water_structures()
+    bad[0].pbc = [True, True, False]
+    with pytest.raises(ValueError, match="mixed-axis PBC"):
+        make_calc().evaluate_batch(bad, ("energy", "forces"))
+
+
+@pytest.fixture(scope="session")
+def polar_batch_model_path(tmp_path_factory):
+    configured = os.environ.get("SYMMETRIX_POLAR_MODEL_JSON")
+    if configured:
+        path = Path(configured)
+        if path.is_file():
+            return path
+    try:
+        from test_polar_staged_pipeline import _polar_model_data
+
+        path = tmp_path_factory.mktemp("batch-parity-polar") / "polar.json"
+        path.write_text(json.dumps(_polar_model_data(), separators=(",", ":")))
+        return path
+    except Exception:
+        pass
+    cached = Path("~/.cache/symmetrix/test-models/MACE-POLAR-1-M.json").expanduser()
+    if cached.is_file():
+        return cached
+    pytest.skip(
+        "MACE_Polar batch parity requires either mace-torch or a cached "
+        "MACE-POLAR-1-M.json (or SYMMETRIX_POLAR_MODEL_JSON)"
+    )
+
+
+def _polar_structures():
+    sih2 = Atoms(
+        numbers=[14, 1, 1],
+        positions=[[0.0, 0.0, 0.0], [1.7, 0.2, 0.1], [0.3, 1.8, 0.4]],
+        cell=[8.0, 8.0, 8.0],
+        pbc=True,
+    )
+    si2h2 = Atoms(
+        numbers=[14, 14, 1, 1],
+        positions=[
+            [0.2, 0.1, 0.0],
+            [2.5, 0.4, 0.3],
+            [0.6, 1.7, 0.2],
+            [2.9, 1.9, 0.5],
+        ],
+        cell=[8.5, 8.5, 8.5],
+        pbc=True,
+    )
+    return [sih2, si2h2]
+
+
+def _assert_polar_field(actual, expected, dtype, key):
+    # Changing the backbone row count changes reduction order. The synthetic
+    # Polar response amplifies single-ulp feature changes at forces above
+    # 1,000. Use the staged Polar energy budget per field, keeping the
+    # absolute floor for small fields.
+    atol = 1e-11
+    if dtype == "float32":
+        atol = max(5e-5, 1024 * np.finfo(np.float32).eps * np.max(np.abs(expected)))
+    np.testing.assert_allclose(
+        actual, expected, rtol=0.0, atol=atol, equal_nan=False, err_msg=key
+    )
+
+
+def test_polar_force_scale_only_relaxes_float32():
+    expected = np.array([1161.0, 0.0, 0.0])
+    _assert_polar_field(expected + [1e-3, 0, 0], expected, "float32", "forces")
+    with pytest.raises(AssertionError):
+        _assert_polar_field(expected + [2e-11, 0, 0], expected, "float64", "forces")
+
+
+@pytest.mark.parametrize("dtype", ("float32", "float64"))
+def test_mace_polar_batch_matches_single_structure(polar_batch_model_path, dtype):
+    props = ("energy", "forces", "stress", "dipole")
+
+    def make_calc():
+        return Symmetrix(
+            str(polar_batch_model_path),
+            dtype=dtype,
+            streamed_edges="direct",
+            execution_pipeline="whole-module",
+            polar_electrostatics="direct_reciprocal",
+        )
+
+    structures = _polar_structures()
+    structures[0].info["electric_field"] = [0.02, -0.01, 0.03]
+    structures[1].info["total_charge"] = 1.0
+    structures[1].info["total_spin"] = 1.0
+
+    batch_results = make_calc().evaluate_batch(structures, props)
+    ref_calc = make_calc()
+    for result, atoms in zip(batch_results, structures, strict=True):
+        expected = _single_reference(ref_calc, atoms, props)
+        for key in ("energy", "forces", "stress", "dipole"):
+            _assert_polar_field(result[key], expected[key], dtype, key)
+
+    # JoinedBatchEvaluator reuse with sub-skin displacement
+    tracked = [a.copy() for a in structures]
+    for atoms in tracked:
+        atoms.info[SOURCE_KEY] = Source()
+    evaluator = JoinedBatchEvaluator(make_calc())
+    evaluator.evaluate(tracked, props)
+    tracked[0].positions += 0.02
+    reused = evaluator.evaluate(tracked, props)
+    assert evaluator.joined_graph_prepare_count == 1
+    for result, atoms in zip(reused, tracked, strict=True):
+        expected = _single_reference(make_calc(), atoms, props)
+        for key in ("energy", "forces", "stress", "dipole"):
+            _assert_polar_field(result[key], expected[key], dtype, key)
+
+
+@pytest.mark.parametrize("dtype", ("float32", "float64"))
+def test_mace_polar_staged_batch_matches_single_structure(
+    polar_batch_model_path, dtype
+):
+    data = json.loads(polar_batch_model_path.read_text())
+    if "native_tree_stage" not in data and not any(
+        "native_tree_stage" in p for p in data.get("products", [])
+    ):
+        pytest.skip("polar model JSON lacks native_tree_stage for staged execution")
+
+    props = ("energy", "forces", "stress", "dipole")
+
+    def make_calc():
+        return Symmetrix(
+            str(polar_batch_model_path),
+            dtype=dtype,
+            streamed_edges="direct",
+            execution_pipeline="staged",
+            polar_electrostatics="direct_reciprocal",
+        )
+
+    structures = _polar_structures()
+    structures[0].info["electric_field"] = [0.02, -0.01, 0.03]
+    batch_calc = make_calc()
+    batch_results = batch_calc.evaluate_batch(structures, props)
+    ref_calc = make_calc()
+    for result, atoms in zip(batch_results, structures, strict=True):
+        expected = _single_reference(ref_calc, atoms, props)
+        for key in ("energy", "forces", "stress", "dipole"):
+            _assert_polar_field(result[key], expected[key], dtype, key)
+
+    # Reuse a seven-node workspace for six nodes. The retained product and
+    # reverse seed must both use the new logical extent.
+    smaller = [structures[0], structures[0].copy()]
+    reused = batch_calc.evaluate_batch(smaller, props)
+    fresh = make_calc().evaluate_batch(smaller, props)
+    for result, expected in zip(reused, fresh, strict=True):
+        for key in props:
+            np.testing.assert_allclose(
+                result[key],
+                expected[key],
+                rtol=0.0,
+                atol=5e-5 if dtype == "float32" else 1e-11,
+                err_msg=key,
+            )

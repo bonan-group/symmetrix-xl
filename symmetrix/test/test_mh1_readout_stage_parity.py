@@ -1007,10 +1007,8 @@ def _cu_status(result):
 def _device_run_stage(record, pack, tensors, blocks, threads=128):
     """Launch the device readout entry on managed device buffers.
 
-    The production launcher passes 128 threads (one node per 16-lane
-    group, eight nodes per block) and ``ceil(nodes / 8)`` blocks;
-    ``blocks`` stays a parameter so a caller can prove the entry's own
-    grid-stride fallback as well.
+    Production uses one 512-thread block per node. Smaller blocks and
+    grids exercise the channel loop and the grid-stride fallback.
     """
 
     cu = _cu()
@@ -1113,28 +1111,16 @@ def device_readout(qualified_model, tmp_path_factory):
 
 
 @pytest.mark.parametrize(("seed", "num_nodes"), [(11, 6), (23, 37)])
+@pytest.mark.parametrize("threads", [128, 512])
 def test_device_readout_matches_the_reference_within_device_policy(
-    device_readout, seed, num_nodes
+    device_readout, seed, num_nodes, threads
 ):
-    """The device entry's outputs agree with the bit-exact serial reference.
-
-    The reference is the same one the host arm matches byte for byte; the
-    device arm is compared with the project's accepted float32 device policy
-    because NVRTC contracts the emitted products to FMA while the host policy
-    is IEEE. ``num_nodes=6`` leaves three of the block's eight node groups
-    owned and five unowned. ``num_nodes=37`` is not a multiple of the
-    block's eight nodes, so the tail block's node guard is exercised and the
-    last groups are partially inactive. Each group's staged values and
-    adjoints live in its own shared slot, so a cross-group leak of either
-    node's staged values or adjoints would show up here against the
-    reference rather than being masked.
-    """
-
+    """Check energies and both adjoints at reduced and production launch widths."""
     rng = np.random.default_rng(seed)
     tensors = _synthetic_tensors(rng, device_readout["pack"], num_nodes=num_nodes)
-    blocks = (num_nodes + 7) // 8
+    blocks = num_nodes if threads == 512 else (num_nodes + 7) // 8
     energies, adjoint0, adjoint1 = _device_run_stage(
-        device_readout["record"], device_readout["pack"], tensors, blocks
+        device_readout["record"], device_readout["pack"], tensors, blocks, threads
     )
     reference = _reference_readout(device_readout["pack"], tensors)
     np.testing.assert_allclose(energies, reference[0], rtol=1e-5, atol=1e-6)
@@ -1147,21 +1133,16 @@ def test_device_readout_exact_blocks_and_grid_stride_are_byte_identical(
 ):
     """A short grid walks the remaining nodes with the entry's own stride.
 
-    The production launcher passes ``ceil(nodes / 8)`` blocks; a two-block
-    grid covers sixteen of the thirty-seven nodes, so the rest -- including
-    the odd tail node whose tile group is partially inactive -- are picked
-    up by the entry's ``gridDim.x * 8`` stride. Both geometries run the same
-    per-node arithmetic in the same order, so their output bytes must agree
-    exactly.
+    Both grids must run the same per-node arithmetic in the same order.
     """
 
     rng = np.random.default_rng(29)
     tensors = _synthetic_tensors(rng, device_readout["pack"], num_nodes=37)
     exact = _device_run_stage(
-        device_readout["record"], device_readout["pack"], tensors, (37 + 7) // 8
+        device_readout["record"], device_readout["pack"], tensors, 37, threads=512
     )
     strided = _device_run_stage(
-        device_readout["record"], device_readout["pack"], tensors, 2
+        device_readout["record"], device_readout["pack"], tensors, 2, threads=512
     )
     for exact_span, strided_span in zip(exact, strided, strict=True):
         assert strided_span.tobytes() == exact_span.tobytes()

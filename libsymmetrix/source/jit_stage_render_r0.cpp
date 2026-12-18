@@ -1979,8 +1979,8 @@ std::string render_stage_source(
         || kind == "m1_reverse") {
         if (device)
             return spell(
-                device_source(render_m_stage_source(model, kind, variant)));
-        return spell(render_m_stage_source_host(model, kind, variant));
+                device_source(render_m_stage_source(model, kind, variant, scalar_size == 8u)));
+        return spell(render_m_stage_source_host(model, kind, variant, scalar_size == 8u));
     }
     if (kind == "readout") {
         const ReadoutTopology topology = readout_topology(model);
@@ -1988,13 +1988,13 @@ std::string render_stage_source(
         if (single_layer) {
             if (device)
                 return spell(device_source(render_single_layer_readout_kernel(
-                    model, variant, topology.channels, topology.hidden)));
+                    model, variant, topology.channels, topology.hidden, scalar_size == 8u)));
             if (variant != "baseline")
                 throw std::invalid_argument(
                     "the host stage target currently supports only the readout "
                     "baseline variant");
             return spell(render_single_layer_readout_host(
-                model, topology.channels, topology.hidden));
+                model, topology.channels, topology.hidden, scalar_size == 8u));
         }
         if (device)
             return spell(device_source(render_readout_kernel(

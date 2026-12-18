@@ -216,6 +216,53 @@ inline double parse_finite_polar_setting(
   return value;
 }
 
+struct PolarStagePipelineSettings {
+  std::string execution_stage_pipeline = "whole-module";
+  bool execution_stage_pipeline_set = false;
+  std::string stage_compile_policy = "prepare-on-miss";
+  bool stage_compile_on_miss_set = false;
+  std::string stage_prepare_request;
+  bool stage_prepare_request_set = false;
+  std::vector<std::string> stage_package_roots;
+  bool stage_package_roots_set = false;
+};
+
+inline void validate_polar_stage_pipeline_settings(
+  const PolarStagePipelineSettings &staged,
+  const PolarJitArtifactSelection &artifacts)
+{
+  if (staged.execution_stage_pipeline != "whole-module" &&
+      staged.execution_stage_pipeline != "staged")
+    throw std::invalid_argument(
+      "pair_style symmetrix/mace/polar/kk execution_stage_pipeline requires "
+      "staged or whole-module");
+  if ((staged.stage_prepare_request_set || staged.stage_package_roots_set ||
+       staged.stage_compile_on_miss_set) &&
+      staged.execution_stage_pipeline != "staged")
+    throw std::invalid_argument(
+      "pair_style symmetrix/mace/polar/kk stage_prepare_request, "
+      "stage_package_root, and stage_compile_on_miss require "
+      "execution_stage_pipeline staged");
+  if (staged.execution_stage_pipeline == "staged" &&
+      (!artifacts.path.empty() || !artifacts.products.empty()))
+    throw std::invalid_argument(
+      "pair_style symmetrix/mace/polar/kk execution_stage_pipeline staged "
+      "cannot be combined with jit_host_artifact, jit_device_artifact, or "
+      "jit_product_artifact");
+}
+
+inline void admit_polar_staged_layer_count(const int interaction_count)
+{
+  if (interaction_count != 2)
+    throw std::invalid_argument(
+      "pair_style symmetrix/mace/polar/kk execution_stage_pipeline staged "
+      "requires a two-layer MACE_Polar model (got " +
+      std::to_string(interaction_count) +
+      (interaction_count == 1 ? " interaction layer" : " interaction layers") +
+      "); use execution_stage_pipeline whole-module for single-layer or "
+      "three-layer MACE_Polar models");
+}
+
 inline void validate_polar_graph_settings(const PolarGraphSettings &settings)
 {
   if (!std::isfinite(settings.total_charge) || !std::isfinite(settings.total_spin) ||
