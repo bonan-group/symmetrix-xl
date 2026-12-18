@@ -1327,6 +1327,76 @@ void bind_polar_delta_surface(py::class_<Evaluator>& cls)
         "Execute the complete prepared MACE Polar scientific transaction and "
         "return only public outputs plus compact execution diagnostics.");
 
+    cls.def("_evaluate_polar_prepared_batch",
+        [] (Evaluator& evaluator, const std::uint64_t graph_generation,
+            const IntArray& node_types, const ByteArray& positions,
+            const py::array_t<std::int64_t,
+                py::array::c_style | py::array::forcecast>& atom_offsets,
+            const ByteArray& cells, const IntArray& graph_pbcs,
+            const std::vector<double>& total_charges,
+            const std::vector<double>& total_spins,
+            const ByteArray& external_potentials,
+            const bool include_forces, const bool include_stress,
+            const bool include_dipole,
+            const std::string& polar_electrostatics,
+            const std::array<std::int64_t,3>& pme_mesh,
+            const std::int64_t pme_spline_order) {
+            PreparedBatchEvaluationRequest request;
+            request.graph_generation=graph_generation;
+            request.node_types=std::span<const int>(
+                node_types.data(),node_types.size());
+            request.positions=std::span<const double>(
+                positions.data(),positions.size());
+            request.atom_offsets=std::span<const std::int64_t>(
+                atom_offsets.data(),atom_offsets.size());
+            request.cells=std::span<const double>(cells.data(),cells.size());
+            request.graph_pbcs=std::span<const int>(
+                graph_pbcs.data(),graph_pbcs.size());
+            request.total_charges=std::span<const double>(
+                total_charges.data(),total_charges.size());
+            request.total_spins=std::span<const double>(
+                total_spins.data(),total_spins.size());
+            request.external_potentials=std::span<const double>(
+                external_potentials.data(),external_potentials.size());
+            request.include_forces=include_forces;
+            request.include_stress=include_stress;
+            request.include_dipole=include_dipole;
+            request.solver_request=execution::long_range::
+                parse_long_range_solver_request(polar_electrostatics);
+            request.pme_mesh=pme_mesh;
+            request.pme_spline_order=pme_spline_order;
+
+            PreparedBatchEvaluationResult evaluation;
+            {
+                py::gil_scoped_release release;
+                evaluation=evaluator.evaluate_prepared_batch(request);
+            }
+            const int graphs=static_cast<int>(evaluation.energies.size());
+            py::dict result;
+            result["energies"]=array_from_values_1d(evaluation.energies);
+            if(include_forces)
+                result["forces"]=array_from_values(
+                    evaluation.forces,static_cast<int>(node_types.size()),3);
+            if(include_stress)
+                result["stresses"]=array_from_values(
+                    evaluation.stresses,graphs,6);
+            if(include_dipole)
+                result["dipoles"]=array_from_values(
+                    evaluation.dipoles,graphs,3);
+            return result;
+        },
+        py::arg("graph_generation"),py::arg("node_types"),
+        py::arg("positions"),py::arg("atom_offsets"),
+        py::arg("cells"),py::arg("graph_pbcs"),
+        py::arg("total_charges"),py::arg("total_spins"),
+        py::arg("external_potentials"),
+        py::arg("include_forces")=false,
+        py::arg("include_stress")=false,py::arg("include_dipole")=false,
+        py::arg("polar_electrostatics")="auto",
+        py::arg("pme_mesh")=std::array<std::int64_t,3>{64,64,64},
+        py::arg("pme_spline_order")=6,
+        "Execute a joined-backbone MACE Polar batch over segmented systems.");
+
     cls.def_property_readonly("polar_whole_model_transaction_count",
         &Evaluator::whole_model_transaction_count);
     cls.def_property_readonly("polar_whole_model_reverse_count",

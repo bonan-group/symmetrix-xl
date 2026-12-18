@@ -45,31 +45,36 @@ CUDA `sm_120` the runtime-qualified reference. `MACE_Polar` mounts that same
 stage set (`polar-mh1-backbone-bundle`, two-layer contracts): a polar staged
 request runs on host, CUDA, and the qualified HIP gfx targets, and a HIP
 architecture outside the qualified set refuses by name, with no whole-module
-fallback. To prepare an admitted Polar backbone's stages before evaluation,
-run `symmetrix prepare polar.json --stages --backend cuda --precision float32`
-with the matching CUDA backend installed. The `--backend` values for CPU
-and HIP are `host` and `hip`. A one-layer `MACEField` refuses by name too.
-Foundation families default to `dtype="float32"`; the two-layer standard
-`MACE` family also serves
+fallback. MACE-POLAR-1-M uses this two-layer route. If an older JSON export
+lacks the `native_tree_stage` block, re-export the original checkpoint before
+requesting staged execution. Use
+`execution_pipeline="whole-module"` for the single-layer S and three-layer L
+checkpoints. The staged calculator evaluates the Polar terms on the retained
+backbone features and seeds the same walk's reverse pass for forces or stress.
+Energy-only calls finish after the forward pass. To prepare an admitted
+Polar backbone before evaluation, run
+`symmetrix prepare polar.json --stages --backend cuda --precision float32`
+with the matching CUDA backend installed. Use `host` for CPU and `hip` for HIP.
+A one-layer `MACEField`
+refuses by name too. Foundation families
+default to `dtype="float32"`; the two-layer standard `MACE` family also serves
 `dtype="float64"` on the host and CUDA `sm_120` targets as an
 availability route: its energy, forces, and stress match whole-module
 `dtype="float64"` (`MACEKokkos<double>`) within the recorded tolerance
 (`rtol` 1e-9, `atol` 1e-10) on the default shape and the default-profile
 width grid, and no performance claim is made for it. FP64 staged on the
-HIP device targets, on the `MACEField` and `MACELES` families, and on
-the single-layer `MACE` route refuses by name. A two-layer `MACE` model
-with `alchemical=` runs on the staged route and publishes the whole-module
-result keys; `joined_neighbor_skin` is admitted at any value at least
-`neighbor_skin`, and multi-structure joined batches (`Symmetrix.evaluate_batch`
-and `JoinedBatchEvaluator`) serve standard `MACE` on both
-`execution_pipeline="whole-module"` and `execution_pipeline="staged"` (and
-`MACE_Nonlinear` on `execution_pipeline="whole-module"`), refusing unsupported
-routes by name. See {doc}`/reference/python_api` for the surface.
+HIP device targets and on `MACEField` and `MACELES` refuses by name.
+Two-layer standard `MACE` supports `alchemical=` with one selected head
+on both whole-module and staged routes. Joined alchemical batches use
+these untiled routes. Staged `MACEField` supports single-structure
+alchemical evaluation in FP32 with the v4 `pre_linear_up` basis.
+See {doc}`/reference/python_api` for batch admission and neighbor skins.
+
 On the foundation-cursor families (`MACE` and `MACEField`),
 `use_tiled_execution=True` is the explicit request for the staged tiled
 plan `foundation-pipeline-v3-tiled` (the private
 `_debug_execution_plan="foundation-pipeline-v3-tiled"` spelling translates
-to the same request): the route serves it on a device backend for
+to the same request): the route serves it on host and CUDA for
 one- and two-layer field-free standard `MACE` only, pins the MH-0 state
 policy to `full-retention-v1` itself, and runs the staged walk tile by tile
 at the workspace receiver limit — the plan's tile size — publishing the
@@ -106,10 +111,10 @@ first tile. The two-layer launch counters are `stage_launch_count ==
 12*tiles` (the rendered-module launches) and `launch_count == 20*tiles + 1`
 (adding the cursor's transitions and the finalize); the once-only prefix
 and finalize do not grow with the tile count.
-The request is refused by name on a host backend
-(`foundation-pipeline-v3-tiled requires a device backend`); for field
-coupling, `MACELES`, alchemical weights, and any model that is not one- or
-two-layer field-free standard `MACE` (`the staged tiled walk serves one-
+Two-layer standard MACE supports tiled alchemical weights in FP32 and FP64.
+The request is refused by name for field coupling, `MACELES`, single-layer
+alchemical weights, and models outside standard one- and two-layer MACE
+(`the staged tiled walk serves one-
 and two-layer field-free standard MACE only`); for execution parameter
 gradients (`the staged tiled walk refuses execution parameter gradients`);
 for a bound execution observer (`the staged tiled walk serves no execution
@@ -281,7 +286,7 @@ present. The selection also takes the ordered finalize and the ordered
 stress fold, so the promise is: energy, forces and stress are bitwise
 equal across repeated evaluations of the same atoms on the same graph and
 target, on host and CUDA `sm_120`, for the single-layer and two-layer
-`MACE` staged routes, with alchemical weights. The FP64 host and CUDA
+`MACE` staged routes, including alchemical weights on two-layer models only. The FP64 host and CUDA
 `sm_120` targets render the same deterministic variants. The default
 `False` changes nothing: without the switch every selected variant,
 recorded number, pin and message is as without it. No `SYMMETRIX_*`
@@ -334,9 +339,10 @@ the host graph and refuse an explicit `kokkos` by name. An explicit `kokkos`
 request on a zero `neighbor_skin` or on a cell that is not fully periodic
 refuses by name. `Pipeline` sessions keep the host graph.
 
-The staged `MACE` route derives its stage shapes from the model. The
-qualified set is 32, 64, 96, or 128 channels, an edge `l_max` of 1, 2, or 3,
-and a hidden `L_max` of 1 or 2, for one- and two-layer models. The R0 hidden
+The staged `MACE` route derives its stage shapes from the model.
+Field-free one- and two-layer models support 32, 64, 96, or 128 channels,
+edge `l_max` from 0 to 3 and hidden `L_max` from 0 to 2. Scalar hidden
+features (`L_max=0`) include MACE-OFF23 small. The R0 hidden
 width and the scalar readout hidden width are read from the model and become
 constants of the rendered stages, so one width is one stage source and one
 stage key. Each must be a positive integer at most 256; any other value is
@@ -352,8 +358,7 @@ qualification claim: a cold preparation of the staged stages at the widest
 grid point completes within one minute on host and on `sm_120`. A channel
 count that is not a positive multiple of 32 no greater than 128, an edge
 `l_max` outside 0..3, and a hidden `L_max` outside 0..2 are refused by name
-at model validation. A hidden `L_max` of 0 passes validation and is refused
-by name at the staged install. An edge `l_max` of 0 with a hidden `L_max`
+at model validation. An edge `l_max` of 0 with a hidden `L_max`
 above 0 cannot reach that hidden momentum and lies outside the qualified
 set.
 
@@ -1149,3 +1154,44 @@ The record travels in the existing report dictionaries: the direct
 the walk's `_mh1_walk_forward_report_for_testing` and
 `_mh1_walk_reverse_report_for_testing` accessors. No benchmark schema change is
 needed; consumers that do not read `stage_timing` ignore it.
+
+## Fine-tune a staged potential on DFT cells
+
+For an EDDP or AIRSS iteration, start with a compact two-layer MACE-OMAT-0
+export covering every element in the batch. Keep each DFT reference on
+the same energy baseline as the starting potential. In this example
+`cells` contains periodic ASE structures with stored DFT results.
+
+```python
+from symmetrix import DirectMACEEnergyTrainer, Symmetrix
+
+trainer = DirectMACEEnergyTrainer("omat.json", execution_pipeline="staged")
+trainer.configure_optimizer(optimizer="adamw", learning_rate=1e-6)
+energies = [a.get_potential_energy() for a in cells]
+forces = [a.get_forces() for a in cells]
+stresses = [a.get_stress() for a in cells]
+for epoch in range(5):
+    metrics = trainer.step_energy_force_stress_batch(
+        cells, energies, forces, stresses,
+        energy_normalization="per_atom", stress_weight=100.0,
+    )
+    print(metrics["energy_rmse"], metrics["force_rmse"], metrics["stress_rmse"])
+trainer.save_training_state("iteration.npz")
+trainer.save_model("specialized.json")
+calculator = Symmetrix("specialized.json", execution_pipeline="staged")
+```
+
+Supply energies in eV, forces in eV/Å and tensile-positive ASE stresses in
+eV/Å³ ordered xx, yy, zz, yz, xz, xy. Choose loss weights using the target
+accuracy in each unit and check held-out cells before another search.
+The metrics describe predictions before the update.
+
+A joint step runs one base walk and two central pairs on the same
+candidate graph. Force directions use a maximum atomic displacement of
+0.0003 Å in FP64 or 0.002 Å in FP32. Stress directions use symmetric
+strain with spectral norm 0.0001 or 0.001 respectively. Each cell has its
+own volume and direction normalization. The trainer strains the cell and
+positions together, including periodic images. Override these steps with
+`displacement` and `strain`. Four times the displacement must fit within
+`neighbor_skin`, and strain times the candidate cutoff must be strictly
+smaller than the skin. Zero residuals skip their directional pair.

@@ -1879,6 +1879,187 @@ void bind_mace_kokkos(py::module_ &m, const char* class_name)
             [] (const MACEKokkos<Precision>& self) {
                 return self.execution_parameter_gradient_replay;
             })
+        .def("_staged_training_state",
+            [] (const MACEKokkos<Precision>& self, bool readout_only) {
+                if (self.use_foundation_adjoint_reuse()
+                        || self.foundation_pipeline_tiled_plan_active
+                        || !self.foundation_pipeline_modules[0])
+                    throw std::invalid_argument(
+                        "Staged training requires full retention on an untiled walk.");
+                py::dict result;
+                const auto snapshot = [&](const char* name, const auto& view) {
+                    using T = typename std::decay_t<decltype(view)>::non_const_value_type;
+                    py::array_t<T> values(view.size());
+                    Kokkos::View<T*, Kokkos::HostSpace, Kokkos::MemoryUnmanaged>
+                        host(values.mutable_data(), view.size());
+                    Kokkos::deep_copy(host, view);
+                    result[name] = values;
+                };
+                snapshot("rows", self.foundation_pipeline_row_to_node);
+                snapshot("m0", self.foundation_pipeline_m0);
+                snapshot("m1", self.foundation_pipeline_m1);
+                if (!readout_only) {
+                    snapshot("a0", self.foundation_pipeline_a0);
+                    snapshot("a1", self.foundation_pipeline_a1);
+                    snapshot("inverse0", self.foundation_pipeline_inverse_density0);
+                    snapshot("inverse1", self.foundation_pipeline_inverse_density1);
+                    snapshot("m0_adj", self.foundation_pipeline_m0_adj);
+                    snapshot("scalar_adj", self.foundation_pipeline_m0_scalar_adj);
+                    snapshot("m1_adj", self.foundation_pipeline_m1_adj);
+                    snapshot("h1_adj", self.foundation_pipeline_h1_adj);
+                    snapshot("phi1", self.foundation_pipeline_phi1);
+                    snapshot("a1_adj", self.foundation_pipeline_a1_adj);
+                }
+                return result;
+            })
+        .def("_update_staged_training_tables",
+            [] (MACEKokkos<Precision>& self, const py::dict& tables) {
+                if (!self.foundation_pipeline_modules[0])
+                    throw std::invalid_argument("Staged training requires a loaded bundle.");
+                // Validate the entire update before modifying any live view.
+                std::vector<std::function<void()>> uploads;
+                const auto bind = [&](const std::string& name, const auto& view) {
+                    using T = typename std::decay_t<decltype(view)>::non_const_value_type;
+                    using Array = py::array_t<T, py::array::c_style | py::array::forcecast>;
+                    auto values = tables[py::str(name)].cast<Array>();
+                    if (static_cast<std::size_t>(values.size()) != view.size()
+                            || !view.span_is_contiguous()
+                            || !std::all_of(values.data(), values.data()+values.size(),
+                                [](T value) { return std::isfinite(value); }))
+                        throw std::invalid_argument("Invalid staged training table " + name);
+                    uploads.emplace_back([values, view] {
+                        Kokkos::View<const T*, Kokkos::HostSpace, Kokkos::MemoryUnmanaged>
+                            host(values.data(), view.size());
+                        Kokkos::View<T*, Kokkos::MemoryUnmanaged>
+                            target(view.data(), view.size());
+                        Kokkos::deep_copy(target, host);
+                    });
+                };
+                bind("linear", self.foundation_pipeline_readout_m0);
+                bind("hidden", self.foundation_pipeline_readout_hidden_m0);
+                bind("second", self.foundation_pipeline_readout_m1);
+                bind("last", self.foundation_pipeline_readout_last);
+                if (tables.contains("M0")) {
+                    bind("M0", self.foundation_pipeline_m0_weights);
+                    bind("M1", self.foundation_pipeline_m1_weights);
+                    bind("H1", self.H1_weights);
+                    bind("H1_T", self.H1_weights_trans);
+                    for (int l=0; l<=self.l_max; ++l) {
+                        bind("A1."+std::to_string(l), self.A1_weights(l));
+                        bind("A1_T."+std::to_string(l), self.A1_weights_trans(l));
+                    }
+                }
+                for (auto& upload : uploads)
+                    upload();
+            })
+        .def("_staged_training_init",
+            [] (MACEKokkos<Precision>& self,
+                py::array_t<double, py::array::c_style | py::array::forcecast> full_params) {
+                const auto info = full_params.request();
+                const std::span<const double> span(
+                    static_cast<const double*>(info.ptr),
+                    static_cast<std::size_t>(info.size));
+                py::gil_scoped_release release;
+                self.staged_training_init(span);
+            })
+        .def("_staged_training_sync_weights",
+            [] (MACEKokkos<Precision>& self,
+                py::array_t<double, py::array::c_style | py::array::forcecast> flat_params,
+                bool readout_only) {
+                const auto info = flat_params.request();
+                const std::span<const double> span(
+                    static_cast<const double*>(info.ptr),
+                    static_cast<std::size_t>(info.size));
+                py::gil_scoped_release release;
+                self.staged_training_sync_weights(span, readout_only);
+            })
+        .def("_staged_training_zero_gradients",
+            [] (MACEKokkos<Precision>& self, bool readout_only) {
+                py::gil_scoped_release release;
+                self.staged_training_zero_gradients(readout_only);
+            })
+        .def("_staged_training_accumulate_gradients",
+            [] (MACEKokkos<Precision>& self,
+                bool readout_only,
+                py::array_t<double, py::array::c_style | py::array::forcecast> struct_seeds,
+                py::array_t<std::int64_t, py::array::c_style | py::array::forcecast> atom_offsets,
+                double scale) {
+                const auto s_info = struct_seeds.request();
+                const auto o_info = atom_offsets.request();
+                const std::span<const double> s_span(
+                    static_cast<const double*>(s_info.ptr),
+                    static_cast<std::size_t>(s_info.size));
+                const std::span<const std::int64_t> o_span(
+                    static_cast<const std::int64_t*>(o_info.ptr),
+                    static_cast<std::size_t>(o_info.size));
+                py::gil_scoped_release release;
+                self.staged_training_accumulate_gradients(
+                    readout_only, s_span, o_span, scale);
+            })
+        .def("_staged_training_read_gradients",
+            [] (MACEKokkos<Precision>& self, bool readout_only, std::size_t count) {
+                py::array_t<double> out(static_cast<py::ssize_t>(count));
+                const std::span<double> out_span(out.mutable_data(), count);
+                {
+                    py::gil_scoped_release release;
+                    self.staged_training_read_gradients(readout_only, out_span);
+                }
+                return out;
+            })
+        .def("_staged_training_read_params",
+            [] (MACEKokkos<Precision>& self, bool readout_only,
+                py::array_t<double, py::array::c_style> out) {
+                const auto info = out.request();
+                const std::span<double> out_span(
+                    static_cast<double*>(info.ptr),
+                    static_cast<std::size_t>(info.size));
+                py::gil_scoped_release release;
+                self.staged_training_read_params(readout_only, out_span);
+            })
+        .def("_staged_training_reset_optimizer_state",
+            [] (MACEKokkos<Precision>& self) {
+                py::gil_scoped_release release;
+                self.staged_training_reset_optimizer_state();
+            })
+        .def("_staged_training_set_optimizer_buffer",
+            [] (MACEKokkos<Precision>& self, const std::string& state_name,
+                py::array_t<double, py::array::c_style | py::array::forcecast> values) {
+                const auto info = values.request();
+                const std::span<const double> span(
+                    static_cast<const double*>(info.ptr),
+                    static_cast<std::size_t>(info.size));
+                py::gil_scoped_release release;
+                self.staged_training_set_optimizer_buffer(state_name, span);
+            })
+        .def("_staged_training_get_optimizer_buffer",
+            [] (MACEKokkos<Precision>& self, const std::string& state_name,
+                py::array_t<double, py::array::c_style> out) {
+                const auto info = out.request();
+                const std::span<double> span(
+                    static_cast<double*>(info.ptr),
+                    static_cast<std::size_t>(info.size));
+                py::gil_scoped_release release;
+                self.staged_training_get_optimizer_buffer(state_name, span);
+            })
+        .def("_staged_training_device_optimizer_step",
+            [] (MACEKokkos<Precision>& self,
+                const std::string& optimizer,
+                bool readout_only,
+                const std::vector<std::tuple<std::size_t, std::size_t, double, double>>& slices,
+                int step_count,
+                double beta1,
+                double beta2,
+                double epsilon,
+                bool amsgrad,
+                double momentum_coeff,
+                bool nesterov,
+                double clip_norm) {
+                py::gil_scoped_release release;
+                return self.staged_training_device_optimizer_step(
+                    optimizer, readout_only, slices, step_count,
+                    beta1, beta2, epsilon, amsgrad,
+                    momentum_coeff, nesterov, clip_norm);
+            })
         .def("set_execution_parameter_gradients",
             [] (MACEKokkos<Precision>& self,
                 const bool enabled,
@@ -2205,6 +2386,8 @@ void bind_mace_kokkos(py::module_ &m, const char* class_name)
             },
             py::arg("graph_generation"), py::arg("node_weights"),
             py::arg("edge_weights"))
+        .def("_clear_alchemical_weights",
+            &MACEKokkos<Precision>::clear_alchemical_weights)
         .def_property_readonly("alchemical_weights_active",
             &MACEKokkos<Precision>::alchemical_weights_active)
         .def("_prepare_factorized_graph",
@@ -3158,6 +3341,22 @@ void bind_mace_kokkos(py::module_ &m, const char* class_name)
                     {volumes.size(), 3, 3});
             },
             py::arg("volumes"), py::arg("edge_offsets"), py::arg("xyz"))
+        .def("_reduce_foundation_segmented_stress",
+            [] (MACEKokkos<Precision>& self,
+                    ContiguousInt64Array atom_offsets,
+                    ContiguousDoubleArray volumes,
+                    const std::uint64_t graph_generation) {
+                self.reduce_foundation_pipeline_segmented_stress(
+                    std::span<const std::int64_t>(
+                        atom_offsets.data(), atom_offsets.size()),
+                    std::span<const double>(volumes.data(), volumes.size()),
+                    graph_generation);
+                return view_prefix_array(
+                    self.stress_tensor, 9*volumes.size(),
+                    {volumes.size(), 3, 3});
+            },
+            py::arg("atom_offsets"), py::arg("volumes"),
+            py::arg("graph_generation"))
         .def_readonly("has_field_coupling", &MACEKokkos<Precision>::has_field_coupling)
         .def_property_readonly("electric_field_adj",
             [] (MACEKokkos<Precision>& self) {
@@ -3803,12 +4002,11 @@ void bind_mace_kokkos(py::module_ &m)
         py::arg("tile_rows"), py::arg("volume"),
         "Run the staged tiled walk over the evaluator's prepared graph: "
         "every rendered stage runs once per type-grouped row tile inside "
-        "that tile's window, the layer transitions and the finalize run "
-        "once on the full window, and the forces and the virial are "
-        "finalised once in double precision. Serves single-layer "
-        "field-free standard MACE only (a two-layer, field, LES or "
-        "alchemical model is refused by name); adjoint reuse is refused "
-        "by name.");
+        "that tile's window, the finalize runs once on the full window, and "
+        "the forces and virial are accumulated in double precision. Serves "
+        "one- and two-layer field-free standard MACE (including two-layer "
+        "alchemical weights); field, LES, single-layer alchemical, parameter "
+        "gradients, and adjoint reuse are refused by name.");
     // Device-view testing entries: the run stages the array-likes into
     // views in the evaluator's execution space and leaves the walk's
     // results on the device; the reader fences and copies those views
@@ -3907,6 +4105,120 @@ void bind_mace_kokkos(py::module_ &m)
         "Return the evaluator's node energies, atom forces and stress "
         "device views as NumPy copies taken after a fence; runs no "
         "evaluation or reduction.");
+    m.def("_staged_training_optimizer_step",
+        [] (const std::string& optimizer,
+            py::array_t<double, py::array::c_style> params,
+            py::array_t<double, py::array::c_style | py::array::forcecast> grads,
+            py::object first_moment_obj,
+            py::object second_moment_obj,
+            py::object max_second_moment_obj,
+            py::object momentum_obj,
+            const std::vector<std::tuple<std::size_t, std::size_t, double, double>>& slices,
+            int step_count,
+            double beta1,
+            double beta2,
+            double epsilon,
+            bool amsgrad,
+            double momentum_coeff,
+            bool nesterov,
+            double clip_norm) {
+            const auto p_info = params.request();
+            const auto g_info = grads.request();
+            if (p_info.size != g_info.size)
+                throw std::invalid_argument("Parameter and gradient buffer lengths differ.");
+            const std::size_t n = static_cast<std::size_t>(p_info.size);
+            double* p_ptr = static_cast<double*>(p_info.ptr);
+            const double* g_ptr = static_cast<const double*>(g_info.ptr);
+
+            auto extract_opt = [&](py::object obj) -> double* {
+                if (obj.is_none())
+                    return nullptr;
+                auto arr = obj.cast<py::array_t<double, py::array::c_style>>();
+                const auto info = arr.request();
+                if (static_cast<std::size_t>(info.size) != n)
+                    throw std::invalid_argument("Optimizer state buffer length mismatch.");
+                return static_cast<double*>(info.ptr);
+            };
+            double* m1_ptr = extract_opt(first_moment_obj);
+            double* m2_ptr = extract_opt(second_moment_obj);
+            double* vmax_ptr = extract_opt(max_second_moment_obj);
+            double* mom_ptr = extract_opt(momentum_obj);
+
+            double grad_norm = 0.0;
+            double clip_coeff = 1.0;
+            bool non_finite = false;
+            {
+                py::gil_scoped_release release;
+                double sum_sq = 0.0;
+                for (std::size_t i = 0; i < n; ++i) {
+                    const double g = g_ptr[i];
+                    if (!std::isfinite(g)) {
+                        non_finite = true;
+                        break;
+                    }
+                    sum_sq += g * g;
+                }
+                if (!non_finite) {
+                    grad_norm = std::sqrt(sum_sq);
+                    if (!std::isfinite(grad_norm)) {
+                        non_finite = true;
+                    } else {
+                        if (clip_norm > 0.0 && grad_norm > clip_norm)
+                            clip_coeff = clip_norm / grad_norm;
+                        const bool is_sgd = (optimizer == "sgd");
+                        const bool is_adamw = (optimizer == "adamw");
+                        const double inv_bias1 = is_sgd ? 1.0 : 1.0 / (1.0 - std::pow(beta1, step_count));
+                        const double inv_bias2 = is_sgd ? 1.0 : 1.0 / (1.0 - std::pow(beta2, step_count));
+                        const double one_m_b1 = 1.0 - beta1;
+                        const double one_m_b2 = 1.0 - beta2;
+                        for (const auto& [off, len, lr, wd] : slices) {
+                            const std::size_t end = off + len;
+                            if (is_sgd) {
+                                for (std::size_t i = off; i < end; ++i) {
+                                    double g = g_ptr[i] * clip_coeff;
+                                    if (wd != 0.0)
+                                        g += wd * p_ptr[i];
+                                    if (momentum_coeff != 0.0) {
+                                        double b = (step_count == 1)
+                                            ? g
+                                            : (mom_ptr[i] * momentum_coeff + g);
+                                        mom_ptr[i] = b;
+                                        g = nesterov ? (g + momentum_coeff * b) : b;
+                                    }
+                                    p_ptr[i] -= lr * g;
+                                }
+                            } else {
+                                const double decay_mult = is_adamw ? (1.0 - lr * wd) : 1.0;
+                                for (std::size_t i = off; i < end; ++i) {
+                                    double p = p_ptr[i];
+                                    double g = g_ptr[i] * clip_coeff;
+                                    if (is_adamw && wd != 0.0) {
+                                        p *= decay_mult;
+                                    } else if (!is_adamw && wd != 0.0) {
+                                        g += wd * p;
+                                    }
+                                    const double m1 = beta1 * m1_ptr[i] + one_m_b1 * g;
+                                    const double m2 = beta2 * m2_ptr[i] + one_m_b2 * g * g;
+                                    m1_ptr[i] = m1;
+                                    m2_ptr[i] = m2;
+                                    double denom_m = m2;
+                                    if (amsgrad) {
+                                        const double vm = vmax_ptr[i] > m2 ? vmax_ptr[i] : m2;
+                                        vmax_ptr[i] = vm;
+                                        denom_m = vm;
+                                    }
+                                    p -= lr * (m1 * inv_bias1) / (std::sqrt(denom_m * inv_bias2) + epsilon);
+                                    p_ptr[i] = p;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if (non_finite)
+                throw std::invalid_argument("Gradient contains non-finite values.");
+            return std::make_pair(grad_norm, clip_coeff);
+        });
     bind_mace_kokkos<double>(m, "MACEKokkos");
     bind_mace_kokkos<float>(m, "MACEKokkosFloat");
 }

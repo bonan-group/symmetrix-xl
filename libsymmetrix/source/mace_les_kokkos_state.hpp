@@ -34,6 +34,17 @@ struct MACELESState {
     Kokkos::View<double, Kokkos::HostSpace> energy_host;
     Kokkos::View<double*> explicit_forces;
     Kokkos::View<double*> strain_derivative;
+    bool segmented_geometry_active = false;
+    std::vector<std::int64_t> segment_atom_offsets;
+    std::vector<std::array<double, 9>> segment_cells;
+    std::vector<bool> segment_periodic;
+    std::vector<double> segmented_positions_host;
+    Kokkos::View<double*> segmented_atomic_energies;
+    Kokkos::View<double*> segmented_explicit_forces;
+    Kokkos::View<double*> segmented_charge_adjoints;
+    Kokkos::View<double*> segmented_strain_derivatives;
+    Kokkos::View<double*> segmented_energies_device;
+    std::vector<double> segmented_energies;
     double energy = 0.0;
     bool energy_copy_pending = false;
     int geometry_active_nodes = 0;

@@ -400,12 +400,16 @@ void NodeLocalUvuTensorProductKokkosT<Precision>::evaluate(
         }
         auto mask = output_mask_;
         const int output_dimension = output_dimension_;
+        const std::size_t total =
+            static_cast<std::size_t>(samples)
+            * static_cast<std::size_t>(output_dimension);
         Kokkos::parallel_for(
             "polar uvu dense output mask",
-            Kokkos::MDRangePolicy<Kokkos::Rank<2>,
-                Kokkos::DefaultExecutionSpace>(
-                {0, 0}, {samples, output_dimension}),
-            KOKKOS_LAMBDA(const int sample, const int element) {
+            Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace,
+                Kokkos::IndexType<std::size_t>>(0, total),
+            KOKKOS_LAMBDA(const std::size_t flat) {
+                const int sample = static_cast<int>(flat / output_dimension);
+                const int element = static_cast<int>(flat % output_dimension);
                 output(sample, element) *= mask(element);
             });
         return;

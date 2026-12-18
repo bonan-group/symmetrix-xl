@@ -283,10 +283,10 @@ R1Program static_program(const nlohmann::json& model)
             + source_l_max->dump());
     const long long edge_count = (edge_l + 1) * (edge_l + 1);
     const long long source_count = (source_l + 1) * (source_l + 1);
-    if (channels > 128)
+    if (channels > 256)
         reject(
             "foundation R1 channels: " + std::to_string(channels)
-            + " exceeds the 128-thread stage launch bound "
+            + " exceeds the 256-thread stage launch bound "
               "(one channel per thread)");
     if (channels % 32 != 0)
         reject(
@@ -1505,7 +1505,7 @@ std::string render_r1_v03_source(const nlohmann::json& model)
     // entry point.
     const std::string forward_entry =
         "extern \"C\" __global__ __launch_bounds__("
-        + std::to_string(edge_tile) + ", "
+        + channel_launch_bound(program.channels) + ", "
         + std::to_string(forward_blocks)
         + ")\n"
           "void symmetrix_foundation_r1_forward("
@@ -1520,7 +1520,7 @@ std::string render_r1_v03_source(const nlohmann::json& model)
           "}\n";
     const std::string reverse_entry =
         "extern \"C\" __global__ __launch_bounds__("
-        + std::to_string(edge_tile) + ", "
+        + channel_launch_bound(program.channels) + ", "
         + std::to_string(reverse_blocks)
         + ")\n"
           "void symmetrix_foundation_r1_reverse("
@@ -1804,7 +1804,7 @@ void pipeline_r1_reverse_group(SymmetrixFoundationPipelineArgsV1 packet, Pipelin
     }
 }
 
-extern "C" __global__ __launch_bounds__(128)
+extern "C" __global__ __launch_bounds__(@@THREADS@@)
 void symmetrix_foundation_r1_forward(SymmetrixFoundationPipelineArgsV1 packet)
 {
     @@STORAGE@@
@@ -2805,7 +2805,8 @@ std::string render_r1_source_impl(
         sn_norm_table(), sn_norm_c_table(), render_gradient_terms(),
         gradient_helpers, program.channels, program.edge_harmonics,
         program.source_harmonics);
-    std::string source = kFlatPlaneTemplate;
+    std::string source = replace_all(
+        kFlatPlaneTemplate, "@@THREADS@@", channel_launch_bound(program.channels));
     source = replace_all(source, "@@HEAD@@", namespace_text);
     source = replace_all(
         source, "@@REVERSE_STAGE_PARAM@@", reverse_stage_param);
@@ -2896,7 +2897,8 @@ std::string render_r1_source_impl(
     source = replace_all(source, "@@FORCE_TAIL@@", force_tail);
     source = replace_all(
         source, "@@REVERSE_LAUNCH_BOUNDS@@",
-        packed_reverse ? "128, 4" : "128");
+        channel_launch_bound(program.channels)
+            + (packed_reverse && program.channels <= 128 ? ", 4" : ""));
     return source;
 }
 
@@ -3148,7 +3150,7 @@ void pipeline_r1_reverse_row_group(
 @@ROW_ACCUMULATOR_STORES@@
 }
 
-extern "C" __global__ __launch_bounds__(128)
+extern "C" __global__ __launch_bounds__(@@THREADS@@)
 void symmetrix_foundation_r1_reverse(
     SymmetrixFoundationPipelineArgsV1 packet,
     const int* source_row_offsets, const int* source_row_edges)
@@ -3315,7 +3317,8 @@ std::string render_r1_reverse_deterministic_device_impl(
         path_count, output_count, edge_tile, "", sn_norm_table(),
         sn_norm_c_table(), render_gradient_terms(), deferred.gradient_helpers,
         program.channels, program.edge_harmonics, program.source_harmonics);
-    std::string source = kR1RowDeterministicTemplate;
+    std::string source = replace_all(kR1RowDeterministicTemplate,
+        "@@THREADS@@", channel_launch_bound(program.channels));
     source = replace_all(source, "@@HEAD@@", namespace_text);
     source = replace_all(source, "@@ROW_SOURCE_DECLARATIONS@@",
         join(row_source_lines, "\n"));
@@ -4749,6 +4752,8 @@ std::string render_r1_reverse_eb_host_impl(
           "        static_cast<std::size_t>(packet.nodes));\n"
           "    #pragma omp parallel\n"
           "    {\n"
+          "        std::vector<Scalar> gh, ga;\n"
+          "        std::vector<float> harmonics;\n"
           "        #pragma omp for schedule(dynamic, 1)\n"
           "        for (long long receiver = packet.row_begin;"
           " receiver < packet.row_begin\n"
@@ -4758,11 +4763,24 @@ std::string render_r1_reverse_eb_host_impl(
           "            const int last ="
           " packet.receiver_offsets[receiver + 1];\n"
           "            const int ne = last - first;\n"
-          "            std::vector<Scalar> gh(static_cast<std::size_t>(ne)\n"
-          "                * pipeline_r1_source_harmonics\n"
-          "                * pipeline_r1_channels, Scalar(0));\n"
-          "            std::vector<Scalar> ga(static_cast<std::size_t>(ne)\n"
+          "            gh.resize(static_cast<std::size_t>(ne)\n"
+          "                * pipeline_r1_source_harmonics * pipeline_r1_channels);\n"
+          "            ga.assign(static_cast<std::size_t>(ne)\n"
           "                * " + eb_slots + " * pipeline_r1_v, Scalar(0));\n"
+          "            harmonics.resize(static_cast<std::size_t>(ne)\n"
+          "                * pipeline_r1_edge_harmonics);\n"
+          "            for (int local = 0; local < ne; ++local) {\n"
+          "                const long long edge = first + local - packet.slab_edge_begin;\n"
+          "                const float* u = packet.geometry + 4 * edge;\n"
+          "                float s[pipeline_r1_edge_harmonics];\n"
+          "                pipeline_r1_solid_harmonics(u[2], u[0], u[1], s);\n"
+          "                const float weight = packet.edge_weights != nullptr\n"
+          "                    ? static_cast<float>(packet.edge_weights[edge]) : 1.0f;\n"
+          "                float* eh = harmonics.data() + static_cast<std::size_t>(local)\n"
+          "                    * pipeline_r1_edge_harmonics;\n"
+          "                for (int lm = 0; lm < pipeline_r1_edge_harmonics; ++lm)\n"
+          "                    eh[lm] = pipeline_r1_sn_norm_c[lm] * (weight * s[lm]);\n"
+          "            }\n"
           "            for (int c = 0; c < pipeline_r1_chunks; ++c) {\n"
         + join(adj_row_lines, "\n")
         + "\n                " + join(adj_tile_parts, " ")
@@ -4779,31 +4797,8 @@ std::string render_r1_reverse_eb_host_impl(
           "                    const long long local_edge\n"
           "                        = static_cast<long long>(edge)"
           " - packet.slab_edge_begin;\n"
-          "                    const long long offset\n"
-          "                        = static_cast<long long>(4)"
-          " * local_edge;\n"
-          "                    const float ux = packet.geometry[offset];\n"
-          "                    const float uy = packet.geometry[offset"
-          " + 1];\n"
-          "                    const float uz = packet.geometry[offset"
-          " + 2];\n"
-          "                    const float r = packet.geometry[offset"
-          " + 3];\n"
-          "                    float eh[pipeline_r1_edge_harmonics];\n"
-          "                    float s[pipeline_r1_edge_harmonics];\n"
-          "                    pipeline_r1_solid_harmonics(uz, ux, uy,"
-          " s);\n"
-          "                    const float edge_weight = packet.edge_weights\n"
-          "                        != nullptr\n"
-          "                        ? static_cast<float>(\n"
-          "                            packet.edge_weights[local_edge]) : 1.0f;\n"
-          "                    for (int lm = 0; lm <"
-          " pipeline_r1_edge_harmonics; ++lm)\n"
-          "                        s[lm] = edge_weight * s[lm];\n"
-          "                    for (int lm = 0; lm <"
-          " pipeline_r1_edge_harmonics; ++lm)\n"
-          "                        eh[lm] = pipeline_r1_sn_norm_c[lm]"
-          " * s[lm];\n"
+          "                    const float* eh = harmonics.data()\n"
+          "                        + static_cast<std::size_t>(local) * pipeline_r1_edge_harmonics;\n"
           "                    const int source_row ="
           " packet.source_rows[local_edge];\n"
           "                    const int pair ="
@@ -4842,7 +4837,6 @@ std::string render_r1_reverse_eb_host_impl(
         + "\n"
         + join(gh_scatter_lines, "\n")
         + "\n"
-          "                    (void)r;\n"
           "                }\n"
           "            }\n"
           "            for (int local = 0; local < ne; ++local) {\n"

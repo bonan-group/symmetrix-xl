@@ -39,7 +39,15 @@ std::string fill_readout_shape(
             "            values[lane] = 0.0;\n";
         warps = (channels + 31) / 32;
     }
-    std::string out = replace_all(text, "@@CHANNELS@@", std::to_string(channels));
+    // Each active lane handles one or more hidden activations, independent
+    // of the number of channel warps contributing partial sums.
+    std::string out = text;
+    if (hidden > channels)
+        out = replace_all(out, "if (channel < @@HIDDEN@@) {",
+            "for (int channel = threadIdx.x; channel < @@HIDDEN@@; "
+            "channel += @@CHANNELS@@) {");
+    out = replace_all(out, "@@CHANNELS@@", std::to_string(channels));
+    out = replace_all(out, "@@THREADS@@", channel_launch_bound(channels));
     out = replace_all(out, "@@TREEFILL@@", tree_fill);
     out = replace_all(out, "@@TREEWIDTH@@", std::to_string(tree >> 1));
     out = replace_all(out, "@@TREE@@", std::to_string(tree));
@@ -50,7 +58,7 @@ std::string fill_readout_shape(
 }
 
 constexpr const char* kReadoutBaselineTemplate = R"SOURCE(
-extern "C" __global__ __launch_bounds__(128)
+extern "C" __global__ __launch_bounds__(@@THREADS@@)
 void symmetrix_foundation_readout(SymmetrixFoundationPipelineArgsV1 packet)
 {
     const int row = static_cast<int>(packet.row_begin)
@@ -124,7 +132,7 @@ __device__ __forceinline__ float pipeline_warp_sum(float value)
     return value;
 }
 
-extern "C" __global__ __launch_bounds__(128)
+extern "C" __global__ __launch_bounds__(@@THREADS@@)
 void symmetrix_foundation_readout(SymmetrixFoundationPipelineArgsV1 packet)
 {
     const int row = static_cast<int>(packet.row_begin)
@@ -198,7 +206,7 @@ __device__ __forceinline__ double pipeline_warp_sum(double value)
     return value;
 }
 
-extern "C" __global__ __launch_bounds__(128)
+extern "C" __global__ __launch_bounds__(@@THREADS@@)
 void symmetrix_foundation_readout(SymmetrixFoundationPipelineArgsV1 packet)
 {
     const int row = static_cast<int>(packet.row_begin)
@@ -369,11 +377,11 @@ std::string render_readout_host(long long channels, long long hidden)
 
 std::string render_single_layer_readout_kernel(
     const nlohmann::json& model, const std::string& variant,
-    long long channels, long long hidden)
+    long long channels, long long hidden, bool fp64)
 {
     if (variant != "warp_float")
         reject("single-layer device readout requires the warp_float variant");
-    const auto arithmetic = render_m1_readout_arithmetic(model, "    ");
+    const auto arithmetic = render_m1_readout_arithmetic(model, "    ", fp64);
     constexpr const char* source_template = R"SOURCE(
 __device__ __forceinline__ float pipeline_warp_sum(float value)
 {
@@ -383,7 +391,7 @@ __device__ __forceinline__ float pipeline_warp_sum(float value)
     return value;
 }
 
-extern "C" __global__ __launch_bounds__(128)
+extern "C" __global__ __launch_bounds__(@@THREADS@@)
 void symmetrix_foundation_readout(SymmetrixFoundationPipelineArgsV1 packet)
 {
     const int row = static_cast<int>(packet.row_begin)
@@ -470,9 +478,9 @@ void symmetrix_foundation_readout(SymmetrixFoundationPipelineArgsV1 packet)
 }
 
 std::string render_single_layer_readout_host(
-    const nlohmann::json& model, long long channels, long long hidden)
+    const nlohmann::json& model, long long channels, long long hidden, bool fp64)
 {
-    const auto arithmetic = render_m1_readout_arithmetic(model, "                ");
+    const auto arithmetic = render_m1_readout_arithmetic(model, "                ", fp64);
     constexpr const char* source_template = R"SOURCE(
 #include <cmath>
 

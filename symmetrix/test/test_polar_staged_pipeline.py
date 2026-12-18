@@ -109,13 +109,14 @@ def _require_staged_admission():
             f"{backend!r} backend: the MH-1 backbone bundle is declared for "
             "host, cuda, and hip, so this backend has no staged cell"
         )
+    return backend
 
 
 @pytest.fixture(scope="module")
 def staged_polar(tmp_path_factory):
     """One prepared polar stage bundle plus the model file it describes."""
 
-    _require_staged_admission()
+    backend = _require_staged_admission()
     from symmetrix.prepare import prepare_model
 
     if not symmetrix._kokkos_is_initialized():
@@ -128,7 +129,7 @@ def staged_polar(tmp_path_factory):
     try:
         path = root / "polar.json"
         path.write_text(json.dumps(_polar_model_data(), separators=(",", ":")))
-        report = prepare_model(path, stages=True)
+        report = prepare_model(path, backend=backend, stages=True)
         yield path, report, cache_root
     finally:
         if previous is None:
@@ -396,7 +397,11 @@ def test_staged_polar_repeats_without_rebuilding(staged_polar, dtype):
     atoms.calc = calculator
     calculator.calculate(atoms, properties=properties)
     assert calculator.evaluator.factorized_prepared_graph_count == builds
-    assert calculator.evaluator.mh1_walk_evaluation_count == walks + 2
+    assert calculator.evaluator.mh1_walk_evaluation_count == walks + 1
+    diagnostics = calculator.polar_electrostatics_diagnostics
+    assert diagnostics["backbone_evaluation_count"] == 1
+    assert diagnostics["seeded_backbone_evaluation_count"] == 1
+    assert diagnostics["product_seed_cleared"] is True
     for name in properties:
         np.testing.assert_allclose(
             np.asarray(calculator.results[name], dtype=np.float64),
@@ -405,6 +410,24 @@ def test_staged_polar_repeats_without_rebuilding(staged_polar, dtype):
             atol=1.0e-12 if dtype == "float64" else 1.0e-6,
             err_msg=name,
         )
+
+
+@pytest.mark.parametrize("dtype", ("float64", "float32"))
+def test_staged_polar_forward_only_then_seeded_reverse(staged_polar, dtype):
+    path, _, _ = staged_polar
+    calculator = _calculate(path, staged=True, dtype=dtype, properties=["energy"])
+    diagnostics = calculator.polar_electrostatics_diagnostics
+    assert diagnostics["reverse_executed"] is False
+    assert diagnostics["seeded_backbone_evaluation_count"] == 0
+    assert diagnostics["polar_reverse_count"] == 0
+    energy = calculator.results["energy"]
+    walks = calculator.evaluator.mh1_walk_evaluation_count
+    launches = calculator.evaluator.mh1_walk_stage_launch_count
+    calculator.calculate(_atoms(), properties=["energy", "forces", "stress", "dipole"])
+    assert calculator.evaluator.mh1_walk_evaluation_count == walks + 1
+    assert calculator.evaluator.mh1_walk_stage_launch_count > 2 * launches
+    assert calculator.results["energy"] == pytest.approx(energy, rel=ENERGY_TOLERANCE)
+    assert calculator.polar_electrostatics_diagnostics["product_seed_cleared"]
 
 
 def test_staged_retained_layer_features_match_the_non_staged_route(staged_polar):
@@ -537,8 +560,17 @@ def test_staged_bias_class_readout_matches_the_torch_module(staged_polar):
     assert float(np.abs(reference).max()) > 1.0e-2
 
 
-@pytest.mark.parametrize("dtype", ("float64", "float32"))
-def test_staged_variable_width_matches_whole_module(staged_variable_width_polar, dtype):
+@pytest.mark.parametrize(
+    ("dtype", "neighbor_backend"),
+    [
+        pytest.param("float64", "automatic", id="float64"),
+        pytest.param("float32", "automatic", id="float32"),
+        pytest.param("float32", "kokkos", id="float32-periodic-kokkos"),
+    ],
+)
+def test_staged_variable_width_matches_whole_module(
+    staged_variable_width_polar, dtype, neighbor_backend, monkeypatch
+):
     """A 512/128 model runs both routes and agrees on every published property.
 
     In float64 the two routes agree to 5e-13 of this model's energy. In fp32
@@ -574,6 +606,7 @@ def test_staged_variable_width_matches_whole_module(staged_variable_width_polar,
     envelope.
     """
 
+    monkeypatch.setenv("SYMMETRIX_NEIGHBOR_BACKEND", neighbor_backend)
     path = staged_variable_width_polar
     properties = ("energy", "free_energy", "forces", "stress", "dipole")
     staged = _calculate(
@@ -590,6 +623,18 @@ def test_staged_variable_width_matches_whole_module(staged_variable_width_polar,
         properties=properties,
         atoms=_hydrogen_atoms(),
     )
+
+    if neighbor_backend == "kokkos":
+        assert staged.neighbor_graph_backend == whole.neighbor_graph_backend == "kokkos"
+    elif symmetrix._backend_build_info()["backend"] == "cuda":
+        assert staged.neighbor_graph_backend == "kokkos"
+        assert whole.neighbor_graph_backend == "host"
+    if dtype == "float32" and symmetrix._backend_build_info()["backend"] == "cuda":
+        # This fixture has 512 edge channels. A legacy R0 launch would bypass
+        # the factored kernel's eight-warp shared tile and mask regressions.
+        l0 = staged.evaluator.mh1_l0_diagnostics
+        assert l0["factored_r0_launches"] > 0
+        assert l0["reverse_factored_r0_reverse_launches"] > 0
 
     # The staged route ran the walk on this model: no consumer fell back to a
     # whole-module backbone evaluation to produce its result. The wide fp32

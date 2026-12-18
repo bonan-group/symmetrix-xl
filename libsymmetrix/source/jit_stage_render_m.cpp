@@ -35,12 +35,14 @@ namespace symmetrix::render {
 namespace {
 
 // foundation_pipeline_codegen.py:10-17 (_float_literal).
-std::string float_literal(double number)
+std::string float_literal(double number, bool fp64)
 {
     if (!std::isfinite(number))
         reject("foundation coefficient must be finite");
     char buffer[64];
-    std::snprintf(buffer, sizeof(buffer), "%.9g", number);
+    // Scalar spelling can strip a suffix, but cannot restore digits
+    // lost when the product coefficient was printed.
+    std::snprintf(buffer, sizeof(buffer), fp64 ? "%.17g" : "%.9g", number);
     std::string text(buffer);
     if (text.find('.') == std::string::npos
         && text.find('e') == std::string::npos)
@@ -168,7 +170,7 @@ MPayload m_payload(const nlohmann::json& model)
 }
 
 M1ReadoutArithmetic m_arithmetic(
-    const MStageData& data, long long channels, const std::string& indent)
+    const MStageData& data, long long channels, const std::string& indent, bool fp64)
 {
     M1ReadoutArithmetic arithmetic;
     arithmetic.input_components = data.ninput;
@@ -179,7 +181,7 @@ M1ReadoutArithmetic m_arithmetic(
         const auto& product = data.products[index];
         forward_lines.push_back(
             indent + "values[" + std::to_string(product[0]) + "] += "
-            + float_literal(data.coefficients[index]) + " * values["
+            + float_literal(data.coefficients[index], fp64) + " * values["
             + std::to_string(product[1]) + "] * values["
             + std::to_string(product[2]) + "];");
     }
@@ -188,11 +190,11 @@ M1ReadoutArithmetic m_arithmetic(
         const auto& product = data.products[index];
         reverse_lines.push_back(
             indent + "adjoints[" + std::to_string(product[1]) + "] += "
-            + float_literal(data.coefficients[index]) + " * adjoints["
+            + float_literal(data.coefficients[index], fp64) + " * adjoints["
             + std::to_string(product[0]) + "] * values["
             + std::to_string(product[2]) + "];\n"
             + indent + "adjoints[" + std::to_string(product[2]) + "] += "
-            + float_literal(data.coefficients[index]) + " * adjoints["
+            + float_literal(data.coefficients[index], fp64) + " * adjoints["
             + std::to_string(product[0]) + "] * values["
             + std::to_string(product[1]) + "];");
     }
@@ -367,7 +369,7 @@ namespace {
 // target, with the forward/reverse filtering (:269-278).
 std::string render_m_stage_device(
     const nlohmann::json& model, const std::string& stage,
-    const std::string& variant)
+    const std::string& variant, bool fp64)
 {
     const MStagePart part = m_stage_part(stage);
     const MPayload payload = m_payload(model);
@@ -375,7 +377,7 @@ std::string render_m_stage_device(
         m_stage_data(payload.payload->at("stages").at(part.label), part.label);
     const long long channels = payload.channels;
 
-    const auto arithmetic = m_arithmetic(data, channels, "    ");
+    const auto arithmetic = m_arithmetic(data, channels, "    ", fp64);
     const std::string& forward = arithmetic.forward;
     const std::string& reverse = arithmetic.reverse;
     const std::string& weighted_forward = arithmetic.weighted_forward;
@@ -404,7 +406,7 @@ std::string render_m_stage_device(
     const std::string name = part.name;
     const std::string density = std::to_string(part.density);
     std::string source =
-        "\nextern \"C\" __global__ __launch_bounds__(128)\n"
+        "\nextern \"C\" __global__ __launch_bounds__(" + channel_launch_bound(channels) + ")\n"
         "void symmetrix_foundation_" + name
         + "_forward(SymmetrixFoundationPipelineArgsV1 packet)\n"
         "{\n"
@@ -434,7 +436,7 @@ std::string render_m_stage_device(
         + "[pipeline_component_offset_v1(packet, row, component, channel)] = result[component];\n"
         "}\n"
         "\n"
-        "extern \"C\" __global__ __launch_bounds__(128)\n"
+        "extern \"C\" __global__ __launch_bounds__(" + channel_launch_bound(channels) + ")\n"
         "void symmetrix_foundation_" + name
         + "_reverse(SymmetrixFoundationPipelineArgsV1 packet)\n"
         "{\n"
@@ -495,26 +497,26 @@ std::string render_m_stage_device(
 } // namespace
 
 M1ReadoutArithmetic render_m1_readout_arithmetic(
-    const nlohmann::json& model, const std::string& indent)
+    const nlohmann::json& model, const std::string& indent, bool fp64)
 {
     const MPayload payload = m_payload(model);
     const MStageData data =
         m_stage_data(payload.payload->at("stages").at("M1"), "M1");
-    return m_arithmetic(data, payload.channels, indent);
+    return m_arithmetic(data, payload.channels, indent, fp64);
 }
 
 // Python: render_m_stage_kernels (foundation_pipeline_codegen.py:683-708).
 std::string render_m_stage_source(
     const nlohmann::json& model, const std::string& stage,
-    const std::string& variant)
+    const std::string& variant, bool fp64)
 {
-    return render_m_stage_device(model, stage, variant);
+    return render_m_stage_device(model, stage, variant, fp64);
 }
 
 // Python: render_m_stage_kernels_host (foundation_pipeline_codegen.py:711-852).
 std::string render_m_stage_source_host(
     const nlohmann::json& model, const std::string& stage,
-    const std::string& variant)
+    const std::string& variant, bool fp64)
 {
     const MStagePart part = m_stage_part(stage);
     if (variant != "baseline")
@@ -528,7 +530,7 @@ std::string render_m_stage_source_host(
     const long long channels = payload.channels;
     const bool vectorize = part.name == "m0" || part.direction == "reverse";
 
-    const auto arithmetic = m_arithmetic(data, channels, "            ");
+    const auto arithmetic = m_arithmetic(data, channels, "            ", fp64);
     const std::string& forward = arithmetic.forward;
     const std::string& reverse = arithmetic.reverse;
     const std::string& weighted_forward = arithmetic.weighted_forward;

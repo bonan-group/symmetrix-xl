@@ -232,7 +232,7 @@ def test_r1_program_accepts_the_full_qualified_angular_matrix(
 ):
     """Every admitted (C, edge l_max, source l_max) cell builds a program
     whose component counts derive from the contract; out-of-matrix cells
-    (C72, C100, C160, edge l_max 4) reject by name."""
+    (C72, C100, C288, edge l_max 4) reject by name."""
 
     from symmetrix.foundation_pipeline_shape import _static_program
 
@@ -304,7 +304,7 @@ def test_r1_program_accepts_the_full_qualified_angular_matrix(
     (
         (72, "must be a multiple of 32"),
         (100, "must be a multiple of 32"),
-        (160, "exceeds the 128-thread stage launch bound"),
+        (288, "exceeds the 256-thread stage launch bound"),
     ),
 )
 def test_r1_program_rejects_non_block_channels_by_name(channels, message):

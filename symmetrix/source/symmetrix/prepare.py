@@ -589,7 +589,7 @@ def _prepare_mh1_stages(
     from . import family_registry
     from .pipeline_artifacts import resolve_staged_stage_set
 
-    model_type = str(model_data["model_type"])
+    model_type = model_data["model_type"]
     entry = family_registry.declared_registry().by_key(model_type)
     staged_decl = family_registry.staged_of(entry)
     stage_order = family_registry.resolve_symbol(staged_decl.stage_sequence)
@@ -597,9 +597,13 @@ def _prepare_mh1_stages(
     if backend in ("cuda", "hip"):
         from . import symmetrix as native
 
+        # Polar shares the MH1 stages, but only its own evaluator can load
+        # the polar model and provide the device specialization.
         evaluator_class = family_registry.resolve_evaluator_class(
             entry, model_type=model_type, dtype=precision, native=native
         )
+        if not native._kokkos_is_initialized():
+            native._init_kokkos()
         evaluator = evaluator_class(str(model_path))
     selection = resolve_staged_stage_set(
         entry,
@@ -680,13 +684,6 @@ def _plan_prepare(
 
             _refuse_unserved_foundation_fp64(model_type, backend, resolved_precision)
             planned_stages = list(foundation_stage_order(model_data))
-            if (
-                model_data.get("num_interactions") == 1
-                and resolved_precision != "float32"
-            ):
-                raise ValueError(
-                    "Single-layer foundation pipeline requires float32 precision"
-                )
         else:
             from .mh1_pipeline_stages import mh1_stage_order
 

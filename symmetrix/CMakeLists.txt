@@ -519,6 +519,7 @@ set(SYMMETRIX_BINDINGS_KOKKOS
     source/cpp/pipeline_state.cpp
     # Task-2 persistent forward cursor handle (native transition stepping and
     # the Task-1 logical state projection).
+    source/cpp/simulation.cpp
     source/cpp/pipeline_cursor.cpp)
 
 if(SYMMETRIX_KOKKOS)

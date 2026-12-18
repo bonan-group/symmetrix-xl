@@ -576,9 +576,7 @@ def test_session_evaluate_re_prepares_when_the_periodicity_changes(two_layer_pat
 def test_session_evaluate_matches_the_tiled_route(single_layer_path):
     """The moved fixed-workspace branch drives the tiled native walk.
 
-    The tiled plan is a device plan: on a host backend the request is refused
-    by name, so the test skips rather than asserting a plan the host does not
-    serve. On a device the moved geometry re-prepares the session's graph
+    The moved geometry re-prepares the session's graph
     under the tiled plan, and the result must equal the staged route's tiled
     result. Dropping the untiled cursor (``session._cursor is None``) proves
     the tiled branch, not the cursor walk, produced it and keeps the first
@@ -589,11 +587,6 @@ def test_session_evaluate_matches_the_tiled_route(single_layer_path):
     from symmetrix.pipeline import Pipeline
 
     backend_key = _backend_key()
-    if backend_key == "host":
-        pytest.skip(
-            "no tiled plan is served on the host: "
-            "foundation-pipeline-v3-tiled requires a device backend"
-        )
     target = prepare._foundation_target(backend_key)
     receiver_limit = 4
     atoms = _wide_dimer_atoms()

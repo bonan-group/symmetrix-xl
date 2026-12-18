@@ -290,13 +290,49 @@ def _radial_packets(
     return source, edge
 
 
+def test_device_tiled_r0_reverse_matches_untiled_within_band(device_radial_case):
+    """Exercise both R0 entries through the production cursor on HIP and CUDA."""
+
+    def run(mode, policy):
+        cursor, workspace = _cursor_open(
+            device_radial_case, tile_mode=mode, node_state_policy=policy
+        )
+        cursor.run_until("r0_reverse")
+        source = np.array(cursor._state_field("reverse.source_adjoint"), copy=True)
+        if mode == "tiled":
+            assert workspace.tile_count == 2
+            assert cursor.reverse_report()["radial_tile_launches"] == 4
+        cursor.run_until("directed_forces")
+        return {
+            "source_adjoint": source,
+            **{
+                name: np.array(cursor._state_field(name), copy=True)
+                for name in ("directed_forces", "node_forces", "stress")
+            },
+        }
+
+    reference = run("untiled", "full-retention-v1")
+    for policy, _ in POLICIES:
+        tiled = run("tiled", policy)
+        for field, expected in reference.items():
+            assert np.all(np.isfinite(expected)) and np.any(expected), field
+            np.testing.assert_allclose(
+                tiled[field],
+                expected,
+                rtol=0,
+                atol=_band(),
+                err_msg=f"{policy} {field}",
+            )
+
+
+# The raw ABI fixture below allocates with cuda-python and uses the CUDA
+# test launcher. Both devices exercise the native R0 kernels above.
+@pytest.mark.cuda
 def test_device_tiled_r0_reverse_artifact_matches_untiled(device_radial_case):
     """The layer-0 radial artifact's receiver-sliced kernel, through the loader.
 
-    The pipeline cannot reach the layer-0 radial reverse on a device tiled
-    walk yet: the fold refuses before it. This launches the same artifact
-    entry the pipeline would use with a hand-built two-tile packet over a
-    synthetic receiver-major graph, and compares the tile-accumulated source
+    Launch the same entry as the cursor with a hand-built two-tile packet over a
+    synthetic receiver-major graph and compare the tile-accumulated source
     adjoint and directed forces against the untiled packet on the same device
     inputs. Distinct per-node values make a wrong receiver base visible.
     """

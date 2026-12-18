@@ -139,21 +139,25 @@ ZBLKokkos::ValueGradientF32 ZBLKokkos::compute_value_gradient_f32(
     const int Z_u, const int Z_v, const float r) const
 {
     const std::size_t pair = static_cast<std::size_t>(Z_u)*pair_dimension + Z_v;
-    float inverse_a;
-    float bare_prefactor;
     float r_max;
     KOKKOS_IF_ON_DEVICE((
-        inverse_a = static_cast<float>(pair_inverse_a(pair));
-        bare_prefactor = static_cast<float>(pair_prefactor(pair));
         r_max = static_cast<float>(pair_cutoff(pair));
     ))
     KOKKOS_IF_ON_HOST((
-        inverse_a = static_cast<float>(host_pair_inverse_a(pair));
-        bare_prefactor = static_cast<float>(host_pair_prefactor(pair));
         r_max = static_cast<float>(host_pair_cutoff(pair));
     ))
     if (r >= r_max)
         return {0.0f, 0.0f};
+    float inverse_a;
+    float bare_prefactor;
+    KOKKOS_IF_ON_DEVICE((
+        inverse_a = static_cast<float>(pair_inverse_a(pair));
+        bare_prefactor = static_cast<float>(pair_prefactor(pair));
+    ))
+    KOKKOS_IF_ON_HOST((
+        inverse_a = static_cast<float>(host_pair_inverse_a(pair));
+        bare_prefactor = static_cast<float>(host_pair_prefactor(pair));
+    ))
 
     const float c_0f = static_cast<float>(c_0);
     const float c_1f = static_cast<float>(c_1);
@@ -324,6 +328,68 @@ void ZBLKokkos::compute_ZBL(
         });
 }
 
+#if defined(KOKKOS_ENABLE_CUDA)
+namespace {
+constexpr int zbl_compact_rows_per_block = 4;
+constexpr int zbl_compact_block_threads = 32 * zbl_compact_rows_per_block;
+
+__global__ void zbl_prepared_compact_warp_kernel(
+    const ZBLKokkos zbl,
+    const int num_nodes,
+    const int* __restrict__ node_types,
+    const int* __restrict__ num_neigh,
+    const int* __restrict__ neigh_types,
+    const int* __restrict__ atomic_numbers,
+    const int* __restrict__ first_neigh,
+    const double* __restrict__ r,
+    const float* __restrict__ unit_direction,
+    double* __restrict__ node_energies,
+    double* __restrict__ node_forces,
+    const int workspace_edge_begin,
+    const double* __restrict__ node_weights,
+    const double* __restrict__ edge_weights,
+    const double energy_scale)
+{
+    const int i = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int lane = threadIdx.x & 31;
+    double energy = 0.0;
+    if (i < num_nodes) {
+        const int i0 = first_neigh[i];
+        const int count = num_neigh[i];
+        const int Z_i = atomic_numbers[node_types[i]];
+        const double node_weight =
+            node_weights == nullptr ? 1.0 : node_weights[i];
+        for (int j = lane; j < count; j += 32) {
+            const int edge = i0 + j;
+            const int Z_j = atomic_numbers[neigh_types[edge]];
+            const auto result = zbl.compute_value_gradient_f32(
+                Z_i, Z_j, static_cast<float>(r[edge]));
+            if (result.value == 0.0f && result.gradient == 0.0f)
+                continue;
+            const double edge_weight =
+                edge_weights == nullptr ? 1.0 : edge_weights[edge];
+            energy += edge_weight * static_cast<double>(result.value);
+            const double force_weight = energy_scale * node_weight * edge_weight;
+            const double fg = force_weight * static_cast<double>(result.gradient);
+            if (fg != 0.0) {
+                const int workspace_edge = edge - workspace_edge_begin;
+                node_forces[3 * workspace_edge] -=
+                    fg * static_cast<double>(unit_direction[3 * edge]);
+                node_forces[3 * workspace_edge + 1] -=
+                    fg * static_cast<double>(unit_direction[3 * edge + 1]);
+                node_forces[3 * workspace_edge + 2] -=
+                    fg * static_cast<double>(unit_direction[3 * edge + 2]);
+            }
+        }
+    }
+    for (int offset = 16; offset > 0; offset >>= 1)
+        energy += __shfl_xor_sync(0xffffffffu, energy, offset);
+    if (i < num_nodes && lane == 0)
+        node_energies[i] += energy_scale * energy;
+}
+} // namespace
+#endif
+
 void ZBLKokkos::compute_ZBL(
     const Kokkos::DefaultExecutionSpace& execution_space,
     const int num_nodes,
@@ -338,8 +404,23 @@ void ZBLKokkos::compute_ZBL(
     Kokkos::View<double*> node_forces,
     const int workspace_edge_begin,
     Kokkos::View<const double*> node_weights,
-    Kokkos::View<const double*> edge_weights)
+    Kokkos::View<const double*> edge_weights,
+    const double energy_scale)
 {
+#if defined(KOKKOS_ENABLE_CUDA)
+    if (num_nodes <= 0)
+        return;
+    const int blocks =
+        (num_nodes + zbl_compact_rows_per_block - 1) / zbl_compact_rows_per_block;
+    zbl_prepared_compact_warp_kernel<<<blocks, zbl_compact_block_threads, 0,
+        execution_space.cuda_stream()>>>(
+        *this, num_nodes, node_types.data(), num_neigh.data(),
+        neigh_types.data(), atomic_numbers.data(), first_neigh.data(),
+        r.data(), unit_direction.data(), node_energies.data(),
+        node_forces.data(), workspace_edge_begin, node_weights.data(),
+        edge_weights.data(), energy_scale);
+    return;
+#endif
     Kokkos::parallel_for(
         "ZBLKokkos::compute_ZBL_prepared_compact",
         Kokkos::TeamPolicy<>(execution_space, num_nodes, Kokkos::AUTO),
@@ -361,7 +442,8 @@ void ZBLKokkos::compute_ZBL(
                     const double edge_weight = edge_weights.data() == nullptr
                         ? 1.0 : edge_weights(edge);
                     local_energy += edge_weight*result.value;
-                    const double force_weight = node_weight*edge_weight;
+                    const double force_weight =
+                        energy_scale*node_weight*edge_weight;
                     node_forces(3*workspace_edge) -=
                         force_weight*unit_direction(3*edge)*result.gradient;
                     node_forces(3*workspace_edge+1) -=
@@ -370,7 +452,7 @@ void ZBLKokkos::compute_ZBL(
                         force_weight*unit_direction(3*edge+2)*result.gradient;
                 }, e_i);
             Kokkos::single(Kokkos::PerTeam(team_member), [&] () {
-                node_energies(i) += e_i;
+                node_energies(i) += energy_scale*e_i;
             });
         });
 }

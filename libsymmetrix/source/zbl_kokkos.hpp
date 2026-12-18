@@ -94,7 +94,8 @@ void compute_ZBL(
     Kokkos::View<double*> node_forces,
     int workspace_edge_begin = 0,
     Kokkos::View<const double*> node_weights = {},
-    Kokkos::View<const double*> edge_weights = {});
+    Kokkos::View<const double*> edge_weights = {},
+    double energy_scale = 1.0);
 
 template <typename Precision>
 void compute_ZBL_foundation(

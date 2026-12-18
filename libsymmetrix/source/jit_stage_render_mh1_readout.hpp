@@ -13,17 +13,11 @@
 
 namespace symmetrix::render {
 
-// The readout launch geometry. The renderer emits these as source literals and
-// the operator-module launcher must dispatch exactly this shape, so both sides
-// read the same constants instead of restating them: one node per 16-lane
-// group of the block, the groups keyed off `threadIdx.x` alone, so the node
-// ownership is independent of the hardware lane width (CUDA's 32-lane warps
-// and AMD's 64-lane wavefronts both own the same node per group), for
-// `mh1_readout_nodes_per_block` nodes per block.
-inline constexpr int mh1_readout_threads_per_block = 128;
-inline constexpr int mh1_readout_lanes_per_node = 16;
-inline constexpr int mh1_readout_nodes_per_block =
-    mh1_readout_threads_per_block / mh1_readout_lanes_per_node;
+// Both paths own one node per block. HIP uses the same shared reduction
+// as the host shim, whose scratch and channel stride require this block size.
+inline constexpr int mh1_readout_shared_threads = 128;
+inline constexpr int mh1_readout_threads_per_block = 512;
+inline constexpr int mh1_readout_nodes_per_block = 1;
 
 // One rendered MH1 readout stage translation unit. `stage` must be the
 // sequence-v2 model-wide slot name "readout" and `reverse` must be false

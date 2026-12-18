@@ -234,13 +234,13 @@ def test_second_shape_rejects_unserviceable_channel_counts(second_shape_model):
             "sm_120",
         )
 
-    with pytest.raises(ValueError, match=r"channels: 192 exceeds the 128-thread"):
-        _readout("baseline", 192)
+    with pytest.raises(ValueError, match=r"channels: 288 exceeds the 256-thread"):
+        _readout("baseline", 288)
     with pytest.raises(ValueError, match=r"channels: 100 must be a multiple of 32"):
         _readout("warp_float", 100)
 
-    oversized = _compact_model(channels=192)
-    with pytest.raises(ValueError, match=r"channels: 192 exceeds the 128-thread"):
+    oversized = _compact_model(channels=288)
+    with pytest.raises(ValueError, match=r"channels: 288 exceeds the 256-thread"):
         render_foundation_pipeline_stage(
             oversized, "m0_forward", variant="baseline", artifact_id="reject"
         )

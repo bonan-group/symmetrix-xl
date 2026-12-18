@@ -106,6 +106,32 @@ struct PreparedEvaluationResult {
     PreparedEvaluationDiagnostics diagnostics;
 };
 
+struct PreparedBatchEvaluationRequest {
+    std::uint64_t graph_generation=0;
+    std::span<const int> node_types;
+    std::span<const double> positions;
+    std::span<const std::int64_t> atom_offsets;
+    std::span<const double> cells;
+    std::span<const int> graph_pbcs;
+    std::span<const double> total_charges;
+    std::span<const double> total_spins;
+    std::span<const double> external_potentials;
+    bool include_forces=false;
+    bool include_stress=false;
+    bool include_dipole=false;
+    execution::long_range::LongRangeSolverRequest solver_request=
+        execution::long_range::LongRangeSolverRequest::automatic;
+    std::array<std::int64_t,3> pme_mesh{64,64,64};
+    std::int64_t pme_spline_order=6;
+};
+
+struct PreparedBatchEvaluationResult {
+    std::vector<double> energies;
+    std::vector<double> forces;
+    std::vector<double> stresses;
+    std::vector<double> dipoles;
+};
+
 struct PreparedOutputLayout {
     std::size_t energy_offset=0;
     std::size_t forces_offset=1;
@@ -259,6 +285,8 @@ public:
 
     symmetrix::mace_polar::PreparedEvaluationResult evaluate_prepared(
         const symmetrix::mace_polar::PreparedEvaluationRequest& request);
+    symmetrix::mace_polar::PreparedBatchEvaluationResult evaluate_prepared_batch(
+        const symmetrix::mace_polar::PreparedBatchEvaluationRequest& request);
     symmetrix::mace_polar::PreparedDeviceEvaluationResult
     evaluate_prepared_device(
         const symmetrix::mace_polar::PreparedEvaluationRequest& request);
@@ -698,54 +726,64 @@ MacePolarKokkosT<Precision>::evaluate_prepared_device(
             chain.e3linear_diagnostics().fallback_count;
         const std::size_t polar_reverse_before=chain.resident_reverse_count();
         this->set_retain_layer_features(true);
-        this->compute_prepared_factorized_positions(
-            request.graph_generation,request.positions);
-
-        typename symmetrix::mace_polar::PolarDeltaChainKokkosT<Precision>::Inputs
-            inputs;
-        inputs.solver_request=request.solver_request;
-        const auto& retained=this->layer_features();
-        if(retained.size()!=static_cast<std::size_t>(
-                chain.interaction_count()))
-            throw std::invalid_argument(
-                "polar whole-model evaluation requires one retained backbone "
-                "feature view per interaction layer.");
-        inputs.node_feature_views.reserve(retained.size());
-        for(const auto& layer:retained)
-            inputs.node_feature_views.emplace_back(layer);
-        inputs.node_types.assign(
-            request.node_types.begin(),request.node_types.end());
-        inputs.positions.assign(
-            request.positions.begin(),request.positions.end());
-        inputs.cell.assign(request.cell.begin(),request.cell.end());
-        inputs.graph_pbc.assign(
-            request.graph_pbc.begin(),request.graph_pbc.end());
-        inputs.node_graph_index.assign(
-            request.node_graph_index.begin(),request.node_graph_index.end());
-        inputs.total_charge={request.total_charge};
-        inputs.total_spin={request.total_spin};
-        inputs.external_potential.assign(
-            request.external_potential.begin(),
-            request.external_potential.end());
-        inputs.pme_mesh=request.pme_mesh;
-        inputs.pme_spline_order=request.pme_spline_order;
-
-        const auto composed=chain.forward_composed_energy(
-            inputs,/*materialize_public_state=*/false,
-            /*materialize_outputs=*/false);
         const bool reverse=request.include_forces||request.include_stress;
-        if(reverse) {
-            const auto reverse_result=chain.reverse_composed_energy(
-                inputs,composed.state,
-                /*materialize_learned_adjoints=*/false,
-                /*materialize_input_adjoints=*/false);
-            (void)reverse_result;
-            Kokkos::View<const Precision**,Kokkos::LayoutRight> flat_seed=
-                chain.node_feature_seed();
-            this->set_layer_product_seed_flat(flat_seed);
-            ++whole_model_reverse_count_;
+        const auto evaluate_polar=[&]() {
+            typename symmetrix::mace_polar::PolarDeltaChainKokkosT<Precision>::Inputs
+                inputs;
+            inputs.solver_request=request.solver_request;
+            const auto& retained=this->layer_features();
+            if(retained.size()!=static_cast<std::size_t>(
+                    chain.interaction_count()))
+                throw std::invalid_argument(
+                    "polar whole-model evaluation requires one retained backbone "
+                    "feature view per interaction layer.");
+            inputs.node_feature_views.reserve(retained.size());
+            for(const auto& layer:retained)
+                inputs.node_feature_views.emplace_back(layer);
+            inputs.node_types.assign(
+                request.node_types.begin(),request.node_types.end());
+            inputs.positions.assign(
+                request.positions.begin(),request.positions.end());
+            inputs.cell.assign(request.cell.begin(),request.cell.end());
+            inputs.graph_pbc.assign(
+                request.graph_pbc.begin(),request.graph_pbc.end());
+            inputs.node_graph_index.assign(
+                request.node_graph_index.begin(),request.node_graph_index.end());
+            inputs.total_charge={request.total_charge};
+            inputs.total_spin={request.total_spin};
+            inputs.external_potential.assign(
+                request.external_potential.begin(),
+                request.external_potential.end());
+            inputs.pme_mesh=request.pme_mesh;
+            inputs.pme_spline_order=request.pme_spline_order;
+
+            const auto composed=chain.forward_composed_energy(
+                inputs,/*materialize_public_state=*/false,
+                /*materialize_outputs=*/false);
+            if(reverse) {
+                const auto reverse_result=chain.reverse_composed_energy(
+                    inputs,composed.state,
+                    /*materialize_learned_adjoints=*/false,
+                    /*materialize_input_adjoints=*/false);
+                (void)reverse_result;
+                Kokkos::View<const Precision**,Kokkos::LayoutRight> flat_seed=
+                    chain.node_feature_seed();
+                this->set_layer_product_seed_flat(flat_seed);
+                ++whole_model_reverse_count_;
+            }
+            return reverse;
+        };
+        if(this->mh1_staged_walk_active()) {
+            // Keep the compact graph and factored tables live across the
+            // polar calculation so one walk consumes its own product seeds.
+            this->compute_prepared_positions_with_consumer(
+                request.graph_generation,request.positions,evaluate_polar);
+        } else {
             this->compute_prepared_factorized_positions(
                 request.graph_generation,request.positions);
+            if(evaluate_polar())
+                this->compute_prepared_factorized_positions(
+                    request.graph_generation,request.positions);
         }
 
         const auto packed=this->pack_polar_public_outputs_device(
@@ -861,7 +899,7 @@ MacePolarKokkosT<Precision>::evaluate_prepared_device(
                 "polar whole-model evaluation completed without a backbone "
                 "transaction.");
         result.diagnostics.seeded_backbone_evaluation_count=
-            result.diagnostics.backbone_evaluation_count-1;
+            reverse?1:0;
         result.diagnostics.polar_reverse_count=
             chain.resident_reverse_count()-polar_reverse_before;
         result.diagnostics.reverse_executed=reverse;
@@ -904,6 +942,265 @@ MacePolarKokkosT<Precision>::evaluate_prepared(
                 +device.layout.dipole_elements);
     result.diagnostics=device.diagnostics;
     return result;
+}
+
+template<typename Precision>
+symmetrix::mace_polar::PreparedBatchEvaluationResult
+MacePolarKokkosT<Precision>::evaluate_prepared_batch(
+    const symmetrix::mace_polar::PreparedBatchEvaluationRequest& request)
+{
+    using namespace symmetrix::mace_polar;
+    this->clear_layer_product_seed();
+    const std::size_t nodes=request.node_types.size();
+    if(request.graph_generation==0
+        ||request.graph_generation!=this->factorized_graph_generation())
+        throw std::invalid_argument(
+            "polar batched evaluation requires the current prepared graph token.");
+    if(request.atom_offsets.size()<2||request.atom_offsets.front()!=0
+        ||request.atom_offsets.back()!=static_cast<std::int64_t>(nodes))
+        throw std::invalid_argument(
+            "polar batched atom offsets must span the prepared graph.");
+    const std::size_t graphs=request.atom_offsets.size()-1;
+    for(std::size_t g=0;g<graphs;++g)
+        if(request.atom_offsets[g]<0
+            ||request.atom_offsets[g]>=request.atom_offsets[g+1])
+            throw std::invalid_argument(
+                "polar batched atom offsets must be strictly increasing and nonempty.");
+    if(nodes==0||request.positions.size()!=3*nodes
+        ||request.cells.size()!=9*graphs
+        ||request.graph_pbcs.size()!=3*graphs
+        ||request.total_charges.size()!=graphs
+        ||request.total_spins.size()!=graphs
+        ||request.external_potentials.size()!=4*graphs)
+        throw std::invalid_argument(
+            "polar batched request extents are inconsistent.");
+    const auto finite=[](const double v){return std::isfinite(v);};
+    if(!std::all_of(request.positions.begin(),request.positions.end(),finite)
+        ||!std::all_of(request.cells.begin(),request.cells.end(),finite)
+        ||!std::all_of(request.total_charges.begin(),request.total_charges.end(),finite)
+        ||!std::all_of(request.total_spins.begin(),request.total_spins.end(),finite)
+        ||!std::all_of(request.external_potentials.begin(),
+            request.external_potentials.end(),finite))
+        throw std::invalid_argument(
+            "polar batched request contains a non-finite input.");
+
+    auto& chain=this->polar_deltas();
+    const auto& long_range=chain.contract().long_range;
+    std::vector<double> stress_volumes(graphs,1.0);
+    std::vector<bool> zero_isolated_stress(graphs,false);
+    for(std::size_t g=0;g<graphs;++g) {
+        const std::array<int,3> pbc{
+            request.graph_pbcs[3*g],request.graph_pbcs[3*g+1],
+            request.graph_pbcs[3*g+2]};
+        const auto route=symmetrix::execution::long_range::resolve_long_range_solver(
+            request.solver_request,pbc,long_range.density_max_l,
+            long_range.feature_max_l,polar_solver_capabilities());
+        if(!route.accepted)
+            throw std::invalid_argument(route.error);
+        const bool realspace=route.resolved
+            ==symmetrix::execution::long_range::LongRangeSolver::realspace;
+        zero_isolated_stress[g]=realspace;
+        if(!realspace) {
+            const double* c=request.cells.data()+9*g;
+            const double det=c[0]*(c[4]*c[8]-c[5]*c[7])
+                -c[1]*(c[3]*c[8]-c[5]*c[6])
+                +c[2]*(c[3]*c[7]-c[4]*c[6]);
+            const double volume=std::abs(det);
+            if(!std::isfinite(volume)||!(volume>0.0))
+                throw std::invalid_argument(
+                    "polar batched periodic segment requires a positive cell volume.");
+            stress_volumes[g]=volume;
+        }
+    }
+
+    ++whole_model_transaction_count_;
+    std::vector<double> polar_energies(graphs,0.0);
+    std::vector<double> polar_dipoles(request.include_dipole?3*graphs:0,0.0);
+    std::vector<double> polar_stresses(request.include_stress?9*graphs:0,0.0);
+    std::vector<double> polar_position_adj(
+        request.include_forces?3*nodes:0,0.0);
+    try {
+        this->set_retain_layer_features(true);
+        const bool reverse=request.include_forces||request.include_stress;
+        const auto evaluate_polar_batch=[&]() {
+            const auto& retained=this->layer_features();
+            if(retained.size()!=static_cast<std::size_t>(
+                    chain.interaction_count()))
+                throw std::invalid_argument(
+                    "polar batched evaluation requires one retained backbone "
+                    "feature view per interaction layer.");
+            Kokkos::View<Precision**,Kokkos::LayoutRight> batch_seed;
+            for(std::size_t g=0;g<graphs;++g) {
+                const std::size_t begin=static_cast<std::size_t>(
+                    request.atom_offsets[g]);
+                const std::size_t end=static_cast<std::size_t>(
+                    request.atom_offsets[g+1]);
+                const std::size_t seg_nodes=end-begin;
+                typename symmetrix::mace_polar::PolarDeltaChainKokkosT<Precision>::Inputs
+                    inputs;
+                inputs.solver_request=request.solver_request;
+                inputs.node_feature_views.reserve(retained.size());
+                for(const auto& layer:retained)
+                    inputs.node_feature_views.emplace_back(
+                        Kokkos::subview(
+                            layer,Kokkos::make_pair(begin,end),Kokkos::ALL));
+                inputs.node_types.assign(
+                    request.node_types.begin()+begin,
+                    request.node_types.begin()+end);
+                inputs.positions.assign(
+                    request.positions.begin()+3*begin,
+                    request.positions.begin()+3*end);
+                inputs.cell.assign(
+                    request.cells.begin()+9*g,
+                    request.cells.begin()+9*(g+1));
+                inputs.graph_pbc.assign(
+                    request.graph_pbcs.begin()+3*g,
+                    request.graph_pbcs.begin()+3*(g+1));
+                inputs.node_graph_index.assign(seg_nodes,0);
+                inputs.total_charge={request.total_charges[g]};
+                inputs.total_spin={request.total_spins[g]};
+                inputs.external_potential.assign(
+                    request.external_potentials.begin()+4*g,
+                    request.external_potentials.begin()+4*(g+1));
+                inputs.pme_mesh=request.pme_mesh;
+                inputs.pme_spline_order=request.pme_spline_order;
+
+                const auto composed=chain.forward_composed_energy(
+                    inputs,/*materialize_public_state=*/false,
+                    /*materialize_outputs=*/false);
+                const auto graph_out_host=Kokkos::create_mirror_view_and_copy(
+                    Kokkos::HostSpace(),chain.composed_graph_outputs_device());
+                polar_energies[g]=static_cast<double>(graph_out_host(0,0));
+                if(request.include_dipole) {
+                    for(int c=0;c<3;++c)
+                        polar_dipoles[3*g+c]=static_cast<double>(
+                            graph_out_host(0,5+c));
+                }
+                if(reverse) {
+                    const auto reverse_result=chain.reverse_composed_energy(
+                        inputs,composed.state,
+                        /*materialize_learned_adjoints=*/false,
+                        /*materialize_input_adjoints=*/false);
+                    (void)reverse_result;
+                    const auto seg_seed=chain.node_feature_seed();
+                    if(batch_seed.extent(0)==0) {
+                        batch_seed=Kokkos::View<Precision**,Kokkos::LayoutRight>(
+                            Kokkos::view_alloc(
+                                "polar batch node feature seed",
+                                Kokkos::WithoutInitializing),
+                            nodes,seg_seed.extent(1));
+                    }
+                    Kokkos::deep_copy(
+                        Kokkos::subview(
+                            batch_seed,Kokkos::make_pair(begin,end),Kokkos::ALL),
+                        seg_seed);
+                    if(request.include_forces) {
+                        const auto pos_adj_host=Kokkos::create_mirror_view_and_copy(
+                            Kokkos::HostSpace(),chain.position_adjoint_device());
+                        for(std::size_t i=0;i<seg_nodes;++i)
+                            for(int c=0;c<3;++c)
+                                polar_position_adj[3*(begin+i)+c]=
+                                    static_cast<double>(pos_adj_host(i,c));
+                    }
+                    if(request.include_stress) {
+                        const auto stress_host=Kokkos::create_mirror_view_and_copy(
+                            Kokkos::HostSpace(),chain.composed_stress_device());
+                        for(int c=0;c<9;++c)
+                            polar_stresses[9*g+c]=
+                                static_cast<double>(stress_host(0,c));
+                    }
+                    ++whole_model_reverse_count_;
+                }
+            }
+            if(reverse) {
+                Kokkos::View<const Precision**,Kokkos::LayoutRight> flat_seed=
+                    batch_seed;
+                this->set_layer_product_seed_flat(flat_seed);
+            }
+            return reverse;
+        };
+
+        if(this->mh1_staged_walk_active()) {
+            struct ResetOffsets {
+                std::span<const std::int64_t>& offsets;
+                ~ResetOffsets() { offsets={}; }
+            } reset{this->retained_product_atom_offsets_};
+            this->retained_product_atom_offsets_=request.atom_offsets;
+            this->compute_prepared_positions_with_consumer(
+                request.graph_generation,request.positions,evaluate_polar_batch);
+        } else {
+            this->compute_prepared_factorized_positions(
+                request.graph_generation,request.positions);
+            if(evaluate_polar_batch())
+                this->compute_prepared_factorized_positions(
+                    request.graph_generation,request.positions);
+        }
+
+        PreparedBatchEvaluationResult result;
+        result.energies.resize(graphs,0.0);
+        const auto node_energies_host=Kokkos::create_mirror_view_and_copy(
+            Kokkos::HostSpace(),
+            Kokkos::subview(
+                this->node_energies,Kokkos::make_pair(std::size_t(0),nodes)));
+        for(std::size_t g=0;g<graphs;++g) {
+            double total=0.0;
+            for(std::int64_t i=request.atom_offsets[g];
+                i<request.atom_offsets[g+1];++i)
+                total+=node_energies_host(static_cast<std::size_t>(i));
+            result.energies[g]=total+polar_energies[g];
+        }
+        if(request.include_forces) {
+            this->reduce_prepared_node_forces(request.graph_generation);
+            const auto forces_host=Kokkos::create_mirror_view_and_copy(
+                Kokkos::HostSpace(),
+                Kokkos::subview(
+                    this->atom_forces,
+                    Kokkos::make_pair(std::size_t(0),3*nodes)));
+            result.forces.resize(3*nodes);
+            for(std::size_t i=0;i<3*nodes;++i)
+                result.forces[i]=forces_host(i)-polar_position_adj[i];
+        }
+        if(request.include_stress) {
+            std::vector<double> backbone_stress(9*graphs,0.0);
+            if(this->mh1_staged_walk_active()) {
+                std::vector<std::size_t> size_offsets(
+                    request.atom_offsets.begin(),request.atom_offsets.end());
+                backbone_stress=this->reduce_mh1_walk_segmented_stress(
+                    size_offsets,stress_volumes,request.graph_generation);
+            } else {
+                this->reduce_prepared_batched_stress(
+                    stress_volumes,request.graph_generation);
+                const auto stress_host=Kokkos::create_mirror_view_and_copy(
+                    Kokkos::HostSpace(),
+                    Kokkos::subview(
+                        this->stress_tensor,
+                        Kokkos::make_pair(std::size_t(0),9*graphs)));
+                for(std::size_t i=0;i<9*graphs;++i)
+                    backbone_stress[i]=stress_host(i);
+            }
+            result.stresses.resize(6*graphs,0.0);
+            for(std::size_t g=0;g<graphs;++g) {
+                if(zero_isolated_stress[g])continue;
+                const double* b=backbone_stress.data()+9*g;
+                const double* p=polar_stresses.data()+9*g;
+                double* out=result.stresses.data()+6*g;
+                out[0]=b[0]+p[0];
+                out[1]=b[4]+p[4];
+                out[2]=b[8]+p[8];
+                out[3]=0.5*(b[5]+b[7]+p[5]+p[7]);
+                out[4]=0.5*(b[2]+b[6]+p[2]+p[6]);
+                out[5]=0.5*(b[1]+b[3]+p[1]+p[3]);
+            }
+        }
+        if(request.include_dipole)
+            result.dipoles=std::move(polar_dipoles);
+        this->clear_layer_product_seed();
+        return result;
+    } catch(...) {
+        this->clear_layer_product_seed();
+        ++whole_model_failure_count_;
+        throw;
+    }
 }
 
 using MacePolarKokkos = MacePolarKokkosT<double>;

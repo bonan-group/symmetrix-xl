@@ -22,6 +22,8 @@
     "test/test_batch_parity.py::test_staged_mh1_recompacts_candidates[float64]",
     "test/test_polar_staged_pipeline.py::test_staged_polar_direct_matches_the_non_staged_route[float32]",
     "test/test_polar_staged_pipeline.py::test_staged_polar_direct_forces_and_stress_match_the_non_staged_route[float32]",
-    "test/test_staged_les_calculator.py::test_staged_les_matches_whole_module_when_les_is_not_negligible"
+    "test/test_staged_les_calculator.py::test_staged_les_matches_whole_module_when_les_is_not_negligible",
+    "test/test_batch_parity.py::test_macefield_batch_matches_single_structure[staged-float32]",
+    "test/test_batch_parity.py::test_maceles_batch_matches_single_structure[staged-float32]"
   ]
 }

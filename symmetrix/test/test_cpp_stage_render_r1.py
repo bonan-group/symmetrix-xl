@@ -289,18 +289,20 @@ ORACLE_SHA256 = {
         "sm_120",
         "c96",
     ): "6e507606816e2fe4c3511f1355e1ecce17c3820d39724154f866acd11db487ff",
+    # b039b526 moved reverse scratch to the worker and evaluates edge
+    # harmonics once per receiver, before the channel loop.
     (
         "r1_reverse",
         "eb_tiled",
         "host",
         "c128",
-    ): "c6a9a907b79e0c89fb05f8896fc1cf0a4a12cc610cfdb415a584a590ba543327",
+    ): "c07476d7f1bd5a60c0f9b05c5412b48cde10664348785cc06bba11bf694d6d0d",
     (
         "r1_reverse",
         "eb_tiled",
         "host",
         "c96",
-    ): "ad51740201718b51b1a58aa523ffadaf013a65caa5ed01f25e1fb900321a5ac3",
+    ): "ac67c111fe1275160d9c6a9ce3a348d9689a4faee9839b4620c9d1a6824be57b",
     (
         "r1_reverse",
         "packed_edge",
@@ -626,6 +628,8 @@ def test_cg_key_fallback_matches_coefficient_form(qualified_models):
 def test_r1_warp_rows_are_shape_precision_and_target_specific(
     qualified_models, stage, variant, tile, slots, cuda_reverse_digest
 ):
+    from foundation_stage_test_utils import _pipeline_capture_model
+
     model = qualified_models["c128"]
     fallback = _render(stage, variant, model, "gfx1151", tile)
     assert "__syncwarp();" not in fallback
@@ -655,12 +659,17 @@ def test_r1_warp_rows_are_shape_precision_and_target_specific(
         if stage == "r1_forward":
             assert rendered == source, target
         else:
+            assert "__syncthreads();" in rendered
+            assert "pipeline_r1_warp_tile" not in rendered
             assert sha256(rendered.encode()).hexdigest() == cuda_reverse_digest, target
     alternate_tile = _render(stage, variant, model, "sm_86", 128)
     assert "__syncthreads();" in alternate_tile
     narrow = _render(stage, variant, qualified_models["c96"], "sm_120", tile)
     double = symmetrix._render_stage_source(stage, variant, model, "sm_120", tile, 2, 8)
-    for other in (narrow, double):
+    wide = _render(
+        stage, variant, _pipeline_capture_model(channels=256), "sm_120", tile
+    )
+    for other in (narrow, wide, double):
         assert "__syncwarp();" not in other
         assert "__syncthreads();" in other
 
@@ -727,6 +736,7 @@ def test_cpp_render_r1_reverse_deterministic_device_walks_source_rows(models):
     # fold reads it, and one thread per component sums the warps in
     # ascending order (the warp count derived from the channel count)
     # and adds once — the old tail's atomic helper call is gone.
+    assert "pipeline_r1_warp_tile" not in source
     assert "pipeline_r1_warp_force_stage(" in source
     assert "force_partials[2][pipeline_r1_channels / 32][3]" in source
     assert "force_partials[slot & 1]" in source

@@ -324,13 +324,13 @@ def test_cpp_render_rejects_unserviceable_shapes(models, tmp_path):
 
     model = _load_model(models["c128"])
     wide = dict(model)
-    payload = dict(model["foundation_pipeline"], channels=192)
+    payload = dict(model["foundation_pipeline"], channels=288)
     wide["foundation_pipeline"] = payload
     path = tmp_path / "cpp-render-wide.json"
     path.write_text(json.dumps(wide))
     result = _cpp_render("readout", "baseline", path, "sm_120")
     assert result.returncode != 0
-    assert "exceeds the 128-thread stage launch bound" in result.stderr
+    assert "exceeds the 256-thread stage launch bound" in result.stderr
 
     payload = dict(model["foundation_pipeline"], channels=100)
     wide["foundation_pipeline"] = payload

@@ -181,7 +181,9 @@ def test_single_layer_extraction_emits_foundation_pipeline_before_return(
     assert by_stage["m0_reverse"]["topology"]["output_components"] == components
 
 
-def test_single_layer_payload_rejects_m1_width_inconsistent_with_num_lm():
+@pytest.mark.parametrize("hidden_l_max", [0, 1])
+def test_single_layer_payload_rejects_m1_width_inconsistent_with_num_lm(hidden_l_max):
+    num_lm = (hidden_l_max + 1) ** 2
     m0 = _stage(channels=1)
     m1 = _stage(input_components=3, output_components=1, weight=1.25, channels=1)
     m0["weights"] = m0["weights"][:1]
@@ -201,7 +203,8 @@ def test_single_layer_payload_rejects_m1_width_inconsistent_with_num_lm():
         "num_interactions": 1,
         "single_layer_readout": True,
         "num_channels": 1,
-        "num_LM": 4,
+        "L_max": hidden_l_max,
+        "num_LM": num_lm,
         "M0_correlation": 3,
         "M0_weights": {"0": {str(output): {"0": [0.25]} for output in range(4)}},
         "M0_monomials": {str(output): [[output]] for output in range(4)},
@@ -209,7 +212,7 @@ def test_single_layer_payload_rejects_m1_width_inconsistent_with_num_lm():
         "M1_monomials": [[0], [1], [2]],
     }
 
-    with pytest.raises(ValueError, match=r"M1.input_components.*num_LM.*4"):
+    with pytest.raises(ValueError, match=rf"M1.input_components.*num_LM.*{num_lm}"):
         validate_foundation_pipeline(deepcopy(payload), model=model)
 
 
@@ -377,7 +380,8 @@ def test_two_layer_native_stage_keys_match_the_recorded_literals():
     # offset in host r0_forward, value-only cubic in host r1_forward/eb_tiled
     # on the transposed cc layout, vectorized baseline m0_forward/m0_reverse/
     # m1_reverse channel loops); the other four keys stand unchanged.
-    # The numeric ABI now matches the /8 tag, which updates all nine keys.
+    # ABI 8 updates all nine keys. The host R1 reverse also reuses worker
+    # scratch and computes weighted harmonics once per edge.
     expected = {
         "r0_forward": "b5a73ef4aa21520d260796b50c739e1800a499efd14fab97c2926fb09fe0fbec",
         "m0_forward": "c14ec3509bc4d6cdb9880d019eb14b8f8ca1db8320c9e822ce6cb8139adbcec6",
@@ -385,7 +389,7 @@ def test_two_layer_native_stage_keys_match_the_recorded_literals():
         "m1_forward": "4522e012d99f48b6f99728f860672757684194d8ad52efc76089446b6e2310d6",
         "readout": "9e0191685d34a3800370dd12d4a7ad891c43f821b3d8294d50ad657bb36c2ebe",
         "m1_reverse": "a84ddeb410d6a4e6325532a9814076cb1432861412cc4265be8f814e1f683745",
-        "r1_reverse": "0edfb487f3a84a8e05956eb22574f4aa15b8b44aaa941dddf1c317833dee984e",
+        "r1_reverse": "e6d08b82fdd50bde880559dbdda9cbd7c265f9ce74118fb94645bd8fb49606d7",
         "m0_reverse": "31ba70487e3a4c3127b9f0ccc0b3b9a3f4d1b870bac5f578ed3b90c5346ac028",
         "r0_reverse": "95dd19463144658b061caff621ed298fb2233fb8602973aadc45fa092c09e9b5",
     }

@@ -802,6 +802,9 @@ LaunchDerivation effective_launch_topology(
             "upstream_v03 requires the v3_segmented_fp32 profile");
     LaunchDerivation result{spec.launch, derive_topology(model, spec.topology),
                             edge_tile};
+    const auto channels = result.topology.value("channels", 0LL);
+    if (channels > 128)
+        result.launch["threads"] = channels;
     if (stage == "r1_forward" || stage == "r1_reverse") {
         if (variant == "packed_edge"
             || (variant == "upstream_v03" && profile == "v3_segmented_fp32"))
@@ -939,26 +942,27 @@ void validate_single_layer_model(const json& model, const StageSetPolicy& policy
     const auto l_max_hidden_entry = model.find("L_max");
     if (l_max_hidden_entry == model.end() || !json_int_like(*l_max_hidden_entry))
         throw std::invalid_argument(
-            "Single-layer foundation pipeline requires L_max in (1, 2)");
+            "Single-layer foundation pipeline requires L_max in 0..2");
     const long long l_max_hidden = l_max_hidden_entry->get<long long>();
-    if (l_max_hidden != 1 && l_max_hidden != 2)
+    if (l_max_hidden < 0 || l_max_hidden > 2)
         throw std::invalid_argument(
-            "Single-layer foundation pipeline requires L_max in (1, 2)");
+            "Single-layer foundation pipeline requires L_max in 0..2");
     const auto channels_found = model.find("num_channels");
     if (channels_found == model.end() || !json_int_like(*channels_found))
         throw std::invalid_argument(
             "Single-layer foundation pipeline requires integer num_channels");
     const long long channels = channels_found->get<long long>();
-    if (channels <= 0 || channels > 128 || channels % 32 != 0)
+    if (channels <= 0 || channels > 256 || channels % 32 != 0)
         throw std::invalid_argument(
             "Single-layer foundation pipeline channel topology must be a "
-            "multiple of 32 no greater than 128");
+            "multiple of 32 no greater than 256");
     if (model.value("has_field_coupling", false))
         throw std::invalid_argument(
             "Single-layer foundation pipeline does not support MACEField");
-    if (model.value("first_interaction_residual", false))
+    if (model.value("first_interaction_residual", false)
+        && !model.contains("H1_first_residual_weights"))
         throw std::invalid_argument(
-            "Single-layer foundation pipeline does not support a first-layer residual");
+            "Single-layer foundation pipeline requires first-layer residual weights");
     if (model.value("h1_affine_mode", std::string("legacy")) == "pre_linear_up")
         throw std::invalid_argument(
             "Single-layer foundation pipeline does not support pre_linear_up");
@@ -968,9 +972,6 @@ void validate_single_layer_model(const json& model, const StageSetPolicy& policy
             "Single-layer foundation pipeline requires a scalar readout hidden "
             "width in 1.." + std::to_string(kReadoutHiddenMax) + "; got "
             + std::to_string(readout_hidden));
-    if (policy.precision != "float32")
-        throw std::invalid_argument(
-            "Single-layer foundation pipeline requires float32 precision");
     if (policy.sequence_version != "angular-slabs-single-layer-v1")
         throw std::invalid_argument(
             "Single-layer foundation pipeline requires sequence identity "

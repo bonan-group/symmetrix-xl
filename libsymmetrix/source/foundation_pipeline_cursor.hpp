@@ -50,6 +50,7 @@ struct FoundationPipelineSegmentedResult {
     std::vector<double> node_energies;
     std::vector<double> atom_forces;
     std::vector<double> stresses;
+    std::vector<double> polarizations;
 };
 
 // One candidate MH0 stage artifact offered to `swap_stage`. The candidate was
@@ -115,7 +116,8 @@ public:
     FoundationPipelineReducedResult reduce_results(double volume);
     FoundationPipelineSegmentedResult reduce_segmented_results(
         std::span<const std::int64_t> atom_offsets,
-        std::span<const double> volumes);
+        std::span<const double> volumes,
+        std::span<const double> field_volumes = {});
     bool completed() const;
     void reset();
     // Replace the input geometry of a reset cursor in place.  A caller that
@@ -200,6 +202,7 @@ private:
     std::vector<std::string> checkpoints_;
     std::vector<int> stage_ids_;
     std::size_t position_ = 0;
+    std::size_t stop_position_ = 0;
     FoundationPipelineReport report_;
     int num_nodes_ = 0;
     int num_edges_ = 0;

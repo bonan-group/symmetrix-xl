@@ -241,21 +241,26 @@ def accelerator_capabilities():
 
 def pytest_collection_modifyitems(config, items):
     global _REQUIRED_NODES, _REQUIRED_PASSED_CALLS
+    # item.keywords also contains parameter IDs. An invalid target named
+    # "cuda" must still be tested on HIP and host.
     backend_markers = {"cuda", "hip", "gpu", "host"}
-    if any(backend_markers.intersection(item.keywords) for item in items):
-        capabilities = _native_capabilities()
-        backend = capabilities.get("backend", "unavailable")
-        for item in items:
-            if "cuda" in item.keywords and backend != "cuda":
-                item.add_marker(pytest.mark.skip(reason="requires the CUDA backend"))
-            if "hip" in item.keywords and backend != "hip":
-                item.add_marker(pytest.mark.skip(reason="requires the HIP backend"))
-            if "gpu" in item.keywords and backend not in ("cuda", "hip"):
-                item.add_marker(
-                    pytest.mark.skip(reason="requires an accelerator backend")
-                )
-            if "host" in item.keywords and backend != "host":
-                item.add_marker(pytest.mark.skip(reason="requires a host backend"))
+    backend = None
+    for item in items:
+        markers = backend_markers.intersection(
+            mark.name for mark in item.iter_markers()
+        )
+        if not markers:
+            continue
+        if backend is None:
+            backend = _native_capabilities().get("backend", "unavailable")
+        if "cuda" in markers and backend != "cuda":
+            item.add_marker(pytest.mark.skip(reason="requires the CUDA backend"))
+        if "hip" in markers and backend != "hip":
+            item.add_marker(pytest.mark.skip(reason="requires the HIP backend"))
+        if "gpu" in markers and backend not in ("cuda", "hip"):
+            item.add_marker(pytest.mark.skip(reason="requires an accelerator backend"))
+        if "host" in markers and backend != "host":
+            item.add_marker(pytest.mark.skip(reason="requires a host backend"))
 
     if _required_test_manifest() is None:
         _mark_extended_matrix_cases(items)

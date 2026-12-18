@@ -83,6 +83,18 @@ def pipeline_model_path(tmp_path_factory):
     return output
 
 
+def test_hip_foundation_refuses_fp64_before_compile(
+    pipeline_model_path, tmp_path, monkeypatch
+):
+    target = _require_hip_target()
+    cache = tmp_path / "jit"
+    cache.mkdir(mode=0o700)
+    monkeypatch.setenv("SYMMETRIX_JIT_CACHE", str(cache))
+    with pytest.raises(ValueError, match=f"float64.*{target}.*FP64 staged route"):
+        Symmetrix(pipeline_model_path, dtype="float64", execution_pipeline="staged")
+    assert not list(cache.rglob("*"))
+
+
 @pytest.fixture(scope="module")
 def single_layer_model_path(tmp_path_factory):
     from test_single_layer_foundation_pipeline import _executable_single_layer_model
@@ -256,6 +268,35 @@ def test_single_layer_hip_pipeline_matches_direct_whole_model(
         del staged
     assert report["ready"] == "true"
     assert report["layout"] == "angular-slabs-single-layer-v1"
+
+
+def test_hip_active_stream_packs_every_edge_in_odd_wave32_rows(
+    pipeline_model_path, tmp_path, monkeypatch
+):
+    target = _require_hip_target()
+    # Four rows share a block. Repeated source types require distinct ranks
+    # even in the second and fourth 32-lane groups, and in the next chunk.
+    atoms = Atoms(
+        "H36",
+        positions=np.indices((3, 3, 4)).reshape(3, -1).T * 0.5,
+        cell=[12.0] * 3,
+        pbc=True,
+    )
+    with _open_pipeline_session(
+        pipeline_model_path,
+        atoms,
+        _session_cache(tmp_path, "edge-cache"),
+        monkeypatch=monkeypatch,
+        target=target,
+    ) as session:
+        session.run_until("active_stream")
+        count = len(atoms) * (len(atoms) - 1)
+        np.testing.assert_array_equal(
+            np.sort(np.asarray(session.state_array("original_edges"))),
+            np.arange(count),
+        )
+        geometry = np.asarray(session.state_array("geometry")).reshape(count, 4)
+        assert np.all(geometry[:, 3] > 0)
 
 
 def test_two_layer_hip_pipeline_repeats_match_direct_energy_forces_stress(

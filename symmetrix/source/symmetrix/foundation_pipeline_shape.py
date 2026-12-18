@@ -212,12 +212,12 @@ def _static_program(model_data: Mapping[str, Any]) -> dict[str, Any]:
     _r1_l_max_rule("source_harmonics", source_l_max, 2)
     edge_count = (edge_l_max + 1) ** 2
     source_count = (source_l_max + 1) ** 2
-    # One channel per thread at the fixed 128-thread launch bound, and the
+    # One channel per thread at the 256-thread launch bound, and the
     # reverse schedule issues full-mask warp shuffles and lane atomics, so
     # every warp must be complete.
-    if channels > 128:
+    if channels > 256:
         raise ValueError(
-            f"foundation R1 channels: {channels} exceeds the 128-thread "
+            f"foundation R1 channels: {channels} exceeds the 256-thread "
             "stage launch bound (one channel per thread)"
         )
     if channels % 32 != 0:

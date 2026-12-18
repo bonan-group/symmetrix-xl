@@ -557,7 +557,9 @@ def _assert_response_leaves_the_unperturbed_results(
     atoms = _with_field(entry["atoms"], entry["field"])
     step = calculator_module._STAGED_RESPONSE_FIELD_STEP
     recorded = []
-    evaluate = PipelineSession.evaluate
+    # The calculator passes launch tuning directly to the foundation walk.
+    # The six field probes reach the same walk through session.evaluate().
+    evaluate = PipelineSession._evaluate_foundation
 
     def recording_evaluate(session, atoms, **kwargs):
         reduced = evaluate(session, atoms, **kwargs)
@@ -575,7 +577,7 @@ def _assert_response_leaves_the_unperturbed_results(
     )
     try:
         with monkeypatch.context() as patch:
-            patch.setattr(PipelineSession, "evaluate", recording_evaluate)
+            patch.setattr(PipelineSession, "_evaluate_foundation", recording_evaluate)
             calculator.calculate(atoms, properties=list(requested))
         with_property = _collect(calculator, requested)
 
@@ -595,7 +597,7 @@ def _assert_response_leaves_the_unperturbed_results(
         with monkeypatch.context() as patch:
             patch.setattr(
                 PipelineSession,
-                "evaluate",
+                "_evaluate_foundation",
                 lambda session, atoms, **kwargs: unperturbed,
             )
             calculator.calculate(atoms, properties=list(properties))
@@ -711,10 +713,10 @@ def test_staged_becs_passes_the_oracle_fixture(case, oracle_routes):
         )
 
 
-@pytest.mark.cuda
+@pytest.mark.gpu
 @pytest.mark.parametrize("case", _MACEFIELD_ORACLE_CASES)
 def test_staged_field_outputs_match_whole_module_on_the_device(case, oracle_routes):
-    """The staged field route's observables match whole-module on `sm_120`.
+    """The staged field route's observables match whole-module on the loaded GPU.
 
     `_staged_route_outputs` asserts the selected stage target, so this
     comparison runs against device-compiled stages rather than a host stage
@@ -722,13 +724,13 @@ def test_staged_field_outputs_match_whole_module_on_the_device(case, oracle_rout
     """
     staged = _outputs(oracle_routes, "staged", case, PROPERTIES)
     whole = _outputs(oracle_routes, "whole", case, PROPERTIES)
-    _assert_outputs_match(staged, whole, f"sm_120 {case}")
+    _assert_outputs_match(staged, whole, f"{_expected_staged_target()} {case}")
 
 
-@pytest.mark.cuda
+@pytest.mark.gpu
 @pytest.mark.parametrize("case", _MACEFIELD_ORACLE_CASES)
 def test_staged_polarizability_matches_whole_module_on_the_device(case, oracle_routes):
-    """The staged `polarizability` difference matches whole-module on `sm_120`."""
+    """The staged `polarizability` difference matches whole-module on the loaded GPU."""
     properties = ("polarization", "polarizability")
     staged = _outputs(oracle_routes, "staged", case, properties)
     whole = _outputs(oracle_routes, "whole", case, properties)
@@ -737,10 +739,10 @@ def test_staged_polarizability_matches_whole_module_on_the_device(case, oracle_r
     )
 
 
-@pytest.mark.cuda
+@pytest.mark.gpu
 @pytest.mark.parametrize("case", _MACEFIELD_ORACLE_CASES)
 def test_staged_becs_matches_whole_module_on_the_device(case, oracle_routes):
-    """The staged `becs` force difference matches whole-module on `sm_120`."""
+    """The staged `becs` force difference matches whole-module on the loaded GPU."""
     properties = ("forces", "becs")
     staged = _outputs(oracle_routes, "staged", case, properties)
     whole = _outputs(oracle_routes, "whole", case, properties)
@@ -1425,3 +1427,560 @@ def test_explicit_field_entry_uses_its_own_geometry_on_a_prepared_graph(
         positions_b = _prepared_entry_outputs(calculator, "positions", atoms_b, field)
         assert int(evaluator.factorized_graph_generation) == token
         _assert_outputs_match(positions_b, whole_b, "positions-after-explicit")
+
+
+# --- Staged MACEField alchemical message mixing ------------------------------
+
+
+def _synthetic_alchemical_macefield_model(atomic_numbers=(13, 7)):
+    """Self-contained v4 ``pre_linear_up`` MACEField model with strong signal."""
+    from foundation_stage_test_utils import _pipeline_capture_model
+
+    model = _pipeline_capture_model(atomic_numbers=atomic_numbers)
+    channels = model["num_channels"]
+    l_max_h = model["L_max"]
+    hidden_size = ((l_max_h + 1) ** 2) * channels
+    hidden_irreps = f"{channels}x0e+{channels}x1o"
+    rng = np.random.default_rng(1234)
+    # Scale radial/field/readout weights (including nonlinear readout_2 and
+    # H2 skip) so polarization, BECs, polarizability (second field derivative),
+    # forces, and stress are all strongly nonzero above FP32 noise.
+    for network in model["compact_radial"]["networks"].values():
+        for layer in network.get("layers", []):
+            if "weights" in layer:
+                layer["weights"] = [float(v) * 4.0 for v in layer["weights"]]
+    linear_up = []
+    for _ in range(l_max_h + 1):
+        mat = 0.8 * np.eye(channels, dtype=float) + rng.normal(
+            0.0, 0.08, (channels, channels)
+        )
+        linear_up.extend(mat.reshape(-1).tolist())
+    fw = rng.normal(0.0, 1.5, 2 * channels * channels).tolist()
+    lw = rng.normal(0.0, 1.5, 2 * channels * channels).tolist()
+    model["model_type"] = "MACEField"
+    model["symmetrix_format_version"] = 4
+    model["h1_affine_mode"] = "pre_linear_up"
+    model["h1_affine_version"] = 1
+    model["atomic_energies"] = [-1.75, -0.42]
+    model["readout_1_weights_for_H1_pre_linear_up"] = [
+        float(v) for v in rng.normal(0.0, 1.0, len(model.pop("readout_1_weights")))
+    ]
+    h2_skip = model.pop("H2_weights_for_H1")
+    model["H2_weights_for_H1_pre_linear_up"] = [
+        [float(v) for v in rng.normal(0.0, 0.25, len(row))] for row in h2_skip
+    ]
+    model["readout_2_weights_1"] = [
+        float(v) for v in rng.normal(0.0, 1.0, len(model["readout_2_weights_1"]))
+    ]
+    model["readout_2_weights_2"] = [
+        float(v) for v in rng.normal(0.0, 1.0, len(model["readout_2_weights_2"]))
+    ]
+    model["has_field_coupling"] = True
+    model["H1_product_weights"] = model["H1_weights"]
+    model["H1_linear_up_weights"] = linear_up
+    model["field_couplings"] = [
+        {
+            "field_feats_irreps_in1": hidden_irreps,
+            "field_feats_irreps_in2": "1x1o",
+            "field_feats_irreps_out": hidden_irreps,
+            "field_linear_irreps_in": hidden_irreps,
+            "field_linear_irreps_out": hidden_irreps,
+            "field_feats_output_mask": [1.0] * hidden_size,
+            "field_linear_output_mask": [1.0] * hidden_size,
+            "field_linear_bias": [],
+            "field_feats_weight": fw,
+            "field_linear_weight": lw,
+            "field_feats_instructions": [
+                {
+                    "i_in1": 0,
+                    "i_in2": 0,
+                    "i_out": 1,
+                    "connection_mode": "uvw",
+                    "path_weight": 1.0,
+                    "path_shape": [channels, 1, channels],
+                },
+                {
+                    "i_in1": 1,
+                    "i_in2": 0,
+                    "i_out": 0,
+                    "connection_mode": "uvw",
+                    "path_weight": 1.0,
+                    "path_shape": [channels, 1, channels],
+                },
+            ],
+            "field_linear_instructions": [
+                {
+                    "i_in": 0,
+                    "i_out": 0,
+                    "path_weight": 1.0,
+                    "path_shape": [channels, channels],
+                },
+                {
+                    "i_in": 1,
+                    "i_out": 1,
+                    "path_weight": 1.0,
+                    "path_shape": [channels, channels],
+                },
+            ],
+        }
+    ]
+    return model
+
+
+@pytest.fixture(scope="module")
+def synthetic_macefield_alchemical_path(tmp_path_factory):
+    path = (
+        tmp_path_factory.mktemp("macefield-alchemical-synthetic")
+        / "macefield_alchemical.json"
+    )
+    path.write_text(
+        json.dumps(_synthetic_alchemical_macefield_model(), separators=(",", ":"))
+    )
+    return path
+
+
+def _alchemical_field_atoms():
+    from ase import Atoms
+
+    # Asymmetric periodic cell with Al (13) and N (7) so polarization, BECs,
+    # polarizability, forces, and stress are all strongly nonzero.
+    return Atoms(
+        numbers=[13, 7, 13, 7],
+        positions=[
+            [0.10, 0.05, 0.00],
+            [1.65, 0.30, 0.25],
+            [0.45, 2.05, 1.55],
+            [2.10, 1.85, 1.90],
+        ],
+        cell=[[4.8, 0.2, 0.0], [0.1, 4.9, 0.15], [0.0, 0.1, 5.1]],
+        pbc=True,
+    )
+
+
+def test_staged_macefield_alchemical_endpoints_match_non_alchemical(
+    synthetic_macefield_alchemical_path,
+):
+    """Pure-species endpoints match non-alchemical staged MACEField on all keys."""
+    from symmetrix import Symmetrix
+    from symmetrix.mace_alchemical import ElementMixture
+
+    all_props = (
+        "energy",
+        "energies",
+        "node_energy",
+        "forces",
+        "stress",
+        "polarization",
+        "becs",
+        "polarizability",
+    )
+    field = np.array([0.02, -0.03, 0.04], dtype=np.float64)
+    base_atoms = _alchemical_field_atoms()
+    mixture = ElementMixture("Al", {"Al": 1.0, "N": 0.0})
+    mixed_calc = Symmetrix(
+        str(synthetic_macefield_alchemical_path),
+        dtype="float32",
+        streamed_edges="direct",
+        execution_profile="capacity",
+        neighbor_skin=0.0,
+        execution_pipeline="staged",
+        alchemical=mixture,
+    )
+    pure_calc = Symmetrix(
+        str(synthetic_macefield_alchemical_path),
+        dtype="float32",
+        streamed_edges="direct",
+        execution_profile="capacity",
+        neighbor_skin=0.0,
+        execution_pipeline="staged",
+    )
+    try:
+        for fractions, endpoint_z in (
+            ({"Al": 1.0, "N": 0.0}, 13),
+            ({"Al": 0.0, "N": 1.0}, 7),
+        ):
+            mixture.set_fractions(fractions)
+            mixed_atoms = _with_field(base_atoms, field)
+            mixed_calc.calculate(mixed_atoms, properties=list(all_props))
+            mixed = {k: np.array(mixed_calc.results[k], copy=True) for k in all_props}
+
+            pure_atoms = _with_field(base_atoms, field)
+            pure_atoms.numbers[pure_atoms.numbers == 13] = endpoint_z
+            pure_calc.calculate(pure_atoms, properties=list(all_props))
+            pure = {k: np.array(pure_calc.results[k], copy=True) for k in all_props}
+
+            assert mixed["becs"].shape == (len(base_atoms), 9)
+            assert mixed["polarizability"].shape == (9,)
+            assert mixed["node_energy"].shape == (len(base_atoms),)
+            assert mixed["polarization"].shape == (3,)
+            assert float(np.max(np.abs(pure["polarization"]))) > 1e-4
+            assert float(np.max(np.abs(pure["becs"]))) > 1e-3
+            assert float(np.max(np.abs(pure["polarizability"]))) > 1e-2
+
+            for key in ("energy", "energies", "node_energy"):
+                np.testing.assert_allclose(
+                    mixed[key],
+                    pure[key],
+                    rtol=1e-5,
+                    atol=2e-5,
+                    err_msg=f"{fractions} {key}",
+                )
+            for key in ("forces", "stress", "polarization"):
+                np.testing.assert_allclose(
+                    mixed[key],
+                    pure[key],
+                    rtol=1e-4,
+                    atol=2e-5,
+                    err_msg=f"{fractions} {key}",
+                )
+            np.testing.assert_allclose(
+                mixed["becs"],
+                pure["becs"],
+                rtol=2e-3,
+                atol=2e-3,
+                err_msg=f"{fractions} becs",
+            )
+            np.testing.assert_allclose(
+                mixed["polarizability"],
+                pure["polarizability"],
+                rtol=2e-3,
+                atol=5e-3,
+                err_msg=f"{fractions} polarizability",
+            )
+    finally:
+        mixed_calc.evaluator = None
+        pure_calc.evaluator = None
+
+
+def test_staged_macefield_alchemical_interior_derivatives_and_updates(
+    synthetic_macefield_alchemical_path,
+):
+    """Interior mixture matches finite-field dE/dE, dF/dE, dP/dE and dE/dr, dE/dstrain."""
+    from symmetrix import Symmetrix
+    from symmetrix.mace_alchemical import ElementMixture
+
+    all_props = (
+        "energy",
+        "energies",
+        "node_energy",
+        "forces",
+        "stress",
+        "polarization",
+        "becs",
+        "polarizability",
+    )
+    field = np.array([0.025, -0.015, 0.035], dtype=np.float64)
+    atoms = _with_field(_alchemical_field_atoms(), field)
+    mixture = ElementMixture("Al", {"Al": 0.35, "N": 0.65})
+    calc = Symmetrix(
+        str(synthetic_macefield_alchemical_path),
+        dtype="float32",
+        streamed_edges="direct",
+        execution_profile="capacity",
+        neighbor_skin=0.0,
+        execution_pipeline="staged",
+        alchemical=mixture,
+    )
+    try:
+        # 1. Evaluate all properties together and confirm unperturbed values
+        #    are preserved even after the 6 perturbed response calls.
+        calc.calculate(
+            atoms,
+            properties=[
+                "energy",
+                "energies",
+                "node_energy",
+                "forces",
+                "stress",
+                "polarization",
+            ],
+        )
+        unperturbed = {
+            k: np.array(calc.results[k], copy=True)
+            for k in (
+                "energy",
+                "energies",
+                "node_energy",
+                "forces",
+                "stress",
+                "polarization",
+            )
+        }
+        calc.calculate(atoms, properties=list(all_props))
+        combined = {k: np.array(calc.results[k], copy=True) for k in all_props}
+        for key in unperturbed:
+            np.testing.assert_allclose(
+                combined[key], unperturbed[key], rtol=1e-5, atol=1e-5, err_msg=key
+            )
+        assert combined["becs"].shape == (len(atoms), 9)
+        assert combined["polarizability"].shape == (9,)
+        assert calc.evaluator.alchemical_weights_active
+
+        # 2. Finite-field derivatives: polarization = -dE/dE_ext / V,
+        #    becs = dF/dE_ext, polarizability = dP/dE_ext / eps0.
+        volume = atoms.get_volume()
+        h_field = 1.0e-2
+        fd_pol = np.zeros(3, dtype=np.float64)
+        fd_becs = np.zeros((len(atoms), 3, 3), dtype=np.float64)
+        fd_alpha = np.zeros((3, 3), dtype=np.float64)
+        for axis in range(3):
+            probe_plus = field.copy()
+            probe_minus = field.copy()
+            probe_plus[axis] += h_field
+            probe_minus[axis] -= h_field
+            calc.calculate(
+                _with_field(atoms, probe_plus),
+                properties=["energy", "forces", "polarization"],
+            )
+            e_plus = float(calc.results["energy"])
+            f_plus = np.array(calc.results["forces"], copy=True)
+            p_plus = np.array(calc.results["polarization"], copy=True)
+
+            calc.calculate(
+                _with_field(atoms, probe_minus),
+                properties=["energy", "forces", "polarization"],
+            )
+            e_minus = float(calc.results["energy"])
+            f_minus = np.array(calc.results["forces"], copy=True)
+            p_minus = np.array(calc.results["polarization"], copy=True)
+
+            fd_pol[axis] = -(e_plus - e_minus) / (2.0 * h_field * volume)
+            fd_becs[:, axis, :] = (f_plus - f_minus) / (2.0 * h_field)
+            fd_alpha[:, axis] = (p_plus - p_minus) / (
+                2.0 * h_field * calc._macefield_eps0
+            )
+
+        assert float(np.max(np.abs(combined["polarization"]))) > 1e-4
+        assert float(np.max(np.abs(combined["becs"]))) > 1e-3
+        assert float(np.max(np.abs(combined["polarizability"]))) > 1e-2
+        np.testing.assert_allclose(
+            combined["polarization"], fd_pol, rtol=2e-3, atol=2e-5
+        )
+        np.testing.assert_allclose(
+            combined["becs"].reshape(len(atoms), 3, 3), fd_becs, rtol=5e-3, atol=5e-3
+        )
+        np.testing.assert_allclose(
+            combined["polarizability"].reshape(3, 3), fd_alpha, rtol=5e-3, atol=1e-2
+        )
+
+        # 3. Coordinate and strain finite differences under nonzero electric field.
+        h_pos = 1.0e-3
+        fd_forces = np.zeros((len(atoms), 3), dtype=np.float64)
+        for atom_idx in range(len(atoms)):
+            for comp in range(3):
+                plus = atoms.copy()
+                minus = atoms.copy()
+                plus.positions[atom_idx, comp] += h_pos
+                minus.positions[atom_idx, comp] -= h_pos
+                calc.calculate(plus, properties=["energy"])
+                ep = float(calc.results["energy"])
+                calc.calculate(minus, properties=["energy"])
+                em = float(calc.results["energy"])
+                fd_forces[atom_idx, comp] = -(ep - em) / (2.0 * h_pos)
+        force_scale = float(np.max(np.abs(combined["forces"])))
+        assert force_scale > 0.05
+        np.testing.assert_allclose(
+            combined["forces"], fd_forces, rtol=3e-3, atol=max(5e-4, 2e-3 * force_scale)
+        )
+
+        h_strain = 1.0e-3
+        base_cell = atoms.cell.array.copy()
+        fd_diag_stress = np.zeros(3, dtype=np.float64)
+        for axis in range(3):
+            plus_cell = base_cell.copy()
+            minus_cell = base_cell.copy()
+            plus_cell[:, axis] *= 1.0 + h_strain
+            minus_cell[:, axis] *= 1.0 - h_strain
+            plus = atoms.copy()
+            minus = atoms.copy()
+            plus.set_cell(plus_cell, scale_atoms=True)
+            minus.set_cell(minus_cell, scale_atoms=True)
+            calc.calculate(plus, properties=["energy"])
+            ep = float(calc.results["energy"])
+            calc.calculate(minus, properties=["energy"])
+            em = float(calc.results["energy"])
+            fd_diag_stress[axis] = (ep - em) / (2.0 * h_strain * volume)
+        stress_scale = float(np.max(np.abs(combined["stress"])))
+        np.testing.assert_allclose(
+            combined["stress"][:3],
+            fd_diag_stress,
+            rtol=5e-3,
+            atol=max(5e-4, 3e-3 * stress_scale),
+        )
+
+        # 4. Isolated mixed atoms: node_energy == 0 and energies == weighted E0s.
+        isolated = _with_field(atoms, field)
+        isolated.set_cell([30.0, 30.0, 30.0])
+        isolated.positions[:] = [
+            [0.0, 0.0, 0.0],
+            [15.0, 0.0, 0.0],
+            [0.0, 15.0, 0.0],
+            [15.0, 15.0, 0.0],
+        ]
+        calc.calculate(isolated, properties=["energy", "energies", "node_energy"])
+        # atomic_energies = [-1.75 (Al=13), -0.42 (N=7)]
+        expected_e0 = np.array(
+            [0.35 * -1.75 + 0.65 * -0.42, -0.42, 0.35 * -1.75 + 0.65 * -0.42, -0.42]
+        )
+        np.testing.assert_allclose(calc.results["energies"], expected_e0, atol=1e-5)
+        np.testing.assert_allclose(calc.results["node_energy"], 0.0, atol=1e-5)
+
+        # 5. set_fractions(...) live update invalidates cache and matches fresh calculator.
+        atoms.calc = calc
+        e_before = float(atoms.get_potential_energy())
+        mixture.set_fractions({"Al": 0.72, "N": 0.28})
+        calc.calculate(atoms, properties=list(all_props))
+        updated = {k: np.array(calc.results[k], copy=True) for k in all_props}
+        assert abs(float(updated["energy"]) - e_before) > 1e-2
+
+        fresh = Symmetrix(
+            str(synthetic_macefield_alchemical_path),
+            dtype="float32",
+            streamed_edges="direct",
+            execution_profile="capacity",
+            neighbor_skin=0.0,
+            execution_pipeline="staged",
+            alchemical=ElementMixture("Al", {"Al": 0.72, "N": 0.28}),
+        )
+        try:
+            fresh.calculate(atoms, properties=list(all_props))
+            for key in all_props:
+                np.testing.assert_allclose(
+                    updated[key], fresh.results[key], rtol=1e-4, atol=1e-4, err_msg=key
+                )
+        finally:
+            fresh.evaluator = None
+    finally:
+        calc.evaluator = None
+
+
+def test_staged_macefield_alchemical_lockstep_and_refusals(
+    synthetic_macefield_alchemical_path,
+):
+    """Lockstep control passes all macefield checkpoints; unsupported combos refuse."""
+    from symmetrix import FieldAwareCalculator, FieldContributionCalculator, Symmetrix
+    from symmetrix.mace_alchemical import ElementMixture
+    from symmetrix.pipeline import Pipeline
+    from symmetrix.pipeline_artifacts import AlchemicalGraph
+    from symmetrix.pipeline_compare import LockstepComparison
+    from symmetrix.policy import PolicyAdmissionError
+
+    field = np.array([0.02, -0.03, 0.04], dtype=np.float64)
+    atoms = _with_field(_alchemical_field_atoms(), field)
+    mixture = ElementMixture("Al", {"Al": 0.4, "N": 0.6})
+    target = _expected_staged_target()
+
+    # Build expanded AlchemicalGraph via calculator helper and verify LockstepComparison.
+    helper_calc = Symmetrix(
+        str(synthetic_macefield_alchemical_path),
+        dtype="float32",
+        streamed_edges="direct",
+        execution_profile="capacity",
+        neighbor_skin=0.0,
+        execution_pipeline="staged",
+        alchemical=mixture,
+    )
+    try:
+        mace_inputs = helper_calc._mace_inputs(atoms)
+        alch_graph = AlchemicalGraph(
+            inputs=mace_inputs,
+            topology=helper_calc._alchemical_topology,
+            slot_weights=tuple(mixture.weights),
+            version=mixture.version,
+        )
+    finally:
+        helper_calc.evaluator = None
+
+    import conftest
+
+    with (
+        conftest.pin_deterministic_host_r1_reverse(),
+        Pipeline(
+            synthetic_macefield_alchemical_path,
+            target=target,
+            precision="float32",
+            neighbor_skin=0.0,
+        ).prepare(atoms, electric_field=field, alchemical=alch_graph) as ref_session,
+        Pipeline(
+            synthetic_macefield_alchemical_path,
+            target=target,
+            precision="float32",
+            neighbor_skin=0.0,
+        ).prepare(atoms, electric_field=field, alchemical=alch_graph) as dev_session,
+        LockstepComparison(ref_session, dev_session) as run,
+    ):
+        report = run.run().to_dict()
+        assert report["ok"] is True, report.get("first_failure")
+        assert report["first_failure"] is None
+        assert "field_reverse" in ref_session.checkpoints
+        assert "readout_scalar_adjoint_injection" in ref_session.checkpoints
+
+    # Named refusals:
+    # 1. Whole-module MACEField + alchemical
+    with pytest.raises(ValueError, match="does not support field coupling"):
+        Symmetrix(
+            str(synthetic_macefield_alchemical_path),
+            dtype="float32",
+            execution_pipeline="whole-module",
+            alchemical=mixture,
+        )
+    # 2. Staged MACEField + alchemical + FP64
+    with pytest.raises(
+        (ValueError, PolicyAdmissionError), match="float32|FP32|float64"
+    ):
+        Symmetrix(
+            str(synthetic_macefield_alchemical_path),
+            dtype="float64",
+            execution_pipeline="staged",
+            alchemical=mixture,
+        )
+    # 3. Staged MACEField + alchemical + use_tiled_execution=True
+    with pytest.raises(
+        PolicyAdmissionError, match="one- and two-layer field-free standard MACE only"
+    ):
+        Symmetrix(
+            str(synthetic_macefield_alchemical_path),
+            dtype="float32",
+            streamed_edges="direct",
+            execution_profile="capacity",
+            execution_pipeline="staged",
+            use_tiled_execution=True,
+            alchemical=mixture,
+        )
+    # 4. FieldContributionCalculator and FieldAwareCalculator refuse alchemical
+    alch_field_calc = Symmetrix(
+        str(synthetic_macefield_alchemical_path),
+        dtype="float32",
+        streamed_edges="direct",
+        execution_profile="capacity",
+        neighbor_skin=0.0,
+        execution_pipeline="staged",
+        alchemical=mixture,
+    )
+    plain_field_calc = Symmetrix(
+        str(synthetic_macefield_alchemical_path),
+        dtype="float32",
+        streamed_edges="direct",
+        execution_profile="capacity",
+        neighbor_skin=0.0,
+        execution_pipeline="staged",
+    )
+    try:
+        with pytest.raises(
+            ValueError,
+            match="FieldContributionCalculator does not support alchemical execution",
+        ):
+            FieldContributionCalculator(alch_field_calc)
+        with pytest.raises(
+            ValueError,
+            match="FieldAwareCalculator does not support alchemical execution",
+        ):
+            FieldAwareCalculator(alch_field_calc, plain_field_calc)
+        with pytest.raises(
+            ValueError,
+            match="FieldAwareCalculator does not support alchemical execution",
+        ):
+            FieldAwareCalculator(plain_field_calc, alch_field_calc)
+    finally:
+        alch_field_calc.evaluator = None
+        plain_field_calc.evaluator = None

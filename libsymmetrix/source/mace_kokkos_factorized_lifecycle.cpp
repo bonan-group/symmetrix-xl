@@ -702,7 +702,11 @@ std::uint64_t MACEKokkos<Precision>::prepare_factorized_graph(
         && prepared_neigh_indices == execution_prepared_neigh_indices_host
         && prepared_neigh_types == execution_prepared_neigh_types_host
         && !factorized_schedule_dirty;
-    if (same_identity) {
+    // CSR identity omits segment boundaries and the physical-to-virtual map.
+    // Retained weighted batches stream positions without calling prepare again.
+    const bool weighted_batch = alchemical_weights_active()
+        && factorized_prepared_batch_graph_generation != 0;
+    if (same_identity && !weighted_batch) {
         factorized_last_graph_prepare_ms = std::chrono::duration<double,std::milli>(
             std::chrono::steady_clock::now()-start).count();
         return factorized_prepared_graph_generation;
@@ -959,25 +963,42 @@ void MACEKokkos<Precision>::validate_alchemical_execution() const
         throw std::invalid_argument(
             "staged alchemical requires an admitted stage bundle");
     if (!compact_radial_model
-        || num_interactions != 2 || single_layer_readout || has_field_coupling)
+        || num_interactions != 2 || single_layer_readout
+        || first_interaction_residual)
         throw std::invalid_argument(
-            "Alchemical coefficients require a standard compact two-interaction MACE model.");
-    if (available_heads.size() > 1)
+            "Alchemical coefficients require a standard compact two-interaction MACE or MACEField model.");
+    if (has_field_coupling) {
+        if (!direct_foundation_pipeline_enabled || !foundation_pipeline_ready())
+            throw std::invalid_argument(
+                "Alchemical MACEField execution requires the staged foundation pipeline.");
+        if (!h1_affine_pre_linear_up())
+            throw std::invalid_argument(
+                "Alchemical MACEField execution requires the pre_linear_up H1 basis.");
+        if constexpr (!std::is_same_v<Precision, float>)
+            throw std::invalid_argument(
+                "Alchemical MACEField staged execution supports FP32 evaluators only.");
+    } else if (h1_affine_pre_linear_up()) {
         throw std::invalid_argument(
-            "Alchemical coefficients do not support multi-head models.");
+            "Alchemical execution does not support pre_linear_up H1 maps on non-field models.");
+    }
+    if (available_heads.size() > 1 && selected_head.empty())
+        throw std::invalid_argument(
+            "Alchemical coefficients require one selected prediction head.");
     if (single_layer_tiled_plan_active || dual_layer_tiled_plan_active)
         throw std::invalid_argument(
             "Alchemical coefficients do not support tiled fixed-workspace execution.");
-    if (!r0_supports_low_memory())
-        throw std::invalid_argument(
-            "Alchemical coefficients require a state-free builtin v2 or generated R0 "
-            "operator; generic and v1 R0 execution are unsupported.");
     if (execution_parameter_gradients_enabled || factorized_observer_enabled)
         throw std::invalid_argument(
             "Alchemical coefficients do not support parameter gradients or execution observers.");
-    if (!use_factorized_direct_inference())
-        throw std::invalid_argument(
-            "Alchemical coefficients require a loaded direct RTC artifact without fallback.");
+    if (!direct_foundation_pipeline_enabled) {
+        if (!r0_supports_low_memory())
+            throw std::invalid_argument(
+                "Alchemical coefficients require a state-free builtin v2 or generated R0 "
+                "operator; generic and v1 R0 execution are unsupported.");
+        if (!use_factorized_direct_inference())
+            throw std::invalid_argument(
+                "Alchemical coefficients require a loaded direct RTC artifact without fallback.");
+    }
     if (factorized_prepared_graph_generation == 0 || factorized_schedule_dirty)
         throw std::invalid_argument(
             "Alchemical coefficients require a current prepared graph.");
@@ -1050,6 +1071,22 @@ void MACEKokkos<Precision>::set_alchemical_weights(
     alchemical_edge_weights = std::move(candidate_edges);
     // The gathered stream holds the previous coefficients: the next walk
     // re-gathers them instead of serving this update stale.
+    foundation_pipeline_active_stream_valid = false;
+    invalidate_factorized_operator_benchmark();
+    factorized_completed_evaluation_epoch = 0;
+    factorized_completed_evaluation_graph_generation = 0;
+}
+
+template <typename Precision>
+void MACEKokkos<Precision>::clear_alchemical_weights()
+{
+    if (!alchemical_weights_active())
+        return;
+    factorized_execution_space.fence("Clear alchemical graph coefficients");
+    alchemical_node_weights = {};
+    alchemical_edge_weights = {};
+    foundation_pipeline_edge_weights = {};
+    foundation_pipeline_node_weights = {};
     foundation_pipeline_active_stream_valid = false;
     invalidate_factorized_operator_benchmark();
     factorized_completed_evaluation_epoch = 0;
@@ -3830,9 +3867,12 @@ void MACEKokkos<Precision>::prepare_prepared_factorized_positions(
     foundation_pipeline_positions_geometry_generation = 0;
     update_prepared_factorized_positions_geometry(
         factorized_prepared_graph_generation, positions);
-    factorized_execution_space.fence(
-        "Native prepared factorized positions preparation");
-    validate_prepared_factorized_positions_geometry();
+    if (!(direct_foundation_pipeline_enabled
+            && factorized_prepared_geometry_segmented)) {
+        factorized_execution_space.fence(
+            "Native prepared factorized positions preparation");
+        validate_prepared_factorized_positions_geometry();
+    }
     foundation_pipeline_positions_geometry_generation =
         factorized_prepared_graph_generation;
 }

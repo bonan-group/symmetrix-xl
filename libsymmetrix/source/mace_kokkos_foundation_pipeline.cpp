@@ -36,21 +36,16 @@
 
 namespace {
 
-// The staged field route exists only for the two-interaction v4
-// `pre_linear_up` basis. A field model's readout and H1->H2 skip consume
-// P*M0 + field, which no map on M0 alone can represent, so the split
-// P -> field -> U legs are the only inverse-free form; field coupling without
-// that basis and that basis without field coupling are both refused. The
-// single-layer route implements neither field coupling nor the v4 basis — the
-// schema refuses pre_linear_up on single-layer models today, but admission is
-// not the place to rely on that.
-bool foundation_pipeline_field_shape(
+// Both additive H1 paths feed the readout before linear_up. The
+// single-layer contract has no split basis or second interaction.
+bool foundation_pipeline_h1_shape(
     const bool single_layer, const bool field_coupling,
-    const bool pre_linear_up)
+    const bool residual, const bool pre_linear_up)
 {
-    return single_layer
-        ? (!field_coupling && !pre_linear_up)
-        : field_coupling == pre_linear_up;
+    if (single_layer)
+        return !field_coupling && !pre_linear_up;
+    return !(field_coupling && residual)
+        && (field_coupling || residual) == pre_linear_up;
 }
 
 std::size_t checked_product(std::initializer_list<std::size_t> values)
@@ -913,7 +908,8 @@ std::size_t pipeline_workspace_bytes(
     const std::size_t nodes, const std::size_t active_types,
     const std::size_t phi_components, const std::size_t hidden_components,
     const std::size_t field_paths, const std::size_t field_components,
-    const bool field_coupling, const bool single_layer, const bool reuse,
+    const bool field_coupling, const bool split_h1,
+    const bool single_layer, const bool reuse,
     const std::size_t scalar_size)
 {
     const std::size_t phi0 = checked_product(
@@ -937,11 +933,12 @@ std::size_t pipeline_workspace_bytes(
         checked_product({2u, phi0}), checked_product({a_slabs, a0}),
         checked_product({4u, m0}), checked_product({2u, phi1}),
         checked_product({scalar_slabs, scalar}),
-        // Four H1 slabs exist only for a field-coupled model: S0, S1, S1_adj
-        // and the field reverse's S0_adj output. The GEMM-structured field
+        // Split H1 uses S1 and S1_adj. Field composition additionally
+        // needs S0 and S0_adj. The GEMM-structured field
         // legs add one forward Z_p and one reverse angular-mix temp per
         // compiled path, each holding capacity_nodes*(2*L_max+1)*channels.
-        field_coupling ? checked_product({4u, m0}) : std::size_t(0),
+        split_h1 ? checked_product({2u, m0}) : std::size_t(0),
+        field_coupling ? checked_product({2u, m0}) : std::size_t(0),
         field_coupling ? checked_product({2u, field_paths, field_components,
             nodes,
             static_cast<std::size_t>(topology.channels)})
@@ -1585,8 +1582,9 @@ __device__ __forceinline__ unsigned foundation_pipeline_edge_warp_match(
     const int key)
 {
 #if defined(KOKKOS_ENABLE_HIP)
-    const unsigned long long base =
-        static_cast<unsigned long long>((threadIdx.x & 63u) & ~31u);
+    // Block threads 32..63 start a new wave on wave32 devices. Their
+    // match mask occupies the low bits again, unlike the upper half of wave64.
+    const unsigned base = __lane_id() & ~31u;
     const unsigned long long group = 0xffffffffull << base;
     const unsigned long long peers = __match_any_sync(group, key);
     return static_cast<unsigned>((peers >> base) & 0xffffffffull);
@@ -2419,23 +2417,28 @@ void MACEKokkos<Precision>::set_direct_foundation_pipeline(const bool enabled)
         ? compact_radial_model && !compact_radial_model->has_R1()
         : num_interactions == 2 && !single_layer_readout
             && compact_radial_model && compact_radial_model->has_R1();
+    const bool l_max_hidden_ok =
+        has_field_coupling ? (L_max == 1 || L_max == 2) : (L_max >= 0 && L_max <= 2);
     if (!interaction_shape
         || l_max < 0 || l_max > 3
-        || (L_max != 1 && L_max != 2)
-        || !foundation_pipeline_field_shape(
-            single_layer, has_field_coupling, h1_affine_pre_linear_up())
-        || first_interaction_residual
+        || !l_max_hidden_ok
+        || !foundation_pipeline_h1_shape(
+            single_layer, has_field_coupling, first_interaction_residual,
+            h1_affine_pre_linear_up())
         || !compact_radial_model)
         throw std::invalid_argument(
             num_interactions == 1
                 ? "Single-layer direct_foundation_pipeline requires field-free "
-                  "MACE with edge l_max in 0..3, L_max in (1, 2), compact R0, "
-                  "no R1 or residual, and no pre_linear_up basis."
+                  "MACE with edge l_max in 0..3, L_max in 0..2, compact R0, "
+                  "no R1, and no pre_linear_up basis."
                 : "direct_foundation_pipeline requires a two-interaction MACE "
-                  "with edge l_max in 0..3, L_max in (1, 2), compact R0/R1, "
-                  "no first-layer residual, and field coupling only with the "
-                  "pre_linear_up H1 basis (and pre_linear_up only with field "
-                  "coupling).");
+                  "with edge l_max in 0..3, L_max in 0..2 (or 1..2 with field "
+                  "coupling), compact R0/R1, and the pre_linear_up H1 basis "
+                  "exactly for field coupling or a first-layer residual "
+                  "(mutually exclusive).");
+    if (num_channels <= 0 || num_channels > 256 || num_channels % 32 != 0)
+        throw std::invalid_argument(
+            "Foundation pipeline channels must be a positive multiple of 32 up to 256.");
     // Declared topology becomes model-derived at admission: channels are the
     // supported second-shape delta, the basis/output widths follow the
     // model's projected radial tables, and the edge harmonics follow the
@@ -2727,7 +2730,7 @@ void MACEKokkos<Precision>::load_foundation_pipeline_bundle_impl(
             // must equal it, exactly as channels must.
             || payload.value("readout_hidden", foundation_stage_topology.readout_hidden)
                 != foundation_stage_topology.readout_hidden
-            || payload.value("correlation", 0) != 3
+            || payload.value("correlation", 0) != m0_correlation
             || payload.value("atomic_numbers", std::vector<int>{})
                 != atomic_numbers_host)
             throw std::invalid_argument(
@@ -3552,7 +3555,7 @@ MACEKokkos<Precision>::foundation_pipeline_report() const
                 static_cast<std::size_t>(num_LM),
                 static_cast<std::size_t>(std::max(num_field_paths, 0)),
                 static_cast<std::size_t>(2*L_max+1),
-                has_field_coupling, num_interactions == 1,
+                has_field_coupling, h1_affine_pre_linear_up(), num_interactions == 1,
                 use_foundation_adjoint_reuse(), sizeof(Precision)),
             foundation_active_stream_bytes(logical_nodes,
                 execution_prepared_neigh_indices.extent(0),
@@ -3710,7 +3713,7 @@ std::size_t MACEKokkos<Precision>::foundation_pipeline_workspace_estimate(
         static_cast<std::size_t>(num_LM),
         static_cast<std::size_t>(std::max(num_field_paths, 0)),
         static_cast<std::size_t>(2*L_max+1),
-        has_field_coupling, num_interactions == 1,
+        has_field_coupling, h1_affine_pre_linear_up(), num_interactions == 1,
         use_foundation_adjoint_reuse(), sizeof(Precision)),
         foundation_active_stream_bytes(nodes,
             capacity_edges,
@@ -3802,7 +3805,8 @@ std::size_t MACEKokkos<Precision>::
     const std::size_t receivers = static_cast<std::size_t>(num_receivers);
     return foundation_pipeline_workspace_estimate_tiled_terms(
         receivers, receivers, slab_rows, tile_edge_bound, receivers,
-        static_cast<std::size_t>(std::max(num_feature_nodes, 0)), false);
+        static_cast<std::size_t>(std::max(num_feature_nodes, 0)),
+        alchemical_weights_active());
 }
 
 template <typename Precision>
@@ -3827,7 +3831,7 @@ std::size_t MACEKokkos<Precision>::
             static_cast<std::size_t>(num_LM),
             static_cast<std::size_t>(std::max(num_field_paths, 0)),
             static_cast<std::size_t>(2*L_max+1),
-            has_field_coupling, num_interactions == 1,
+            has_field_coupling, h1_affine_pre_linear_up(), num_interactions == 1,
             false, sizeof(Precision)),
         // The four node-indexed scalar rows (density dots and inverse
         // densities) are graph-sized even while the slabs are the tile;
@@ -3860,11 +3864,13 @@ std::size_t MACEKokkos<Precision>::
             sizeof(Precision)),
         // The cursor's per-edge explicit geometry staging (3 doubles of
         // direction plus 1 double of radius per edge) rides the same
-        // extent, and the alchemical edge weights join while they are
-        // bound.
+        // extent, and the alchemical edge and node weights join while they
+        // are bound (tile-sized edge weights and graph-sized node weights).
         checked_product({edges, 4u, sizeof(double)}),
         alchemical_weights_bound
             ? checked_product({edges, sizeof(double)}) : std::size_t(0),
+        alchemical_weights_bound
+            ? checked_product({receivers, sizeof(double)}) : std::size_t(0),
         map_bytes});
 }
 
@@ -3938,7 +3944,8 @@ std::size_t MACEKokkos<Precision>::
         int_bytes(foundation_pipeline_neighbor_offsets),
         int_bytes(foundation_pipeline_active_counts),
         int_bytes(foundation_pipeline_row_to_node),
-        int_bytes(foundation_pipeline_node_to_row)});
+        int_bytes(foundation_pipeline_node_to_row),
+        double_bytes(foundation_pipeline_node_weights)});
     const std::size_t edge_bytes = checked_sum({
         int_bytes(foundation_pipeline_active_neigh_indices),
         int_bytes(foundation_pipeline_source_rows),
@@ -4553,32 +4560,66 @@ void MACEKokkos<Precision>::run_foundation_pipeline_zbl_tile(
         KOKKOS_LAMBDA (const int row) {
             tile_offsets(row) -= first_edge;
         });
-    zbl.template compute_ZBL_foundation<Precision>(
-        factorized_execution_space, rows,
-        Kokkos::subview(foundation_pipeline_row_to_node,
-            Kokkos::make_pair(
-                static_cast<std::size_t>(tile.row_begin),
-                static_cast<std::size_t>(
-                    tile.row_begin+tile.row_count))),
-        execution_prepared_node_types,
-        execution_prepared_feature_types, atomic_numbers,
-        tile_offsets,
-        // The stream's per-edge views hold this tile's edges from zero: the
-        // tile's slice is the whole allocation, and the rebased offsets
-        // above index it.
-        Kokkos::subview(foundation_pipeline_active_neigh_indices,
-            Kokkos::make_pair(
-                std::size_t(0),
-                static_cast<std::size_t>(tile_edges))),
-        Kokkos::subview(foundation_pipeline_geometry,
-            Kokkos::make_pair(
-                std::size_t(0),
-                static_cast<std::size_t>(4*tile_edges))),
-        Kokkos::subview(foundation_pipeline_directed_forces,
-            Kokkos::make_pair(
-                std::size_t(0),
-                static_cast<std::size_t>(3*tile_edges))),
-        node_energies, has_zbl);
+    if (alchemical_weights_active()) {
+        zbl.template compute_ZBL_foundation_weighted<Precision>(
+            factorized_execution_space, rows,
+            Kokkos::subview(foundation_pipeline_row_to_node,
+                Kokkos::make_pair(
+                    static_cast<std::size_t>(tile.row_begin),
+                    static_cast<std::size_t>(
+                        tile.row_begin+tile.row_count))),
+            execution_prepared_node_types, atomic_numbers,
+            tile_offsets,
+            Kokkos::subview(foundation_pipeline_active_neigh_indices,
+                Kokkos::make_pair(
+                    std::size_t(0),
+                    static_cast<std::size_t>(tile_edges))),
+            Kokkos::subview(foundation_pipeline_geometry,
+                Kokkos::make_pair(
+                    std::size_t(0),
+                    static_cast<std::size_t>(4*tile_edges))),
+            Kokkos::subview(foundation_pipeline_edge_weights,
+                Kokkos::make_pair(
+                    std::size_t(0),
+                    static_cast<std::size_t>(tile_edges))),
+            Kokkos::subview(foundation_pipeline_node_weights,
+                Kokkos::make_pair(
+                    static_cast<std::size_t>(tile.row_begin),
+                    static_cast<std::size_t>(
+                        tile.row_begin+tile.row_count))),
+            Kokkos::subview(foundation_pipeline_directed_forces,
+                Kokkos::make_pair(
+                    std::size_t(0),
+                    static_cast<std::size_t>(3*tile_edges))),
+            node_energies, has_zbl);
+    } else {
+        zbl.template compute_ZBL_foundation<Precision>(
+            factorized_execution_space, rows,
+            Kokkos::subview(foundation_pipeline_row_to_node,
+                Kokkos::make_pair(
+                    static_cast<std::size_t>(tile.row_begin),
+                    static_cast<std::size_t>(
+                        tile.row_begin+tile.row_count))),
+            execution_prepared_node_types,
+            execution_prepared_feature_types, atomic_numbers,
+            tile_offsets,
+            // The stream's per-edge views hold this tile's edges from zero: the
+            // tile's slice is the whole allocation, and the rebased offsets
+            // above index it.
+            Kokkos::subview(foundation_pipeline_active_neigh_indices,
+                Kokkos::make_pair(
+                    std::size_t(0),
+                    static_cast<std::size_t>(tile_edges))),
+            Kokkos::subview(foundation_pipeline_geometry,
+                Kokkos::make_pair(
+                    std::size_t(0),
+                    static_cast<std::size_t>(4*tile_edges))),
+            Kokkos::subview(foundation_pipeline_directed_forces,
+                Kokkos::make_pair(
+                    std::size_t(0),
+                    static_cast<std::size_t>(3*tile_edges))),
+            node_energies, has_zbl);
+    }
 }
 
 template <typename Precision>
@@ -4763,15 +4804,14 @@ void MACEKokkos<Precision>::run_tiled_foundation_pipeline_evaluation(
             "Foundation pipeline execution requires "
             +std::string(foundation_pipeline_precision_policy)+".");
     } else {
-        // Two families: one- and two-layer field-free standard MACE with
-        // no LES section and no alchemical weights. The refusal is by name
-        // and precedes every walk structure; the refused model's untiled
-        // routes are unchanged. The extractor pins the interaction count to
-        // the readout contract, so the count clause below is the second
-        // line of defence behind the calculator's own family gate.
+        // Two families: one- and two-layer field-free standard MACE with no
+        // LES section (alchemical weights are admitted on two-layer standard
+        // MACE only). The refusal is by name and precedes every walk
+        // structure; the refused model's untiled routes are unchanged.
         if ((num_interactions != 1 && num_interactions != 2)
-            || has_field_coupling || has_les_section
-            || alchemical_weights_active())
+            || has_field_coupling || first_interaction_residual || has_les_section
+            || (alchemical_weights_active()
+                && (num_interactions != 2 || single_layer_readout)))
             throw std::invalid_argument(
                 "the staged tiled walk serves one- and two-layer field-free "
                 "standard MACE only");
@@ -5349,17 +5389,15 @@ void MACEKokkos<Precision>::ensure_foundation_pipeline_workspace(
         foundation_pipeline_m1_adj = Kokkos::View<Precision*>("foundation m1 adj", scalar_slab);
     foundation_pipeline_m0_scalar_adj = Kokkos::View<Precision*>(
         "foundation m0 scalar adj", scalar_slab);
-    if (has_field_coupling) {
-        // Field models split the H1 leg into S0 = M0*P_l, S1 = S0 + field and
-        // S2 = S1*U_l, and reverse it through distinct S1_adj/S0_adj buffers.
-        // Field-free models allocate none of them, keeping the sequence above
-        // byte-identical.
-        foundation_pipeline_h1_pre_field = Kokkos::View<Precision*>(
-            "foundation h1 pre field", m0_slab);
+    if (h1_affine_pre_linear_up()) {
         foundation_pipeline_h1_pre_linear_up = Kokkos::View<Precision*>(
             "foundation h1 pre linear up", m0_slab);
         foundation_pipeline_h1_pre_adj = Kokkos::View<Precision*>(
             "foundation h1 pre adj", m0_slab);
+    }
+    if (has_field_coupling) {
+        foundation_pipeline_h1_pre_field = Kokkos::View<Precision*>(
+            "foundation h1 pre field", m0_slab);
         foundation_pipeline_h1_pre_product_adj = Kokkos::View<Precision*>(
             "foundation h1 pre product adj", m0_slab);
         // One forward Z_p and one reverse angular-mix temp per compiled path.
@@ -5545,6 +5583,14 @@ void MACEKokkos<Precision>::shrink_foundation_pipeline_edge_stream(
     if (foundation_pipeline_deterministic_variant_loaded())
         foundation_pipeline_source_row_edges = Kokkos::View<int*>(
             "foundation source row edges", capacity);
+    if (alchemical_weights_active()) {
+        foundation_pipeline_edge_weights = capacity > 0
+            ? Kokkos::View<double*>("foundation edge weights", capacity)
+            : Kokkos::View<double*>();
+    } else {
+        foundation_pipeline_edge_weights = {};
+        foundation_pipeline_node_weights = {};
+    }
     foundation_pipeline_workspace_capacity_edges = capacity;
     foundation_pipeline_active_stream_valid = false;
     foundation_pipeline_workspace_bytes =
@@ -5712,16 +5758,24 @@ void MACEKokkos<Precision>::prepare_foundation_pipeline_active_stream(
                 throw std::invalid_argument(
                     "Alchemical coefficient extents must match the prepared "
                     "nodes and edges.");
+            const std::size_t weight_edge_capacity =
+                static_cast<std::size_t>(std::max(0, edge_capacity));
             if (foundation_pipeline_edge_weights.extent(0)
-                    != static_cast<std::size_t>(num_edges))
-                foundation_pipeline_edge_weights = Kokkos::View<double*>(
-                    "foundation edge weights",
-                    static_cast<std::size_t>(num_edges));
+                    != weight_edge_capacity)
+                foundation_pipeline_edge_weights = weight_edge_capacity > 0
+                    ? Kokkos::View<double*>(
+                        "foundation edge weights", weight_edge_capacity)
+                    : Kokkos::View<double*>();
             if (foundation_pipeline_node_weights.extent(0)
                     != static_cast<std::size_t>(num_nodes))
                 foundation_pipeline_node_weights = Kokkos::View<double*>(
                     "foundation node weights",
                     static_cast<std::size_t>(num_nodes));
+        } else {
+            if (foundation_pipeline_edge_weights.extent(0) != 0)
+                foundation_pipeline_edge_weights = {};
+            if (foundation_pipeline_node_weights.extent(0) != 0)
+                foundation_pipeline_node_weights = {};
         }
         const auto execution_space = factorized_execution_space;
         const bool positions_mode = positions_geometry;
@@ -6464,15 +6518,17 @@ void MACEKokkos<Precision>::prepare_foundation_pipeline_active_stream(
                 }
             });
 #endif
-        if (weighted) {
+        if (weighted && !reuse_offsets) {
             // Node weights are indexed by node; the packet hands stages the
-            // pipeline-row order through row_to_node.
+            // pipeline-row order through row_to_node. Populate all rows once
+            // when offsets are built (untiled fill or tiled carving) so global
+            // node weights stay valid across every tile pass.
             const auto compact_node_weights = foundation_pipeline_node_weights;
             const auto alchemical_nodes = alchemical_node_weights;
             Kokkos::parallel_for(
                 "Foundation pipeline node weights",
                 Kokkos::RangePolicy<std::remove_cv_t<decltype(execution_space)>>(
-                    execution_space, window_begin, window_begin+window_count),
+                    execution_space, 0, num_nodes),
                 KOKKOS_LAMBDA (const int row) {
                     compact_node_weights(row) = alchemical_nodes(row_to_node(row));
                 });
@@ -6608,16 +6664,15 @@ bool MACEKokkos<Precision>::foundation_pipeline_admitted(
         static_cast<std::size_t>(foundation_stage_topology.channels)});
     if (num_channels != foundation_stage_topology.channels
         || (l_max+1)*(l_max+1) != foundation_stage_topology.edge_harmonics
-        || (L_max != 1 && L_max != 2)
-        || !foundation_pipeline_field_shape(
+        || (has_field_coupling ? (L_max != 1 && L_max != 2) : (L_max < 0 || L_max > 2))
+        || !foundation_pipeline_h1_shape(
             num_interactions == 1, has_field_coupling,
-            h1_affine_pre_linear_up())
+            first_interaction_residual, h1_affine_pre_linear_up())
         || single_layer_tiled_plan_active || dual_layer_tiled_plan_active
         || phi1_policy != Phi1Policy::retained
         || harmonic_storage_policy != HarmonicStoragePolicy::retained
         || use_y_only_direct_harmonics()
-        || first_interaction_residual
-        || (has_field_coupling
+        || (h1_affine_pre_linear_up()
             && (H1_product_weights.extent(0) != static_cast<std::size_t>(L_max+1)
                 || H1_product_weights_trans.extent(0) != static_cast<std::size_t>(L_max+1)
                 || H1_linear_up_weights.extent(0) != static_cast<std::size_t>(L_max+1)
@@ -6883,6 +6938,17 @@ void MACEKokkos<Precision>::execute_foundation_pipeline_impl(
         const FoundationGemmPolicy declined_gemm_policy =
             select_declined_foundation_gemm_policy(
                 gemm_policy, execution_space);
+        // HIP: the A1 projections join the whole-product GEMM batch. The
+        // batched kernel serves plain [k, n] weight tables only, so the
+        // reverse leg emits the pre-transposed table (the table the host
+        // KokkosTile arm already reads). CUDA keeps its per-product BLAS
+        // calls and the "T" reading of the forward table, so its results
+        // stay bit-identical; a CPU build compiles the host policy table.
+#if defined(KOKKOS_ENABLE_HIP)
+        constexpr bool a1_gemm_batched = true;
+#else
+        constexpr bool a1_gemm_batched = false;
+#endif
         std::vector<FoundationGemmProduct<Precision>> gemm_products;
         std::vector<FoundationGemmProduct<Precision>> gemm_cblas_blocks;
         std::vector<FoundationGemmProduct<Precision>> gemm_unserved;
@@ -7196,7 +7262,31 @@ void MACEKokkos<Precision>::execute_foundation_pipeline_impl(
             run_h1_slab_gemm(
                 "Foundation pipeline H1 product forward GEMM",
                 foundation_pipeline_m0.data(), H1_product_weights.data(),
-                foundation_pipeline_h1_pre_field.data());
+                has_field_coupling ? foundation_pipeline_h1_pre_field.data()
+                                   : foundation_pipeline_h1_pre_linear_up.data());
+        };
+        const auto add_h1_residual = [&] {
+            const auto target = h1_slab_index(
+                single_layer_readout ? foundation_pipeline_h1.data()
+                                     : foundation_pipeline_h1_pre_linear_up.data());
+            const auto residual = single_layer_readout
+                ? H1_first_residual_fused_weights : H1_first_residual_weights;
+            const auto types = execution_prepared_node_types;
+            const auto permutation = foundation_pipeline_row_to_node;
+            const int channels = num_channels;
+            const int components = num_LM;
+            Kokkos::parallel_for(
+                "Foundation pipeline H1 first residual",
+                Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace,
+                    Kokkos::IndexType<std::size_t>>(execution_space, 0,
+                    static_cast<std::size_t>(num_nodes)*components*channels),
+                KOKKOS_LAMBDA (const std::size_t index) {
+                    const int channel = index%channels;
+                    const int lm = (index/channels)%components;
+                    const int row = index/channels/components;
+                    target(row, lm, channel) +=
+                        residual(types(permutation(row)), lm, channel);
+                });
         };
         const auto compute_h1_field = [&] {
             const std::size_t channels = static_cast<std::size_t>(
@@ -7353,6 +7443,24 @@ void MACEKokkos<Precision>::execute_foundation_pipeline_impl(
             // destination, and before the in-place copy-out rewrites S1_adj.
             const auto field_partial =
                 foundation_pipeline_field_adjoint_partial;
+            const bool segmented_field = factorized_prepared_geometry_segmented;
+            if (segmented_field) {
+                const std::size_t row_adj_entries =
+                    3*static_cast<std::size_t>(num_nodes);
+                if (foundation_pipeline_field_row_adj.extent(0) < row_adj_entries)
+                    Kokkos::realloc(
+                        Kokkos::WithoutInitializing,
+                        foundation_pipeline_field_row_adj, row_adj_entries);
+                Kokkos::deep_copy(
+                    execution_space,
+                    Kokkos::subview(
+                        foundation_pipeline_field_row_adj,
+                        Kokkos::make_pair(std::size_t(0), row_adj_entries)),
+                    0.0);
+            }
+            const auto row_field_adj = foundation_pipeline_field_row_adj;
+            const int num_entries = coupling.num_field_angular_entries;
+            const int num_ch = foundation_stage_topology.channels;
             for (int path=0; path<num_field_paths; ++path) {
                 const int l_in = field_path_input_l[
                     static_cast<std::size_t>(path)];
@@ -7360,17 +7468,63 @@ void MACEKokkos<Precision>::execute_foundation_pipeline_impl(
                     static_cast<std::size_t>(path)];
                 const std::size_t rows =
                     static_cast<std::size_t>(num_nodes)*(2*l_in+1);
+                const Kokkos::View<const Precision*> path_z(
+                    foundation_pipeline_field_z.data()
+                        +static_cast<std::size_t>(path)*path_stride,
+                    rows*channels);
                 symmetrix::mace_h1::field_H1_field_adjoint_reduce<Precision>(
                     execution_space, num_nodes, path, l_in, l_out,
                     foundation_stage_topology.channels, adjoint_in,
-                    Kokkos::View<const Precision*>(
-                        foundation_pipeline_field_z.data()
-                            +static_cast<std::size_t>(path)*path_stride,
-                        rows*channels),
+                    path_z,
                     electric_field, coupling, path_tables,
                     Kokkos::View<double*>(
                         field_partial.data()
                             +static_cast<std::size_t>(3*path), 3));
+                if (segmented_field && num_nodes > 0) {
+                    const int input_components = 2*l_in+1;
+                    const int output_components = 2*l_out+1;
+                    const int input_lm_offset = l_in*l_in;
+                    const int output_lm_offset = l_out*l_out;
+                    Kokkos::parallel_for(
+                        "Foundation pipeline field per-row adjoint",
+                        Kokkos::RangePolicy<
+                            Kokkos::DefaultExecutionSpace>(
+                            execution_space, 0, num_nodes),
+                        KOKKOS_LAMBDA (const int row_idx) {
+                            double local[3] = {0.0, 0.0, 0.0};
+                            for (int input_m=0; input_m<input_components; ++input_m) {
+                                const int input_lm = input_lm_offset+input_m;
+                                const std::size_t z_row =
+                                    static_cast<std::size_t>(row_idx)
+                                        *static_cast<std::size_t>(input_components)
+                                    +static_cast<std::size_t>(input_m);
+                                for (int output_m=0; output_m<output_components; ++output_m) {
+                                    const int output_lm = output_lm_offset+output_m;
+                                    double dot = 0.0;
+                                    for (int c=0; c<num_ch; ++c)
+                                        dot += static_cast<double>(
+                                                adjoint_in(row_idx, output_lm, c))
+                                            *static_cast<double>(path_z(
+                                                z_row*static_cast<std::size_t>(num_ch)
+                                                +static_cast<std::size_t>(c)));
+                                    for (int entry=0; entry<num_entries; ++entry) {
+                                        if (coupling.field_entry_path(entry) != path)
+                                            continue;
+                                        if (coupling.field_entry_input_lm(entry) != input_lm)
+                                            continue;
+                                        if (coupling.field_entry_output_lm(entry) != output_lm)
+                                            continue;
+                                        local[coupling.field_entry_component(entry)] +=
+                                            static_cast<double>(
+                                                coupling.field_entry_coefficient(entry))
+                                            *dot;
+                                    }
+                                }
+                            }
+                            for (int comp=0; comp<3; ++comp)
+                                row_field_adj(3*row_idx+comp) += local[comp];
+                        });
+                }
             }
             // 3. adj_Z_p @ M_p^T. The product goes into Z_p, which step 2
             // made free, so paths that share an input rank accumulate through
@@ -7469,7 +7623,8 @@ void MACEKokkos<Precision>::execute_foundation_pipeline_impl(
         const auto gemm_h1_product_reverse = [&] {
             run_h1_slab_gemm(
                 "Foundation pipeline H1 product reverse GEMM",
-                foundation_pipeline_h1_pre_product_adj.data(),
+                has_field_coupling ? foundation_pipeline_h1_pre_product_adj.data()
+                                   : foundation_pipeline_h1_pre_adj.data(),
                 H1_product_weights_trans.data(),
                 foundation_pipeline_m0_adj.data());
         };
@@ -7500,11 +7655,11 @@ void MACEKokkos<Precision>::execute_foundation_pipeline_impl(
                             foundation_stage_topology.channels);
                         emit(input, A1_weights(l), output);
                     }
-                });
+                }, a1_gemm_batched);
         };
         const auto gemm_a1_reverse = [&] {
             run_foundation_gemm(
-                "Foundation pipeline A1 reverse GEMM", true,
+                "Foundation pipeline A1 reverse GEMM", !a1_gemm_batched,
                 [&] (auto&& emit) {
                     for (int l=0; l<foundation_stage_topology.edge_orders; ++l) {
                         const int components = 2*l+1;
@@ -7524,13 +7679,14 @@ void MACEKokkos<Precision>::execute_foundation_pipeline_impl(
                             static_cast<std::size_t>(
                                 gemm_row_end-gemm_row_begin)*components,
                             paths*foundation_stage_topology.channels);
-                        if (declined_gemm_policy
-                                == FoundationGemmPolicy::KokkosTile)
+                        if (a1_gemm_batched
+                                || declined_gemm_policy
+                                    == FoundationGemmPolicy::KokkosTile)
                             emit(input, A1_weights_trans(l), output);
                         else
                             emit(input, A1_weights(l), output);
                     }
-                });
+                }, a1_gemm_batched);
         };
 
         // Shared packet builder: production supplies member-backed storage.
@@ -7789,7 +7945,11 @@ void MACEKokkos<Precision>::execute_foundation_pipeline_impl(
             launch_transition("r0_forward", 0);
             transition("gemm_r0_forward", gemm_r0_forward);
             launch_transition("m0_forward", 1);
-            transition("gemm_h1_forward", gemm_h1_forward);
+            transition("gemm_h1_forward", [&] {
+                gemm_h1_forward();
+                if (first_interaction_residual)
+                    add_h1_residual();
+            });
             launch_transition("readout", 4);
             transition("gemm_h1_reverse", gemm_h1_reverse);
             launch_transition("m0_reverse", 7);
@@ -7803,6 +7963,13 @@ void MACEKokkos<Precision>::execute_foundation_pipeline_impl(
                 transition("gemm_h1_product_forward", gemm_h1_product_forward);
                 transition("field_composition", compute_h1_field);
                 transition("gemm_h1_linear_up_forward", gemm_h1_linear_up_forward);
+            } else if (first_interaction_residual) {
+                transition("gemm_h1_forward", [&] {
+                    gemm_h1_product_forward();
+                    add_h1_residual();
+                    gemm_h1_linear_up_forward();
+                    copy_h1_pre_linear_up_scalar_to_m0();
+                });
             } else {
                 transition("gemm_h1_forward", gemm_h1_forward);
             }
@@ -7813,12 +7980,15 @@ void MACEKokkos<Precision>::execute_foundation_pipeline_impl(
                 transition("readout_scalar_forward", copy_h1_pre_linear_up_scalar_to_m0);
             launch_transition("readout", 4);
             transition("reverse_begin", [&] {
+                // LES reads both primal slabs and seeds both adjoints. Do
+                // this before h1_adj can alias m0 and m1_reverse consumes
+                // m1_adj. These hooks are empty for standard MACE.
+                prepare_model_readouts(num_nodes);
+                evaluate_model_after_readouts(num_nodes);
                 Kokkos::deep_copy(execution_space, foundation_pipeline_h1_adj,
                     Precision(0));
             });
             launch_transition("m1_reverse", 5);
-            prepare_model_readouts(num_nodes);
-            evaluate_model_after_readouts(num_nodes);
             transition("gemm_a1_reverse", gemm_a1_reverse);
             launch_transition("r1_reverse", 6);
             if (has_field_coupling) {
@@ -7827,6 +7997,14 @@ void MACEKokkos<Precision>::execute_foundation_pipeline_impl(
                     inject_readout_scalar_adjoint);
                 transition("field_reverse", compute_h1_field_reverse);
                 transition("gemm_h1_product_reverse", gemm_h1_product_reverse);
+            } else if (first_interaction_residual) {
+                // Species are fixed. The residual contributes an identity
+                // derivative between the two transposed projections.
+                transition("gemm_h1_reverse", [&] {
+                    gemm_h1_linear_up_reverse();
+                    inject_readout_scalar_adjoint();
+                    gemm_h1_product_reverse();
+                });
             } else {
                 transition("gemm_h1_reverse", gemm_h1_reverse);
             }
@@ -10994,7 +11172,7 @@ void MACEKokkos<Precision>::begin_tiled_foundation_pipeline_evaluation(
         // on its own entry, and this one refuses every model it does not
         // run before any protocol state changes.
         if (num_interactions != 2 || single_layer_readout
-            || has_field_coupling || has_les_section
+            || has_field_coupling || first_interaction_residual || has_les_section
             || alchemical_weights_active())
             throw std::invalid_argument(
                 "Staged distributed execution requires a two-layer model.");

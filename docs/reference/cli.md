@@ -71,8 +71,8 @@ artifact for standard MACE or the MH1 host plugin. Families with retained
 routes outside those defaults report the route in the refusal.
 
 The CLI defaults to `host` and `float64`. Use `--precision float32` for
-single-layer MH0, MACEField, MACELES, and HIP staged setup. The two-layer
-standard MH0 bundle also supports FP64 on host and CUDA. With `--backend cuda`
+MACEField, MACELES, and HIP staged setup. Single-layer and two-layer
+standard MH0 bundles also support FP64 on host and CUDA. With `--backend cuda`
 or `--backend hip`, load the corresponding installed backend in a fresh
 process. Implemented device routes derive `sm_<arch>` or `gfx<arch>` from the
 selected device. Admission and qualification depend on the model, precision,

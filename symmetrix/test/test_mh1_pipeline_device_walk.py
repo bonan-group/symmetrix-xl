@@ -206,8 +206,6 @@ def whole_module(qualified, graph):
     """The same evaluator's whole-module production algorithm as oracle."""
 
     _require_device()
-    if _backend() == "hip":
-        pytest.skip("this generalized whole-module oracle is not qualified on HIP")
     _, model_path = qualified
     symmetrix = _native()
     if not symmetrix._kokkos_is_initialized():
@@ -258,6 +256,7 @@ def test_native_walk_matches_the_whole_module_oracle(evaluator, whole_module, gr
     num_nodes, _node_types, num_neigh, sources, _neigh_types, xyz, _radius = graph
     walk = evaluator["evaluator"]
     walk.compute_node_energies_forces(*graph)
+    assert walk.mh1_last_evaluation_ran_walk
     walk_energies = np.array(walk.node_energies, copy=True)
     walk_receivers, walk_sources = _edge_geometry(num_nodes, num_neigh, sources)
     walk_forces = np.array(
@@ -1662,8 +1661,6 @@ def float64_whole_module(qualified):
     """The same evaluator's whole-module FP64 production algorithm as oracle."""
 
     _require_device()
-    if _backend() == "hip":
-        pytest.skip("this generalized whole-module oracle is not qualified on HIP")
     _, model_path = qualified
     symmetrix = _native()
     if not symmetrix._kokkos_is_initialized():
@@ -1782,7 +1779,7 @@ def test_native_float64_bundle_is_precision_specific(float64_evaluator, evaluato
 def test_native_float64_walk_matches_the_whole_module_oracle(
     float64_evaluator, float64_whole_module, graph
 ):
-    """SM120 staged FP64 E/F/S agrees with XL whole-module FP64.
+    """Device staged FP64 E/F/S agrees with XL whole-module FP64.
 
     Both arms are the same double evaluator on the same device and graph. The
     gates are the official Task-1 tolerances: energy ``<= 1e-5 eV/atom``, max
@@ -2334,7 +2331,7 @@ def test_m42_device_h0_retained_seam_without_linear_1_or_legacy_fallback(
     record = prepare_mh1_pipeline_stage_artifact(
         data,
         "h0_forward",
-        target="sm_120",
+        target=_device_target(),
         cache_root=str(tmp_path / "device-h0"),
         precision="float32",
         evaluator=evaluator_only["evaluator"],

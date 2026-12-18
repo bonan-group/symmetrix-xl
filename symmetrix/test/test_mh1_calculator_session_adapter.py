@@ -395,6 +395,91 @@ def test_a_rebuild_reuses_the_prepared_layer_zero_entry(model_path, monkeypatch)
         calculator.evaluator = None
 
 
+def test_fixed_cell_updates_retain_reference_across_periodic_moves(
+    model_path, cache_root, monkeypatch
+):
+    from symmetrix import pipeline
+
+    atoms = _cell_atoms()
+    atoms.set_cell([[12, 0, 0], [1, 12, 0], [0, 0, 12]])
+    calculator = _staged(model_path)
+    try:
+        calculator.calculate(atoms, properties=PROPERTIES)
+        retained = calculator._mh1_session
+        reference_xyz = retained._graph.payload["reference_xyz"]
+
+        def unexpected(*args, **kwargs):
+            pytest.fail(
+                "a positions-only update rebuilt host edges or read diagnostics"
+            )
+
+        monkeypatch.setattr(pipeline, "edge_vectors", unexpected)
+        monkeypatch.setattr(retained, "state_summary", unexpected)
+        for step in (0.05, -0.07, 0.11):
+            moved = atoms.copy()
+            moved.positions[0] += [step, 0.02, 0.0]
+            equivalent = moved.copy()
+            moved.positions[0] += moved.cell[1]
+            calculator.calculate(moved, properties=PROPERTIES)
+            assert calculator._mh1_session is retained
+            assert retained._graph.payload["reference_xyz"] is reference_xyz
+            with _pipeline(model_path, cache_root).prepare(equivalent) as fresh:
+                fresh.run_until("finished")
+                results = calculator.results
+                energies = np.asarray(fresh.state_array("node_energies"))
+                assert results["energy"] == pytest.approx(
+                    float(energies.sum(dtype=np.float64)), **ENERGY_TOLERANCE
+                )
+                np.testing.assert_allclose(
+                    results["forces"],
+                    np.asarray(fresh.state_array("node_forces")),
+                    **FORCE_TOLERANCE,
+                )
+                np.testing.assert_allclose(
+                    results["stress"],
+                    full_3x3_to_voigt_6_stress(
+                        np.asarray(fresh.state_array("stress")).reshape(3, 3)
+                    ),
+                    **FORCE_TOLERANCE,
+                )
+    finally:
+        calculator.close()
+
+
+def test_retained_displacements_match_rebased_vectors_in_lockstep(
+    model_path, cache_root
+):
+    from symmetrix.neighbor_graph import edge_vectors
+    from symmetrix.pipeline_compare import LockstepComparison
+
+    atoms = _cell_atoms()
+    positions = atoms.positions.copy()
+    positions[0] += [0.04, -0.03, 0.02]
+    with (
+        _pipeline(model_path, cache_root).prepare(atoms) as reference,
+        _pipeline(model_path, cache_root).prepare(atoms) as candidate,
+    ):
+        with LockstepComparison(reference, candidate) as run:
+            assert run.run().to_dict()["finished"]
+        reference.update_geometry(positions)
+        candidate.update_geometry(positions)
+        # Reproduce the old zero-displacement input on one native cursor.
+        graph = reference._graph.payload
+        xyz = edge_vectors(
+            positions,
+            atoms.cell.array,
+            graph["candidate_receivers"],
+            graph["candidate_sources"],
+            graph["candidate_shifts"],
+        ).reshape(-1)
+        reference._cursor.update_geometry(positions, None, None, positions, xyz, 0.0)
+        with LockstepComparison(reference, candidate) as run:
+            report = run.run().to_dict()
+        assert report["finished"] and report["first_failure"] is None, report[
+            "first_failure"
+        ]
+
+
 @pytest.mark.parametrize("dtype", ["float32", "float64"])
 def test_a_rebuild_reuses_converted_splines_for_the_same_vocabulary(
     model_path, monkeypatch, dtype

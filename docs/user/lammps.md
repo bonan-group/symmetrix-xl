@@ -131,7 +131,9 @@ net force differs from the one-rank staged net by 0.1 in z while per-atom
 forces stay within tolerance. A staged MACEField model is refused by
 name at `pair_coeff` under `mpi_message_passing` at every rank count, and the
 native distributed entries refuse alchemical weights and a non-identity
-receiver map by name. See
+receiver map by name. Neither pair style accepts an `alchemical` keyword,
+even on one rank. Use the ASE `Symmetrix` calculator for virtual topology
+and message mixing. See
 `pair_symmetrix/README.md` for the artifact preparation recipes and
 {doc}`/user/execution` for the source-keyed cache behavior.
 

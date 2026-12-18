@@ -2552,3 +2552,81 @@ def test_calculator_staged_walk_refuses_the_alias_policy(tmp_path, monkeypatch):
             execution_mh1_node_state_policy="reuse-adjoints-v1",
             low_memory=False,
         )
+
+
+@pytest.mark.parametrize("precision", ["float32", "float64"])
+def test_public_tiled_request_matches_both_routes(tmp_path, precision):
+    from ase.stress import full_3x3_to_voigt_6_stress
+    from symmetrix import Symmetrix
+    from symmetrix.pipeline import Pipeline
+    from test_mh1 import _make_generalized_mh1, _mh1_partial_node_tile_atoms
+
+    if _backend() == "hip":
+        pytest.skip("the MH1 staged calculator is qualified on host and CUDA")
+    _, data = _make_generalized_mh1(QUALIFIED_SHAPE)
+    for interaction, beta in zip(data["interactions"], DENSITY_BETAS, strict=True):
+        interaction["beta"] = beta
+    model = tmp_path / "density.json"
+    model.write_text(json.dumps(data))
+    atoms = _mh1_partial_node_tile_atoms(137)
+
+    def evaluate(pipeline, rows=None):
+        calc = Symmetrix(
+            str(model),
+            dtype=precision,
+            execution_pipeline=pipeline,
+            use_tiled_execution=rows is not None,
+            execution_staged={"tile_rows": rows} if rows else None,
+        )
+        calc.calculate(atoms.copy(), properties=["energy", "forces", "stress"])
+        if rows:
+            ws = calc._mh1_pipeline_native.workspace
+            assert ws.tile_mode == "tiled"
+            assert ws.tile_rows == rows
+            assert ws.tile_count == (len(atoms) + rows - 1) // rows
+            allocated = sum(
+                size for key, size in ws.byte_report().items() if ".tile." in key
+            )
+            assert ws.tile_bytes_for_rows(rows) == allocated > 0
+        return {
+            key: np.array(calc.results[key])
+            for key in ("energy", "energies", "forces", "stress")
+        }
+
+    whole = evaluate("whole-module")
+    staged = evaluate("staged")
+    for rows in (64, 128, 256):
+        tiled = evaluate("staged", rows)
+        for key, values in tiled.items():
+            atol = 1e-10 if precision == "float64" else PROVISIONAL_BAND
+            if key == "energy":
+                atol *= len(atoms)
+            for reference in (whole, staged):
+                np.testing.assert_allclose(
+                    values,
+                    reference[key],
+                    rtol=0,
+                    atol=atol,
+                    err_msg=f"{key}, rows={rows}",
+                )
+
+    kwargs = dict(target=_backend_name(), precision=precision, use_tiled_execution=True)
+    with Pipeline(model, **kwargs, staged={"tile_rows": 64}).prepare(atoms) as session:
+        session.run_until("finished")
+        assert list(session._cursor.report()["tile_launches"]) == [3, 3]
+        for field, key in (
+            ("node_energies", "energies"),
+            ("node_forces", "forces"),
+            ("stress", "stress"),
+        ):
+            actual = np.asarray(session.state_array(field))
+            if key == "stress":
+                actual = full_3x3_to_voigt_6_stress(actual.reshape(3, 3))
+            np.testing.assert_allclose(
+                actual.reshape(staged[key].shape),
+                staged[key],
+                rtol=0,
+                atol=1e-10 if precision == "float64" else PROVISIONAL_BAND,
+            )
+    with pytest.raises(ValueError, match="conflicts with tile_mode"):
+        Pipeline(model, **kwargs, staged={"tile_mode": "untiled"})

@@ -314,24 +314,39 @@ def test_staged_refuses_a_fixed_workspace_or_y_only_plan(model_paths):
         )
 
 
-def test_staged_refuses_use_tiled_execution(model_paths):
-    # The staged tiled plan is device-only: on the host the explicit
-    # request is refused by name before any bundle load. The device arm of
-    # the served case is the CUDA selection test's.
-    if _backend_key() != "host":
-        pytest.skip("the host refusal pins the host-backend contract")
-    with pytest.raises(
-        PolicyAdmissionError,
-        match="foundation-pipeline-v3-tiled requires a device backend",
-    ) as record:
+def test_staged_tiled_request_pins_retention(model_paths):
+    calculator = _calculator(
+        model_paths["single_layer"],
+        execution_pipeline="staged",
+        use_tiled_execution=True,
+    )
+    try:
+        assert calculator.execution_mh0_state_policy == "full-retention-v1"
+        assert calculator.evaluator.use_tiled_execution
+    finally:
+        calculator.evaluator = None
+
+
+@pytest.mark.parametrize(
+    "options,reason",
+    [
+        ({"tile_mode": "untiled"}, "conflicts with tile_mode"),
+        ({"pipeline_walk": "python"}, "requires the native MH1 walk"),
+    ],
+)
+def test_mh1_tiled_request_refuses_conflicts(model_paths, options, reason):
+    with pytest.raises(ValueError, match=reason):
         _calculator(
-            model_paths["single_layer"],
+            model_paths["mh1"],
             execution_pipeline="staged",
-            streamed_edges="direct",
-            execution_profile="capacity",
             use_tiled_execution=True,
+            execution_staged=options,
         )
-    assert "device backend" in str(record.value)
+
+
+def test_polar_staged_refuses_tiling(polar_path):
+    with pytest.raises(PolicyAdmissionError, match="MACE_Polar backbone transaction"):
+        _calculator(polar_path, execution_pipeline="staged", use_tiled_execution=True)
 
 
 def test_staged_automatic_capacity_selects_capacity_retained(model_paths):

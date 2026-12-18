@@ -51,6 +51,7 @@ void bind_jit_bundle_lookup(py::module_ &m);
 void bind_pipeline_state(py::module_ &m);
 // Task-2 persistent forward cursor handle: native transition stepping, the
 // Task-1 logical state view, and native comparison.
+void bind_simulation(py::module_ &m);
 void bind_pipeline_cursor(py::module_ &m);
 // M7-A Task 4: bounded process-local source-keyed stage scheduler.
 void bind_stage_scheduler(py::module_ &m);
@@ -232,6 +233,7 @@ PYBIND11_MODULE(SYMMETRIX_PYTHON_MODULE, m)
     bind_jit_bundle_lookup(m);
     bind_pipeline_state(m);
     bind_pipeline_cursor(m);
+    bind_simulation(m);
     bind_stage_scheduler(m);
     bind_mh1_stage_projector(m);
     symmetrix::mh1_pipeline::bind_mh1_pipeline_packet(m);

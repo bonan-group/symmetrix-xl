@@ -2046,7 +2046,12 @@ OperatorModule OperatorModule::load(
                 // the launcher instead of running the untiled fold over a
                 // tile.
                 if (reverse && expectation.stage == "h1_reverse") {
-                    const std::string fold_tile = stem+"_fold_tile";
+                    // A SIMT fold must own the transpose as well as the join.
+                    // Never accept an older join-only kernel for that role.
+                    const auto first = state->mh1_fold_phase_indices.front();
+                    const std::string fold_tile = stem
+                        + (state->mh1_phase_kind[first] == 1
+                            ? "_fold_tile_simt" : "_fold_tile");
                     CUfunction tile = nullptr;
                     const auto tile_lookup =
                         cuModuleGetFunction(&tile, module, fold_tile.c_str());
@@ -2779,7 +2784,12 @@ OperatorModule OperatorModule::load(
                 // the launcher instead of running the untiled fold over a
                 // tile.
                 if (reverse && expectation.stage == "h1_reverse") {
-                    const std::string fold_tile = stem+"_fold_tile";
+                    // A SIMT fold must own the transpose as well as the join.
+                    // Never accept an older join-only kernel for that role.
+                    const auto first = state->mh1_fold_phase_indices.front();
+                    const std::string fold_tile = stem
+                        + (state->mh1_phase_kind[first] == 1
+                            ? "_fold_tile_simt" : "_fold_tile");
                     hipFunction_t tile = nullptr;
                     const auto tile_lookup =
                         hipModuleGetFunction(&tile, module, fold_tile.c_str());
@@ -3941,14 +3951,11 @@ void require_mh1_spline(const SymmetrixMh1RadialSplineV1& spline,
 // forward/reverse bindings below select that geometry explicitly.
 constexpr std::uint32_t mh1_launch_threads = static_cast<std::uint32_t>(
     mh1_pipeline::mh1_pipeline_launch_threads);
-// The staged readout entry owns one node per 16-lane thread group keyed off
-// `threadIdx.x` (the pairing is independent of the hardware lane width, CUDA
-// 32-lane warps and AMD 64-lane wavefronts alike), so a block covers
-// `mh1_readout_nodes_per_block` nodes. The renderer emits those same
-// constants from the family header; deriving the launch from them here is
-// what keeps the two sides from drifting.
-constexpr std::uint32_t mh1_readout_threads = static_cast<std::uint32_t>(
-    render::mh1_readout_threads_per_block);
+#if defined(KOKKOS_ENABLE_HIP)
+constexpr std::uint32_t mh1_readout_threads = render::mh1_readout_shared_threads;
+#else
+constexpr std::uint32_t mh1_readout_threads = render::mh1_readout_threads_per_block;
+#endif
 constexpr std::int64_t mh1_readout_nodes_per_block =
     render::mh1_readout_nodes_per_block;
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
@@ -5057,14 +5064,15 @@ void OperatorModule::launch_mh1_fold(
                     "MH1 fold tile phase index is out of range.");
         validate_owner(*state_);
         const auto lock = lock_mh1_cublas(*state_);
-        for (const std::int32_t index : state_->mh1_fold_phase_indices) {
-            if (state_->mh1_tile_phase_kind[index]
-                != mh1_phase_kind_cublas)
-                throw std::invalid_argument(
-                    "MH1 fold tile GEMM needs the artifact's armed cuBLAS "
-                    "phases; rebuild the reverse artifact for this backend.");
-            launch_mh1_fold_tile_gemm(*state_, index, args, stream);
-        }
+        const auto kind =
+            state_->mh1_tile_phase_kind[state_->mh1_fold_phase_indices.front()];
+        for (const std::int32_t index : state_->mh1_fold_phase_indices)
+            if (state_->mh1_tile_phase_kind[index] != kind
+                || (kind != 1 && kind != mh1_phase_kind_cublas))
+                throw std::logic_error("MH1 fold tile GEMM phase kinds disagree.");
+        if (kind == mh1_phase_kind_cublas)
+            for (const std::int32_t index : state_->mh1_fold_phase_indices)
+                launch_mh1_fold_tile_gemm(*state_, index, args, stream);
         // The per-tile join: one block per tile row over the resident
         // readout seed, previous-layer adjoint and correction.
         void* parameters[] = {
@@ -5138,9 +5146,7 @@ void OperatorModule::launch_mh1_stage(
             || !args.layer_output_adjoint[layer], "readout");
     require_mh1_storage(!args.node_energies, "readout");
     require_mh1_storage(!args.node_species, "readout");
-    // `ceil(nodes / mh1_readout_nodes_per_block)` exact blocks, one node pair
-    // per warp. A zero-node launch keeps the single block `mh1_launch_blocks`
-    // used to hand this entry.
+    // Keep a single block for an empty graph.
     const std::int64_t readout_blocks =
         args.num_nodes > 0
         ? (args.num_nodes + mh1_readout_nodes_per_block - 1)
@@ -5278,7 +5284,8 @@ void OperatorModule::launch_mh1_factored_stage(
     if (args.num_edges > 0)
         require_mh1_storage(!args.neigh_types || !args.radius
             || !args.harmonics_values, "factored radial forward");
-    const auto threads = static_cast<std::uint32_t>(mh1_radial_threads());
+    const auto threads = static_cast<std::uint32_t>(
+        mh1_pipeline::mh1_factored_r0_forward_max_threads);
     const std::int64_t warps = threads / 32;
     const std::int64_t blocks = args.num_nodes > 0
         ? (args.num_nodes + warps - 1) / warps : 1;

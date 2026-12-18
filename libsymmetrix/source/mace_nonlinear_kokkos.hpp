@@ -4,6 +4,7 @@
 
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -425,6 +426,13 @@ public:
     void compute_prepared_factorized(
         std::uint64_t graph_generation,
         std::span<const double> xyz,std::span<const double> distances);
+    // Public because nvcc requires it for the geometry kernels below.
+    // A staged consumer can seed the reverse directly from retained products.
+    // Returning false finishes the transaction after the forward readout.
+    void compute_prepared_positions_with_consumer(
+        std::uint64_t graph_generation,
+        std::span<const double> positions,
+        const std::function<bool()>& after_forward);
     void compute_prepared_factorized_positions(
         std::uint64_t graph_generation,
         std::span<const double> positions);
@@ -444,6 +452,10 @@ public:
     void reduce_prepared_batched_stress(
         std::span<const double> volumes,
         std::uint64_t graph_generation);
+    std::vector<double> reduce_mh1_walk_segmented_stress(
+        std::span<const std::size_t> atom_offsets,
+        std::span<const double> volumes,
+        std::uint64_t graph_generation) const;
     std::uint64_t factorized_graph_generation() const {
         return factorized_prepared_graph_generation;
     }
@@ -1217,6 +1229,11 @@ public:
     const LayerRetainedFeatureLayout& mh1_layer_retained_feature_layout(
         std::size_t layer) const;
 protected:
+    // Borrowed only during a staged Polar batch transaction.
+    std::span<const std::int64_t> retained_product_atom_offsets_;
+    bool mh1_staged_walk_active() const {
+        return mh1_walk_selected()&&mh1_pipeline_ready_;
+    }
     Kokkos::DefaultExecutionSpace& backbone_execution_space() {
         return factorized_execution_space;
     }
@@ -1463,7 +1480,8 @@ private:
         Kokkos::View<const int*> neigh_types,
         const symmetrix::mh1_pipeline::Mh1PipelineCompactGeometryT<Precision>&
             geometry,
-        std::size_t capacity);
+        std::size_t capacity,
+        const std::function<bool()>& after_forward = {});
     // True when this evaluation goes through the native bundle walk (the
     // same selection rule `compute_node_energies_forces` applies).
     bool mh1_walk_selected() const;

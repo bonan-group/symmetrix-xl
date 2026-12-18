@@ -1511,6 +1511,7 @@ def test_staged_field_route_compiles_its_stages_for_sm120(macefield_json_path):
     bundle manifest names the target of every loaded stage, so both are
     asserted: the device arm runs the device stage set, not a host fallback.
     """
+    expected_target = _require_cuda_session_target()
     atoms = _dielectric_fixture()
     field = np.array([0.01, -0.02, 0.03])
     calculator = Symmetrix(
@@ -1521,16 +1522,18 @@ def test_staged_field_route_compiles_its_stages_for_sm120(macefield_json_path):
             _with_field(atoms, field),
             properties=["energy", "forces", "polarization", "polarizability", "becs"],
         )
-        assert calculator.staged_target == "sm_120"
+        assert calculator.staged_target == expected_target
         report = dict(calculator.evaluator.foundation_pipeline_report)
     finally:
         calculator.evaluator = None
         del calculator
 
     manifest = json.loads(report["bundle_manifest"])
-    assert manifest["target"] == "sm_120"
+    assert manifest["target"] == expected_target
     assert len(manifest["stages"]) == 9
-    assert {stage["target"] for stage in manifest["stages"].values()} == {"sm_120"}
+    assert {stage["target"] for stage in manifest["stages"].values()} == {
+        expected_target
+    }
 
 
 @pytest.mark.parametrize(
@@ -2559,10 +2562,7 @@ def test_fp64_staged_calculator_loads_the_cuda_stage_set(tmp_path):
     three are asserted. Parity against whole-module ``dtype="float64"`` on
     the device is recorded in ``test_staged_fp64_parity.py``.
     """
-    target = str(
-        native_symmetrix._execution_device_execution_environment()["architecture"]
-    )
-    assert target.startswith("sm_")
+    expected_target = _require_cuda_session_target()
     model_path = tmp_path / "fp64-cuda-stage-set.json"
     model_path.write_text(json.dumps(_pipeline_capture_model(), separators=(",", ":")))
     atoms = Atoms(
@@ -2581,7 +2581,7 @@ def test_fp64_staged_calculator_loads_the_cuda_stage_set(tmp_path):
         assert prepared.scalar == (2, 8)
         assert set(prepared.records) == set(STAGE_ORDER)
         calculator.calculate(atoms, properties=["energy", "forces"])
-        assert calculator.staged_target == target
+        assert calculator.staged_target == expected_target
         report = dict(calculator.evaluator.foundation_pipeline_report)
         assert int(calculator.evaluator.factorized_fallback_evaluation_count) == 0
     finally:
@@ -2591,9 +2591,11 @@ def test_fp64_staged_calculator_loads_the_cuda_stage_set(tmp_path):
     assert report["ready"] == "true"
     assert int(report["stage_launch_count"]) == len(STAGE_ORDER)
     manifest = json.loads(report["bundle_manifest"])
-    assert manifest["target"] == target
+    assert manifest["target"] == expected_target
     assert set(manifest["stages"]) == set(STAGE_ORDER)
-    assert {stage["target"] for stage in manifest["stages"].values()} == {target}
+    assert {stage["target"] for stage in manifest["stages"].values()} == {
+        expected_target
+    }
     # The precision-aware device default: the FP64 bundle loads the
     # baseline r1_reverse body, whose 64-edge tile fits the 48 KiB CUDA
     # static shared window at double scalars.
@@ -2678,3 +2680,98 @@ def test_r1_reverse_device_default_is_precision_aware(tmp_path, monkeypatch):
     for model_type, backend, precision, expected in selection_cases:
         _, variants = _stage_selection(model_type, backend, precision=precision)
         assert variants["r1_reverse"] == expected, (model_type, backend, precision)
+
+
+def test_two_layer_staged_tiled_alchemical_matches_untiled_on_sm120(
+    two_layer_model_path, two_layer_jit_cache, monkeypatch
+):
+    """Two-layer staged tiled alchemical runs on sm_120 in FP32 and FP64.
+
+    Sweeps receiver tile limits (2, 4, 8), verifies untiled-staged parity for
+    energy, per-atom energies, forces, and stress, verifies ``set_fractions``
+    updates, and pins exact ``workspace_estimate_bytes == measured_workspace_bytes``.
+    """
+
+    if not hasattr(native_symmetrix, "MACEKokkosFloat"):
+        pytest.skip("requires the native Kokkos evaluator")
+    if not native_symmetrix._kokkos_is_initialized():
+        native_symmetrix._init_kokkos()
+    if native_symmetrix._kokkos_default_execution_space() != "Cuda":
+        pytest.skip("foundation-pipeline-v3-tiled CUDA test requires CUDA backend")
+    from symmetrix.mace_alchemical import ElementMixture
+
+    monkeypatch.setenv("SYMMETRIX_JIT_CACHE", str(two_layer_jit_cache))
+    atoms = _wide_dimer_atoms()
+    properties = ["energy", "energies", "forces", "stress"]
+
+    for dtype in ("float32", "float64"):
+        atol = 1.0e-11 if dtype == "float64" else 5.0e-4
+        rtol = 1.0e-10 if dtype == "float64" else 2.0e-4
+        ref_mix = ElementMixture("O", {"O": 0.35, "H": 0.65})
+        untiled = Symmetrix(
+            str(two_layer_model_path),
+            dtype=dtype,
+            streamed_edges="direct",
+            execution_profile="capacity",
+            neighbor_skin=0.0,
+            execution_pipeline="staged",
+            alchemical=ref_mix,
+        )
+        try:
+            untiled.calculate(atoms, properties=properties)
+            ref_a = {k: np.array(untiled.results[k], copy=True) for k in properties}
+            ref_mix.set_fractions({"O": 0.80, "H": 0.20})
+            untiled.calculate(atoms, properties=properties)
+            ref_b = {k: np.array(untiled.results[k], copy=True) for k in properties}
+        finally:
+            untiled.evaluator = None
+            del untiled
+
+        for receiver_limit in (2, 4, 8):
+            mix = ElementMixture("O", {"O": 0.35, "H": 0.65})
+            tiled = Symmetrix(
+                str(two_layer_model_path),
+                dtype=dtype,
+                streamed_edges="direct",
+                execution_profile="capacity",
+                neighbor_skin=0.0,
+                execution_pipeline="staged",
+                use_tiled_execution=True,
+                alchemical=mix,
+            )
+            try:
+                tiled.evaluator._set_single_layer_workspace_receiver_limit_for_testing(
+                    receiver_limit
+                )
+                tiled.calculate(atoms, properties=properties)
+                report = dict(tiled.evaluator.foundation_pipeline_report)
+                assert report["plan"] == "foundation-pipeline-v3-tiled"
+                assert report["weights_active"] == "true"
+                estimate = int(report["workspace_estimate_bytes"])
+                measured = int(report["measured_workspace_bytes"])
+                assert estimate > 0 and estimate == measured
+                for key in properties:
+                    np.testing.assert_allclose(
+                        tiled.results[key],
+                        ref_a[key],
+                        rtol=rtol,
+                        atol=atol,
+                        err_msg=f"sm_120 {dtype} limit={receiver_limit} mixA {key}",
+                    )
+                mix.set_fractions({"O": 0.80, "H": 0.20})
+                tiled.calculate(atoms, properties=properties)
+                report_b = dict(tiled.evaluator.foundation_pipeline_report)
+                assert int(report_b["workspace_estimate_bytes"]) == int(
+                    report_b["measured_workspace_bytes"]
+                )
+                for key in properties:
+                    np.testing.assert_allclose(
+                        tiled.results[key],
+                        ref_b[key],
+                        rtol=rtol,
+                        atol=atol,
+                        err_msg=f"sm_120 {dtype} limit={receiver_limit} mixB {key}",
+                    )
+            finally:
+                tiled.evaluator = None
+                del tiled

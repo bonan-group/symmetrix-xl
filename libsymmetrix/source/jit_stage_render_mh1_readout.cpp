@@ -618,45 +618,251 @@ std::string mh1_readout_warp_stage_body(const Mh1ReadoutContract& contract)
 {
     const std::string cn = std::to_string(contract.cn);
     const std::string hidden = std::to_string(contract.hidden);
-    const std::string lanes =
-        std::to_string(mh1_readout_lanes_per_node);
     const std::string u_offset = std::to_string(contract.u_offset);
     const std::string v_offset = std::to_string(contract.v_offset);
     const std::string b_offset = std::to_string(contract.b_offset);
     const std::string w2_offset = std::to_string(contract.w2_offset);
     const std::string constant = mh1_readout_scalar(contract.silu_constant);
     const Mh1ReadoutAddresses at{&contract};
+    const bool single_pass = contract.cn <= mh1_readout_threads_per_block;
 
     std::string text;
     text += "        const std::int32_t species = node_species[node];\n";
+    text += "#if defined(__CUDACC__) || defined(__CUDACC_RTC__)\n";
+    text += "        const std::int32_t rd_threads = static_cast<std::int32_t>(blockDim.x);\n";
+    text += "        const std::int32_t rd_lane = static_cast<std::int32_t>(threadIdx.x) & 31;\n";
+    text += "        const std::int32_t rd_warp = static_cast<std::int32_t>(threadIdx.x) >> 5;\n";
+    text += "        const std::int32_t rd_nwarps = (rd_threads + 31) >> 5;\n";
+    text += "        __shared__ Scalar mh1_rd_part["
+        + std::to_string(contract.hidden + 1) + "][32];\n";
+    if (single_pass) {
+        // Upstream `k_readouts` 1-pass schedule when blockDim.x >= cn: 1 thread
+        // per channel k loads U^T[k, 0..H-1] and V^T[k, 0..H-1] ONCE into
+        // registers `f1`/`f2` and reuses them for forward z and reverse adjoints.
+        // Falls back cleanly to strided loop if a caller launches fewer than `cn`
+        // threads (e.g., 128-thread test/Python launchers on wide models).
+        text += "        const bool fast_single = rd_threads >= " + cn + ";\n";
+        text += "        const bool has_k = fast_single && group_lane < " + cn + ";\n";
+        text += "        Scalar f1[" + hidden + "];\n";
+        text += "        Scalar f2[" + hidden + "];\n";
+        text += "        Scalar q_k = Scalar(0);\n";
+        text += "        Scalar m0_k = Scalar(0);\n";
+        text += "        Scalar m1_k = Scalar(0);\n";
+        text += "        if (fast_single) {\n";
+        text += "            if (has_k) {\n";
+        text += "                m0_k = " + at.m0("group_lane") + ";\n";
+        text += "                m1_k = " + at.m1("group_lane") + ";\n";
+        text += "                q_k = readout_parameters_0[group_lane];\n";
+        text += "                const Scalar* const u_row = readout_parameters_1 + "
+            + u_offset + " + group_lane * " + hidden + ";\n";
+        text += "                const Scalar* const v_row = readout_parameters_1 + "
+            + v_offset + " + group_lane * " + hidden + ";\n";
+        if (contract.hidden % 4 == 0 && contract.u_offset % 4 == 0 && contract.v_offset % 4 == 0) {
+            text += "                if constexpr (sizeof(Scalar) == 4) {\n";
+            text += "                    if (((reinterpret_cast<std::size_t>(u_row) | reinterpret_cast<std::size_t>(v_row)) & 15u) == 0u) {\n";
+            text += "                        const float4* const u4 = reinterpret_cast<const float4*>(u_row);\n";
+            text += "                        const float4* const v4 = reinterpret_cast<const float4*>(v_row);\n";
+            text += "                        for (std::int32_t q = 0; q < "
+                + std::to_string(contract.hidden / 4) + "; ++q) {\n";
+            text += "                            const float4 uv = u4[q];\n";
+            text += "                            const float4 vv = v4[q];\n";
+            text += "                            f1[4 * q] = uv.x; f1[4 * q + 1] = uv.y;\n";
+            text += "                            f1[4 * q + 2] = uv.z; f1[4 * q + 3] = uv.w;\n";
+            text += "                            f2[4 * q] = vv.x; f2[4 * q + 1] = vv.y;\n";
+            text += "                            f2[4 * q + 2] = vv.z; f2[4 * q + 3] = vv.w;\n";
+            text += "                        }\n";
+            text += "                    } else {\n";
+            text += "                        for (std::int32_t h = 0; h < " + hidden + "; ++h) {\n";
+            text += "                            f1[h] = u_row[h];\n";
+            text += "                            f2[h] = v_row[h];\n";
+            text += "                        }\n";
+            text += "                    }\n";
+            text += "                } else {\n";
+            text += "                    for (std::int32_t h = 0; h < " + hidden + "; ++h) {\n";
+            text += "                        f1[h] = u_row[h];\n";
+            text += "                        f2[h] = v_row[h];\n";
+            text += "                    }\n";
+            text += "                }\n";
+        } else {
+            text += "                for (std::int32_t h = 0; h < " + hidden + "; ++h) {\n";
+            text += "                    f1[h] = u_row[h];\n";
+            text += "                    f2[h] = v_row[h];\n";
+            text += "                }\n";
+        }
+        text += "            }\n";
+        if (contract.hidden % 4 == 0) {
+            text += "            for (std::int32_t h = 0; h < " + hidden + "; h += 4) {\n";
+            text += "                Scalar v0 = has_k ? (f1[h] * m0_k + f2[h] * m1_k) : Scalar(0);\n";
+            text += "                Scalar v1 = has_k ? (f1[h + 1] * m0_k + f2[h + 1] * m1_k) : Scalar(0);\n";
+            text += "                Scalar v2 = has_k ? (f1[h + 2] * m0_k + f2[h + 2] * m1_k) : Scalar(0);\n";
+            text += "                Scalar v3 = has_k ? (f1[h + 3] * m0_k + f2[h + 3] * m1_k) : Scalar(0);\n";
+            text += "                for (std::int32_t off = 16; off > 0; off >>= 1) {\n";
+            text += "                    v0 += __shfl_down_sync(0xffffffffu, v0, off);\n";
+            text += "                    v1 += __shfl_down_sync(0xffffffffu, v1, off);\n";
+            text += "                    v2 += __shfl_down_sync(0xffffffffu, v2, off);\n";
+            text += "                    v3 += __shfl_down_sync(0xffffffffu, v3, off);\n";
+            text += "                }\n";
+            text += "                if (rd_lane == 0) {\n";
+            text += "                    mh1_rd_part[h][rd_warp] = v0;\n";
+            text += "                    mh1_rd_part[h + 1][rd_warp] = v1;\n";
+            text += "                    mh1_rd_part[h + 2][rd_warp] = v2;\n";
+            text += "                    mh1_rd_part[h + 3][rd_warp] = v3;\n";
+            text += "                }\n";
+            text += "            }\n";
+        } else {
+            text += "            for (std::int32_t h = 0; h < " + hidden + "; ++h) {\n";
+            text += "                Scalar v = has_k ? (f1[h] * m0_k + f2[h] * m1_k) : Scalar(0);\n";
+            text += "                for (std::int32_t off = 16; off > 0; off >>= 1)\n";
+            text += "                    v += __shfl_down_sync(0xffffffffu, v, off);\n";
+            text += "                if (rd_lane == 0) mh1_rd_part[h][rd_warp] = v;\n";
+            text += "            }\n";
+        }
+        if (!contract.has_mid) {
+            text += "            Scalar lin_acc = has_k ? (q_k * m0_k) : Scalar(0);\n";
+            text += "            for (std::int32_t off = 16; off > 0; off >>= 1)\n";
+            text += "                lin_acc += __shfl_down_sync(0xffffffffu, lin_acc, off);\n";
+            text += "            if (rd_lane == 0) mh1_rd_part[" + hidden + "][rd_warp] = lin_acc;\n";
+        }
+        text += "        } else {\n";
+        text += "            Scalar z_acc[" + hidden + "];\n";
+        text += "            for (std::int32_t h = 0; h < " + hidden + "; ++h)\n";
+        text += "                z_acc[h] = Scalar(0);\n";
+        text += "            Scalar lin_acc = Scalar(0);\n";
+        text += "            for (std::int32_t index = group_lane; index < " + cn
+            + "; index += rd_threads) {\n";
+        text += "                const Scalar m0 = " + at.m0("index") + ";\n";
+        text += "                const Scalar m1 = " + at.m1("index") + ";\n";
+        if (!contract.has_mid)
+            text += "                lin_acc += readout_parameters_0[index] * m0;\n";
+        text += "                const Scalar* const u_row = readout_parameters_1 + "
+            + u_offset + " + index * " + hidden + ";\n";
+        text += "                const Scalar* const v_row = readout_parameters_1 + "
+            + v_offset + " + index * " + hidden + ";\n";
+        text += "                for (std::int32_t h = 0; h < " + hidden + "; ++h)\n";
+        text += "                    z_acc[h] += u_row[h] * m0 + v_row[h] * m1;\n";
+        text += "            }\n";
+        text += "            for (std::int32_t h = 0; h < " + hidden + "; ++h) {\n";
+        text += "                Scalar v = z_acc[h];\n";
+        text += "                for (std::int32_t off = 16; off > 0; off >>= 1)\n";
+        text += "                    v += __shfl_down_sync(0xffffffffu, v, off);\n";
+        text += "                if (rd_lane == 0) mh1_rd_part[h][rd_warp] = v;\n";
+        text += "            }\n";
+        if (!contract.has_mid) {
+            text += "            for (std::int32_t off = 16; off > 0; off >>= 1)\n";
+            text += "                lin_acc += __shfl_down_sync(0xffffffffu, lin_acc, off);\n";
+            text += "            if (rd_lane == 0) mh1_rd_part[" + hidden + "][rd_warp] = lin_acc;\n";
+        }
+        text += "        }\n";
+    } else {
+        text += "        Scalar z_acc[" + hidden + "];\n";
+        text += "        for (std::int32_t h = 0; h < " + hidden + "; ++h)\n";
+        text += "            z_acc[h] = Scalar(0);\n";
+        text += "        Scalar lin_acc = Scalar(0);\n";
+        text += "        for (std::int32_t index = group_lane; index < " + cn
+            + "; index += rd_threads) {\n";
+        text += "            const Scalar m0 = " + at.m0("index") + ";\n";
+        text += "            const Scalar m1 = " + at.m1("index") + ";\n";
+        if (!contract.has_mid)
+            text += "            lin_acc += readout_parameters_0[index] * m0;\n";
+        text += "            const Scalar* const u_row = readout_parameters_1 + "
+            + u_offset + " + index * " + hidden + ";\n";
+        text += "            const Scalar* const v_row = readout_parameters_1 + "
+            + v_offset + " + index * " + hidden + ";\n";
+        text += "            for (std::int32_t h = 0; h < " + hidden + "; ++h)\n";
+        text += "                z_acc[h] += u_row[h] * m0 + v_row[h] * m1;\n";
+        text += "        }\n";
+        text += "        for (std::int32_t h = 0; h < " + hidden + "; ++h) {\n";
+        text += "            Scalar v = z_acc[h];\n";
+        text += "            for (std::int32_t off = 16; off > 0; off >>= 1)\n";
+        text += "                v += __shfl_down_sync(0xffffffffu, v, off);\n";
+        text += "            if (rd_lane == 0) mh1_rd_part[h][rd_warp] = v;\n";
+        text += "        }\n";
+        if (!contract.has_mid) {
+            text += "        for (std::int32_t off = 16; off > 0; off >>= 1)\n";
+            text += "            lin_acc += __shfl_down_sync(0xffffffffu, lin_acc, off);\n";
+            text += "        if (rd_lane == 0) mh1_rd_part[" + hidden + "][rd_warp] = lin_acc;\n";
+        }
+    }
+    text += "        __syncthreads();\n";
     text += "        for (std::int32_t h = group_lane; h < " + hidden
-        + "; h += " + lanes + ")\n";
-    text += "            lane_z[h] = readout_parameters_1[" + b_offset
+        + "; h += rd_threads) {\n";
+    text += "            Scalar value = readout_parameters_1[" + b_offset
         + " + species * " + hidden + " + h];\n";
-    text += "        for (std::int32_t index = 0; index < " + cn + "; ++index) {\n";
-    text += "            const Scalar m0 = " + at.m0("index") + ";\n";
-    text += "            const Scalar m1 = " + at.m1("index") + ";\n";
-    text += "            for (std::int32_t h = group_lane; h < " + hidden
-        + "; h += " + lanes + ")\n";
-    text += "                lane_z[h] += readout_parameters_1[" + u_offset
-        + " + index * " + hidden + " + h] * m0\n";
-    text += "                    + readout_parameters_1[" + v_offset
-        + " + index * " + hidden + " + h] * m1;\n";
-    text += "        }\n";
-    // The bias class derives gz through the mid linear, which cannot run until
-    // the mid phase has the activated z; the non-mid class derives it here from
-    // the staged z the same lane already owns.
+    text += "            for (std::int32_t w = 0; w < rd_nwarps; ++w)\n";
+    text += "                value += mh1_rd_part[h][w];\n";
+    text += "            lane_z[h] = value;\n";
     if (!contract.has_mid) {
-        text += "        for (std::int32_t h = group_lane; h < " + hidden
-            + "; h += " + lanes + ") {\n";
-        text += "            const Scalar value = lane_z[h];\n";
-        text += mh1_readout_sigmoid_declaration("value", "sigmoid");
+        text += mh1_readout_sigmoid_declaration("value", "sigmoid", "            ");
         text += "            lane_gz[h] = readout_parameters_1[" + w2_offset
             + " + h] * " + constant + "\n";
         text += "                * sigmoid\n";
         text += "                * (Scalar(1) + value * (Scalar(1) - sigmoid));\n";
+        text += "            lane_silu[h] = readout_parameters_1[" + w2_offset
+            + " + h] * " + constant + " * value * sigmoid;\n";
+    }
+    text += "        }\n";
+    if (!contract.has_mid) {
+        text += "        if (group_lane == 0) {\n";
+        text += "            Scalar lin_total = Scalar(0);\n";
+        text += "            for (std::int32_t w = 0; w < rd_nwarps; ++w)\n";
+        text += "                lin_total += mh1_rd_part[" + hidden + "][w];\n";
+        text += "            lane_lin = lin_total;\n";
         text += "        }\n";
     }
+    text += "#else\n";
+    // HIP and the host shim share this block-wide reduction.
+    text += "        constexpr std::int32_t shim_lanes = "
+        + std::to_string(mh1_readout_shared_threads) + ";\n";
+    text += "        Scalar z_acc[" + hidden + "];\n";
+    text += "        for (std::int32_t h = 0; h < " + hidden + "; ++h)\n";
+    text += "            z_acc[h] = Scalar(0);\n";
+    text += "        Scalar lin_acc = Scalar(0);\n";
+    text += "        for (std::int32_t index = group_lane; index < " + cn
+        + "; index += shim_lanes) {\n";
+    text += "            const Scalar m0 = " + at.m0("index") + ";\n";
+    text += "            const Scalar m1 = " + at.m1("index") + ";\n";
+    if (!contract.has_mid)
+        text += "            lin_acc += readout_parameters_0[index] * m0;\n";
+    text += "            const Scalar* const u_row = readout_parameters_1 + "
+        + u_offset + " + index * " + hidden + ";\n";
+    text += "            const Scalar* const v_row = readout_parameters_1 + "
+        + v_offset + " + index * " + hidden + ";\n";
+    text += "            for (std::int32_t h = 0; h < " + hidden + "; ++h)\n";
+    text += "                z_acc[h] += u_row[h] * m0 + v_row[h] * m1;\n";
+    text += "        }\n";
+    text += "        __shared__ Scalar mh1_rd_all["
+        + std::to_string(contract.hidden + 1) + "][shim_lanes];\n";
+    text += "        for (std::int32_t h = 0; h < " + hidden + "; ++h)\n";
+    text += "            mh1_rd_all[h][group_lane] = z_acc[h];\n";
+    if (!contract.has_mid)
+        text += "        mh1_rd_all[" + hidden + "][group_lane] = lin_acc;\n";
+    text += "        __syncthreads();\n";
+    text += "        for (std::int32_t h = group_lane; h < " + hidden
+        + "; h += shim_lanes) {\n";
+    text += "            Scalar value = readout_parameters_1[" + b_offset
+        + " + species * " + hidden + " + h];\n";
+    text += "            for (std::int32_t t = 0; t < shim_lanes; ++t)\n";
+    text += "                value += mh1_rd_all[h][t];\n";
+    text += "            lane_z[h] = value;\n";
+    if (!contract.has_mid) {
+        text += mh1_readout_sigmoid_declaration("value", "sigmoid", "            ");
+        text += "            lane_gz[h] = readout_parameters_1[" + w2_offset
+            + " + h] * " + constant + "\n";
+        text += "                * sigmoid\n";
+        text += "                * (Scalar(1) + value * (Scalar(1) - sigmoid));\n";
+        text += "            lane_silu[h] = readout_parameters_1[" + w2_offset
+            + " + h] * " + constant + " * value * sigmoid;\n";
+    }
+    text += "        }\n";
+    if (!contract.has_mid) {
+        text += "        if (group_lane == 0) {\n";
+        text += "            Scalar lin_total = Scalar(0);\n";
+        text += "            for (std::int32_t t = 0; t < shim_lanes; ++t)\n";
+        text += "                lin_total += mh1_rd_all[" + hidden + "][t];\n";
+        text += "            lane_lin = lin_total;\n";
+        text += "        }\n";
+    }
+    text += "#endif\n";
     return text;
 }
 
@@ -744,51 +950,100 @@ std::string mh1_readout_warp_reduce_body(const Mh1ReadoutContract& contract)
 {
     const std::string cn = std::to_string(contract.cn);
     const std::string hidden = std::to_string(contract.hidden);
-    const std::string lanes =
-        std::to_string(mh1_readout_lanes_per_node);
     const std::string u_offset = std::to_string(contract.u_offset);
     const std::string v_offset = std::to_string(contract.v_offset);
     const std::string w2_offset = std::to_string(contract.w2_offset);
     const std::string constant = mh1_readout_scalar(contract.silu_constant);
     const Mh1ReadoutAddresses at{&contract};
 
+    const bool single_pass = contract.cn <= mh1_readout_threads_per_block;
     std::string text;
-    // The bias class's contribution is folded into the mid phase, which had to
-    // run after the staging barrier anyway; the non-mid class reduces here.
     if (!contract.has_mid) {
         text += "        if (group_lane == 0) {\n";
-        text += "            Scalar contribution = Scalar(0);\n";
-        text += "            for (std::int32_t index = 0; index < " + cn
-            + "; ++index)\n";
-        text += "                contribution += readout_parameters_0[index] * "
-            + at.m0("index") + ";\n";
-        text += "            for (std::int32_t h = 0; h < " + hidden + "; ++h) {\n";
-        text += "                const Scalar value = lane_z[h];\n";
-        text += mh1_readout_sigmoid_declaration(
-            "value", "sigmoid", "                ");
-        text += "                contribution += readout_parameters_1[" + w2_offset
-            + " + h] * " + constant + " * value * sigmoid;\n";
-        text += "            }\n";
+        text += "            Scalar contribution = lane_lin;\n";
+        text += "            for (std::int32_t h = 0; h < " + hidden + "; ++h)\n";
+        text += "                contribution += lane_silu[h];\n";
         text += "            node_energies[node] += "
             "static_cast<double>(contribution);\n";
         text += "        }\n";
     }
+    text += "#if defined(__CUDACC__) || defined(__CUDACC_RTC__)\n";
+    if (single_pass) {
+        text += "        if (fast_single) {\n";
+        text += "            if (has_k) {\n";
+        text += "                Scalar v0 = q_k;\n";
+        text += "                Scalar v1 = Scalar(0);\n";
+        text += "                for (std::int32_t h = 0; h < " + hidden + "; ++h) {\n";
+        text += "                    const Scalar g = lane_gz[h];\n";
+        text += "                    v0 += f1[h] * g;\n";
+        text += "                    v1 += f2[h] * g;\n";
+        text += "                }\n";
+        text += "                " + at.m0_adjoint("group_lane") + " += v0;\n";
+        text += "                " + at.m1_adjoint("group_lane") + " = v1;\n";
+        text += "            }\n";
+        text += "        } else {\n";
+        text += "            Scalar gz_reg[" + hidden + "];\n";
+        text += "            for (std::int32_t h = 0; h < " + hidden + "; ++h)\n";
+        text += "                gz_reg[h] = lane_gz[h];\n";
+        text += "            for (std::int32_t index = group_lane; index < " + cn
+            + "; index += rd_threads) {\n";
+        text += "                Scalar v0 = readout_parameters_0[index];\n";
+        text += "                Scalar v1 = Scalar(0);\n";
+        text += "                const Scalar* const u_row = readout_parameters_1 + "
+            + u_offset + " + index * " + hidden + ";\n";
+        text += "                const Scalar* const v_row = readout_parameters_1 + "
+            + v_offset + " + index * " + hidden + ";\n";
+        text += "                for (std::int32_t h = 0; h < " + hidden + "; ++h) {\n";
+        text += "                    const Scalar g = gz_reg[h];\n";
+        text += "                    v0 += u_row[h] * g;\n";
+        text += "                    v1 += v_row[h] * g;\n";
+        text += "                }\n";
+        text += "                " + at.m0_adjoint("index") + " += v0;\n";
+        text += "                " + at.m1_adjoint("index") + " = v1;\n";
+        text += "            }\n";
+        text += "        }\n";
+    } else {
+        text += "        Scalar gz_reg[" + hidden + "];\n";
+        text += "        for (std::int32_t h = 0; h < " + hidden + "; ++h)\n";
+        text += "            gz_reg[h] = lane_gz[h];\n";
+        text += "        for (std::int32_t index = group_lane; index < " + cn
+            + "; index += rd_threads) {\n";
+        text += "            Scalar v0 = readout_parameters_0[index];\n";
+        text += "            Scalar v1 = Scalar(0);\n";
+        text += "            const Scalar* const u_row = readout_parameters_1 + "
+            + u_offset + " + index * " + hidden + ";\n";
+        text += "            const Scalar* const v_row = readout_parameters_1 + "
+            + v_offset + " + index * " + hidden + ";\n";
+        text += "            for (std::int32_t h = 0; h < " + hidden + "; ++h) {\n";
+        text += "                const Scalar g = gz_reg[h];\n";
+        text += "                v0 += u_row[h] * g;\n";
+        text += "                v1 += v_row[h] * g;\n";
+        text += "            }\n";
+        text += "            " + at.m0_adjoint("index") + " += v0;\n";
+        text += "            " + at.m1_adjoint("index") + " = v1;\n";
+        text += "        }\n";
+    }
+    text += "#else\n";
+    text += "        Scalar gz_reg[" + hidden + "];\n";
+    text += "        for (std::int32_t h = 0; h < " + hidden + "; ++h)\n";
+    text += "            gz_reg[h] = lane_gz[h];\n";
     text += "        for (std::int32_t index = group_lane; index < " + cn
-        + "; index += " + lanes + ") {\n";
-    text += "            Scalar value = readout_parameters_0[index];\n";
-    text += "            for (std::int32_t h = 0; h < " + hidden + "; ++h)\n";
-    text += "                value += readout_parameters_1[" + u_offset
-        + " + index * " + hidden + " + h] * lane_gz[h];\n";
-    text += "            " + at.m0_adjoint("index") + " += value;\n";
+        + "; index += shim_lanes) {\n";
+    text += "            Scalar v0 = readout_parameters_0[index];\n";
+    text += "            Scalar v1 = Scalar(0);\n";
+    text += "            const Scalar* const u_row = readout_parameters_1 + "
+        + u_offset + " + index * " + hidden + ";\n";
+    text += "            const Scalar* const v_row = readout_parameters_1 + "
+        + v_offset + " + index * " + hidden + ";\n";
+    text += "            for (std::int32_t h = 0; h < " + hidden + "; ++h) {\n";
+    text += "                const Scalar g = gz_reg[h];\n";
+    text += "                v0 += u_row[h] * g;\n";
+    text += "                v1 += v_row[h] * g;\n";
+    text += "            }\n";
+    text += "            " + at.m0_adjoint("index") + " += v0;\n";
+    text += "            " + at.m1_adjoint("index") + " = v1;\n";
     text += "        }\n";
-    text += "        for (std::int32_t index = group_lane; index < " + cn
-        + "; index += " + lanes + ") {\n";
-    text += "            Scalar value = Scalar(0);\n";
-    text += "            for (std::int32_t h = 0; h < " + hidden + "; ++h)\n";
-    text += "                value += readout_parameters_1[" + v_offset
-        + " + index * " + hidden + " + h] * lane_gz[h];\n";
-    text += "            " + at.m1_adjoint("index") + " = value;\n";
-    text += "        }\n";
+    text += "#endif\n";
     return text;
 }
 
@@ -816,13 +1071,8 @@ std::string render_mh1_readout_stage_source(
         reject("MH1 stage target must be host, a CUDA sm_<arch>, or a gfx target");
     const bool device = is_device_target(target);
     const Mh1ReadoutContract contract = mh1_readout_contract(model);
-    // The geometry is declared once in this family's header and restated by
-    // the operator-module launcher from the same constants: one node per
-    // 16-lane group keyed off `threadIdx.x` (never off a hardware lane
-    // width: CUDA warps are 32 lanes, AMD wavefronts 64), and the launcher
-    // passes `mh1_readout_threads_per_block` threads with
-    // `ceil(nodes / mh1_readout_nodes_per_block)` exact blocks.
-    constexpr int nodes_per_block = mh1_readout_nodes_per_block;
+    // One block handles one node. NVRTC needs the launch width to budget
+    // registers for wide FP64 readouts, including the Polar-M head.
     constexpr int threads_per_block = mh1_readout_threads_per_block;
     const std::string body = mh1_readout_node_body(contract);
     const std::string stage_body = mh1_readout_warp_stage_body(contract);
@@ -875,11 +1125,13 @@ std::string render_mh1_readout_stage_source(
     const std::string mid_phase =
         mid_body.empty()
         ? std::string()
-        : std::string("        if (active) {\n") + bases + mid_body
-            + "        }\n"
-              "        __syncthreads();\n";
+        : mid_body + "        __syncthreads();\n";
     if (device) {
-        text << "extern \"C\" __global__ void symmetrix_mh1_readout(\n"
+        text << "extern \"C\" __global__ void\n"
+                "#if defined(__CUDACC__) || defined(__CUDACC_RTC__)\n"
+                "__launch_bounds__(" << threads_per_block << ")\n"
+                "#endif\n"
+                "symmetrix_mh1_readout(\n"
                 "    const SymmetrixMh1ReadoutArgsV1 args_value)\n"
                 "{\n"
                 "    const SymmetrixMh1ReadoutArgsV1* const args =\n"
@@ -892,57 +1144,21 @@ std::string render_mh1_readout_stage_source(
                 "readout_parameters[1]);\n"
                 "    double* const node_energies =\n"
                 "        static_cast<double*>(args->node_energies);\n"
-             << "    __shared__ Scalar warp_z[" << nodes_per_block * contract.hidden
-             << "];\n"
-                "    __shared__ Scalar warp_gz["
-             << nodes_per_block * contract.hidden << "];\n"
-                // Ownership is keyed off threadIdx.x alone so it survives
-                // both lane widths: one node per 16-lane group, `group`
-                // selects the node and its shared segment, `group_lane`
-                // spreads the node's h/index outputs over the group.
-                "    const std::int32_t group =\n"
-                "        static_cast<std::int32_t>(threadIdx.x >> 4u);\n"
+             << "    __shared__ Scalar lane_z[" << contract.hidden << "];\n"
+                "    __shared__ Scalar lane_gz[" << contract.hidden << "];\n"
+                "    __shared__ Scalar lane_silu[" << contract.hidden << "];\n"
+                "    __shared__ Scalar lane_lin;\n"
                 "    const std::int32_t group_lane =\n"
-                "        static_cast<std::int32_t>(threadIdx.x & 15u);\n"
-                "    const bool resident =\n"
-                "        threadIdx.x < "
-             << threads_per_block << "u;\n"
-                "    const std::int32_t slot = resident ? group : 0;\n"
-                "    Scalar* const lane_z = warp_z + slot * "
-             << contract.hidden << ";\n"
-                "    Scalar* const lane_gz = warp_gz + slot * "
-             << contract.hidden << ";\n"
+                "        static_cast<std::int32_t>(threadIdx.x);\n"
                 "    const std::int64_t node_count = args->num_nodes;\n"
-                "    const std::int64_t stride =\n"
-                "        static_cast<std::int64_t>(gridDim.x) * "
-             << nodes_per_block << ";\n"
-                "    const std::int64_t first =\n"
-                "        static_cast<std::int64_t>(blockIdx.x) * "
-             << nodes_per_block << ";\n"
-                // The tile count is block-uniform, so every thread of the
-                // block executes the same __syncthreads count while each
-                // group's activity trails off inside the guard; a hardware
-                // lane-width barrier (CUDA __syncwarp of 16 lanes) has no
-                // AMD counterpart -- AMD's masked __syncwarp is a full
-                // wavefront barrier -- so the block barrier carries the
-                // staging/reduction split on both backends.
-                "    const std::int64_t tiles =\n"
-                "        first < node_count\n"
-                "            ? (node_count - first + stride - 1) / stride\n"
-                "            : 0;\n"
-                "    for (std::int64_t tile = 0; tile < tiles; ++tile) {\n"
-                "        const std::int64_t node =\n"
-                "            first + tile * stride + group;\n"
-                "        const bool active = resident && node < node_count;\n"
-                "        if (active) {\n"
+                "    for (std::int64_t node = static_cast<std::int64_t>(blockIdx.x);\n"
+                "         node < node_count;\n"
+                "         node += static_cast<std::int64_t>(gridDim.x)) {\n"
              << bases << stage_body
-             << "        }\n"
-                "        __syncthreads();\n"
+             << "        __syncthreads();\n"
              << mid_phase
-             << "        if (active) {\n"
-             << bases << reduce_body
-             << "        }\n"
-                "        __syncthreads();\n"
+             << reduce_body
+             << "        __syncthreads();\n"
                 "    }\n"
                 "}\n";
     } else {

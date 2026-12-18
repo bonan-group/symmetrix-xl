@@ -16,15 +16,7 @@ silently dropped.
 
 Capture extents derive from the declared topology rather than a fixed
 four-component M0 logical extent (pinned by
-``test_capture_extents_derive_from_declared_topology``).  Python
-model-level admission
-accepts the whole declared matrix on this base; the pending refusal is the
-native staged install, surfaced through strict-xfail marks on the
-not-yet-promoted integration items with the pending-native-integration
-reason (the shape classes observed green under ``--runxfail`` run unmarked
-as regression tests); any base-support predicate kept for test ordering is
-pinned against the production validator, never trusted as admission
-evidence.
+``test_capture_extents_derive_from_declared_topology``).
 """
 
 from __future__ import annotations
@@ -48,18 +40,6 @@ MATRIX_ATOMIC_NUMBERS = (1, 8)
 # materializes that axis from the width each model declares.
 MATRIX_RADIAL_HIDDEN_WIDTH = 64
 MATRIX_QUALIFICATION_MODULE = "test_foundation_pipeline_shape_matrix.py"
-
-PENDING_CORE_INTEGRATION_REASON = (
-    "pending native integration: the shape classes observed green under "
-    "--runxfail (two-layer e1..e3-L1/L2, single-layer e1..e3-L1/e1..e3-L2) "
-    "run as promoted regression tests; the native staged gates still refuse "
-    "the remaining hidden-L corners - two-layer L_max=0 and single-layer "
-    "L_max=0, while the single-layer L_max stays at (1, 2); "
-    "the historical fixed 16-component M0 harmonic input, the 4C R0 "
-    "projected width, and the A0 block count at 4 no longer gate admission "
-    "because the declared topology derives them; R0/R1/registry staged "
-    "support beyond the promoted shapes is not claimed"
-)
 
 
 @dataclass(frozen=True)
@@ -142,19 +122,16 @@ def _validate_declared_shape(
             f"num_interactions={num_interactions!r} outside the matrix; the "
             "staged shape matrix qualifies one- and two-interaction graphs only"
         )
-    if channels not in MATRIX_CHANNELS:
+    if channels not in range(32, 257, 32):
         if (
             isinstance(channels, int)
             and not isinstance(channels, bool)
             and channels % 32 == 0
         ):
-            raise ValueError(
-                f"channels {channels} exceeds the qualified C<=128 range; "
-                "C>128 tiling is out of scope for this matrix"
-            )
+            raise ValueError(f"channels {channels} exceeds the qualified C<=256 range")
         raise ValueError(
             f"channels {channels} is not a multiple of the 32-lane tiling; "
-            "the matrix declares C=32n for n=1..4"
+            "expected C=32n for n=1..8"
         )
     if edge_l_max not in MATRIX_EDGE_L_MAXES:
         raise ValueError(
@@ -719,13 +696,6 @@ def qualification_node_ids(module: str = MATRIX_QUALIFICATION_MODULE) -> dict:
     collection by
     ``test_qualification_node_ids_exist_in_pytest_collection``.
 
-    Promotion after the native R0/R1/registry integration lands: run the
-    module with pytest ``--runxfail`` (for example
-    ``pytest symmetrix/test/test_foundation_pipeline_shape_matrix.py
-    --runxfail``).  The integration items are strict-xfail, so under
-    ``--runxfail`` any remaining refusal FAILS instead of recording xfail;
-    a fully green ``--runxfail`` run is the per-case promotion evidence.
-    An xfail count is never promotion evidence.
     """
 
     entry = {}

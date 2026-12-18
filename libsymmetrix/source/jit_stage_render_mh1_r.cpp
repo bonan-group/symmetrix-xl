@@ -38,6 +38,8 @@
 #include "jit_stage_render_common.hpp"
 #include "jit_stage_render_mh1_r.hpp"
 
+#include "mh1_pipeline_sequence.hpp"
+
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
@@ -50,6 +52,13 @@
 
 namespace symmetrix::render {
 namespace {
+
+// The reduction width is 32 even when HIP partitions a 64-lane wave into
+// two groups. The mask must include both groups participating in the shuffle.
+const char* radial_shuffle_mask(std::string_view target)
+{
+    return is_gfx_target(target) ? "0xffffffffffffffffull" : "0xffffffffu";
+}
 
 // ---------------------------------------------------------------------------
 // Contract extraction: the projection rows of one UVU interaction
@@ -412,17 +421,58 @@ Mh1RadialProgram mh1_radial_program(const nlohmann::json& model)
 std::string mh1_spline_helpers_source(const std::string& qualifier)
 {
     std::ostringstream text;
-    text << "struct EvaluationPoint {\n"
+    text << "#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)\n"
+         << "using PointScalar = Scalar;\n"
+         << "#else\n"
+         << "using PointScalar = double;\n"
+         << "#endif\n\n"
+         << "struct EvaluationPoint {\n"
          << "    std::int32_t interval;\n"
-         << "    double x;\n"
-         << "    double xx;\n"
-         << "    double xxx;\n"
+         << "    PointScalar x;\n"
+         << "    PointScalar xx;\n"
+         << "    PointScalar xxx;\n"
          << "};\n"
          << "\n"
          << qualifier
-         << "EvaluationPoint evaluation_point(\n"
-            "    const SymmetrixMh1RadialSplineV1& radial, double radius)\n"
+         << "EvaluationPoint evaluation_point_inv_h(\n"
+            "    const SymmetrixMh1RadialSplineV1& radial, double radius,\n"
+            "    Scalar inv_h)\n"
             "{\n"
+            "#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)\n"
+            "    if constexpr (sizeof(Scalar) == 4) {\n"
+            "        const float r = static_cast<float>(radius);\n"
+            "        const float x0 = static_cast<float>(radial.x0);\n"
+            "        const float h = static_cast<float>(radial.h);\n"
+            "        std::int32_t interval = static_cast<std::int32_t>(\n"
+            "            floorf((r - x0) * static_cast<float>(inv_h)));\n"
+            "        float dx = (r - x0) - h * static_cast<float>(interval);\n"
+            "        if (interval < 0) {\n"
+            "            interval = 0;\n"
+            "            dx = 0.0f;\n"
+            "        } else if (interval >= static_cast<std::int32_t>(radial.intervals)) {\n"
+            "            interval = static_cast<std::int32_t>(radial.intervals) - 1;\n"
+            "            dx = h;\n"
+            "        }\n"
+            "        const Scalar x = static_cast<Scalar>(dx);\n"
+            "        const Scalar xx = x * x;\n"
+            "        return {interval, x, xx, xx * x};\n"
+            "    } else {\n"
+            "        std::int32_t interval = static_cast<std::int32_t>(\n"
+            "            floor((radius - radial.x0) * static_cast<double>(inv_h)));\n"
+            "        double dx = radius - radial.x0 - radial.h * interval;\n"
+            "        if (interval < 0) {\n"
+            "            interval = 0;\n"
+            "            dx = 0.0;\n"
+            "        } else if (interval >= static_cast<std::int32_t>(radial.intervals)) {\n"
+            "            interval = static_cast<std::int32_t>(radial.intervals) - 1;\n"
+            "            dx = radial.h;\n"
+            "        }\n"
+            "        const Scalar x = static_cast<Scalar>(dx);\n"
+            "        const Scalar xx = x * x;\n"
+            "        return {interval, x, xx, xx * x};\n"
+            "    }\n"
+            "#else\n"
+            "    (void)inv_h;\n"
             "    std::int32_t interval = static_cast<std::int32_t>(\n"
             "        floor((radius - radial.x0) / radial.h));\n"
             "    double x = radius - radial.x0 - radial.h * interval;\n"
@@ -435,6 +485,15 @@ std::string mh1_spline_helpers_source(const std::string& qualifier)
             "    }\n"
             "    const double xx = x * x;\n"
             "    return {interval, x, xx, xx * x};\n"
+            "#endif\n"
+            "}\n"
+            "\n"
+         << qualifier
+         << "EvaluationPoint evaluation_point(\n"
+            "    const SymmetrixMh1RadialSplineV1& radial, double radius)\n"
+            "{\n"
+            "    return evaluation_point_inv_h(\n"
+            "        radial, radius, Scalar(1) / static_cast<Scalar>(radial.h));\n"
             "}\n"
             "\n"
          << qualifier
@@ -481,8 +540,8 @@ std::string mh1_spline_helpers_source(const std::string& qualifier)
             "    value = c0 + c1 * static_cast<Scalar>(point.x)\n"
             "        + c2 * static_cast<Scalar>(point.xx)\n"
             "        + c3 * static_cast<Scalar>(point.xxx);\n"
-            "    derivative = c1 + c2 * static_cast<Scalar>(2.0 * point.x)\n"
-            "        + c3 * static_cast<Scalar>(3.0 * point.xx);\n"
+            "    derivative = c1 + c2 * static_cast<Scalar>(PointScalar(2) * point.x)\n"
+            "        + c3 * static_cast<Scalar>(PointScalar(3) * point.xx);\n"
             "}\n";
     return text.str();
 }
@@ -532,7 +591,17 @@ std::string mh1_harmonic_gradients_source(
            "        uy = static_cast<Scalar>(values[coordinate_offset + 1])*inverse_radius;\n"
            "        uz = static_cast<Scalar>(values[coordinate_offset + 2])*inverse_radius;\n"
            "    }\n"
+           "#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)\n"
+           "    const Scalar norm2 = ux*ux + uy*uy + uz*uz;\n"
+           "    Scalar inverse_norm;\n"
+           "    if constexpr (sizeof(Scalar) == 4) {\n"
+           "        inverse_norm = static_cast<Scalar>(rsqrtf(static_cast<float>(norm2)));\n"
+           "    } else {\n"
+           "        inverse_norm = Scalar(1)/sqrt(static_cast<double>(norm2));\n"
+           "    }\n"
+           "#else\n"
            "    const Scalar inverse_norm = Scalar(1)/sqrt(ux*ux + uy*uy + uz*uz);\n"
+           "#endif\n"
            "    const Scalar x = uz*inverse_norm;\n"
            "    const Scalar y = ux*inverse_norm;\n"
            "    const Scalar z = uy*inverse_norm;\n"
@@ -700,7 +769,7 @@ std::string mh1_forward_receiver_source(
             "constexpr std::int32_t mh1_radial_edge_tile = 64;\n\n"
             "struct __align__(16) Mh1RadialForwardEdge {\n"
          << harmonic_fields
-         << "    double x;\n    double xx;\n    double xxx;\n"
+         << "    Scalar x;\n    Scalar xx;\n    Scalar xxx;\n"
             "    std::size_t edge_offset;\n"
             "    std::int32_t edge;\n"
             "    std::int32_t source;\n"
@@ -710,7 +779,7 @@ std::string mh1_forward_receiver_source(
          << qualifier << "void mh1_radial_stage_forward(\n"
             "    const SymmetrixMh1RadialForwardArgsV1* args,\n"
             "    const std::int32_t receiver_type, const std::int64_t edge,\n"
-            "    Mh1RadialForwardEdge& state)\n"
+            "    const Scalar inv_h, Mh1RadialForwardEdge& state)\n"
             "{\n"
             "    state.edge = static_cast<std::int32_t>(edge);\n"
             "    state.source = args->neigh_indices[edge];\n"
@@ -718,9 +787,9 @@ std::string mh1_forward_receiver_source(
          << program.edge_harmonics << ";\n"
          << "    state.edge_type = args->neigh_types[edge]\n"
             "        * static_cast<std::int32_t>(args->active_type_count) + receiver_type;\n"
-            "    const EvaluationPoint point = evaluation_point(args->radial, args->radius[edge]);\n"
+            "    const EvaluationPoint point = evaluation_point_inv_h(args->radial, args->radius[edge], inv_h);\n"
             "    state.interval = point.interval;\n"
-            "    state.x = point.x;\n    state.xx = point.xx;\n    state.xxx = point.xxx;\n"
+            "    state.x = static_cast<Scalar>(point.x);\n    state.xx = static_cast<Scalar>(point.xx);\n    state.xxx = static_cast<Scalar>(point.xxx);\n"
          << harmonic_stores << "}\n\n"
          << qualifier << "void mh1_radial_forward_receiver(\n"
             "    const SymmetrixMh1RadialForwardArgsV1* args,\n"
@@ -730,6 +799,7 @@ std::string mh1_forward_receiver_source(
          << totals
          << "    Scalar density_total = Scalar(0);\n"
             "    const std::int32_t receiver_type = args->node_types[receiver];\n"
+            "    const Scalar inv_h = Scalar(1) / static_cast<Scalar>(args->radial.h);\n"
             "    const std::int64_t edge_begin = args->first_neigh[receiver];\n"
             "    const std::int64_t edge_end = edge_begin + args->num_neigh[receiver];\n"
             "    const std::int64_t edge_block_size = args->edge_block_size == 0\n"
@@ -751,13 +821,15 @@ std::string mh1_forward_receiver_source(
             "                    ? clipped_end - tile_begin : mh1_radial_edge_tile);\n"
             "            for (std::int32_t slot = static_cast<std::int32_t>(threadIdx.x);\n"
             "                 slot < count; slot += static_cast<std::int32_t>(blockDim.x))\n"
-            "                mh1_radial_stage_forward(args, receiver_type, tile_begin + slot, tile[slot]);\n"
+            "                mh1_radial_stage_forward(args, receiver_type, tile_begin + slot, inv_h, tile[slot]);\n"
             "            __syncthreads();\n"
             "            if (active) {\n"
             "            for (std::int32_t slot = 0; slot < count; ++slot) {\n"
             "                const Mh1RadialForwardEdge& state = tile[slot];\n"
+            "                const PointScalar sx_pt = static_cast<PointScalar>(state.x);\n"
+            "                const PointScalar xx = sx_pt * sx_pt;\n"
             "                const EvaluationPoint point = {\n"
-            "                    state.interval, state.x, state.xx, state.xxx};\n"
+            "                    state.interval, sx_pt, xx, xx * sx_pt};\n"
             "                if (channel == 0) density += evaluate_radial(\n"
             "                    args->radial, state.edge_type, point, "
          << program.density_function << ");\n"
@@ -992,9 +1064,7 @@ std::string mh1_factored_r0_forward_staging_source(
             "    Scalar harmonic["
          << edge_harmonics
          << "];\n"
-            "    double x;\n"
-            "    double xx;\n"
-            "    double xxx;\n"
+            "    Scalar x;\n"
             "    std::int32_t interval;\n"
             "    std::int32_t source_type;\n"
             "};\n"
@@ -1002,15 +1072,14 @@ std::string mh1_factored_r0_forward_staging_source(
          << qualifier
          << "void mh1_factored_r0_forward_stage(\n"
             "    const SymmetrixMh1RadialForwardArgsV1* args,\n"
-            "    const std::int64_t edge, Mh1FactoredR0ForwardEdge& state)\n"
+            "    const std::int64_t edge, const Scalar inv_h,\n"
+            "    Mh1FactoredR0ForwardEdge& state)\n"
             "{\n"
             "    state.source_type = args->neigh_types[edge];\n"
-            "    const EvaluationPoint point = evaluation_point(\n"
-            "        args->radial, args->radius[edge]);\n"
+            "    const EvaluationPoint point = evaluation_point_inv_h(\n"
+            "        args->radial, args->radius[edge], inv_h);\n"
             "    state.interval = point.interval;\n"
-            "    state.x = point.x;\n"
-            "    state.xx = point.xx;\n"
-            "    state.xxx = point.xxx;\n"
+            "    state.x = static_cast<Scalar>(point.x);\n"
             "    const Scalar* const harmonics =\n"
             "        static_cast<const Scalar*>(args->harmonics_values)\n"
             "        + static_cast<std::size_t>(edge) * "
@@ -1030,12 +1099,11 @@ std::string mh1_factored_r0_forward_staging_source(
 //
 // The 32-lane staging and the per-warp shared slot are CUDA-warp shaped: a
 // wave64 gfx target puts two receivers in one wavefront, where the no-argument
-// `__syncwarp` is a whole-wavefront barrier. This emission is therefore only
-// reached when `prepare_factored_l0` admits the factored route, which it
-// refuses by name on a HIP build; gfx1151 qualification of the factored r0
-// arms remains pending, and the legacy unfactored r0 entry is the HIP route.
+// `__syncwarp` is a whole-wavefront barrier. HIP refuses factored launches,
+// but hipRTC compiles both entries together and requires a 64-bit mask.
 std::string mh1_factored_r0_forward_device_source(
-    const Mh1RadialProgram& program, const std::string& qualifier)
+    const Mh1RadialProgram& program, const std::string& qualifier,
+    std::string_view shuffle_mask)
 {
     const long long edge_harmonics = program.edge_harmonics;
     const long long level_count = static_cast<long long>(
@@ -1046,7 +1114,7 @@ std::string mh1_factored_r0_forward_device_source(
     std::string accumulate;
     for (long long lm = 0; lm < edge_harmonics; ++lm)
         accumulate += "                    acc[c][" + std::to_string(lm)
-            + "] += radial * state.harmonic[" + std::to_string(lm) + "];\n";
+            + "] += radial * s_h[" + std::to_string(lm) + "];\n";
     const std::string zero_accumulators = "                acc[c][lm] = Scalar(0);\n";
 
     std::string stores = "            std::size_t level_offset = 0;\n";
@@ -1067,7 +1135,8 @@ std::string mh1_factored_r0_forward_device_source(
     std::ostringstream text;
     text << mh1_factored_r0_forward_staging_source(program, qualifier)
          << "\n"
-         << "constexpr std::int32_t mh1_factored_r0_forward_threads = 256;\n"
+         << "constexpr std::int32_t mh1_factored_r0_forward_threads = "
+         << mh1_pipeline::mh1_factored_r0_forward_max_threads << ";\n"
             "constexpr std::int32_t mh1_factored_r0_forward_warps =\n"
             "    mh1_factored_r0_forward_threads / 32;\n"
             "constexpr std::int32_t mh1_factored_r0_forward_stage_edges = 32;\n"
@@ -1089,6 +1158,7 @@ std::string mh1_factored_r0_forward_device_source(
             "    const std::int32_t k0 = active_type_count * basis_width;\n"
             "    const std::int32_t receiver_type = args->node_types[receiver];\n"
             "    const std::int32_t stride = active_type_count + 1;\n"
+            "    const Scalar inv_h = Scalar(1) / static_cast<Scalar>(args->radial.h);\n"
             "    for (std::int32_t source_type =\n"
             "             static_cast<std::int32_t>(blockIdx.y);\n"
             "         source_type < active_type_count;\n"
@@ -1101,7 +1171,8 @@ std::string mh1_factored_r0_forward_device_source(
          << edge_harmonics
          << "; ++lm)\n"
          << zero_accumulators
-         << "        const std::int32_t edge_type =\n"
+         << "        Scalar density_type = Scalar(0);\n"
+            "        const std::int32_t edge_type =\n"
             "            source_type * active_type_count + receiver_type;\n"
             "        const std::int64_t type_begin = args->type_offsets[\n"
             "            static_cast<std::int64_t>(receiver) * stride + source_type];\n"
@@ -1116,64 +1187,49 @@ std::string mh1_factored_r0_forward_device_source(
             "            __syncwarp();\n"
             "            if (slot_begin + lane < type_end)\n"
             "                mh1_factored_r0_forward_stage(\n"
-            "                    args, args->type_edges[slot_begin + lane],\n"
+            "                    args, args->type_edges[slot_begin + lane], inv_h,\n"
             "                    stage[warp][lane]);\n"
             "            __syncwarp();\n"
+            "            if (lane < count) {\n"
+            "                const Mh1FactoredR0ForwardEdge& ds = stage[warp][lane];\n"
+            "                const Scalar dxx = ds.x * ds.x;\n"
+            "                const EvaluationPoint dpt = {ds.interval, ds.x, dxx, dxx * ds.x};\n"
+            "                density_type += evaluate_radial(\n"
+            "                    args->radial, edge_type, dpt, basis_width);\n"
+            "            }\n"
             "            for (std::int32_t offset = 0; offset < count; ++offset) {\n"
             "                const Mh1FactoredR0ForwardEdge& state = stage[warp][offset];\n"
-            "                if (state.source_type != source_type) continue;\n"
-            "                const EvaluationPoint point = {\n"
-            "                    state.interval, state.x, state.xx, state.xxx};\n"
+            "                const Scalar sx = state.x;\n"
+            "                const std::size_t fn_stride = args->radial.functions;\n"
+            "                const Scalar* const blk =\n"
+            "                    static_cast<const Scalar*>(args->radial.coefficients)\n"
+            "                    + (static_cast<std::size_t>(edge_type) * args->radial.intervals\n"
+            "                        + state.interval) * 4u * fn_stride;\n"
+            "                Scalar s_h[" << edge_harmonics << "];\n"
+            "                for (std::int32_t lm = 0; lm < " << edge_harmonics << "; ++lm)\n"
+            "                    s_h[lm] = state.harmonic[lm];\n"
             "                for (std::int32_t c = 0; c < mh1_factored_r0_forward_basis_blocks; ++c) {\n"
             "                    const std::int32_t column = lane + 32 * c;\n"
             "                    if (column >= basis_width) continue;\n"
-            "                    const Scalar radial = evaluate_radial(\n"
-            "                        args->radial, edge_type, point, column);\n"
+            "                    const Scalar radial = blk[column]\n"
+            "                        + sx * (blk[fn_stride + column]\n"
+            "                            + sx * (blk[2u * fn_stride + column]\n"
+            "                                + sx * blk[3u * fn_stride + column]));\n"
          << accumulate
          << "                }\n"
             "            }\n"
             "        }\n"
+            "        for (std::int32_t offset = 16; offset > 0; offset >>= 1)\n"
+            "            density_type += __shfl_down_sync(" << shuffle_mask
+         << ", density_type, offset, 32);\n"
+            "        if (lane == 0)\n"
+            "            atomicAdd(static_cast<Scalar*>(args->node_density) + receiver, density_type);\n"
             "        for (std::int32_t c = 0; c < mh1_factored_r0_forward_basis_blocks; ++c) {\n"
             "            if (lane + 32 * c >= basis_width) continue;\n"
             "            const std::int32_t column =\n"
             "                source_type * basis_width + lane + 32 * c;\n"
          << stores
          << "        }\n"
-            "    }\n"
-            "    if (lane == 0 && blockIdx.y == 0) {\n"
-            "        Scalar density_total = Scalar(0);\n"
-            "        const std::int64_t edge_begin = args->first_neigh[receiver];\n"
-            "        const std::int64_t edge_end =\n"
-            "            edge_begin + args->num_neigh[receiver];\n"
-            "        const std::int64_t edge_block_size = args->edge_block_size == 0\n"
-            "            ? args->num_edges : static_cast<std::int64_t>(args->edge_block_size);\n"
-            "        if (edge_end > edge_begin && edge_block_size > 0) {\n"
-            "            const std::int64_t first_block = edge_begin / edge_block_size;\n"
-            "            const std::int64_t last_block = (edge_end - 1) / edge_block_size;\n"
-            "            for (std::int64_t block = first_block;\n"
-            "                 block <= last_block; ++block) {\n"
-            "                Scalar density = Scalar(0);\n"
-            "                const std::int64_t clipped_begin =\n"
-            "                    edge_begin > block * edge_block_size\n"
-            "                        ? edge_begin : block * edge_block_size;\n"
-            "                const std::int64_t clipped_end =\n"
-            "                    edge_end < (block + 1) * edge_block_size\n"
-            "                        ? edge_end : (block + 1) * edge_block_size;\n"
-            "                for (std::int64_t edge = clipped_begin;\n"
-            "                     edge < clipped_end; ++edge) {\n"
-            "                    const std::int32_t edge_type = args->neigh_types[edge]\n"
-            "                        * active_type_count + receiver_type;\n"
-            "                    const EvaluationPoint point = evaluation_point(\n"
-            "                        args->radial, args->radius[edge]);\n"
-            "                    density += evaluate_radial(\n"
-            "                        args->radial, edge_type, point,\n"
-            "                        static_cast<std::int32_t>(args->radial.functions) - 1);\n"
-            "                }\n"
-            "                if (block == first_block) density_total = density;\n"
-            "                else density_total = density_total + density;\n"
-            "            }\n"
-            "        }\n"
-            "        static_cast<Scalar*>(args->node_density)[receiver] += density_total;\n"
             "    }\n"
             "}\n";
     return text.str();
@@ -1182,10 +1238,12 @@ std::string mh1_factored_r0_forward_device_source(
 // The Host factored r0 forward keeps the pre-change per-column order; it is
 // the lockstep reference and walks the receiver's edges serially.
 std::string mh1_factored_r0_forward_owner_source(
-    const Mh1RadialProgram& program, const std::string& qualifier, bool device)
+    const Mh1RadialProgram& program, const std::string& qualifier, bool device,
+    std::string_view shuffle_mask)
 {
     if (device)
-        return mh1_factored_r0_forward_device_source(program, qualifier);
+        return mh1_factored_r0_forward_device_source(
+            program, qualifier, shuffle_mask);
     const long long edge_harmonics = program.edge_harmonics;
     const long long level_count = static_cast<long long>(
         std::llround(std::sqrt(static_cast<double>(edge_harmonics))));
@@ -1267,6 +1325,7 @@ std::string mh1_factored_r0_forward_owner_source(
             "        static_cast<std::int32_t>(args->radial.functions) - 1;\n"
             "    const std::int32_t k0 = active_type_count * basis_width;\n"
             "    const std::int32_t receiver_type = args->node_types[receiver];\n"
+            "    const Scalar inv_h = Scalar(1) / static_cast<Scalar>(args->radial.h);\n"
             "    const std::int64_t edge_begin = args->first_neigh[receiver];\n"
             "    const std::int64_t edge_end = edge_begin + args->num_neigh[receiver];\n"
          << passes
@@ -1407,8 +1466,9 @@ std::string mh1_factored_r0_reverse_source(
             "    force_z = Scalar(0);\n"
             "    const std::int32_t nb =\n"
             "        static_cast<std::int32_t>(source_args.radial.functions) - 1;\n"
+            "    const PointScalar xx = state.x * state.x;\n"
             "    const EvaluationPoint point = {\n"
-            "        state.interval, state.x, state.xx, state.xxx};\n"
+            "        state.interval, state.x, xx, xx * state.x};\n"
             "    Scalar value = Scalar(0);\n"
             "    Scalar derivative = Scalar(0);\n"
             "    evaluate_radial(\n"
@@ -1432,8 +1492,9 @@ std::string mh1_factored_r0_reverse_source(
             "{\n"
             "    const std::int32_t nb =\n"
             "        static_cast<std::int32_t>(source_args.radial.functions) - 1;\n"
+            "    const PointScalar xx = state.x * state.x;\n"
             "    const EvaluationPoint point = {\n"
-            "        state.interval, state.x, state.xx, state.xxx};\n"
+            "        state.interval, state.x, xx, xx * state.x};\n"
             "    Scalar value = Scalar(0);\n"
             "    Scalar derivative = Scalar(0);\n"
             "    evaluate_radial(\n"
@@ -1479,6 +1540,244 @@ std::string mh1_factored_r0_reverse_source(
                     "        atomicAdd(destination + 2, -static_cast<double>(force_z));\n"
                     "    }\n"
                     "}\n";
+        // Compact factored r0 reverse staging + upstream build_T harmonic
+        // gradient projection: eliminates gradient[48] (192 B/edge) from
+        // shared memory and direct_harmonic_gradients() per edge by
+        // precontracting the 35 spherical-harmonic derivative terms into
+        // Tg[3][mp_count] once per (receiver, source_type, f).
+        const auto sh_norm = [](int lm) -> double {
+            if (lm == 0) return 0.28209479177387814;
+            if (lm < 4) return 0.4886025119029199;
+            if (lm == 4 || lm == 5 || lm == 7) return 1.0925484305920792;
+            if (lm == 6) return 0.31539156525252;
+            if (lm == 8) return 0.5462742152960396;
+            if (lm == 9 || lm == 15) return 0.5900435899266435;
+            if (lm == 10) return 2.8906114426405543;
+            if (lm == 11 || lm == 13) return 0.4570457994644657;
+            if (lm == 12) return 0.3731763325901154;
+            return 1.4453057213202771;
+        };
+        struct R0GradTerm { int lm, d, mp, c; };
+        static constexpr R0GradTerm r0_grad_terms[35] = {
+            {1, 1, 0, 1}, {2, 2, 0, 1}, {3, 0, 0, 1}, {4, 0, 1, 1},
+            {4, 1, 3, 1}, {5, 1, 2, 1}, {5, 2, 1, 1}, {6, 0, 3, -2},
+            {6, 1, 1, -2}, {6, 2, 2, 4}, {7, 0, 2, 1}, {7, 2, 3, 1},
+            {8, 0, 3, 2}, {8, 1, 1, -2}, {9, 0, 4, 6}, {9, 1, 8, 3},
+            {10, 0, 5, 1}, {10, 1, 7, 1}, {10, 2, 4, 1}, {11, 0, 4, -2},
+            {11, 1, 6, 2}, {11, 1, 8, 1}, {11, 2, 5, 8}, {12, 0, 7, -6},
+            {12, 1, 5, -6}, {12, 2, 6, 3}, {13, 0, 6, 2}, {13, 0, 8, -1},
+            {13, 1, 4, -2}, {13, 2, 7, 8}, {14, 0, 7, 2}, {14, 1, 5, -2},
+            {14, 2, 8, 1}, {15, 0, 8, 3}, {15, 1, 4, -6},
+        };
+        const long long mp_count = level_count > 1
+            ? (level_count - 1) * (level_count - 1) : 1;
+        text << "\nstruct __align__(16) Mh1FactoredR0ReverseEdge {\n"
+                "    Scalar x;\n"
+                "    Scalar inv_r;\n"
+                "    Scalar harmonic[" << edge_harmonics << "];\n"
+                "    Scalar y_unit[" << edge_harmonics << "];\n"
+                "    Scalar x_over_r;\n"
+                "    Scalar y_over_r;\n"
+                "    Scalar z_over_r;\n"
+                "    std::int32_t edge;\n"
+                "    std::int32_t edge_type;\n"
+                "    std::int32_t interval;\n"
+                "};\n\n"
+             << qualifier << "void mh1_factored_r0_stage_reverse(\n"
+                "    const SymmetrixMh1RadialSourceArgsV1& source_args,\n"
+                "    const SymmetrixMh1RadialEdgeArgsV1& edge_args,\n"
+                "    const std::int32_t receiver_type,\n"
+                "    const std::int32_t edge, Mh1FactoredR0ReverseEdge& state,\n"
+                "    const Scalar inv_h)\n"
+                "{\n"
+                "    state.edge = edge;\n"
+                "    state.edge_type = source_args.neigh_types[edge]\n"
+                "        * static_cast<std::int32_t>(source_args.active_type_count)\n"
+                "        + receiver_type;\n"
+                "    const double radius = source_args.radius[edge];\n"
+                "    const EvaluationPoint point = evaluation_point_inv_h(\n"
+                "        source_args.radial, radius, inv_h);\n"
+                "    state.interval = point.interval;\n"
+                "    state.x = static_cast<Scalar>(point.x);\n"
+                "    state.inv_r = Scalar(1) / static_cast<Scalar>(radius);\n"
+                "    const std::size_t coordinate_offset =\n"
+                "        static_cast<std::size_t>(3) * edge;\n"
+                "    if (edge_args.coordinates_are_unit != 0) {\n"
+                "        if (edge_args.coordinate_scalar_size == sizeof(float)) {\n"
+                "            const float* u = static_cast<const float*>(edge_args.xyz);\n"
+                "            state.x_over_r = static_cast<Scalar>(u[coordinate_offset]);\n"
+                "            state.y_over_r = static_cast<Scalar>(u[coordinate_offset + 1]);\n"
+                "            state.z_over_r = static_cast<Scalar>(u[coordinate_offset + 2]);\n"
+                "        } else {\n"
+                "            const double* u = static_cast<const double*>(edge_args.xyz);\n"
+                "            state.x_over_r = static_cast<Scalar>(u[coordinate_offset]);\n"
+                "            state.y_over_r = static_cast<Scalar>(u[coordinate_offset + 1]);\n"
+                "            state.z_over_r = static_cast<Scalar>(u[coordinate_offset + 2]);\n"
+                "        }\n"
+                "    } else {\n"
+                "        const double* c = static_cast<const double*>(edge_args.xyz);\n"
+                "        state.x_over_r = static_cast<Scalar>(c[coordinate_offset]) * state.inv_r;\n"
+                "        state.y_over_r = static_cast<Scalar>(c[coordinate_offset + 1]) * state.inv_r;\n"
+                "        state.z_over_r = static_cast<Scalar>(c[coordinate_offset + 2]) * state.inv_r;\n"
+                "    }\n"
+                "    const Scalar* harmonics_values =\n"
+                "        static_cast<const Scalar*>(edge_args.harmonics_values);\n"
+                "    const std::size_t edge_offset =\n"
+                "        static_cast<std::size_t>(edge) * " << edge_harmonics << ";\n"
+                "    for (std::int32_t lm = 0; lm < " << edge_harmonics << "; ++lm)\n"
+                "        state.harmonic[lm] = harmonics_values[edge_offset + lm];\n"
+                "    const Scalar norm2 = state.x_over_r * state.x_over_r\n"
+                "        + state.y_over_r * state.y_over_r + state.z_over_r * state.z_over_r;\n"
+                "    Scalar inv_norm;\n"
+                "    if constexpr (sizeof(Scalar) == 4) {\n"
+                "#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)\n"
+                "        inv_norm = static_cast<Scalar>(rsqrtf(static_cast<float>(norm2)));\n"
+                "#else\n"
+                "        inv_norm = static_cast<Scalar>(1.0f / sqrtf(static_cast<float>(norm2)));\n"
+                "#endif\n"
+                "    } else {\n"
+                "        inv_norm = Scalar(1) / sqrt(static_cast<double>(norm2));\n"
+                "    }\n"
+                "    const Scalar sx_u = state.z_over_r * inv_norm;\n"
+                "    const Scalar sy_u = state.x_over_r * inv_norm;\n"
+                "    const Scalar sz_u = state.y_over_r * inv_norm;\n"
+                "    const Scalar x2 = sx_u * sx_u;\n"
+                "    const Scalar y2 = sy_u * sy_u;\n"
+                "    const Scalar z2 = sz_u * sz_u;\n"
+                "    Scalar sph[16];\n"
+                "    sph[0] = Scalar(0.28209479177387814);\n"
+                "    sph[1] = Scalar(0.4886025119029199) * sy_u;\n"
+                "    sph[2] = Scalar(0.4886025119029199) * sz_u;\n"
+                "    sph[3] = Scalar(0.4886025119029199) * sx_u;\n"
+                "    const Scalar l2_tmp = Scalar(2.23606797749979) * sx_u;\n"
+                "    sph[4] = l2_tmp * sph[1];\n"
+                "    sph[5] = Scalar(2.23606797749979) * sz_u * sph[1];\n"
+                "    sph[6] = -Scalar(0.31539156525252005) * (x2 + y2 - Scalar(2) * z2);\n"
+                "    sph[7] = l2_tmp * sph[2];\n"
+                "    sph[8] = Scalar(0.5462742152960396) * (x2 - y2);\n"
+                "    sph[9] = -Scalar(0.5900435899266435) * sy_u * (y2 - Scalar(3) * x2);\n"
+                "    sph[10] = Scalar(2.6457513110645907) * sz_u * sph[4];\n"
+                "    const Scalar l3_tmp = -Scalar(0.4570457994644657) * (x2 + y2 - Scalar(4) * z2);\n"
+                "    sph[11] = sy_u * l3_tmp;\n"
+                "    sph[12] = -Scalar(1.4927053303604616) * sz_u * (z2 - Scalar(2.377996378563606) * sph[6]);\n"
+                "    sph[13] = sx_u * l3_tmp;\n"
+                "    sph[14] = Scalar(1.4453057213202771) * sz_u * (x2 - y2);\n"
+                "    sph[15] = Scalar(0.5900435899266435) * sx_u * (x2 - Scalar(3) * y2);\n"
+                "    for (std::int32_t lm = 0; lm < " << edge_harmonics << "; ++lm)\n"
+                "        state.y_unit[lm] = Scalar(3.5449077018110318) * sph[lm];\n"
+                "}\n\n"
+             << qualifier << "void mh1_factored_r0_build_T(\n"
+                "    const Scalar* adjoint_lm, Scalar Tg[3][" << mp_count << "])\n"
+                "{\n"
+                "    for (std::int32_t d = 0; d < 3; ++d)\n"
+                "        for (std::int32_t mp = 0; mp < " << mp_count << "; ++mp)\n"
+                "            Tg[d][mp] = Scalar(0);\n";
+        if (level_count > 1) {
+            for (const R0GradTerm& gt : r0_grad_terms) {
+                if (gt.lm >= edge_harmonics)
+                    continue;
+                const double coeff = static_cast<double>(gt.c)
+                    * (sh_norm(gt.lm) / sh_norm(gt.mp));
+                std::ostringstream fmt;
+                fmt.precision(17);
+                fmt << coeff;
+                text << "    Tg[" << gt.d << "][" << gt.mp << "] += Scalar("
+                     << fmt.str() << ") * adjoint_lm[" << gt.lm << "];\n";
+            }
+        }
+        text << "}\n\n"
+             << qualifier << "void mh1_factored_r0_reverse_column(\n"
+                "    const SymmetrixMh1RadialSourceArgsV1& source_args,\n"
+                "    const SymmetrixMh1RadialEdgeArgsV1& edge_args,\n"
+                "    const std::int32_t column, const Scalar* adjoint_lm,\n"
+                "    const Scalar Tg[3][" << mp_count << "],\n"
+                "    const Mh1FactoredR0ReverseEdge& state,\n"
+                "    Scalar& force_x, Scalar& force_y, Scalar& force_z)\n"
+                "{\n"
+                "    const std::int32_t nb =\n"
+                "        static_cast<std::int32_t>(source_args.radial.functions) - 1;\n"
+                "    const std::int32_t col = column % nb;\n"
+                "    const std::size_t fn_stride = edge_args.radial.functions;\n"
+                "    const Scalar* const blk =\n"
+                "        static_cast<const Scalar*>(edge_args.radial.coefficients)\n"
+                "        + (static_cast<std::size_t>(state.edge_type) * edge_args.radial.intervals\n"
+                "            + state.interval) * 4u * fn_stride;\n"
+                "    const Scalar sx = state.x;\n"
+                "    const Scalar c0 = blk[col];\n"
+                "    const Scalar c1 = blk[fn_stride + col];\n"
+                "    const Scalar c2 = blk[2u * fn_stride + col];\n"
+                "    const Scalar c3 = blk[3u * fn_stride + col];\n"
+                "    const Scalar value = c0 + sx * (c1 + sx * (c2 + sx * c3));\n"
+                "    const Scalar derivative = c1 + sx * (Scalar(2) * c2 + Scalar(3) * sx * c3);\n"
+                "    if (edge_args.harmonics_gradients == nullptr) {\n";
+        text << "        Scalar v_all = Scalar(0);\n";
+        for (long long lm = 0; lm < edge_harmonics; ++lm)
+            text << "        v_all += adjoint_lm[" << lm << "] * state.harmonic[" << lm << "];\n";
+        text << "        Scalar v_deg = Scalar(0);\n";
+        for (long long level = 1; level < level_count; ++level) {
+            text << "        Scalar yl" << level << " = Scalar(0);\n";
+            for (long long lm = level * level; lm < (level + 1) * (level + 1); ++lm)
+                text << "        yl" << level << " += adjoint_lm[" << lm
+                     << "] * state.y_unit[" << lm << "];\n";
+            text << "        v_deg += Scalar(" << level << ") * yl" << level << ";\n";
+        }
+        text << "        const Scalar val_inv_r = value * state.inv_r;\n"
+                "        const Scalar dr = derivative * v_all - val_inv_r * v_deg;\n";
+        if (level_count > 1) {
+            text << "        Scalar g0 = Scalar(0), g1 = Scalar(0), g2 = Scalar(0);\n";
+            for (long long mp = 0; mp < mp_count; ++mp) {
+                text << "        { const Scalar y = state.y_unit[" << mp << "];\n"
+                        "          g0 += Tg[0][" << mp << "] * y;\n"
+                        "          g1 += Tg[1][" << mp << "] * y;\n"
+                        "          g2 += Tg[2][" << mp << "] * y; }\n";
+            }
+            text << "        force_x = dr * state.x_over_r + val_inv_r * g1;\n"
+                    "        force_y = dr * state.y_over_r + val_inv_r * g2;\n"
+                    "        force_z = dr * state.z_over_r + val_inv_r * g0;\n";
+        } else {
+            text << "        force_x = dr * state.x_over_r;\n"
+                    "        force_y = dr * state.y_over_r;\n"
+                    "        force_z = dr * state.z_over_r;\n";
+        }
+        text << "    } else {\n"
+                "        const Scalar* hg = static_cast<const Scalar*>(edge_args.harmonics_gradients)\n"
+                "            + static_cast<std::size_t>(state.edge) * " << (3 * edge_harmonics) << ";\n"
+                "        Scalar rad_sum = Scalar(0);\n"
+                "        Scalar ax = Scalar(0), ay = Scalar(0), az = Scalar(0);\n"
+                "        for (std::int32_t lm = 0; lm < " << edge_harmonics << "; ++lm) {\n"
+                "            const Scalar a = adjoint_lm[lm];\n"
+                "            rad_sum += a * state.harmonic[lm];\n"
+                "            ax += a * hg[lm];\n"
+                "            ay += a * hg[" << edge_harmonics << " + lm];\n"
+                "            az += a * hg[" << (2 * edge_harmonics) << " + lm];\n"
+                "        }\n"
+                "        const Scalar rad = rad_sum * derivative;\n"
+                "        force_x = rad * state.x_over_r + ax * value;\n"
+                "        force_y = rad * state.y_over_r + ay * value;\n"
+                "        force_z = rad * state.z_over_r + az * value;\n"
+                "    }\n"
+                "}\n\n"
+             << qualifier << "void mh1_factored_r0_reverse_density(\n"
+                "    const SymmetrixMh1RadialSourceArgsV1& source_args,\n"
+                "    const SymmetrixMh1RadialEdgeArgsV1& edge_args,\n"
+                "    const std::int32_t receiver, const Mh1FactoredR0ReverseEdge& state,\n"
+                "    Scalar& force_x, Scalar& force_y, Scalar& force_z)\n"
+                "{\n"
+                "    const std::int32_t nb =\n"
+                "        static_cast<std::int32_t>(source_args.radial.functions) - 1;\n"
+                "    const Scalar xx = state.x * state.x;\n"
+                "    const EvaluationPoint point = {\n"
+                "        state.interval, state.x, xx, xx * state.x};\n"
+                "    Scalar value = Scalar(0);\n"
+                "    Scalar derivative = Scalar(0);\n"
+                "    evaluate_radial(\n"
+                "        edge_args.radial, state.edge_type, point, nb, value, derivative);\n"
+                "    const Scalar density_force = derivative\n"
+                "        * static_cast<const Scalar*>(source_args.node_density_adjoint)[receiver];\n"
+                "    force_x += density_force * state.x_over_r;\n"
+                "    force_y += density_force * state.y_over_r;\n"
+                "    force_z += density_force * state.z_over_r;\n"
+                "}\n";
     }
     return text.str();
 }
@@ -1656,6 +1955,7 @@ std::string mh1_render_bands_blocked(
 {
     const auto channels = program.channels;
     const auto output_components = program.output_components;
+    (void)output_components;
     std::string text;
     for (std::size_t band_index = 0; band_index < bands.size(); ++band_index) {
         const Mh1Band& band = bands[band_index];
@@ -1664,14 +1964,14 @@ std::string mh1_render_bands_blocked(
         for (int lme : band.output_components) {
             text += "                const Scalar output_adjoint_" + b + "_"
                   + std::to_string(lme) + " =\n"
-                    "                    static_cast<const Scalar*>(source_args.output_adjoint)["
+                    "                    output_adjoint_ptr["
                   + mh1_radial_lmajor_index(
                       program.output_slots[static_cast<std::size_t>(lme)],
                       std::string(receiver_node), std::string(receiver_nodes),
                       "channel")
                   + "]";
             if (!program.output_mask_identity)
-                text += "\n                    * static_cast<const Scalar*>(source_args.output_mask)["
+                text += "\n                    * output_mask_ptr["
                       + std::to_string(lme) + " * " + std::to_string(channels)
                       + " + channel]";
             text += ";\n";
@@ -1712,18 +2012,15 @@ std::string mh1_render_bands_blocked(
                     text += "                const Scalar row_adjoint_" + r
                           + " =\n"
                           + "                    " + row_adjoint + ";\n";
-                    text += "                source_adjoint["
-                          + mh1_radial_lmajor_index(
-                              program.source_slots[static_cast<std::size_t>(row->lm2)],
-                              "source", std::string(receiver_nodes), "channel")
-                          + "] +=\n"
+                    text += "                source_acc_"
+                          + std::to_string(row->lm2) + "[lane] +=\n"
                             "                    radial_value_" + p + "\n"
                             "                    * harmonic_value_" + p + "_"
                           + h + "\n"
                             "                    * row_adjoint_" + r + ";\n";
                     text += "                weighted_" + p + "_" + h
                           + " +=\n"
-                            "                    static_cast<const Scalar*>(edge_args.neighbor_features)["
+                            "                    neighbor_features_ptr["
                           + mh1_radial_lmajor_index(
                               program.source_slots[static_cast<std::size_t>(row->lm2)],
                               "source", std::string(neighbor_nodes), "channel")
@@ -1834,6 +2131,21 @@ std::string mh1_reverse_edge_body(
             }
         }
     }
+    std::vector<bool> used_lm2(
+        static_cast<std::size_t>(program.source_harmonics), false);
+    for (const Mh1Band& band : bands)
+        for (const Mh1BandPath& band_path : band.paths)
+            for (const auto& entry : band_path.rows_by_lm1)
+                for (const Mh1RadialRow* row : entry.second)
+                    used_lm2[static_cast<std::size_t>(row->lm2)] = true;
+
+    text += "        const Scalar* const __restrict__ output_adjoint_ptr =\n"
+            "            static_cast<const Scalar*>(source_args.output_adjoint);\n"
+            "        const Scalar* const __restrict__ neighbor_features_ptr =\n"
+            "            static_cast<const Scalar*>(edge_args.neighbor_features);\n";
+    if (!program.output_mask_identity)
+        text += "        const Scalar* const __restrict__ output_mask_ptr =\n"
+                "            static_cast<const Scalar*>(source_args.output_mask);\n";
     text += "        MH1_RADIAL_EDGE_SETUP();\n";
     text += "        for (std::int32_t channel_block = 0; channel_block < "
           + std::to_string(channels) + ";\n"
@@ -1844,6 +2156,25 @@ std::string mh1_reverse_edge_body(
           "                remaining < mh1_radial_channel_block\n"
           "                    ? remaining : mh1_radial_channel_block;\n";
     std::string zero_lanes;
+    for (std::size_t lm2 = 0; lm2 < used_lm2.size(); ++lm2) {
+        if (!used_lm2[lm2])
+            continue;
+        text += "            Scalar source_acc_" + std::to_string(lm2)
+              + "[mh1_radial_channel_block];\n";
+    }
+    text += "            for (std::int32_t lane = 0; lane < lane_count; ++lane) {\n"
+            "                const std::int32_t channel = channel_block + lane;\n";
+    for (std::size_t lm2 = 0; lm2 < used_lm2.size(); ++lm2) {
+        if (!used_lm2[lm2])
+            continue;
+        text += "                source_acc_" + std::to_string(lm2)
+              + "[lane] = source_adjoint["
+              + mh1_radial_lmajor_index(
+                  program.source_slots[lm2], "source",
+                  std::string(receiver_nodes), "channel")
+              + "];\n";
+    }
+    text += "            }\n";
     for (std::size_t band_index = 0; band_index < bands.size(); ++band_index) {
         const std::string b = std::to_string(band_index);
         text += "            Scalar radial_force_" + b
@@ -1867,6 +2198,18 @@ std::string mh1_reverse_edge_body(
             "                MH1_RADIAL_CHANNEL_LANE();\n";
     text += mh1_render_bands_blocked(program, bands, receiver_node,
         receiver_nodes, neighbor_nodes);
+    text += "            }\n";
+    text += "            for (std::int32_t lane = 0; lane < lane_count; ++lane) {\n"
+            "                const std::int32_t channel = channel_block + lane;\n";
+    for (std::size_t lm2 = 0; lm2 < used_lm2.size(); ++lm2) {
+        if (!used_lm2[lm2])
+            continue;
+        text += "                source_adjoint["
+              + mh1_radial_lmajor_index(
+                  program.source_slots[lm2], "source",
+                  std::string(receiver_nodes), "channel")
+              + "] = source_acc_" + std::to_string(lm2) + "[lane];\n";
+    }
     text += "            }\n";
     text += "            for (std::int32_t lane = 0; lane < lane_count; ++lane) {\n";
     for (std::size_t band_index = 0; band_index < bands.size(); ++band_index) {
@@ -1996,7 +2339,7 @@ std::string mh1_reverse_edge_state_source(
             "struct "
          << (device ? "__align__(16) " : "")
          << "Mh1RadialReverseEdge {\n"
-            "    double x;\n    double xx;\n    double xxx;\n"
+            "    PointScalar x;\n"
             "    Scalar harmonic["
          << edge_harmonics
          << "];\n"
@@ -2005,7 +2348,6 @@ std::string mh1_reverse_edge_state_source(
          << "];\n"
             "    Scalar x_over_r;\n    Scalar y_over_r;\n    Scalar z_over_r;\n"
             "    Scalar density_force;\n"
-            "    std::int32_t edge;\n"
             "    std::int32_t source;\n"
             "    std::int32_t edge_type;\n"
             "    std::int32_t interval;\n"
@@ -2033,45 +2375,42 @@ std::string mh1_reverse_edge_state_source(
             "    const SymmetrixMh1RadialEdgeArgsV1& edge_args,\n"
             "    const std::int32_t receiver_type, const Scalar density_adjoint,\n"
             "    const std::int32_t edge, Mh1RadialReverseEdge& state,\n"
-            "    const bool with_density)\n"
+            "    const bool with_density, const Scalar inv_h)\n"
             "{\n"
-            "    state.edge = edge;\n"
             "    state.source = source_args.neigh_indices[edge];\n"
             "    state.edge_type = source_args.neigh_types[edge]\n"
             "        * static_cast<std::int32_t>(source_args.active_type_count)\n"
             "        + receiver_type;\n"
-            "    const EvaluationPoint point = evaluation_point(\n"
-            "        source_args.radial, source_args.radius[edge]);\n"
+            "    const EvaluationPoint point = evaluation_point_inv_h(\n"
+            "        source_args.radial, source_args.radius[edge], inv_h);\n"
             "    state.interval = point.interval;\n"
-            "    state.x = point.x;\n    state.xx = point.xx;\n    state.xxx = point.xxx;\n"
+            "    state.x = point.x;\n"
             "    const std::size_t coordinate_offset =\n"
             "        static_cast<std::size_t>(3) * edge;\n"
             "    const std::size_t edge_offset =\n"
             "        static_cast<std::size_t>(edge) * "
          << edge_harmonics << ";\n"
-            "    const float* unit_xyz_float =\n"
-            "        static_cast<const float*>(edge_args.xyz);\n"
-            "    const double* unit_xyz_double =\n"
-            "        static_cast<const double*>(edge_args.xyz);\n";
-    for (int axis = 0; axis < 3; ++axis) {
-        const char* name = axis == 0 ? "x" : axis == 1 ? "y" : "z";
-        const std::string index = axis == 0 ? "" : axis == 1 ? " + 1" : " + 2";
-        text << "    state." << name
-             << "_over_r = edge_args.coordinates_are_unit != 0\n"
-                "        ? static_cast<Scalar>(\n"
-                "            edge_args.coordinate_scalar_size == sizeof(float)\n"
-                "                ? unit_xyz_float[coordinate_offset"
-             << index
-             << "]\n"
-                "                : unit_xyz_double[coordinate_offset"
-             << index
-             << "])\n"
-                "        : static_cast<Scalar>(reinterpret_cast<const double*>(edge_args.xyz)[coordinate_offset"
-             << index
-             << "]\n"
-                "            / source_args.radius[edge]);\n";
-    }
-    text << "    const Scalar* harmonics_values =\n"
+            "    if (edge_args.coordinates_are_unit != 0) {\n"
+            "        if (edge_args.coordinate_scalar_size == sizeof(float)) {\n"
+            "            const float* unit_xyz_float =\n"
+            "                static_cast<const float*>(edge_args.xyz);\n"
+            "            state.x_over_r = static_cast<Scalar>(unit_xyz_float[coordinate_offset]);\n"
+            "            state.y_over_r = static_cast<Scalar>(unit_xyz_float[coordinate_offset + 1]);\n"
+            "            state.z_over_r = static_cast<Scalar>(unit_xyz_float[coordinate_offset + 2]);\n"
+            "        } else {\n"
+            "            const double* unit_xyz_double =\n"
+            "                static_cast<const double*>(edge_args.xyz);\n"
+            "            state.x_over_r = static_cast<Scalar>(unit_xyz_double[coordinate_offset]);\n"
+            "            state.y_over_r = static_cast<Scalar>(unit_xyz_double[coordinate_offset + 1]);\n"
+            "            state.z_over_r = static_cast<Scalar>(unit_xyz_double[coordinate_offset + 2]);\n"
+            "        }\n"
+            "    } else {\n"
+            "        const double* coords = static_cast<const double*>(edge_args.xyz);\n"
+            "        const Scalar inv_r = Scalar(1) / static_cast<Scalar>(source_args.radius[edge]);\n"
+            "        state.x_over_r = static_cast<Scalar>(coords[coordinate_offset]) * inv_r;\n"
+            "        state.y_over_r = static_cast<Scalar>(coords[coordinate_offset + 1]) * inv_r;\n"
+            "        state.z_over_r = static_cast<Scalar>(coords[coordinate_offset + 2]) * inv_r;\n"
+            "    }\n" "    const Scalar* harmonics_values =\n"
             "        static_cast<const Scalar*>(edge_args.harmonics_values);\n"
             "    for (std::int32_t lm = 0; lm < "
          << edge_harmonics
@@ -2150,7 +2489,8 @@ std::string mh1_reverse_receiver_kernel(
     if (!program.output_mask_identity)
         text << "    const Scalar* output_mask =\n"
                 "        static_cast<const Scalar*>(source_args.output_mask);\n";
-    text << "    for (std::int64_t receiver_index = blockIdx.x;\n"
+    text << "    const Scalar inv_h = Scalar(1) / static_cast<Scalar>(source_args.radial.h);\n"
+            "    for (std::int64_t receiver_index = blockIdx.x;\n"
             "         receiver_index < source_args.num_nodes;\n"
             "         receiver_index += gridDim.x) {\n"
             "        const std::int32_t receiver =\n"
@@ -2186,7 +2526,7 @@ std::string mh1_reverse_receiver_kernel(
             "                 slot += static_cast<std::int32_t>(blockDim.x))\n"
             "                mh1_radial_stage_reverse(source_args, edge_args,\n"
             "                    receiver_type, density_adjoint, chunk_begin + slot,\n"
-            "                    tile[slot], true);\n"
+            "                    tile[slot], true, inv_h);\n"
             "            __syncthreads();\n"
             "            for (std::int32_t slot = 0; slot < count; ++slot) {\n"
             "                const Mh1RadialReverseEdge& state = tile[slot];\n"
@@ -2196,8 +2536,9 @@ std::string mh1_reverse_receiver_kernel(
             "                if (active) {\n"
             "                const std::int32_t source = state.source;\n"
             "                const std::int32_t edge_type = state.edge_type;\n"
+            "                const PointScalar xx = state.x * state.x;\n"
             "                const EvaluationPoint point = {\n"
-            "                    state.interval, state.x, state.xx, state.xxx};\n"
+            "                    state.interval, state.x, xx, xx * state.x};\n"
             "                const Scalar x_over_r = state.x_over_r;\n"
             "                const Scalar y_over_r = state.y_over_r;\n"
             "                const Scalar z_over_r = state.z_over_r;\n"
@@ -2215,8 +2556,7 @@ std::string mh1_reverse_receiver_kernel(
                         "source_args.num_nodes", "channel")
                  << ", source_acc_" << lm2 << ");\n";
     const auto shuffle = [&target](const char* value) {
-        const std::string mask = is_gfx_target(target)
-            ? "0xffffffffull" : "0xffffffffu";
+        const auto mask = radial_shuffle_mask(target);
         return std::string("__shfl_down_sync(") + mask + ", " + value
             + ", offset, 32)";
     };
@@ -2259,7 +2599,7 @@ std::string mh1_reverse_receiver_kernel(
             "                force_y += state.density_force * state.y_over_r;\n"
             "                force_z += state.density_force * state.z_over_r;\n"
             "                const std::size_t coordinate_offset =\n"
-            "                    static_cast<std::size_t>(3) * state.edge;\n"
+            "                    static_cast<std::size_t>(3) * (chunk_begin + slot);\n"
             "                edge_args.directed_forces[coordinate_offset] -=\n"
             "                    static_cast<double>(force_x);\n"
             "                edge_args.directed_forces[coordinate_offset + 1] -=\n"
@@ -2322,7 +2662,8 @@ std::string mh1_reverse_tile_receiver_kernel(
     if (!program.output_mask_identity)
         text << "    const Scalar* output_mask =\n"
                 "        static_cast<const Scalar*>(source_args.output_mask);\n";
-    text << "    for (std::int64_t receiver_index = blockIdx.x;\n"
+    text << "    const Scalar inv_h = Scalar(1) / static_cast<Scalar>(source_args.radial.h);\n"
+            "    for (std::int64_t receiver_index = blockIdx.x;\n"
             "         receiver_index < source_args.num_nodes;\n"
             "         receiver_index += gridDim.x) {\n"
             "        const std::int32_t receiver =\n"
@@ -2359,7 +2700,7 @@ std::string mh1_reverse_tile_receiver_kernel(
             "                 slot += static_cast<std::int32_t>(blockDim.x))\n"
             "                mh1_radial_stage_reverse(source_args, edge_args,\n"
             "                    receiver_type, density_adjoint, chunk_begin + slot,\n"
-            "                    tile[slot], true);\n"
+            "                    tile[slot], true, inv_h);\n"
             "            __syncthreads();\n"
             "            for (std::int32_t slot = 0; slot < count; ++slot) {\n"
             "                const Mh1RadialReverseEdge& state = tile[slot];\n"
@@ -2369,8 +2710,9 @@ std::string mh1_reverse_tile_receiver_kernel(
             "                if (active) {\n"
             "                const std::int32_t source = state.source;\n"
             "                const std::int32_t edge_type = state.edge_type;\n"
+            "                const PointScalar xx = state.x * state.x;\n"
             "                const EvaluationPoint point = {\n"
-            "                    state.interval, state.x, state.xx, state.xxx};\n"
+            "                    state.interval, state.x, xx, xx * state.x};\n"
             "                const Scalar x_over_r = state.x_over_r;\n"
             "                const Scalar y_over_r = state.y_over_r;\n"
             "                const Scalar z_over_r = state.z_over_r;\n"
@@ -2388,8 +2730,7 @@ std::string mh1_reverse_tile_receiver_kernel(
                         "source_args.tile_node_stride", "channel")
                  << ", source_acc_" << lm2 << ");\n";
     const auto shuffle = [&target](const char* value) {
-        const std::string mask = is_gfx_target(target)
-            ? "0xffffffffull" : "0xffffffffu";
+        const auto mask = radial_shuffle_mask(target);
         return std::string("__shfl_down_sync(") + mask + ", " + value
             + ", offset, 32)";
     };
@@ -2432,7 +2773,7 @@ std::string mh1_reverse_tile_receiver_kernel(
             "                force_y += state.density_force * state.y_over_r;\n"
             "                force_z += state.density_force * state.z_over_r;\n"
             "                const std::size_t coordinate_offset =\n"
-            "                    static_cast<std::size_t>(3) * state.edge;\n"
+            "                    static_cast<std::size_t>(3) * (chunk_begin + slot);\n"
             "                edge_args.directed_forces[coordinate_offset] -=\n"
             "                    static_cast<double>(force_x);\n"
             "                edge_args.directed_forces[coordinate_offset + 1] -=\n"
@@ -2476,8 +2817,7 @@ std::string render_mh1_radial_stage_source(
     if (!is_supported_target(target))
         reject("MH1 stage target must be host, a CUDA sm_<arch>, or a gfx target");
     const bool device = is_device_target(target);
-    const std::string_view shuffle_mask = is_gfx_target(target)
-        ? "0xffffffffull" : "0xffffffffu";
+    const std::string_view shuffle_mask = radial_shuffle_mask(target);
     // Both radial forward stages keep the base 64-edge tile and the
     // one-argument __launch_bounds__. Upstream k_Phi1's 128-edge chunk with
     // fwd_blocks = 640 / 128 = 5 regressed r1_forward on the 5,000-atom graph
@@ -2570,7 +2910,7 @@ std::string render_mh1_radial_stage_source(
             text << mh1_forward_owner_host_source(program) << "\n";
         if (factored_r0)
             text << mh1_factored_r0_forward_owner_source(
-                program, qualifier, device)
+                program, qualifier, device, shuffle_mask)
                  << "\n";
     } else if (device || factored_r0) {
         // One staged-edge state (spline point, unit direction, harmonics,
@@ -2579,7 +2919,7 @@ std::string render_mh1_radial_stage_source(
         // state serially.
         text << mh1_reverse_edge_state_source(
                     program, qualifier, device,
-                    stage == "r1_reverse" ? 64 : 128)
+                    stage == "r1_reverse" ? 74 : 128)
              << "\n";
     }
     if (factored_r0 && !forward)
@@ -2676,14 +3016,19 @@ std::string render_mh1_radial_stage_source(
         if (device) {
             text << mh1_reverse_receiver_kernel(program, bands, legacy_stage, target);
             if (factored_r0) {
+                const long long r0_levels = static_cast<long long>(
+                    std::llround(std::sqrt(static_cast<double>(program.edge_harmonics))));
+                const long long r0_mp_count = r0_levels > 1
+                    ? (r0_levels - 1) * (r0_levels - 1) : 1;
                 text << "extern \"C\" __global__\n"
                         "__launch_bounds__(mh1_factored_r0_reverse_threads)\n"
                         "void symmetrix_mh1_r0_reverse(\n"
                         "    const SymmetrixMh1RadialSourceArgsV1 source_args,\n"
                         "    const SymmetrixMh1RadialEdgeArgsV1 edge_args)\n"
                         "{\n"
-                        "    __shared__ Mh1RadialReverseEdge\n"
+                        "    __shared__ Mh1FactoredR0ReverseEdge\n"
                         "        tile[mh1_factored_r0_reverse_stage_edges];\n"
+                        "    __shared__ Scalar fp_tile[mh1_factored_r0_reverse_stage_edges][4][3];\n"
                         "    const std::int32_t thread =\n"
                         "        static_cast<std::int32_t>(threadIdx.x);\n"
                         "    const std::int32_t nb =\n"
@@ -2693,9 +3038,12 @@ std::string render_mh1_radial_stage_source(
                         "        32 * ((nb + 31) / 32);\n"
                         "    const std::int32_t group = thread / group_threads;\n"
                         "    const std::int32_t f = thread - group * group_threads;\n"
+                        "    const std::int32_t g_warp = f >> 5;\n"
+                        "    const std::int32_t g_warps = group_threads >> 5;\n"
                         "    const std::int32_t active_type_count =\n"
                         "        static_cast<std::int32_t>(source_args.active_type_count);\n"
                         "    const std::int32_t stride = active_type_count + 1;\n"
+                        "    const Scalar inv_h = Scalar(1) / static_cast<Scalar>(source_args.radial.h);\n"
                         "    for (std::int64_t receiver_index = blockIdx.x;\n"
                         "         receiver_index < source_args.num_nodes;\n"
                         "         receiver_index += gridDim.x) {\n"
@@ -2703,9 +3051,6 @@ std::string render_mh1_radial_stage_source(
                         "            static_cast<std::int32_t>(receiver_index);\n"
                         "        const std::int32_t receiver_type =\n"
                         "            source_args.node_types[receiver];\n"
-                        "        const Scalar density_adjoint =\n"
-                        "            static_cast<const Scalar*>(\n"
-                        "                source_args.node_density_adjoint)[receiver];\n"
                         // Upstream's grid.y is the source species: the block
                         // walks only that type's range of the type-sorted
                         // compact stream, so no per-edge type filter scan.
@@ -2719,9 +3064,12 @@ std::string render_mh1_radial_stage_source(
                         "            Scalar adjoint_lm["
                      << program.edge_harmonics
                      << "];\n"
-                        "            if (owns_column)\n"
+                        "            Scalar Tg[3][" << r0_mp_count << "];\n"
+                        "            if (owns_column) {\n"
                         "                mh1_factored_r0_reverse_adjoints(\n"
                         "                    source_args, receiver, column, adjoint_lm);\n"
+                        "                mh1_factored_r0_build_T(adjoint_lm, Tg);\n"
+                        "            }\n"
                         "            const std::int64_t type_begin =\n"
                         "                source_args.type_offsets[\n"
                         "                    static_cast<std::int64_t>(receiver) * stride\n"
@@ -2734,9 +3082,6 @@ std::string render_mh1_radial_stage_source(
                         "                 slot_begin < type_end;\n"
                         "                 slot_begin +=\n"
                         "                     mh1_factored_r0_reverse_stage_edges) {\n"
-                        // One staging thread per edge fills the whole tile slot,
-                        // so the gradient recurrence and the unit decode run
-                        // once per edge rather than once per thread.
                         "                const std::int32_t count =\n"
                         "                    static_cast<std::int32_t>(\n"
                         "                        type_end - slot_begin\n"
@@ -2746,39 +3091,48 @@ std::string render_mh1_radial_stage_source(
                         "                __syncthreads();\n"
                         "                if (thread < mh1_factored_r0_reverse_stage_edges\n"
                         "                    && slot_begin + thread < type_end)\n"
-                        "                    mh1_radial_stage_reverse(source_args,\n"
-                        "                        edge_args, receiver_type, density_adjoint,\n"
+                        "                    mh1_factored_r0_stage_reverse(source_args,\n"
+                        "                        edge_args, receiver_type,\n"
                         "                        source_args.type_edges[slot_begin + thread],\n"
-                        "                        tile[thread], false);\n"
+                        "                        tile[thread], inv_h);\n"
                         "                __syncthreads();\n"
-                        // Two groups stripe the type's edges; every thread of
-                        // the owning group contributes its basis column, and
-                        // the warp reduction adds the per-edge 3-vector.
                         "                for (std::int32_t slot = group; slot < count; slot += 2) {\n"
-                        "                    const Mh1RadialReverseEdge& state = tile[slot];\n"
+                        "                    const Mh1FactoredR0ReverseEdge& state = tile[slot];\n"
                         "                    Scalar force_x = Scalar(0);\n"
                         "                    Scalar force_y = Scalar(0);\n"
                         "                    Scalar force_z = Scalar(0);\n"
-                        // The type range is an exact partition of this
-                        // receiver's edges (Task 1a asserts coverage), so no
-                        // per-edge type guard: `neigh_types` is the mapped
-                        // active-type index while `source_type` is the
-                        // global-vocabulary bucket, and mixing them would
-                        // silently drop forces if the two counts diverge.
                         "                    if (owns_column)\n"
                         "                        mh1_factored_r0_reverse_column(source_args,\n"
-                        "                            edge_args, column, adjoint_lm, state,\n"
+                        "                            edge_args, column, adjoint_lm, Tg, state,\n"
                         "                            force_x, force_y, force_z);\n"
-                        // The density derivative is edge-local: f == 0 of the
-                        // owning group adds it once, before the warp fold.
                         "                    if (f == 0)\n"
                         "                        mh1_factored_r0_reverse_density(\n"
                         "                            source_args, edge_args, receiver,\n"
                         "                            state, force_x, force_y, force_z);\n"
-                        "                    mh1_factored_r0_reverse_add_force(\n"
-                        "                        edge_args.directed_forces\n"
-                        "                            + static_cast<std::size_t>(3) * state.edge,\n"
-                        "                        force_x, force_y, force_z);\n"
+                        "                    for (std::int32_t offset = 16; offset > 0; offset /= 2) {\n"
+                        "                        force_x += __shfl_down_sync(" << shuffle_mask << ", force_x, offset, 32);\n"
+                        "                        force_y += __shfl_down_sync(" << shuffle_mask << ", force_y, offset, 32);\n"
+                        "                        force_z += __shfl_down_sync(" << shuffle_mask << ", force_z, offset, 32);\n"
+                        "                    }\n"
+                        "                    if ((thread & 31) == 0) {\n"
+                        "                        fp_tile[slot][g_warp][0] = force_x;\n"
+                        "                        fp_tile[slot][g_warp][1] = force_y;\n"
+                        "                        fp_tile[slot][g_warp][2] = force_z;\n"
+                        "                    }\n"
+                        "                }\n"
+                        "                __syncthreads();\n"
+                        "                if (thread < count) {\n"
+                        "                    Scalar fx = Scalar(0), fy = Scalar(0), fz = Scalar(0);\n"
+                        "                    for (std::int32_t w = 0; w < g_warps; ++w) {\n"
+                        "                        fx += fp_tile[thread][w][0];\n"
+                        "                        fy += fp_tile[thread][w][1];\n"
+                        "                        fz += fp_tile[thread][w][2];\n"
+                        "                    }\n"
+                        "                    double* dst = edge_args.directed_forces\n"
+                        "                        + static_cast<std::size_t>(3) * tile[thread].edge;\n"
+                        "                    dst[0] -= static_cast<double>(fx);\n"
+                        "                    dst[1] -= static_cast<double>(fy);\n"
+                        "                    dst[2] -= static_cast<double>(fz);\n"
                         "                }\n"
                         "            }\n"
                         "        }\n"
@@ -2821,6 +3175,7 @@ std::string render_mh1_radial_stage_source(
                         "    const SymmetrixMh1RadialEdgeArgsV1& edge_args = *edge_args_ptr;\n"
                         "    const std::int32_t nb =\n"
                         "        static_cast<std::int32_t>(source_args.radial.functions) - 1;\n"
+                        "    const Scalar inv_h = Scalar(1) / static_cast<Scalar>(source_args.radial.h);\n"
                         "    for (std::int32_t receiver = 0; receiver < source_args.num_nodes; ++receiver) {\n"
                         "        const std::int32_t receiver_type = source_args.node_types[receiver];\n"
                         "        const Scalar density_adjoint =\n"
@@ -2830,7 +3185,7 @@ std::string render_mh1_radial_stage_source(
                         "            Mh1RadialReverseEdge state;\n"
                         "            mh1_radial_stage_reverse(source_args, edge_args,\n"
                         "                receiver_type, density_adjoint, edge, state,\n"
-                        "                false);\n"
+                        "                false, inv_h);\n"
                         "            Scalar force_x = Scalar(0);\n"
                         "            Scalar force_y = Scalar(0);\n"
                         "            Scalar force_z = Scalar(0);\n"

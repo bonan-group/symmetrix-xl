@@ -224,6 +224,19 @@ class AlchemicalGraph:
     version: int
 
 
+def validate_alchemical_graph(route: RouteInfo, alchemical: AlchemicalGraph) -> None:
+    if route.route not in ("two_layer", "macefield"):
+        raise ValueError(
+            f"Pipeline does not support alchemical execution on {route.model_type} "
+            f"({route.route}). Use two-layer standard MACE or MACEField."
+        )
+    if not isinstance(alchemical, AlchemicalGraph):
+        raise TypeError(
+            "Pipeline requires an expanded AlchemicalGraph for alchemical execution. "
+            "Pass mixtures or AlchemicalConfig to Symmetrix instead."
+        )
+
+
 def load_model(
     model: str | Path, *, model_data: Mapping[str, Any] | None = None
 ) -> tuple[Path, dict[str, Any]]:
@@ -1358,6 +1371,7 @@ def prepare_graph(
     if positions.ndim != 2 or positions.shape[1] != 3 or positions.size == 0:
         raise ValueError("pipeline graph positions must be a nonempty (N, 3)")
     if alchemical is not None:
+        validate_alchemical_graph(route, alchemical)
         return _prepare_alchemical_graph(
             handle,
             route,
@@ -1489,6 +1503,13 @@ def prepare_graph(
             np.asarray(neighbor_graph.neighbor_types(node_types), dtype=np.int32),
         )
     )
+    # An indexed substitution can have the same species and connectivity
+    # as the plain graph. Native graph reuse then retains its coefficients.
+    if getattr(evaluator, "alchemical_weights_active", False):
+        raise ValueError(
+            "The prepared graph still carries alchemical weights. "
+            "Prepare a fresh Pipeline session for unweighted evaluation."
+        )
     return CursorGraph(
         atoms=atoms,
         route=route,

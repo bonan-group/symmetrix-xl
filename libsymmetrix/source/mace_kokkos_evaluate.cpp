@@ -246,6 +246,58 @@ void MACEKokkos<Precision>::reduce_foundation_pipeline_atom_forces(
     const auto receiver_offsets = foundation_pipeline_receiver_offsets;
     const auto neigh_indices = foundation_pipeline_active_neigh_indices;
     const auto compact_forces = foundation_pipeline_directed_forces;
+    // When a deterministic reverse variant is loaded, use single-writer
+    // ordered accumulation per feature node over the sorted source-row index
+    // (mirroring CUDA's foundation_pipeline_forces_ordered_kernel) so host
+    // OpenMP runs are bitwise repeatable in both FP32 and FP64.
+    if (foundation_pipeline_deterministic_variant_loaded()
+        && foundation_pipeline_source_row_offsets.extent(0)
+            > static_cast<std::size_t>(num_nodes)) {
+        const int num_features = static_cast<int>(feature_rows/3);
+        const auto node_to_row = foundation_pipeline_node_to_row;
+        const auto source_row_offsets = foundation_pipeline_source_row_offsets;
+        const auto source_row_edges = foundation_pipeline_source_row_edges;
+        Kokkos::parallel_for(
+            "MACEKokkos::reduce_foundation_pipeline_atom_forces_ordered",
+            Kokkos::RangePolicy<decltype(factorized_execution_space)>(
+                factorized_execution_space, 0, num_features),
+            KOKKOS_LAMBDA (const int feature) {
+                const int row = node_to_row(feature);
+                double fx = 0.0;
+                double fy = 0.0;
+                double fz = 0.0;
+                if (row >= 0) {
+                    const int in_begin = source_row_offsets(row);
+                    const int in_end = source_row_offsets(row+1);
+                    for (int slot=in_begin; slot<in_end; ++slot) {
+                        const int edge = source_row_edges(slot);
+                        fx += static_cast<double>(compact_forces(3*edge));
+                        fy += static_cast<double>(compact_forces(3*edge+1));
+                        fz += static_cast<double>(compact_forces(3*edge+2));
+                    }
+                    const int out_begin = receiver_offsets(row);
+                    const int out_end = receiver_offsets(row+1);
+                    for (int edge=out_begin; edge<out_end; ++edge) {
+                        fx -= static_cast<double>(compact_forces(3*edge));
+                        fy -= static_cast<double>(compact_forces(3*edge+1));
+                        fz -= static_cast<double>(compact_forces(3*edge+2));
+                    }
+                } else {
+                    const int edges = receiver_offsets(num_nodes);
+                    for (int edge=0; edge<edges; ++edge) {
+                        if (neigh_indices(edge) == feature) {
+                            fx += static_cast<double>(compact_forces(3*edge));
+                            fy += static_cast<double>(compact_forces(3*edge+1));
+                            fz += static_cast<double>(compact_forces(3*edge+2));
+                        }
+                    }
+                }
+                reduced_forces(3*feature) = fx;
+                reduced_forces(3*feature+1) = fy;
+                reduced_forces(3*feature+2) = fz;
+            });
+        return;
+    }
     Kokkos::parallel_for(
         "MACEKokkos::reduce_foundation_pipeline_atom_forces",
         Kokkos::RangePolicy<decltype(factorized_execution_space)>(
@@ -332,22 +384,31 @@ struct FoundationPipelineStressFunctor {
     }
 };
 
-#if defined(KOKKOS_ENABLE_CUDA)
-// Raw CUDA mirror of the functor above, shaped like the upstream k_outputs
-// stress tail: 128-thread blocks, one 32-lane warp per receiver row and
-// four warps per block. Each lane walks the row's compact edges with the
-// same [x,y,z,r] geometry and [fx,fy,fz] force widening as the functor,
-// accumulates the six symmetric virial sums in double, warp-reduces them,
-// stages the per-warp partials in static shared storage, and the first
-// nine threads atomically fold the block sums into the force-major
-// stress_tensor[9] slots with -1/volume applied once per contribution.
-// The caller must zero stress_tensor before the launch.
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
+// Raw accelerator mirror of the functor above, shaped like the upstream
+// k_outputs stress tail: 128-thread blocks, one 32-lane warp per receiver
+// row and four warps per block. Each lane walks the row's compact edges
+// with the same [x,y,z,r] geometry and [fx,fy,fz] force widening as the
+// functor, accumulates the six symmetric virial sums in double,
+// warp-reduces them, stages the per-warp partials in static shared
+// storage, and the first nine threads atomically fold the block sums into
+// the force-major stress_tensor[9] slots with -1/volume applied once per
+// contribution. The caller must zero stress_tensor before the launch.
 constexpr int foundation_stress_block_warps =
     foundation_stress_block_threads/32;
 
 __device__ __forceinline__ double foundation_stress_warp_sum(double value) {
+#if defined(KOKKOS_ENABLE_HIP)
+    // HIP's wavefront is 64 lanes on many targets, so the 32-lane warp fold
+    // names its width explicitly with the full mask, exactly as the forces
+    // finalizer does.
+    constexpr unsigned long long mask = 0xffffffffffffffffull;
+    for (int offset=16; offset>0; offset>>=1)
+        value += __shfl_xor_sync(mask, value, offset, 32);
+#else
     for (int offset=16; offset>0; offset>>=1)
         value += __shfl_xor_sync(~0u, value, offset);
+#endif
     return value;
 }
 
@@ -828,6 +889,7 @@ void MACEKokkos<Precision>::reduce_prepared_batched_stress(
                 reduced_stress(owner) = -value/device_volumes(graph);
             });
         });
+    compose_model_segmented_stress(volumes);
 }
 
 template <typename Precision>
@@ -847,14 +909,19 @@ void MACEKokkos<Precision>::reduce_foundation_pipeline_stress(
     if (stress_tensor.extent(0) != 9)
         Kokkos::realloc(stress_tensor, 9);
     const auto reduced_stress = stress_tensor;
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
 #if defined(KOKKOS_ENABLE_CUDA)
     if constexpr (std::is_same_v<
             decltype(factorized_execution_space), Kokkos::Cuda>) {
+#elif defined(KOKKOS_ENABLE_HIP)
+    if constexpr (std::is_same_v<
+            decltype(factorized_execution_space), Kokkos::HIP>) {
+#endif
         // The raw kernel accumulates into stress_tensor with device
         // atomics, so zero it on the execution stream the launch below
         // joins; the ordered fold below writes each slot once, so the
         // zero is the default kernel's requirement. The Kokkos
-        // functor/reduction below remains the non-CUDA fallback.
+        // functor/reduction below remains the host fallback.
         Kokkos::deep_copy(factorized_execution_space, reduced_stress, 0.0);
         if (num_rows > 0) {
             const std::size_t stress_threads =
@@ -871,7 +938,7 @@ void MACEKokkos<Precision>::reduce_foundation_pipeline_stress(
             // and the spelling once.
             const bool ordered_fold =
                 foundation_pipeline_deterministic_variant_loaded();
-            if (ordered_fold) {
+            const auto launch_ordered = [&] (auto stream) {
                 const std::size_t partials_needed =
                     9*static_cast<std::size_t>(blocks);
                 if (foundation_pipeline_stress_block_partials.extent(0)
@@ -880,37 +947,111 @@ void MACEKokkos<Precision>::reduce_foundation_pipeline_stress(
                         foundation_pipeline_stress_block_partials,
                         partials_needed);
                 foundation_pipeline_stress_partial_kernel<Precision><<<
-                    blocks, foundation_stress_block_threads, 0,
-                    factorized_execution_space.cuda_stream()>>>(
+                    blocks, foundation_stress_block_threads, 0, stream>>>(
                     foundation_pipeline_receiver_offsets.data(),
                     foundation_pipeline_geometry.data(),
                     foundation_pipeline_directed_forces.data(),
                     foundation_pipeline_stress_block_partials.data(),
                     num_rows);
                 foundation_pipeline_stress_ordered_kernel<<<
-                    1, 32, 0,
-                    factorized_execution_space.cuda_stream()>>>(
+                    1, 32, 0, stream>>>(
                     foundation_pipeline_stress_block_partials.data(),
                     reduced_stress.data(),
                     blocks,
                     -1.0/volume);
-            } else {
+            };
+            const auto launch_plain = [&] (auto stream) {
                 foundation_pipeline_stress_kernel<Precision><<<
-                    blocks, foundation_stress_block_threads, 0,
-                    factorized_execution_space.cuda_stream()>>>(
+                    blocks, foundation_stress_block_threads, 0, stream>>>(
                     foundation_pipeline_receiver_offsets.data(),
                     foundation_pipeline_geometry.data(),
                     foundation_pipeline_directed_forces.data(),
                     reduced_stress.data(),
                     num_rows,
                     -1.0/volume);
+            };
+#if defined(KOKKOS_ENABLE_CUDA)
+            if constexpr (std::is_same_v<
+                    decltype(factorized_execution_space), Kokkos::Cuda>) {
+                if (ordered_fold)
+                    launch_ordered(factorized_execution_space.cuda_stream());
+                else
+                    launch_plain(factorized_execution_space.cuda_stream());
+                const cudaError_t launch_status = cudaGetLastError();
+                if (launch_status != cudaSuccess)
+                    throw std::runtime_error(
+                        "MACEKokkos::reduce_foundation_pipeline_stress CUDA "
+                        "launch failed: "
+                        +std::string(cudaGetErrorString(launch_status)));
             }
-            const cudaError_t launch_status = cudaGetLastError();
-            if (launch_status != cudaSuccess)
-                throw std::runtime_error(
-                    "MACEKokkos::reduce_foundation_pipeline_stress CUDA "
-                    "launch failed: "
-                    +std::string(cudaGetErrorString(launch_status)));
+#endif
+#if defined(KOKKOS_ENABLE_HIP)
+            if constexpr (std::is_same_v<
+                    decltype(factorized_execution_space), Kokkos::HIP>) {
+                if (ordered_fold)
+                    launch_ordered(factorized_execution_space.hip_stream());
+                else
+                    launch_plain(factorized_execution_space.hip_stream());
+                const hipError_t launch_status = hipGetLastError();
+                if (launch_status != hipSuccess)
+                    throw std::runtime_error(
+                        "MACEKokkos::reduce_foundation_pipeline_stress HIP "
+                        "launch failed: "
+                        +std::string(hipGetErrorString(launch_status)));
+            }
+#endif
+        }
+        return;
+    }
+#endif
+#if !defined(KOKKOS_ENABLE_CUDA) && !defined(KOKKOS_ENABLE_HIP)
+    if (foundation_pipeline_deterministic_variant_loaded()) {
+        const double scale = -1.0/volume;
+        const auto receiver_offsets = foundation_pipeline_receiver_offsets;
+        const auto geometry = foundation_pipeline_geometry;
+        const auto compact_forces = foundation_pipeline_directed_forces;
+        std::vector<double> row_partials(
+            9*static_cast<std::size_t>(num_rows), 0.0);
+        Kokkos::View<double*, Kokkos::HostSpace, Kokkos::MemoryUnmanaged>
+            partials_view(row_partials.data(), row_partials.size());
+        Kokkos::parallel_for(
+            "MACEKokkos::reduce_foundation_pipeline_stress_ordered",
+            Kokkos::RangePolicy<decltype(factorized_execution_space)>(
+                factorized_execution_space, 0, num_rows),
+            KOKKOS_LAMBDA (const int row) {
+                double local[9] = {};
+                const int begin = receiver_offsets(row);
+                const int end = receiver_offsets(row+1);
+                for (int edge=begin; edge<end; ++edge) {
+                    const double displacement[3] = {
+                        static_cast<double>(geometry(4*edge))
+                            *static_cast<double>(geometry(4*edge+3)),
+                        static_cast<double>(geometry(4*edge+1))
+                            *static_cast<double>(geometry(4*edge+3)),
+                        static_cast<double>(geometry(4*edge+2))
+                            *static_cast<double>(geometry(4*edge+3))};
+                    const double force[3] = {
+                        static_cast<double>(compact_forces(3*edge)),
+                        static_cast<double>(compact_forces(3*edge+1)),
+                        static_cast<double>(compact_forces(3*edge+2))};
+                    for (int fc=0; fc<3; ++fc)
+                        for (int vc=0; vc<3; ++vc)
+                            local[fc*3+vc] +=
+                                scale*force[fc]*displacement[vc];
+                }
+                for (int component=0; component<9; ++component)
+                    partials_view(
+                        9*static_cast<std::size_t>(row)+component)
+                        = local[component];
+            });
+        factorized_execution_space.fence(
+            "Foundation pipeline ordered host stress partials");
+        for (int component=0; component<9; ++component) {
+            double total = 0.0;
+            for (int row=0; row<num_rows; ++row)
+                total += row_partials[
+                    9*static_cast<std::size_t>(row)+component];
+            reduced_stress(component) = total;
         }
         return;
     }
@@ -1002,6 +1143,113 @@ void MACEKokkos<Precision>::reduce_foundation_pipeline_segmented_stress(
         factorized_execution_space,
         execution_prepared_batch_volumes,
         volumes_host);
+    reduce_foundation_pipeline_segmented_stress_device(
+        foundation_pipeline_batch_atom_offsets,
+        execution_prepared_batch_volumes, graph_generation);
+    compose_model_segmented_stress(volumes);
+}
+
+template <typename Precision>
+void MACEKokkos<Precision>::reduce_foundation_pipeline_segmented_field_adj(
+    const std::span<const std::int64_t> atom_offsets,
+    const std::uint64_t graph_generation)
+{
+    if (!has_field_coupling)
+        throw std::invalid_argument(
+            "Segmented field adjoint reduction requires a MACEField model.");
+    if (graph_generation == 0
+        || graph_generation != factorized_completed_evaluation_graph_generation
+        || graph_generation != factorized_prepared_graph_generation)
+        throw std::invalid_argument(
+            "Segmented field adjoint requires the current completed graph.");
+    const int num_rows =
+        static_cast<int>(execution_prepared_node_types.extent(0));
+    if (atom_offsets.size() < 2 || atom_offsets.front() != 0
+        || atom_offsets.back() != static_cast<std::int64_t>(num_rows))
+        throw std::invalid_argument(
+            "Segmented field adjoint atom offsets do not cover the graph.");
+    const std::size_t graph_count = atom_offsets.size()-1;
+    for (std::size_t graph=0; graph<graph_count; ++graph)
+        if (atom_offsets[graph] < 0
+            || atom_offsets[graph] > atom_offsets[graph+1])
+            throw std::invalid_argument(
+                "Segmented field adjoint atom offsets must be monotonic.");
+    if (foundation_pipeline_field_row_adj.extent(0)
+        < 3*static_cast<std::size_t>(num_rows))
+        throw std::logic_error(
+            "Per-row field adjoints are unavailable for segmented reduction.");
+
+    if (foundation_pipeline_batch_atom_offsets_generation != graph_generation
+        || foundation_pipeline_batch_atom_offsets_host.size()
+            != atom_offsets.size()
+        || !std::equal(
+            atom_offsets.begin(), atom_offsets.end(),
+            foundation_pipeline_batch_atom_offsets_host.begin())) {
+        foundation_pipeline_batch_atom_offsets_host.assign(
+            atom_offsets.begin(), atom_offsets.end());
+        if (foundation_pipeline_batch_atom_offsets.extent(0)
+            != atom_offsets.size())
+            foundation_pipeline_batch_atom_offsets =
+                Kokkos::View<std::int64_t*>(
+                    Kokkos::view_alloc(
+                        "Foundation segmented atom offsets",
+                        Kokkos::WithoutInitializing),
+                    atom_offsets.size());
+        const auto offsets_host = Kokkos::View<
+            const std::int64_t*, Kokkos::HostSpace, Kokkos::MemoryUnmanaged>(
+                atom_offsets.data(), atom_offsets.size());
+        Kokkos::deep_copy(
+            factorized_execution_space,
+            foundation_pipeline_batch_atom_offsets,
+            offsets_host);
+        foundation_pipeline_batch_atom_offsets_generation = graph_generation;
+    }
+    if (foundation_pipeline_segmented_field_adj.extent(0) < 3*graph_count)
+        Kokkos::realloc(
+            Kokkos::WithoutInitializing,
+            foundation_pipeline_segmented_field_adj, 3*graph_count);
+    auto seg_adj = Kokkos::subview(
+        foundation_pipeline_segmented_field_adj,
+        Kokkos::make_pair(std::size_t(0), 3*graph_count));
+    Kokkos::deep_copy(factorized_execution_space, seg_adj, 0.0);
+
+    const auto row_to_node = foundation_pipeline_row_to_node;
+    const auto row_adj = foundation_pipeline_field_row_adj;
+    const auto device_offsets = foundation_pipeline_batch_atom_offsets;
+    Kokkos::parallel_for(
+        "MACEKokkos::reduce_foundation_pipeline_segmented_field_adj",
+        Kokkos::RangePolicy<decltype(factorized_execution_space)>(
+            factorized_execution_space, 0, num_rows),
+        KOKKOS_LAMBDA (const int row) {
+            const std::int64_t node = static_cast<std::int64_t>(row_to_node(row));
+            std::size_t lower = 0;
+            std::size_t upper = graph_count;
+            while (lower+1 < upper) {
+                const std::size_t middle = (lower+upper)/2;
+                if (node < device_offsets(middle))
+                    upper = middle;
+                else
+                    lower = middle;
+            }
+            for (int component=0; component<3; ++component)
+                Kokkos::atomic_add(
+                    &seg_adj(3*lower+component),
+                    row_adj(3*row+component));
+        });
+}
+
+// Offsets and positive volumes are validated by the owning session.
+template <typename Precision>
+void MACEKokkos<Precision>::reduce_foundation_pipeline_segmented_stress_device(
+    Kokkos::View<const std::int64_t*> device_atom_offsets,
+    Kokkos::View<const double*> device_volumes,
+    const std::uint64_t graph_generation)
+{
+    validate_foundation_pipeline_active_stream(graph_generation, true);
+    const int num_rows = static_cast<int>(execution_prepared_node_types.extent(0));
+    const std::size_t graph_count = device_volumes.extent(0);
+    if (graph_count == 0 || device_atom_offsets.extent(0) != graph_count+1)
+        throw std::invalid_argument("Inconsistent device segment extents.");
     if (stress_tensor.extent(0) != 9*graph_count)
         Kokkos::realloc(stress_tensor, 9*graph_count);
     Kokkos::deep_copy(factorized_execution_space, stress_tensor, 0.0);
@@ -1022,8 +1270,8 @@ void MACEKokkos<Precision>::reduce_foundation_pipeline_segmented_stress(
             foundation_pipeline_receiver_offsets.data(),
             foundation_pipeline_geometry.data(),
             foundation_pipeline_directed_forces.data(),
-            foundation_pipeline_batch_atom_offsets.data(),
-            execution_prepared_batch_volumes.data(),
+            device_atom_offsets.data(),
+            device_volumes.data(),
             stress_tensor.data(),
             num_rows,
             graph_count);
@@ -1040,8 +1288,6 @@ void MACEKokkos<Precision>::reduce_foundation_pipeline_segmented_stress(
     const auto receiver_offsets = foundation_pipeline_receiver_offsets;
     const auto geometry = foundation_pipeline_geometry;
     const auto compact_forces = foundation_pipeline_directed_forces;
-    const auto device_atom_offsets = foundation_pipeline_batch_atom_offsets;
-    const auto device_volumes = execution_prepared_batch_volumes;
     const auto reduced_stress = stress_tensor;
     Kokkos::parallel_for(
         "MACEKokkos::reduce_foundation_pipeline_segmented_stress",
@@ -2161,6 +2407,10 @@ void MACEKokkos<Precision>::compute_node_energies_forces_field(
     const auto evaluation_start = std::chrono::steady_clock::now();
     if (!has_field_coupling)
         throw std::invalid_argument("MACEKokkos::compute_node_energies_forces_field requires field coupling.");
+    if (alchemical_weights_active())
+        throw std::invalid_argument(
+            "Whole-module field evaluation does not support alchemical coefficients; "
+            "use the staged MACEField route.");
     if (direct_foundation_pipeline_enabled && execution_graph_generation == 0)
         throw std::invalid_argument(
             "direct_foundation_pipeline requires a nonzero prepared graph token.");

@@ -33,6 +33,11 @@ void MACEKokkos<Precision>::compose_model_stress(double)
 {}
 
 template <typename Precision>
+void MACEKokkos<Precision>::compose_model_segmented_stress(
+    std::span<const double>)
+{}
+
+template <typename Precision>
 void MACEKokkos<Precision>::validate_model_capability(MACEModelCapability) const
 {}
 

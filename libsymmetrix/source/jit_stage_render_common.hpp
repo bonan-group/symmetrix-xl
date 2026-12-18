@@ -63,9 +63,13 @@ inline bool is_supported_target(std::string_view target)
 // and the per-renderer shape helpers)
 // ---------------------------------------------------------------------------
 
-// Python: foundation_pipeline_codegen._validate_stage_channels. Every stage
-// block runs at a fixed 128-thread launch bound with one channel per thread;
-// warp schedules additionally require complete warps for full-mask shuffles.
+// Narrow blocks retain the original bound so R1 can stage up to 128
+// edges. Wider blocks add channel workers without growing the edge tile.
+inline std::string channel_launch_bound(long long channels)
+{
+    return std::to_string(channels > 128 ? channels : 128);
+}
+
 inline void validate_stage_channels(long long channels, std::string_view variant)
 {
     constexpr std::string_view warp_variants[] = {
@@ -78,11 +82,14 @@ inline void validate_stage_channels(long long channels, std::string_view variant
         reject(
             "foundation stage channels must be >= 1, got channels: "
             + std::to_string(channels));
-    if (channels > 128)
+    if (channels > 256)
         reject(
             "foundation stage channels: " + std::to_string(channels)
-            + " exceeds the 128-thread stage launch bound "
+            + " exceeds the 256-thread stage launch bound "
               "(one channel per thread)");
+    if (!warp && channels % 32 != 0)
+        reject("foundation stage channels: " + std::to_string(channels)
+            + " must be a multiple of 32");
     if (warp && channels % 32 != 0)
         reject(
             "foundation stage channels: " + std::to_string(channels)

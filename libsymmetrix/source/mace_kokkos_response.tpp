@@ -137,6 +137,10 @@ void MACEKokkos<Precision>::compute_electric_field_response(
         throw std::invalid_argument(
             "Foundation pipeline evaluation does not support the MACEField "
             "response.");
+    if (alchemical_weights_active())
+        throw std::invalid_argument(
+            "Whole-module MACEField response does not support alchemical "
+            "coefficients; use the staged MACEField route.");
     if (!has_field_coupling)
         throw std::invalid_argument(
             "MACEKokkos::compute_electric_field_hessian requires field coupling.");
@@ -2475,6 +2479,10 @@ void MACEKokkos<Precision>::compute_prepared_factorized_field_response(
         throw std::invalid_argument(
             "Foundation pipeline evaluation does not support the MACEField "
             "response.");
+    if (alchemical_weights_active())
+        throw std::invalid_argument(
+            "Whole-module MACEField response does not support alchemical "
+            "coefficients; use the staged MACEField route.");
     const std::size_t num_edges = execution_prepared_neigh_indices.extent(0);
     const bool compact_geometry =
         edge_geometry_policy == EdgeGeometryPolicy::unit_f32_radius_f64;

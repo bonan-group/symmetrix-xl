@@ -317,32 +317,79 @@ def resolve_alchemical_config(
     return value
 
 
-def validate_alchemical_model(model_data: Mapping[str, Any]) -> None:
+def validate_alchemical_model(
+    model_data: Mapping[str, Any],
+    *,
+    head: str | None = None,
+    allow_field_coupling: bool = False,
+) -> None:
     """Reject a model the compact family cannot run alchemically.
 
     The policy is family data: it names the compact features the family's
     weight-aware packets do not carry, so it lives beside the expansion that
     consumes the graph rather than in the shared frontend that asks for it.
+    Two-layer ``MACEField`` models with the ``pre_linear_up`` H1 basis are
+    admitted on the staged foundation route (``allow_field_coupling=True``),
+    while whole-module field execution remains refused.
     """
 
-    from .prediction_heads import available_prediction_heads
+    from .prediction_heads import select_prediction_head
 
+    family = model_data.get("model_type", "MACE")
+    if family == "MACEField":
+        if not allow_field_coupling:
+            raise ValueError(
+                "Alchemical execution does not support field coupling on "
+                "whole-module execution for MACEField; use execution_pipeline='staged'."
+            )
+    elif family != "MACE":
+        raise ValueError(f"Alchemical execution does not support {family} models.")
+    model_data = select_prediction_head(model_data, head)
     if (
-        model_data.get("model_type", "MACE") != "MACE"
+        model_data.get("num_interactions", 2) != 2
         or model_data.get("single_layer_readout", False)
         or "R1" not in model_data.get("compact_radial", {}).get("networks", {})
     ):
         raise ValueError(
-            "Alchemical execution requires a standard two-interaction compact MACE model."
+            "Alchemical execution requires a standard two-interaction compact "
+            "MACE model with R1. Single-layer and other interaction counts are "
+            "unsupported."
         )
+    has_field_coupling = bool(model_data.get("has_field_coupling", False))
+    h1_affine_mode = model_data.get("h1_affine_mode")
+    if has_field_coupling:
+        if not allow_field_coupling:
+            raise ValueError(
+                "Alchemical execution does not support field coupling on "
+                "whole-module execution for MACEField; use execution_pipeline='staged'."
+            )
+        if family != "MACEField":
+            raise ValueError(
+                "Alchemical execution with field coupling requires a MACEField model."
+            )
+        if h1_affine_mode != "pre_linear_up":
+            raise ValueError(
+                "Alchemical MACEField execution requires h1_affine_mode='pre_linear_up'."
+            )
+    else:
+        if family == "MACEField":
+            raise ValueError(
+                "Alchemical MACEField execution requires has_field_coupling=True."
+            )
+        if h1_affine_mode == "pre_linear_up":
+            raise ValueError(
+                "Alchemical execution does not support pre_linear_up H1 maps."
+            )
     transform_type = (
         model_data.get("compact_radial", {})
         .get("distance_transform", {})
         .get("type", "none")
     )
     unsupported = (
-        (model_data.get("has_field_coupling", False), "field coupling"),
-        (len(available_prediction_heads(model_data)) > 1, "multi-head models"),
+        (
+            model_data.get("first_interaction_residual", False),
+            "first_interaction_residual=True",
+        ),
         (
             transform_type not in {"none", "agnesi"},
             f"distance transform {transform_type!r}",

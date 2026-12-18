@@ -718,9 +718,11 @@ if(SYMMETRIX_KOKKOS)
         source/mace_kokkos_runtime.cpp
         source/mace_kokkos_evaluate.cpp
         source/mace_kokkos_foundation_pipeline.cpp
+        source/mace_kokkos_staged_training.cpp
         source/host_blocked_gemm.cpp
         source/foundation_pipeline_runtime.cpp
         source/foundation_pipeline_cursor.cpp
+        source/simulation.cpp
         source/pipeline_state.cpp
         source/mace_jit_operator_module.cpp
         source/mh1_model_reduction.cpp
@@ -917,7 +919,9 @@ if(SYMMETRIX_KOKKOS)
         source/mh1_l0_tables.cpp
         source/mh1_batched_gemm.cpp
         source/foundation_pipeline_cursor.cpp
+        source/simulation.cpp
         source/mace_kokkos_foundation_pipeline.cpp
+        source/mace_kokkos_staged_training.cpp
         source/pipeline_state.cpp
         PROPERTIES COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off")
     if(Kokkos_ENABLE_CUDA)

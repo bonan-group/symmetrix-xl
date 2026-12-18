@@ -695,6 +695,7 @@ void set_alchemical_weights(
     std::uint64_t graph_generation,
     std::span<const double> node_weights,
     std::span<const double> edge_weights);
+void clear_alchemical_weights();
 bool alchemical_weights_active() const;
 void validate_alchemical_execution() const;
 Kokkos::View<double*> alchemical_node_weights;
@@ -1228,6 +1229,8 @@ Kokkos::View<Precision*> foundation_pipeline_h1_pre_product_adj;
 Kokkos::View<Precision*> foundation_pipeline_field_z;
 Kokkos::View<Precision*> foundation_pipeline_field_adj_z;
 Kokkos::View<double*> foundation_pipeline_field_adjoint_partial;
+Kokkos::View<double*> foundation_pipeline_field_row_adj;
+Kokkos::View<double*> foundation_pipeline_segmented_field_adj;
 Kokkos::View<Precision*> foundation_pipeline_density_dot0;
 Kokkos::View<Precision*> foundation_pipeline_density_dot1;
 Kokkos::View<Precision*> foundation_pipeline_inverse_density0;
@@ -1754,9 +1757,15 @@ const std::string& foundation_model_file_sha256() const;
 std::string foundation_native_source_sha256() const;
 void reduce_foundation_pipeline_stress(
     double volume, std::uint64_t graph_generation);
+void reduce_foundation_pipeline_segmented_stress_device(
+    Kokkos::View<const std::int64_t*> offsets,
+    Kokkos::View<const double*> volumes, std::uint64_t graph_generation);
 void reduce_foundation_pipeline_segmented_stress(
     std::span<const std::int64_t> atom_offsets,
     std::span<const double> volumes,
+    std::uint64_t graph_generation);
+void reduce_foundation_pipeline_segmented_field_adj(
+    std::span<const std::int64_t> atom_offsets,
     std::uint64_t graph_generation);
 bool standard_r0_module_ready = false;
 R0Implementation selected_r0_implementation = R0Implementation::generic;
@@ -2959,6 +2968,45 @@ double compute_readouts(
     bool compute_total_energy = true,
     bool completion_fence = true);
 
+// Native staged fine-tuning workspace & operations (mace_kokkos_staged_training.cpp).
+struct StagedTrainingWorkspace;
+struct StagedTrainingDeleter {
+    void operator()(StagedTrainingWorkspace* ptr) const noexcept;
+};
+std::unique_ptr<StagedTrainingWorkspace, StagedTrainingDeleter>
+    staged_training_workspace;
+void staged_training_init(std::span<const double> full_params);
+void staged_training_sync_weights(
+    std::span<const double> flat_params, bool readout_only);
+void staged_training_sync_live_tables_from_device(bool readout_only);
+void staged_training_read_params(
+    bool readout_only, std::span<double> out_params);
+void staged_training_reset_optimizer_state();
+void staged_training_set_optimizer_buffer(
+    const std::string& state_name, std::span<const double> values);
+void staged_training_get_optimizer_buffer(
+    const std::string& state_name, std::span<double> out_values);
+std::pair<double, double> staged_training_device_optimizer_step(
+    const std::string& optimizer,
+    bool readout_only,
+    const std::vector<std::tuple<std::size_t, std::size_t, double, double>>& slices,
+    int step_count,
+    double beta1,
+    double beta2,
+    double epsilon,
+    bool amsgrad,
+    double momentum_coeff,
+    bool nesterov,
+    double clip_norm);
+void staged_training_zero_gradients(bool readout_only);
+void staged_training_accumulate_gradients(
+    bool readout_only,
+    std::span<const double> struct_seeds,
+    std::span<const std::int64_t> atom_offsets,
+    double scale);
+void staged_training_read_gradients(
+    bool readout_only, std::span<double> out_grad);
+
 protected:
 MACEKokkos(
     const SelectedMACEModel& selected,
@@ -2972,6 +3020,7 @@ virtual void after_model_evaluation_fence();
 virtual void finish_model_evaluation(int num_nodes);
 virtual void compose_model_forces(int num_nodes);
 virtual void compose_model_stress(double volume);
+virtual void compose_model_segmented_stress(std::span<const double> volumes);
 virtual bool supports_foundation_pipeline() const;
 virtual void validate_model_capability(MACEModelCapability capability) const;
 virtual void validate_model_execution_mode(ExecutionMode mode) const;

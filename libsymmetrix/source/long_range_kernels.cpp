@@ -5952,18 +5952,33 @@ PolarLongRangeOpsT<Scalar>::adjoint_geometry_device(
         "long_range_geometry_adjoint_coeff", n_k, n_nodes);
     auto cos_table = cache.cos_table;
     auto sin_table = cache.sin_table;
-    Kokkos::parallel_for(
-        "long_range geometry adjoint coefficient",
-        Kokkos::RangePolicy<LongRangeKernelSpace,
-            Kokkos::IndexType<std::size_t>>(0, n_k),
-        KOKKOS_LAMBDA(const std::size_t i) {
+    if constexpr (std::is_same_v<
+            typename LongRangeKernelSpace::memory_space, Kokkos::HostSpace>) {
+        Kokkos::parallel_for(
+            "long_range geometry adjoint coefficient",
+            Kokkos::RangePolicy<LongRangeKernelSpace,
+                Kokkos::IndexType<std::size_t>>(0, n_k),
+            KOKKOS_LAMBDA(const std::size_t i) {
 #if defined(_OPENMP)
 #pragma omp simd
 #endif
-            for (std::size_t j = 0; j < n_nodes; ++j)
+                for (std::size_t j = 0; j < n_nodes; ++j)
+                    coefficient(i, j) = grad_sin_table(i, j) * cos_table(i, j)
+                        - grad_cos_table(i, j) * sin_table(i, j);
+            });
+    } else {
+        const std::size_t total = n_k * n_nodes;
+        Kokkos::parallel_for(
+            "long_range geometry adjoint coefficient",
+            Kokkos::RangePolicy<LongRangeKernelSpace,
+                Kokkos::IndexType<std::size_t>>(0, total),
+            KOKKOS_LAMBDA(const std::size_t flat) {
+                const std::size_t i = flat / n_nodes;
+                const std::size_t j = flat % n_nodes;
                 coefficient(i, j) = grad_sin_table(i, j) * cos_table(i, j)
                     - grad_cos_table(i, j) * sin_table(i, j);
-        });
+            });
+    }
 
     // dL/dr = coefficient^T @ K: one transposed GEMM over the same
     // [n_k, n] x [n_k, 3] shapes the forward cache fills.
@@ -7952,18 +7967,33 @@ PolarLongRangeOpsT<Scalar>::adjoint_geometry_cell_all_device(
         "long_range_geometry_cell_coeff", n_k, n_nodes);
     auto cos_table = cache.cos_table;
     auto sin_table = cache.sin_table;
-    Kokkos::parallel_for(
-        "long_range geometry cell coefficient",
-        Kokkos::RangePolicy<LongRangeKernelSpace,
-            Kokkos::IndexType<std::size_t>>(0, n_k),
-        KOKKOS_LAMBDA(const std::size_t i) {
+    if constexpr (std::is_same_v<
+            typename LongRangeKernelSpace::memory_space, Kokkos::HostSpace>) {
+        Kokkos::parallel_for(
+            "long_range geometry cell coefficient",
+            Kokkos::RangePolicy<LongRangeKernelSpace,
+                Kokkos::IndexType<std::size_t>>(0, n_k),
+            KOKKOS_LAMBDA(const std::size_t i) {
 #if defined(_OPENMP)
 #pragma omp simd
 #endif
-            for (std::size_t j = 0; j < n_nodes; ++j)
+                for (std::size_t j = 0; j < n_nodes; ++j)
+                    coefficient(i, j) = grad_sin_table(i, j) * cos_table(i, j)
+                        - grad_cos_table(i, j) * sin_table(i, j);
+            });
+    } else {
+        const std::size_t total = n_k * n_nodes;
+        Kokkos::parallel_for(
+            "long_range geometry cell coefficient",
+            Kokkos::RangePolicy<LongRangeKernelSpace,
+                Kokkos::IndexType<std::size_t>>(0, total),
+            KOKKOS_LAMBDA(const std::size_t flat) {
+                const std::size_t i = flat / n_nodes;
+                const std::size_t j = flat % n_nodes;
                 coefficient(i, j) = grad_sin_table(i, j) * cos_table(i, j)
                     - grad_cos_table(i, j) * sin_table(i, j);
-        });
+            });
+    }
     auto phase_positions_kernel = device_matrix(
         "long_range_geometry_cell_phase", n_nodes, 3);
     KokkosBlas::gemm(

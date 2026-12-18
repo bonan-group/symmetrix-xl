@@ -337,7 +337,8 @@ void FoundationPipelineCursor<Precision>::begin_evaluation()
 template <typename Precision>
 bool FoundationPipelineCursor<Precision>::selected(const std::string_view checkpoint) const
 {
-    return (run_sequence_ || !transition_consumed_) && !finished()
+    return ((run_sequence_ && position_ < stop_position_) || !transition_consumed_)
+        && !finished()
         && checkpoints_[position_] == checkpoint;
 }
 
@@ -599,14 +600,17 @@ const FoundationPipelineReport& FoundationPipelineCursor<Precision>::run_all()
     if (finished())
         return report_;
     run_sequence_ = true;
+    stop_position_ = checkpoints_.size();
     transition_consumed_ = false;
     try {
         evaluator_.execute_foundation_pipeline_impl(num_nodes_, electric_field_, this);
     } catch (...) {
         run_sequence_ = false;
+        stop_position_ = 0;
         throw;
     }
     run_sequence_ = false;
+    stop_position_ = 0;
     if (!finished())
         throw std::logic_error(
             "Foundation pipeline sequence stopped before finalization at " + position());
@@ -617,14 +621,33 @@ template <typename Precision>
 const FoundationPipelineReport& FoundationPipelineCursor<Precision>::run_until(
     const std::string& checkpoint)
 {
+    require_current_generation();
     const auto target = std::find(checkpoints_.begin(), checkpoints_.end(), checkpoint);
     if (target == checkpoints_.end())
         throw std::invalid_argument("Unknown Foundation pipeline checkpoint: " + checkpoint);
     const auto index = static_cast<std::size_t>(target-checkpoints_.begin())+1;
     if (index < position_)
         throw std::invalid_argument("Foundation cursor cannot move backward to " + checkpoint);
-    while (position_ < index)
+    while (position_ < std::min<std::size_t>(2, index))
         step();
+    if (position_ >= index)
+        return report_;
+    run_sequence_ = true;
+    stop_position_ = index;
+    transition_consumed_ = false;
+    try {
+        evaluator_.execute_foundation_pipeline_impl(num_nodes_, electric_field_, this);
+    } catch (...) {
+        run_sequence_ = false;
+        stop_position_ = 0;
+        throw;
+    }
+    run_sequence_ = false;
+    stop_position_ = 0;
+    if (position_ != index)
+        throw std::logic_error(
+            "Foundation pipeline sequence stopped before checkpoint " + checkpoint
+            + " at " + position());
     return report_;
 }
 
@@ -853,7 +876,8 @@ template <typename Precision>
 FoundationPipelineSegmentedResult
 FoundationPipelineCursor<Precision>::reduce_segmented_results(
     const std::span<const std::int64_t> atom_offsets,
-    const std::span<const double> volumes)
+    const std::span<const double> volumes,
+    const std::span<const double> field_volumes)
 {
     require_current_generation();
     if (!completed())
@@ -864,6 +888,19 @@ FoundationPipelineCursor<Precision>::reduce_segmented_results(
     if (compute_stress)
         evaluator_.reduce_foundation_pipeline_segmented_stress(
             atom_offsets, volumes, graph_generation_);
+    const bool compute_polarization =
+        route_ == FoundationPipelineRoute::macefield && !field_volumes.empty();
+    if (compute_polarization) {
+        if (atom_offsets.size() != field_volumes.size()+1)
+            throw std::invalid_argument(
+                "Segmented polarization volumes do not match atom offsets.");
+        for (const double volume : field_volumes)
+            if (!std::isfinite(volume) || !(volume > 0.0))
+                throw std::invalid_argument(
+                    "Segmented polarization requires positive finite volumes.");
+        evaluator_.reduce_foundation_pipeline_segmented_field_adj(
+            atom_offsets, graph_generation_);
+    }
     const auto queue_copy = [&](const auto& view, std::vector<double>& out,
                                 const std::size_t count) {
         out.resize(count);
@@ -884,8 +921,19 @@ FoundationPipelineCursor<Precision>::reduce_segmented_results(
     if (compute_stress)
         queue_copy(evaluator_.stress_tensor, result.stresses,
             9*volumes.size());
+    std::vector<double> field_adjs;
+    if (compute_polarization)
+        queue_copy(evaluator_.foundation_pipeline_segmented_field_adj,
+            field_adjs, 3*field_volumes.size());
     evaluator_.factorized_execution_space.fence(
         "Foundation cursor segmented result readback");
+    if (compute_polarization) {
+        result.polarizations.resize(3*field_volumes.size());
+        for (std::size_t graph = 0; graph < field_volumes.size(); ++graph)
+            for (int component = 0; component < 3; ++component)
+                result.polarizations[3*graph+component] =
+                    -field_adjs[3*graph+component]/field_volumes[graph];
+    }
     results_reduced_ = true;
     return result;
 }
@@ -1002,11 +1050,12 @@ PipelineStateView FoundationPipelineCursor<Precision>::state_view() const
     add("pair_types", evaluator_.foundation_pipeline_pair_types, active);
     add("original_edges", evaluator_.foundation_pipeline_original_edges, active);
     const bool weighted = evaluator_.alchemical_weights_active();
-    // Absent while weights are inactive: the compact views are empty then.
+    // Absent before the compact stream is built or while weights are inactive:
+    // the compact weight views are allocated when active_stream runs.
     add("edge_weights", evaluator_.foundation_pipeline_edge_weights,
-        active && weighted, !weighted);
+        active && weighted, !(active && weighted));
     add("node_weights", evaluator_.foundation_pipeline_node_weights,
-        active && weighted, !weighted);
+        active && weighted, !(active && weighted));
     add("geometry", evaluator_.foundation_pipeline_geometry, active);
     add("r0_spline_intervals", evaluator_.foundation_pipeline_r0_spline_intervals, active);
     add("r0_spline_coordinates", evaluator_.foundation_pipeline_r0_spline_coordinates, active);

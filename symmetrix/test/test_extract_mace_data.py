@@ -209,6 +209,8 @@ def test_extract_single_head_maceles_publishes_intrinsic_model_identity(
     )
 
     assert data["model_type"] == "MACELES"
+    assert data["foundation_pipeline"]["stages"]["M1"]["output_components"] == 1
+    assert len(data["H2_weights_for_M1"]) == data["num_channels"] ** 2
     assert data["les"]["schema"] == "symmetrix.model.mace_les"
     assert data["les"]["version"] == 1
 
@@ -223,6 +225,8 @@ def test_extract_multihead_maceles_publishes_les_parameters_for_every_head(
     )
 
     assert data["model_type"] == "MACELES"
+    assert data["foundation_pipeline"]["stages"]["M1"]["output_components"] == 1
+    assert len(data["H2_weights_for_M1"]) == data["num_channels"] ** 2
     assert data["prediction_heads"]["names"] == ["first", "second"]
     assert set(data["prediction_heads"]["parameters"]) == {"first", "second"}
     for payload in data["prediction_heads"]["parameters"].values():

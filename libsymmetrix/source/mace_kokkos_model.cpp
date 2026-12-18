@@ -770,23 +770,12 @@ void MACEKokkos<Precision>::load_mace_backbone(
             num_elements,
             num_LM,
             num_channels);
-        set_kokkos_view(
-            H1_product_weights,
-            H1_product_weights_vec,
-            L_max+1,
-            num_channels,
-            num_channels);
-        set_kokkos_view(
-            H1_linear_up_weights,
-            H1_linear_up_weights_vec,
-            L_max+1,
-            num_channels,
-            num_channels);
     } else if (!H1_first_residual_weights_vec.empty()) {
         throw std::invalid_argument(
             "Non-residual MACE JSON must not contain H1 residual weights.");
     }
-    if (h1_affine_pre_linear_up() && !first_interaction_residual) {
+    if (h1_affine_pre_linear_up() && !first_interaction_residual
+        && !file.value("has_field_coupling", false)) {
         if (H1_product_weights_vec.size() != H1_weights.size())
             throw std::invalid_argument(
                 "The pre_linear_up basis requires H1_product_weights of the "
@@ -806,15 +795,10 @@ void MACEKokkos<Precision>::load_mace_backbone(
     field_path_input_l.clear();
     field_path_output_l.clear();
     field_path_matrix_trans = {};
-    if (has_field_coupling) {
-        auto field_couplings = file["field_couplings"];
-        if (field_couplings.size() != 1)
-            throw std::runtime_error("MACEField JSON must contain exactly one field coupling.");
-        auto coupling = field_couplings[0];
-
+    if (has_field_coupling || first_interaction_residual) {
         if (H1_product_weights_vec.size() != H1_weights.size()
             || H1_linear_up_weights_vec.size() != H1_weights.size())
-            throw std::runtime_error("MACEField JSON must contain split H1 product and linear_up weights.");
+            throw std::runtime_error("Split H1 JSON must contain H1 product and linear_up weights.");
         set_kokkos_view(
             H1_product_weights,
             H1_product_weights_vec,
@@ -827,7 +811,7 @@ void MACEKokkos<Precision>::load_mace_backbone(
             L_max+1,
             num_channels,
             num_channels);
-        // The staged field reverse multiplies by U_l^T and P_l^T; both
+        // The staged split H1 reverse multiplies by U_l^T and P_l^T; both
         // operands are transposed exactly like H1_weights_trans above.
         const auto transpose_h1_weights = [&] (
                 const std::vector<Precision>& weights) {
@@ -853,6 +837,13 @@ void MACEKokkos<Precision>::load_mace_backbone(
             L_max+1,
             num_channels,
             num_channels);
+    }
+    if (has_field_coupling) {
+        auto field_couplings = file["field_couplings"];
+        if (field_couplings.size() != 1)
+            throw std::runtime_error("MACEField JSON must contain exactly one field coupling.");
+        auto coupling = field_couplings[0];
+
         const std::vector<double> linear_up_weights(
             H1_linear_up_weights_vec.begin(), H1_linear_up_weights_vec.end());
         const auto paths = compile_field_coupling(
@@ -1034,6 +1025,14 @@ void MACEKokkos<Precision>::load_mace_backbone(
     // A1 weights
     auto file_A1_weights = file.value(
         "A1_weights", std::vector<std::vector<Precision>>(l_max+1));
+    // Single-layer exports may omit A1, use [] or supply an empty row
+    // per degree. The device weight checks visit every degree even when
+    // there are no Phi1 paths.
+    const auto a1_degrees = static_cast<std::size_t>(l_max) + 1;
+    if (single_layer_readout && file_A1_weights.empty())
+        file_A1_weights.resize(a1_degrees);
+    if (file_A1_weights.size() != a1_degrees)
+        throw std::invalid_argument("A1_weights must have one row per edge degree.");
     std::size_t a1_projection_elements = 0;
     for (const auto& weights : file_A1_weights)
         a1_projection_elements += weights.size();
@@ -1068,6 +1067,13 @@ void MACEKokkos<Precision>::load_mace_backbone(
         auto h_Phi1_l = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), Phi1_l);
         for (int i=0; i<h_Phi1_l.size(); ++i)
             num_eta += (h_Phi1_l(i) == l);
+        const auto expected = static_cast<std::size_t>(num_eta)
+            * num_channels * num_channels;
+        // Some single-layer exports retain unused second-layer weights.
+        // Only the rows selected by Phi1 paths enter the projection.
+        if (file_A1_weights[l].size() < expected)
+            throw std::invalid_argument(
+                a1_table + " is too short for the Phi1 paths and channel count.");
         A1_weights(l) = Kokkos::View<Precision**,Kokkos::LayoutRight>(
             Kokkos::view_alloc(std::string("A1_weights_") + std::to_string(l), Kokkos::WithoutInitializing),
             num_eta*num_channels, num_channels);

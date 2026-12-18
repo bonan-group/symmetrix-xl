@@ -648,6 +648,8 @@ def test_staged_r0_forward_scales_edges_by_edge_weight(
     there: a zero-weight edge adds exactly zero.
     """
 
+    from symmetrix.batch import uses_ase_neighbor_list
+
     node_slots = np.array([0, 1, -1, -1])
     expanded = _expanded_water()
     pure = {}
@@ -660,6 +662,7 @@ def test_staged_r0_forward_scales_edges_by_edge_weight(
         # A fixture without an R0 signal proves nothing.
         signal = max(np.abs(block).max() for block in pure[atomic_number].values())
         assert signal > 1e-6
+    ase_fallback = uses_ase_neighbor_list()
     evaluator = staged_calculators.build(staged_model_path).evaluator
     graph = _prepare_skin_graph(evaluator, expanded)
     for weights, kept in [([1.0, 0.0], 8), ([0.0, 1.0], 1)]:
@@ -667,14 +670,28 @@ def test_staged_r0_forward_scales_edges_by_edge_weight(
         mixed = _phi0_blocks(evaluator, graph, expanded)
         for node, species in enumerate([8, 1, kept, kept]):
             owner = [0, 0, 1, 2][node]
+            peak = max(np.abs(block).max() for block in pure[species].values())
             for key, block in pure[species].items():
                 if key[0] != owner:
                     continue
-                np.testing.assert_array_equal(
-                    mixed[node, key[1], key[2]],
-                    block,
-                    err_msg=f"weights {weights}, node {node}, lm {key[1]}",
-                )
+                message = f"weights {weights}, node {node}, lm {key[1]}"
+                if ase_fallback:
+                    # Without matscipy, ASE's neighbor list can emit the two H
+                    # edges of expanded node 1 in reverse order, shifting the
+                    # two-step FMA accumulation by up to 2 float32 ULPs.
+                    np.testing.assert_allclose(
+                        mixed[node, key[1], key[2]],
+                        block,
+                        rtol=0.0,
+                        atol=2 * np.finfo(np.float32).eps * peak,
+                        err_msg=message,
+                    )
+                else:
+                    np.testing.assert_array_equal(
+                        mixed[node, key[1], key[2]],
+                        block,
+                        err_msg=message,
+                    )
     assert evaluator.alchemical_weights_active
     assert evaluator.factorized_fallback_evaluation_count == 0
 
@@ -1026,7 +1043,10 @@ def _assert_tiled_forward_scaling(model_path, staged_calculators):
         # A fixture without an R0 signal proves nothing.
         signal = max(np.abs(block).max() for block in pure[atomic_number].values())
         assert signal > 1e-6
+    from symmetrix.batch import uses_ase_neighbor_list
+
     device = native._kokkos_default_execution_space() in ("Cuda", "HIP")
+    ase_fallback = uses_ase_neighbor_list()
     evaluator = staged_calculators.build(model_path).evaluator
     graph = _prepare_skin_graph(evaluator, expanded)
     for weights, kept in [([1.0, 0.0], 8), ([0.0, 1.0], 1)]:
@@ -1040,12 +1060,17 @@ def _assert_tiled_forward_scaling(model_path, staged_calculators):
                     continue
                 observed = mixed[node, key[1], key[2]]
                 message = f"weights {weights}, node {node}, lm {key[1]}"
-                if device:
+                if device or ase_fallback:
+                    tol = (
+                        TILED_DEVICE_ULP_FLOOR
+                        if device
+                        else 2 * np.finfo(np.float32).eps
+                    )
                     np.testing.assert_allclose(
                         observed,
                         block,
                         rtol=0.0,
-                        atol=TILED_DEVICE_ULP_FLOOR * peak,
+                        atol=tol * peak,
                         err_msg=message,
                     )
                 else:

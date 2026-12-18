@@ -424,3 +424,16 @@ def test_field_contribution_requires_field_aware_symmetrix():
     plain.evaluator.has_field_coupling = False
     with pytest.raises(ValueError, match="field-aware"):
         FieldContributionCalculator(plain)
+
+
+def test_field_wrappers_refuse_alchemical_inputs():
+    field = DummyFieldSymmetrix()
+    config = {"O": {"O": 0.5, "H": 0.5}}
+    with pytest.raises(ValueError, match="FieldContributionCalculator.*alchemical"):
+        FieldContributionCalculator(field, alchemical=config)
+    with pytest.raises(ValueError, match="FieldAwareCalculator.*alchemical"):
+        FieldAwareCalculator(DummyBaseCalculator(), field, alchemical=config)
+    base = DummyFieldSymmetrix()
+    base._alchemical = config
+    with pytest.raises(ValueError, match="FieldAwareCalculator.*alchemical"):
+        FieldAwareCalculator(base, field)

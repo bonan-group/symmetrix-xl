@@ -67,7 +67,13 @@ def _symmetric_contraction(
         cg_options = {}
 
     irreps_in = [ir for _, ir in module.irreps_in]
-    irreps_out = [ir for _, ir in module.irreps_out]
+    output_irreps = module.irreps_out
+    if layer == 1 and expanded_model.get("model_type") == "MACELES":
+        # MACELES retains higher irreps for optional multipoles. The
+        # admitted scalar charge and energy heads both consume only 0e,
+        # matching the expanded M1 polynomial from contraction zero.
+        output_irreps = output_irreps[:1]
+    irreps_out = [ir for _, ir in output_irreps]
     input_irreps = Irreps([(1, (ir.l, ir.p)) for ir in irreps_in])
     first_species_weights = next(iter(expanded_model[f"M{layer}_weights"].values()))
     model_channels = (
@@ -359,7 +365,7 @@ def _symmetric_contraction(
         "basis": basis_payload,
         "weights": weight_payload,
         "input_irreps": str(module.irreps_in),
-        "output_irreps": str(module.irreps_out),
+        "output_irreps": str(output_irreps),
     }
 
 

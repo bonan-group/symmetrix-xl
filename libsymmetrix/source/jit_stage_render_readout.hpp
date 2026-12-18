@@ -19,9 +19,9 @@ std::string render_readout_host(long long channels, long long hidden);
 
 std::string render_single_layer_readout_kernel(
     const nlohmann::json& model, const std::string& variant,
-    long long channels, long long hidden);
+    long long channels, long long hidden, bool fp64);
 
 std::string render_single_layer_readout_host(
-    const nlohmann::json& model, long long channels, long long hidden);
+    const nlohmann::json& model, long long channels, long long hidden, bool fp64);
 
 } // namespace symmetrix::render

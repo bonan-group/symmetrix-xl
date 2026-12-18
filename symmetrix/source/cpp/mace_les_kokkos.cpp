@@ -76,6 +76,27 @@ void bind_mace_les_kokkos_type(py::module_& module, const char* name)
                     std::span<const int>(pbc.data(), pbc.size()));
             },
             py::arg("positions"), py::arg("cell"), py::arg("pbc"))
+        .def("_set_les_segmented_geometry",
+            [] (MACELESKokkos<Precision>& self,
+                    ContiguousDoubleArray positions,
+                    py::array_t<std::int64_t,
+                        py::array::c_style | py::array::forcecast> atom_offsets,
+                    ContiguousDoubleArray cells,
+                    ContiguousIntArray pbcs) {
+                self.set_les_segmented_geometry(
+                    std::span<const double>(
+                        positions.data(), positions.size()),
+                    std::span<const std::int64_t>(
+                        atom_offsets.data(), atom_offsets.size()),
+                    std::span<const double>(cells.data(), cells.size()),
+                    std::span<const int>(pbcs.data(), pbcs.size()));
+            },
+            py::arg("positions"), py::arg("atom_offsets"),
+            py::arg("cells"), py::arg("pbcs"))
+        .def_property_readonly("les_segmented_energies",
+            [] (const MACELESKokkos<Precision>& self) {
+                return self.les_.segmented_energies;
+            })
         .def("_evaluate_les_charge_readouts_for_testing",
             [] (MACELESKokkos<Precision>& self,
                 ContiguousPrecisionArray h1,

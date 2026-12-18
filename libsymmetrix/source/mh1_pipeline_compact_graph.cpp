@@ -283,22 +283,8 @@ void launch_topology_validation(Mh1PipelineCompactGraphT<Scalar>& graph,
         });
 }
 
-// The harmonic fill of one compact row. The unit direction is FP64 (the
-// geometry classification's own width) and the emitted values are normalized
-// into the pipeline scalar, so packing never feeds a float round trip back
-// into geometry.
-template <int LMax, typename Scalar>
-KOKKOS_INLINE_FUNCTION
-void emit_harmonics(const double* unit64, Scalar* output)
-{
-    constexpr int size = (LMax + 1) * (LMax + 1);
-    double direction[3] = {unit64[0], unit64[1], unit64[2]};
-    double values[size];
-    normalized_spherical_harmonic_values_from_direction<LMax>(
-        direction, values);
-    for (int index = 0; index < size; ++index)
-        output[index] = static_cast<Scalar>(values[index]);
-}
+// The compact harmonic fill uses `normalized_spherical_harmonic_values_from_direction`
+// directly in `Scalar` (FP32 for float pipelines, FP64 for double pipelines).
 
 template <int LMax, typename Scalar>
 void launch_fill(Mh1PipelineCompactGraphT<Scalar>& graph,
@@ -367,11 +353,37 @@ void launch_fill(Mh1PipelineCompactGraphT<Scalar>& graph,
                     row[index] = source_row[index];
                 return;
             }
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+            Scalar unit_scalar[3];
+            if constexpr (sizeof(Scalar) == 4) {
+                const float inv_len = 1.0f / static_cast<float>(length);
+                for (int component = 0; component < 3; ++component)
+                    unit_scalar[component] = static_cast<Scalar>(
+                        static_cast<float>(vector[component]) * inv_len);
+            } else {
+                for (int component = 0; component < 3; ++component)
+                    unit_scalar[component] = static_cast<Scalar>(
+                        vector[component] / length);
+            }
+            for (int component = 0; component < 3; ++component)
+                unit_xyz(3 * edge + component) = unit_scalar[component];
+            if (have_harmonics) {
+                const Scalar* source_row = supplied + candidate * extent;
+                for (std::int64_t index = 0; index < extent; ++index)
+                    row[index] = source_row[index];
+                return;
+            }
+            constexpr int size = (LMax + 1) * (LMax + 1);
+            Scalar values[size];
+            normalized_spherical_harmonic_values_from_direction<LMax>(
+                unit_scalar, values);
+            for (int index = 0; index < size; ++index)
+                row[index] = values[index];
+#else
             double unit64[3];
             for (int component = 0; component < 3; ++component) {
-                // Division (not a reciprocal multiply) keeps the emitted unit
-                // direction bit-identical to the previous full-edge
-                // normalization.
+                // Division (not a reciprocal multiply) keeps the host unit
+                // direction bit-identical to the full-edge normalization.
                 unit64[component] = vector[component] / length;
                 unit_xyz(3 * edge + component)
                     = static_cast<Scalar>(unit64[component]);
@@ -382,7 +394,13 @@ void launch_fill(Mh1PipelineCompactGraphT<Scalar>& graph,
                     row[index] = source_row[index];
                 return;
             }
-            emit_harmonics<LMax>(unit64, row);
+            constexpr int size = (LMax + 1) * (LMax + 1);
+            double values[size];
+            normalized_spherical_harmonic_values_from_direction<LMax>(
+                unit64, values);
+            for (int index = 0; index < size; ++index)
+                row[index] = static_cast<Scalar>(values[index]);
+#endif
         });
 }
 
@@ -561,15 +579,11 @@ void compact_mh1_pipeline_graph(Mh1PipelineCompactGraphT<Scalar>& graph,
                 candidate_offsets(node) = update;
             update += num_neigh[node];
         });
-    Kokkos::parallel_for("mh1 compact candidate offset tail", 1,
+    auto diagnostic = graph.diagnostic;
+    Kokkos::parallel_for("mh1 compact tail and diagnostic init", 1,
         KOKKOS_LAMBDA(const int) {
             candidate_offsets(num_nodes) = candidate_offsets(num_nodes - 1)
                 + num_neigh[num_nodes - 1];
-        });
-
-    auto diagnostic = graph.diagnostic;
-    Kokkos::parallel_for("mh1 compact diagnostic init", 1,
-        KOKKOS_LAMBDA(const int) {
             diagnostic(0) = diagnostic_none;
             diagnostic(1) = 0;
         });
@@ -684,20 +698,14 @@ void compact_mh1_pipeline_graph(Mh1PipelineCompactGraphT<Scalar>& graph,
                 offsets(receiver) = update;
             update += counts(receiver);
         });
-    Kokkos::parallel_for("mh1 compact receiver offset tail", 1,
-        KOKKOS_LAMBDA(const int) {
-            offsets(num_nodes) =
-                offsets(num_nodes - 1) + counts(num_nodes - 1);
-        });
-
-    // The active extent is part of the stream identity: a same-size active
-    // set can move, and an unchanged extent with unchanged rows is the same
-    // stream.
     {
         const auto previous_active = graph.previous_active_edges;
-        Kokkos::parallel_for("mh1 compact stream extent compare", 1,
+        Kokkos::parallel_for("mh1 compact receiver tail and extent compare", 1,
             KOKKOS_LAMBDA(const int) {
-                if (offsets(num_nodes) != previous_active(0))
+                const std::int32_t total =
+                    offsets(num_nodes - 1) + counts(num_nodes - 1);
+                offsets(num_nodes) = total;
+                if (total != previous_active(0))
                     Kokkos::atomic_max(&diagnostic(1), std::uint64_t{1});
             });
     }

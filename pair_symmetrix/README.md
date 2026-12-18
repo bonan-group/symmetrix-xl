@@ -258,8 +258,11 @@ Development and qualification happen on `sm_120`, `sm_80`, and `gfx1151`
 (recorded evidence, not an admission list); any other CUDA or HIP architecture
 derives its stage target from the loaded device and surfaces any build or run
 failure, and no host, whole-module, or other-device fallback is taken.
-`MACE_Polar` is a separate model family with its own pair style and native
-whole-model evaluator.
+`MACE_Polar` is a separate model family with its own pair style
+(`symmetrix/mace/polar/kk` and `symmetrix/mace/polar/float32/kk`) and native
+whole-model evaluator; two-layer `MACE_Polar` models also admit
+`execution_stage_pipeline staged` to mount the MH-1 backbone stage set while
+keeping the global polar chain native (see [MACE Polar](#mace-polar)).
 
 ### D3 dispersion
 
@@ -331,6 +334,53 @@ generated/direct backbone. Supplying both, or repeating one, is an error.
 Artifact selection does not change `polar_electrostatics`. The pair style
 returns energy, forces, and global virial and does not expose the model dipole
 as a LAMMPS output.
+
+#### Staged MACE Polar backbone
+
+`execution_stage_pipeline whole-module` is the default and preserves the
+whole-model behavior above when omitted. Two-layer `MACE_Polar` models that
+carry `native_tree_stage` (such as `MACE-POLAR-1-M`) also admit explicit staged
+backbone execution through `execution_stage_pipeline staged` in both FP64
+(`symmetrix/mace/polar/kk`) and FP32 (`symmetrix/mace/polar/float32/kk`):
+
+```text
+pair_style symmetrix/mace/polar/float32/kk &
+           polar_electrostatics auto &
+           execution_stage_pipeline staged &
+           stage_compile_on_miss yes
+pair_coeff * * /absolute/path/MACE-POLAR-1-M.json H O
+```
+
+The pair style derives and resolves the 17-stage MH-1 backbone set
+(`polar-mh1-backbone-bundle`, matching ASE
+`Symmetrix(..., execution_pipeline="staged")`) natively in the same precision
+and backend target as the pair style (`host` on CPU, `sm_<arch>` on CUDA with
+`sm_120` as the runtime-qualified reference, and `gfx<arch>` on HIP), while the
+long-range polar delta chain stays native inside the single-walk Polar
+transaction. It supports `stage_prepare_request <path>`, repeatable
+`stage_package_root <dir>`, and `stage_compile_on_miss yes|no|package-only`
+(plus `SYMMETRIX_LAMMPS_STAGE_COMPILE_ON_MISS`,
+`SYMMETRIX_LAMMPS_STAGE_PACKAGE_ROOTS`, and `SYMMETRIX_STAGE_PACKAGE_ROOTS`).
+
+Unsupported combinations fail closed without falling back to whole-module
+execution:
+
+- Single-layer (`MACE-POLAR-1-S`) and three-layer (`MACE-POLAR-1-L`) models
+  refuse `execution_stage_pipeline staged` by name because the MH-1 v3 stage
+  packet has two layer slots; keep `execution_stage_pipeline whole-module` for
+  those topologies.
+- `execution_stage_pipeline staged` cannot be combined with
+  `jit_host_artifact`, `jit_device_artifact`, or `jit_product_artifact`.
+- `stage_prepare_request`, `stage_package_root`, and `stage_compile_on_miss`
+  require `execution_stage_pipeline staged`, and a `stage_prepare_request`
+  document whose `target` or `precision` disagrees with the pair style is
+  refused.
+- Multi-rank MPI domain decomposition remains unsupported for Polar, and a
+  cache/package miss under `stage_compile_on_miss no` or `package-only` aborts
+  `pair_coeff` without compiling or falling back.
+
+After the first staged evaluation the log reports
+`MACE Polar staged walk executed ...; backbone fallbacks 0`.
 
 The generated backbone holds no product contraction of its own: each
 interaction layer runs a separate M0 or M1 module. Name the backbone with
