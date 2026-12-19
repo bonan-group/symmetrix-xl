@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <chrono>
 #include <cstddef>
 #include <cstdlib>
 #include <cstring>
@@ -1052,77 +1053,98 @@ bool MaceBackboneKokkosT<Precision>::Interaction::prepare_pair_conditioning(
 
 template<typename Precision>
 bool MaceBackboneKokkosT<Precision>::Interaction::prepare_pair_spline(
-    const nlohmann::json& data,const nlohmann::json& radial_data,
+    const std::function<const nlohmann::json&()>& model,const int layer,
     const double cutoff,const int radial_size,const int model_element_count,
     const std::vector<int>& selected_model_indices,
-    const std::vector<int>& model_atomic_numbers,const int spline_nodes)
+    const std::vector<int>& model_atomic_numbers,const int spline_nodes,
+    RadialFunctionSetKokkos<Precision>& output)
 {
     if(spline_nodes<4||!(cutoff>0.0)
         ||selected_model_indices.empty()
         ||static_cast<int>(model_atomic_numbers.size())!=model_element_count)
         return false;
-    AffineMLP convolution_mlp(data.at("conv_tp_weights"));
-    AffineMLP density_mlp(data.at("density_fn"));
-    E3Linear source_linear(data.at("source_embedding"));
-    E3Linear target_linear(data.at("target_embedding"));
-    const int source_width=source_linear.output_dimension();
-    const int target_width=target_linear.output_dimension();
-    if(source_linear.input_dimension()!=model_element_count
-        ||target_linear.input_dimension()!=model_element_count
-        ||convolution_mlp.output_size()!=convolution.weight_size()
-        ||density_mlp.output_size()!=1
-        ||!convolution_mlp.supports_conditioned_input(radial_size)
-        ||!density_mlp.supports_conditioned_input(radial_size))
-        return false;
-
-    const auto& basis=radial_data.at("basis");
-    const auto bessel=tensor_values<double>(basis.at("weights"));
-    if(static_cast<int>(bessel.size())!=radial_size)return false;
-    const double prefactor=basis.at("prefactor").get<double>();
-    const int cutoff_degree=radial_data.at("cutoff").at("p").get<int>();
-    const bool embed_cutoff=radial_data.at("apply_cutoff").get<bool>();
-    const auto& transform=radial_data.at("distance_transform");
-    const bool agnesi=transform.at("type").get<std::string>()=="agnesi";
-    const double agnesi_a=agnesi?transform.at("a").get<double>():0.0;
-    const double agnesi_q=agnesi?transform.at("q").get<double>():0.0;
-    const double agnesi_p=agnesi?transform.at("p").get<double>():0.0;
-    const auto covalent_radii=agnesi
-        ?transform.at("covalent_radii").get<std::vector<double>>()
-        :std::vector<double>();
-
     const int types=static_cast<int>(selected_model_indices.size());
-    const int target_offset=radial_size+source_width;
-    std::vector<std::vector<double>> convolution_source(types),
-        convolution_target(types),density_source(types),density_target(types);
-    for(int type=0;type<types;++type) {
-        std::vector<double> attrs(model_element_count,0.0);
-        attrs.at(selected_model_indices.at(type))=1.0;
-        const auto source=source_linear.evaluate(attrs);
-        const auto target=target_linear.evaluate(attrs);
-        convolution_source[type]=
-            convolution_mlp.first_layer_contribution(radial_size,source);
-        convolution_target[type]=
-            convolution_mlp.first_layer_contribution(target_offset,target);
-        density_source[type]=
-            density_mlp.first_layer_contribution(radial_size,source);
-        density_target[type]=
-            density_mlp.first_layer_contribution(target_offset,target);
-    }
-
-    const int weight_count=convolution_mlp.output_size();
+    const int weight_count=convolution.weight_size();
     const int function_count=weight_count+1;
     const std::size_t pair_count=static_cast<std::size_t>(types)*types;
-    std::vector<std::vector<std::vector<double>>> values(
-        pair_count,std::vector<std::vector<double>>(
-            function_count,std::vector<double>(spline_nodes)));
-    auto derivatives=values;
+    const std::size_t row_size=static_cast<std::size_t>(spline_nodes-1)*4*function_count;
     constexpr double x0=1.0e-12;
     const double h=(cutoff-x0)/(spline_nodes-1);
+    auto coefficients=Kokkos::View<Precision****,Kokkos::LayoutRight>(
+        Kokkos::view_alloc(Kokkos::WithoutInitializing,"MH-1 pair spline"),
+        pair_count,spline_nodes-1,4,function_count);
+    auto host=Kokkos::create_mirror_view(coefficients);
+    const auto pair_key=[&](const std::size_t pair) {
+        // The source and target embeddings differ; this pair is directed.
+        return std::pair{selected_model_indices[pair/types],
+            selected_model_indices[pair%types]};
+    };
+    std::vector<std::size_t> missing;
+    for(std::size_t pair=0;pair<pair_count;++pair) {
+        auto cached=pair_spline_cache.find(pair_key(pair));
+        if(cached)
+            std::copy(cached->begin(),cached->end(),host.data()+pair*row_size);
+        else
+            missing.push_back(pair);
+    }
+    if(!missing.empty()) {
+        const auto& model_json=model();
+        const auto& data=model_json.at("interactions").at(layer);
+        const auto& radial_data=model_json.at("radial_embedding");
+        AffineMLP convolution_mlp(data.at("conv_tp_weights"));
+        AffineMLP density_mlp(data.at("density_fn"));
+        E3Linear source_linear(data.at("source_embedding"));
+        E3Linear target_linear(data.at("target_embedding"));
+        const int source_width=source_linear.output_dimension();
+        const int target_width=target_linear.output_dimension();
+        if(source_linear.input_dimension()!=model_element_count
+            ||target_linear.input_dimension()!=model_element_count
+            ||convolution_mlp.output_size()!=convolution.weight_size()
+            ||density_mlp.output_size()!=1
+            ||!convolution_mlp.supports_conditioned_input(radial_size)
+            ||!density_mlp.supports_conditioned_input(radial_size))
+            return false;
 
-    for(int source_type=0;source_type<types;++source_type) {
-        for(int target_type=0;target_type<types;++target_type) {
-            const std::size_t pair=static_cast<std::size_t>(source_type)*types
-                +target_type;
+        const auto& basis=radial_data.at("basis");
+        const auto bessel=tensor_values<double>(basis.at("weights"));
+        if(static_cast<int>(bessel.size())!=radial_size)return false;
+        const double prefactor=basis.at("prefactor").get<double>();
+        const int cutoff_degree=radial_data.at("cutoff").at("p").get<int>();
+        const bool embed_cutoff=radial_data.at("apply_cutoff").get<bool>();
+        const auto& transform=radial_data.at("distance_transform");
+        const bool agnesi=transform.at("type").get<std::string>()=="agnesi";
+        const double agnesi_a=agnesi?transform.at("a").get<double>():0.0;
+        const double agnesi_q=agnesi?transform.at("q").get<double>():0.0;
+        const double agnesi_p=agnesi?transform.at("p").get<double>():0.0;
+        const auto covalent_radii=agnesi
+            ?transform.at("covalent_radii").get<std::vector<double>>()
+            :std::vector<double>();
+
+        const int target_offset=radial_size+source_width;
+        std::vector<std::vector<double>> convolution_source(types),
+            convolution_target(types),density_source(types),density_target(types);
+        for(int type=0;type<types;++type) {
+            std::vector<double> attrs(model_element_count,0.0);
+            attrs.at(selected_model_indices.at(type))=1.0;
+            const auto source=source_linear.evaluate(attrs);
+            const auto target=target_linear.evaluate(attrs);
+            convolution_source[type]=
+                convolution_mlp.first_layer_contribution(radial_size,source);
+            convolution_target[type]=
+                convolution_mlp.first_layer_contribution(target_offset,target);
+            density_source[type]=
+                density_mlp.first_layer_contribution(radial_size,source);
+            density_target[type]=
+                density_mlp.first_layer_contribution(target_offset,target);
+        }
+
+
+        std::vector<std::vector<double>> values(
+            function_count,std::vector<double>(spline_nodes));
+        auto derivatives=values;
+        for(const auto pair : missing) {
+            const int source_type=static_cast<int>(pair/types);
+            const int target_type=static_cast<int>(pair%types);
             const int source_model=selected_model_indices.at(source_type);
             const int target_model=selected_model_indices.at(target_type);
             const int source_z=model_atomic_numbers.at(source_model);
@@ -1136,6 +1158,9 @@ bool MaceBackboneKokkosT<Precision>::Interaction::prepare_pair_spline(
                 r0=0.5*(covalent_radii.at(source_z)+covalent_radii.at(target_z));
                 if(!(r0>0.0))return false;
             }
+            std::vector<double> radial(static_cast<std::size_t>(spline_nodes)*radial_size);
+            std::vector<double> radial_derivative(radial.size());
+            std::vector<double> cutoffs(spline_nodes),cutoff_derivatives(spline_nodes);
             for(int node=0;node<spline_nodes;++node) {
                 const double distance=x0+h*node;
                 const double x=distance/cutoff;
@@ -1172,7 +1197,7 @@ bool MaceBackboneKokkosT<Precision>::Interaction::prepare_pair_spline(
                     transformed=1.0/(1.0+g);
                     transform_derivative=-dgdx/(r0*(1.0+g)*(1.0+g));
                 }
-                std::vector<double> radial(radial_size),radial_derivative(radial_size);
+                const auto offset=static_cast<std::size_t>(node)*radial_size;
                 for(int k=0;k<radial_size;++k) {
                     const double base=prefactor*std::sin(bessel[k]*transformed)
                         /transformed;
@@ -1180,48 +1205,52 @@ bool MaceBackboneKokkosT<Precision>::Interaction::prepare_pair_spline(
                         *(bessel[k]*std::cos(bessel[k]*transformed)*transformed
                             -std::sin(bessel[k]*transformed))
                         /(transformed*transformed)*transform_derivative;
-                    radial[k]=embed_cutoff?base*envelope:base;
-                    radial_derivative[k]=embed_cutoff
+                    radial[offset+k]=embed_cutoff?base*envelope:base;
+                    radial_derivative[offset+k]=embed_cutoff
                         ?base_derivative*envelope+base*envelope_derivative
                         :base_derivative;
                 }
 
-                std::vector<double> weight,weight_derivative;
-                convolution_mlp.evaluate_conditioned_with_directional_derivative(
-                    radial,radial_derivative,convolution_source[source_type],
-                    convolution_target[target_type],weight,weight_derivative);
-                const double external_cutoff=embed_cutoff?1.0:envelope;
-                const double external_cutoff_derivative=
-                    embed_cutoff?0.0:envelope_derivative;
+                cutoffs[node]=embed_cutoff?1.0:envelope;
+                cutoff_derivatives[node]=embed_cutoff?0.0:envelope_derivative;
+            }
+            std::vector<double> weight,weight_derivative,density,density_derivative;
+            convolution_mlp.evaluate_conditioned_with_directional_derivative(
+                radial,radial_derivative,convolution_source[source_type],
+                convolution_target[target_type],weight,weight_derivative,spline_nodes);
+            density_mlp.evaluate_conditioned_with_directional_derivative(
+                radial,radial_derivative,density_source[source_type],
+                density_target[target_type],density,density_derivative,spline_nodes);
+            for(int node=0;node<spline_nodes;++node) {
+                const double external_cutoff=cutoffs[node];
+                const double external_cutoff_derivative=cutoff_derivatives[node];
                 for(int function=0;function<weight_count;++function) {
-                    values[pair][function][node]=
-                        weight[function]*external_cutoff;
-                    derivatives[pair][function][node]=
-                        weight_derivative[function]*external_cutoff
-                        +weight[function]*external_cutoff_derivative;
+                    const auto index=static_cast<std::size_t>(node)*weight_count+function;
+                    values[function][node]=weight[index]*external_cutoff;
+                    derivatives[function][node]=
+                        weight_derivative[index]*external_cutoff
+                        +weight[index]*external_cutoff_derivative;
                 }
-
-                std::vector<double> density_value,density_derivative;
-                density_mlp.evaluate_conditioned_with_directional_derivative(
-                    radial,radial_derivative,density_source[source_type],
-                    density_target[target_type],density_value,density_derivative);
-                const double density_base=std::tanh(
-                    density_value[0]*density_value[0]);
+                const double density_base=std::tanh(density[node]*density[node]);
                 const double density_base_derivative=
-                    (1.0-density_base*density_base)*2.0*density_value[0]
-                    *density_derivative[0];
-                values[pair][weight_count][node]=
+                    (1.0-density_base*density_base)*2.0*density[node]
+                    *density_derivative[node];
+                values[weight_count][node]=
                     density_base*external_cutoff;
-                derivatives[pair][weight_count][node]=
+                derivatives[weight_count][node]=
                     density_base_derivative*external_cutoff
                     +density_base*external_cutoff_derivative;
             }
+
+            auto* row=host.data()+pair*row_size;
+            RadialFunctionSetKokkos<Precision>::fit_pair_coefficients(
+                row,h,values,derivatives);
+            pair_spline_cache.insert(pair_key(pair),
+                std::vector<Precision>(row,row+row_size),row_size*sizeof(Precision));
         }
     }
-    pair_spline=RadialFunctionSetKokkos<Precision>(
-        h,std::move(values),std::move(derivatives),x0);
-    pair_spline_weight_count=weight_count;
-    pair_spline_ready=true;
+    Kokkos::deep_copy(coefficients,host);
+    output=RadialFunctionSetKokkos<Precision>(h,coefficients,x0,cutoff);
     return true;
 }
 
@@ -1233,11 +1262,26 @@ MaceBackboneKokkosT<Precision>::Readout::Readout(const nlohmann::json& data)
  if(bias)linear_mid=E3LinearKokkosT<Precision>(readout_mid_component(data));
  if(nonlinear||bias){if(data.at("activation").get<std::string>()!="silu")throw std::invalid_argument("MACE_Nonlinear Kokkos readout activation is unsupported.");if(data.at("activation_constants").size()!=1)throw std::invalid_argument("MACE_Nonlinear Kokkos readout must carry one activation constant.");activation_constant=data.at("activation_constants").at(0).get<Precision>();}}
 
+// A staged calculator can release the original JSON after loading. Share one
+// lazy read across the splines, both tree stages and the L0 proof, then drop
+// it on return from graph preparation (including exceptional exits).
+template<typename Precision>
+const nlohmann::json& MaceBackboneKokkosT<Precision>::mh1_preparation_model(
+    nlohmann::json& scratch) const
+{
+    if(!mh1_model_json_.is_null())
+        return mh1_model_json_;
+    if(scratch.is_null())
+        scratch=mh1_read_model_json(mh1_model_filename_);
+    return scratch;
+}
+
 template<typename Precision>
 void MaceBackboneKokkosT<Precision>::prepare_mh1_pair_spline_for_graph(
     Kokkos::View<const int*> node_types,
     Kokkos::View<const int*> neigh_types,
-    const std::uint64_t graph_generation)
+    const std::uint64_t graph_generation,nlohmann::json& scratch,
+    const Mh1L0Source* source)
 {
     if(!mh1_pair_spline_lazy_)
         return;
@@ -1282,34 +1326,45 @@ void MaceBackboneKokkosT<Precision>::prepare_mh1_pair_spline_for_graph(
         // Previous evaluations may still reference the old pair tables or
         // compact type views on an asynchronous execution space.
         Kokkos::fence("Replace MH-1 active pair-spline tables");
-        std::vector<int> selected_indices;
-        selected_indices.reserve(global_types.size());
-        for(const int global_type : global_types)
-            selected_indices.push_back(
-                mh1_selected_model_indices_host_.at(global_type));
-        const int spline_nodes=mh1_pair_spline_nodes_;
-        bool prepared=true;
-        // Read the model-domain conditioning data straight from the retained
-        // model JSON. Storing a second copy of the `interactions` subtree (the
-        // linear-weight bulk) doubled the model's native footprint for no
-        // numerical benefit; the retained model JSON already owns it.
-        nlohmann::json model_json_local;
-        const nlohmann::json* model_json=&mh1_model_json_;
-        if(model_json->is_null()) {
-            model_json_local=mh1_read_model_json(mh1_model_filename_);
-            model_json=&model_json_local;
+        const auto start=std::chrono::steady_clock::now();
+        auto cached=mh1_spline_set_cache_.find(global_types);
+        if(!cached) {
+            std::vector<int> selected_indices;
+            selected_indices.reserve(global_types.size());
+            for(const int global_type : global_types)
+                selected_indices.push_back(
+                    mh1_selected_model_indices_host_.at(global_type));
+            const bool matching=source && source->unavailable_reason.empty()
+                && mh1_reduced_model_
+                && source->reduced.source_sha==mh1_reduced_model_->source_sha;
+            // Only missing pairs need the frozen model or lazy JSON read.
+            const auto model=[&]() -> const nlohmann::json& {
+                return matching?source->model:mh1_preparation_model(scratch);
+            };
+            std::vector<RadialFunctionSetKokkos<Precision>> prepared(interactions.size());
+            std::size_t bytes=0;
+            for(std::size_t layer=0;layer<interactions.size();++layer) {
+                auto& spline=prepared[layer];
+                if(!interactions[layer].prepare_pair_spline(
+                    model,static_cast<int>(layer),r_cut,num_bessel,
+                    model_num_elements,selected_indices,
+                    mh1_model_atomic_numbers_host_,mh1_pair_spline_nodes_,spline))
+                    throw std::runtime_error(
+                        "Could not prepare the MH-1 pair-spline table for the graph species.");
+                bytes+=static_cast<std::size_t>(spline.edge_type_count())
+                    *spline.interval_count()*4*spline.function_count()*sizeof(Precision);
+            }
+            cached=mh1_spline_set_cache_.insert(global_types,std::move(prepared),bytes);
         }
-        const auto& interactions_json=model_json->at("interactions");
-        const auto& radial_json=model_json->at("radial_embedding");
-        for(int layer=0;layer<static_cast<int>(interactions.size());++layer)
-            prepared=interactions[layer].prepare_pair_spline(
-                interactions_json.at(layer),
-                radial_json,r_cut,num_bessel,
-                model_num_elements,selected_indices,
-                mh1_model_atomic_numbers_host_,spline_nodes)&&prepared;
-        if(!prepared)
-            throw std::runtime_error(
-                "Could not prepare the MH-1 pair-spline table for the graph species.");
+        // Commit the layers together after every fit and copy has succeeded.
+        for(std::size_t layer=0;layer<interactions.size();++layer) {
+            auto& interaction=interactions[layer];
+            interaction.pair_spline=cached->at(layer);
+            interaction.pair_spline_weight_count=interaction.pair_spline.function_count()-1;
+            interaction.pair_spline_ready=true;
+        }
+        mh1_spline_preparation_seconds_+=std::chrono::duration<double>(
+            std::chrono::steady_clock::now()-start).count();
         mh1_spline_global_types_=std::move(global_types);
         mh1_spline_global_to_active_.assign(atomic_numbers_host.size(),-1);
         for(std::size_t type=0;type<mh1_spline_global_types_.size();++type)
@@ -1339,7 +1394,43 @@ void MaceBackboneKokkosT<Precision>::prepare_mh1_pair_spline_for_graph(
 }
 
 template<typename Precision>
-nlohmann::json MaceBackboneKokkosT<Precision>::mh1_pair_spline_fixture_tables() const
+void MaceBackboneKokkosT<Precision>::set_radial_table_cache_limits(
+    const std::size_t max_pair_bytes,const std::size_t max_pair_entries,
+    const std::size_t max_set_bytes,const std::size_t max_set_entries)
+{
+    Kokkos::fence("Set MH-1 radial table cache limits");
+    const auto layers=interactions.size();
+    for(std::size_t layer=0;layer<layers;++layer)
+        interactions[layer].pair_spline_cache.set_limits(
+            max_pair_bytes/layers+(layer<max_pair_bytes%layers),
+            max_pair_entries/layers+(layer<max_pair_entries%layers));
+    mh1_spline_set_cache_.set_limits(max_set_bytes,max_set_entries);
+}
+
+template<typename Precision>
+nlohmann::json MaceBackboneKokkosT<Precision>::radial_table_cache_report() const
+{
+    nlohmann::json pair={
+        {"hits",0},{"misses",0},{"evictions",0},{"entries",0},{"bytes",0},
+        {"max_entries",0},{"max_bytes",0}};
+    std::size_t active_bytes=0;
+    for(const auto& interaction : interactions) {
+        const nlohmann::json report=interaction.pair_spline_cache.report();
+        for(auto& field : pair.items())
+            field.value()=field.value().get<std::size_t>()
+                +report.at(field.key()).get<std::size_t>();
+        const auto& spline=interaction.pair_spline;
+        if(interaction.pair_spline_ready)
+            active_bytes+=static_cast<std::size_t>(spline.edge_type_count())
+                *spline.interval_count()*4*spline.function_count()*sizeof(Precision);
+    }
+    return {{"pair",std::move(pair)},{"set",mh1_spline_set_cache_.report()},
+        {"active_bytes",active_bytes},{"preparation_seconds",mh1_spline_preparation_seconds_}};
+}
+
+template<typename Precision>
+nlohmann::json MaceBackboneKokkosT<Precision>::mh1_pair_spline_tables(
+    const SplineArrayAllocator& allocate) const
 {
     nlohmann::json result;
     result["global_types"]=mh1_spline_global_types_;
@@ -1369,19 +1460,18 @@ nlohmann::json MaceBackboneKokkosT<Precision>::mh1_pair_spline_fixture_tables() 
         const int functions=spline.function_count();
         Kokkos::View<const Precision****,Kokkos::LayoutRight> device(
             spline.coefficient_data(),edge_types,intervals,4,functions);
-        const auto host=Kokkos::create_mirror_view_and_copy(
-            Kokkos::HostSpace(),device);
-        std::vector<Precision> flat(
-            static_cast<std::size_t>(edge_types)*intervals*4*functions);
-        for(int type=0;type<edge_types;++type)
-            for(int interval=0;interval<intervals;++interval)
-                for(int coefficient=0;coefficient<4;++coefficient)
-                    for(int function=0;function<functions;++function)
-                        flat[(static_cast<std::size_t>(type)*intervals
-                            +interval)*4*functions
-                            +static_cast<std::size_t>(coefficient)*functions
-                            +function]=host(type,interval,coefficient,function);
-        entry["coefficients"]=std::move(flat);
+        const auto count=static_cast<std::size_t>(edge_types)*intervals*4*functions;
+        std::vector<Precision> flat;
+        if(!allocate)
+            flat.resize(count);
+        // Fill the caller's owned contiguous array directly. It remains valid
+        // after a vocabulary change replaces the evaluator's spline storage.
+        auto* data=allocate?allocate(layers.size(),count):flat.data();
+        Kokkos::View<Precision****,Kokkos::LayoutRight,Kokkos::HostSpace,
+            Kokkos::MemoryUnmanaged> host(data,edge_types,intervals,4,functions);
+        Kokkos::deep_copy(host,device);
+        if(!allocate)
+            entry["coefficients"]=std::move(flat);
         layers.push_back(std::move(entry));
     }
     result["layers"]=std::move(layers);
@@ -4085,7 +4175,7 @@ MaceBackboneKokkosT<Precision>::mh1_walk_reverse_report() const
 template<typename Precision>
 void MaceBackboneKokkosT<Precision>::prepare_mh1_pipeline_walk_plan(
     Kokkos::View<const int*> node_types,
-    Kokkos::View<const int*> neigh_types)
+    Kokkos::View<const int*> neigh_types,nlohmann::json& scratch)
 {
     using namespace symmetrix::mh1_pipeline;
     {
@@ -4101,7 +4191,7 @@ void MaceBackboneKokkosT<Precision>::prepare_mh1_pipeline_walk_plan(
             return;
         // The pair-spline tables are per graph species; the pair style fits
         // them exactly like the whole-module path does.
-        prepare_mh1_pair_spline_for_graph(node_types,neigh_types);
+        prepare_mh1_pair_spline_for_graph(node_types,neigh_types,0,scratch);
         if(!mh1_walk_plan_)
             mh1_walk_plan_=std::make_shared<Mh1PipelineWalkPlan>();
         auto& plan=*mh1_walk_plan_;
@@ -4309,13 +4399,8 @@ void MaceBackboneKokkosT<Precision>::prepare_mh1_pipeline_walk_plan(
             // segments, restored from the model's own serialized weights.
             {
                 prepare_execution_mh1_node_runtime_parameters();
-                nlohmann::json model_json_local;
-                const nlohmann::json* model_json=&mh1_model_json_;
-                if(model_json->is_null()) {
-                    model_json_local=mh1_read_model_json(mh1_model_filename_);
-                    model_json=&model_json_local;
-                }
-                const auto& declaration=model_json->at("native_tree_stage");
+                const nlohmann::json& declaration=mh1_preparation_model(scratch)
+                    .at("native_tree_stage");
                 for(std::size_t layer=0;layer<plan.topology.layers;
                     ++layer) {
                     const auto& runtime=
@@ -4896,8 +4981,9 @@ void MaceBackboneKokkosT<Precision>::prepare_mh1_factorized_l0(
     if(injected_failure.starts_with("walk_plan_failure:")
         ||injected_failure.starts_with("pair_spline_failure:"))
         throw std::runtime_error(injected_failure);
+    nlohmann::json scratch;
     prepare_mh1_pipeline_walk_plan(
-        execution_prepared_node_types,execution_prepared_neigh_types);
+        execution_prepared_node_types,execution_prepared_neigh_types,scratch);
     if(injected_failure.starts_with("workspace_allocation_failure:"))
         throw std::bad_alloc();
     if(injected_failure.starts_with("workspace_layout_failure:"))
@@ -4915,13 +5001,8 @@ void MaceBackboneKokkosT<Precision>::prepare_mh1_factorized_l0(
         }
         auto entry=mh1_l0_table_cache().find(mh1_l0_prepared_key_);
         if(!entry) {
-            nlohmann::json model_json_local;
-            const nlohmann::json* model_json=&mh1_model_json_;
-            if(model_json->is_null()) {
-                model_json_local=mh1_read_model_json(mh1_model_filename_);
-                model_json=&model_json_local;
-            }
-            auto prepared=prepare_mh1_l0_tables(*model_json,active);
+            auto prepared=prepare_mh1_l0_tables(
+                mh1_preparation_model(scratch),active,&mh1_reduced_model_.value());
             if(!prepared.tables) {
                 const auto& reason=prepared.unavailable_reason;
                 fail((reason.starts_with("allocation_failure:")
@@ -5172,8 +5253,10 @@ void MaceBackboneKokkosT<Precision>::compute_mh1_pipeline_walk_geometry(
             if(!plan.topology_reused)
                 plan.derived_graph_valid=false;
         }
-        if(!mh1_prepared_factored_active_)
-            prepare_mh1_pipeline_walk_plan(node_types,neigh_types);
+        if(!mh1_prepared_factored_active_) {
+            nlohmann::json scratch;
+            prepare_mh1_pipeline_walk_plan(node_types,neigh_types,scratch);
+        }
         auto& workspace=*plan.workspace;
 
         const bool reuse_derived_graph=plan.topology_reused;
@@ -9564,6 +9647,7 @@ MaceBackboneKokkosT<Precision>::MaceBackboneKokkosT(
         mh1_portable_final_layer_enabled_=true;
         mh1_portable_final_layer_kind_="block_scalar_vector_readout_v1";
     }
+    set_radial_table_cache_limits();
     mh1_pair_spline_lazy_=mh1_fast_path;
     mh1_pair_spline_ready_=mh1_fast_path;
     // The full model-domain conditioning data stays owned by
@@ -10539,8 +10623,9 @@ void MaceBackboneKokkosT<Precision>::compute_node_energies_forces(int num_featur
     Kokkos::View<const int*> spline_neigh_types=neigh_types;
     int spline_type_count=static_cast<int>(atomic_numbers_host.size());
     if(use_pair_spline) {
+        nlohmann::json scratch;
         prepare_mh1_pair_spline_for_graph(
-            node_types,neigh_types,execution_graph_generation);
+            node_types,neigh_types,execution_graph_generation,scratch);
         if(mh1_pair_spline_lazy_) {
             spline_node_types=mh1_spline_node_types_;
             spline_neigh_types=mh1_spline_neigh_types_;

@@ -387,10 +387,8 @@ def test_a_rebuild_reuses_the_prepared_layer_zero_entry(model_path, monkeypatch)
         # 7.07 s and the layer-0 entry 3.80 s at 5,000 atoms.
         assert rebuilt.l0_store() is store
         assert rebuilt.walk_preparation() is preparation
-        # The canonical model payload the preparation consumes is 1.45 s to
-        # serialize at 5,000 atoms; a rebuild shares the predecessor's copy.
-        assert rebuilt._carrier._model_json is carried._model_json
-        assert rebuilt._carrier._model_json == carried._model_json
+        assert rebuilt._carrier.preparation.l0_source is preparation.l0_source
+        assert rebuilt._carrier.model_identity == carried.model_identity
     finally:
         calculator.evaluator = None
 
@@ -494,15 +492,15 @@ def test_a_rebuild_reuses_converted_splines_for_the_same_vocabulary(
     fits = []
     projections = []
 
-    def count_fit(owner, node_types, neigh_types):
+    def count_fit(owner, node_types, neigh_types, source=None):
         if owner is evaluator:
             fits.append(tuple(np.unique(node_types)))
-        return fit(owner, node_types, neigh_types)
+        return fit(owner, node_types, neigh_types, source)
 
-    def count_projection(owner):
+    def count_projection(owner, *, as_arrays=False):
         if owner is evaluator:
             projections.append(len(fits))
-        return project(owner)
+        return project(owner, as_arrays=as_arrays)
 
     monkeypatch.setattr(evaluator_type, "_prepare_mh1_pair_splines", count_fit)
     monkeypatch.setattr(evaluator_type, "mh1_pair_spline_tables", count_projection)
@@ -530,7 +528,12 @@ def test_a_rebuild_reuses_converted_splines_for_the_same_vocabulary(
         assert len(fits[-1]) == 1 and projections == [1, 2]
 
         calculator.calculate(atoms, properties=PROPERTIES)
-        assert len(fits[-1]) == 2 and projections == [1, 2, 3]
+        assert len(fits) == 2 and projections == [1, 2]
+        assert calculator._mh1_session._handle.mh1_layer_tables.tables is entry.tables
+        report = calculator.radial_table_cache_report()
+        assert report["launch_set"]["entries"] == 2
+        assert report["launch_set"]["hits"] >= 2
+        assert report["launch_set"]["misses"] == 2
 
         fresh = _staged(model_path, dtype=dtype)
         try:
@@ -540,7 +543,25 @@ def test_a_rebuild_reuses_converted_splines_for_the_same_vocabulary(
             fresh.close()
             fresh.calculate(moved, properties=PROPERTIES)
             _assert_same_calculator(fresh, calculator, "same-vocabulary rebuild")
-            assert projections == [1, 2, 3]
+            assert projections == [1, 2]
+
+            # Disabling retention must release earlier entries without
+            # invalidating the current cursor's arrays.
+            calculator.set_radial_table_cache_limits(
+                max_pair_bytes=0,
+                max_pair_entries=0,
+                max_set_bytes=0,
+                max_set_entries=0,
+            )
+            report = calculator.radial_table_cache_report()
+            for key in ("pair", "set", "launch_set"):
+                assert report[key]["entries"] == report[key]["bytes"] == 0
+            calculator.calculate(moved, properties=PROPERTIES)
+            _assert_same_calculator(fresh, calculator, "evicted live table")
+            calculator.calculate(different_species, properties=PROPERTIES)
+            calculator.calculate(moved, properties=PROPERTIES)
+            _assert_same_calculator(fresh, calculator, "disabled spline cache")
+            assert len(fits) == 4 and projections == [1, 2, 3, 4]
         finally:
             fresh.close()
             fresh.evaluator = None

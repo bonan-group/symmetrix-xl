@@ -1,6 +1,7 @@
 #include <vector>
 #include <cmath>
 #include <cstddef>
+#include <utility>
 
 #include "radial_function_set_kokkos.hpp"
 
@@ -12,8 +13,8 @@ RadialFunctionSetKokkos<Precision>::RadialFunctionSetKokkos()
 template <typename Precision>
 RadialFunctionSetKokkos<Precision>::RadialFunctionSetKokkos(
     double h,
-    std::vector<std::vector<std::vector<double>>> node_values,
-    std::vector<std::vector<std::vector<double>>> node_derivatives,
+    const std::vector<std::vector<std::vector<double>>>& node_values,
+    const std::vector<std::vector<std::vector<double>>>& node_derivatives,
     double x0,
     double cutoff)
 {
@@ -29,22 +30,49 @@ RadialFunctionSetKokkos<Precision>::RadialFunctionSetKokkos(
     auto c = Kokkos::View<Precision****, Kokkos::LayoutRight>(
         "coefficients", num_edge_types, num_nodes-1, 4, num_functions);
     auto h_c = Kokkos::create_mirror_view(c);
-    for (int a=0; a<num_edge_types; ++a) {
-        for (int i=0; i<num_nodes-1; ++i) {
-            for (int j=0; j<num_functions; ++j) {
-                h_c(a,i,0,j) = static_cast<Precision>(node_values[a][j][i]);
-                h_c(a,i,1,j) = static_cast<Precision>(node_derivatives[a][j][i]);
-                h_c(a,i,2,j) = static_cast<Precision>(
-                    (-3*node_values[a][j][i] -2*h*node_derivatives[a][j][i]
-                        + 3*node_values[a][j][i+1] - h*node_derivatives[a][j][i+1]) / (h*h));
-                h_c(a,i,3,j) = static_cast<Precision>(
-                    (2*node_values[a][j][i] + h*node_derivatives[a][j][i]
-                        - 2*node_values[a][j][i+1] + h*node_derivatives[a][j][i+1]) / (h*h*h));
-            }
-        }
-    }
+    const std::size_t pair_size =
+        static_cast<std::size_t>(num_nodes-1)*4*num_functions;
+    for (int a=0; a<num_edge_types; ++a)
+        fit_pair_coefficients(
+            h_c.data()+a*pair_size,h,node_values[a],node_derivatives[a]);
     Kokkos::deep_copy(c, h_c);
     coefficients = c;
+}
+
+template <typename Precision>
+RadialFunctionSetKokkos<Precision>::RadialFunctionSetKokkos(
+    double h,
+    Kokkos::View<const Precision****,Kokkos::LayoutRight> coefficients,
+    double x0, double cutoff)
+    : h(h), x0(x0), cutoff(cutoff),
+      num_edge_types(coefficients.extent_int(0)),
+      num_functions(coefficients.extent_int(3)),
+      num_nodes(coefficients.extent_int(1)+1),
+      coefficients(std::move(coefficients))
+{
+}
+
+template <typename Precision>
+void RadialFunctionSetKokkos<Precision>::fit_pair_coefficients(
+    Precision* output, double h,
+    const std::vector<std::vector<double>>& node_values,
+    const std::vector<std::vector<double>>& node_derivatives)
+{
+    const int functions = node_values.size();
+    const int nodes = node_values[0].size();
+    for (int i=0; i<nodes-1; ++i) {
+        auto* row = output+static_cast<std::size_t>(i)*4*functions;
+        for (int j=0; j<functions; ++j) {
+            row[j] = static_cast<Precision>(node_values[j][i]);
+            row[functions+j] = static_cast<Precision>(node_derivatives[j][i]);
+            row[2*functions+j] = static_cast<Precision>(
+                (-3*node_values[j][i] -2*h*node_derivatives[j][i]
+                    + 3*node_values[j][i+1] - h*node_derivatives[j][i+1]) / (h*h));
+            row[3*functions+j] = static_cast<Precision>(
+                (2*node_values[j][i] + h*node_derivatives[j][i]
+                    - 2*node_values[j][i+1] + h*node_derivatives[j][i+1]) / (h*h*h));
+        }
+    }
 }
 
 

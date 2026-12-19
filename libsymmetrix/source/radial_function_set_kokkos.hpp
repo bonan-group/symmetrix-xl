@@ -29,10 +29,19 @@ public:
     RadialFunctionSetKokkos();
     RadialFunctionSetKokkos(
         double h,
-        std::vector<std::vector<std::vector<double>>> node_values,
-        std::vector<std::vector<std::vector<double>>> node_derivatives,
+        const std::vector<std::vector<std::vector<double>>>& node_values,
+        const std::vector<std::vector<std::vector<double>>>& node_derivatives,
         double x0 = 0.0,
         double cutoff = std::numeric_limits<double>::quiet_NaN());
+    // Adopt an already fitted, contiguous table (edge, interval, power, function).
+    RadialFunctionSetKokkos(
+        double h,
+        Kokkos::View<const Precision****,Kokkos::LayoutRight> coefficients,
+        double x0, double cutoff);
+    static void fit_pair_coefficients(
+        Precision* output, double h,
+        const std::vector<std::vector<double>>& node_values,
+        const std::vector<std::vector<double>>& node_derivatives);
     void evaluate(
         const int num_nodes,
         Kokkos::View<const int*> node_types,

@@ -178,8 +178,9 @@ CASES = [
 # free whole-graph fast path plus runtime split fallback), and deferred device
 # r1_reverse caps its parallel staging tile to 64 (16 KiB) with unguarded
 # coalesced atomics; every host cell and deterministic device cell stands.
-# The 128-channel FP32 warp schedule applies to CUDA baseline forward
-# at tile 64 and sm_120 packed reverse.
+# The width-specialized FP32 warp schedule applies to CUDA baseline forward
+# at tile 64 and sm_120 packed reverse. In forward, squared coordinates
+# round before summation to preserve exact agreement with block staging.
 ORACLE_SHA256 = {
     (
         "r1_forward",
@@ -198,13 +199,13 @@ ORACLE_SHA256 = {
         "baseline",
         "sm_120",
         "c128",
-    ): "686ba9cf333a64947d58b9b29621037d69de6bc58ef69a5171208811115715f5",
+    ): "9c03944fe9da0d5b53bcea0630bd2c97a4e3dda2fa9161f09580c7d3e0c12f0f",
     (
         "r1_forward",
         "baseline",
         "sm_120",
         "c96",
-    ): "89bcc74b2caeddf593e1b9edd3c3ad6741384d863066873d175d6cf42c457c74",
+    ): "7758621d98dc732fe61ea95e8ffc5525c84b329f4523eaeac785bdfb7103d635",
     (
         "r1_forward",
         "eb_tiled",
@@ -314,7 +315,7 @@ ORACLE_SHA256 = {
         "packed_edge",
         "sm_120",
         "c96",
-    ): "7143f66d882b996e90842cdd9685fe04a8a749ec55d1ad92d06be2b3d4e224aa",
+    ): "04a7c44f88e5137b6a87737f6e3e23e6c34a3eca94d2ad1b63366124b95b2d07",
     (
         "r1_reverse",
         "sparse_hoist",
@@ -664,14 +665,96 @@ def test_r1_warp_rows_are_shape_precision_and_target_specific(
             assert sha256(rendered.encode()).hexdigest() == cuda_reverse_digest, target
     alternate_tile = _render(stage, variant, model, "sm_86", 128)
     assert "__syncthreads();" in alternate_tile
-    narrow = _render(stage, variant, qualified_models["c96"], "sm_120", tile)
     double = symmetrix._render_stage_source(stage, variant, model, "sm_120", tile, 2, 8)
-    wide = _render(
-        stage, variant, _pipeline_capture_model(channels=256), "sm_120", tile
-    )
-    for other in (narrow, wide, double):
+    # The model-width schedules own one warp per full channel slice.
+    # PR84's wide model also follows this qualified default on sm120.
+    for shaped_model in (
+        qualified_models["c96"],
+        _pipeline_capture_model(channels=256),
+    ):
+        wide = _render(stage, variant, shaped_model, "sm_120", tile)
+        assert "pipeline_r1_warp_tile" in wide
+        assert "__syncwarp();" in wide
+        assert "__syncthreads();" not in wide
+    for other in (alternate_tile, double):
         assert "__syncwarp();" not in other
         assert "__syncthreads();" in other
+
+
+@pytest.mark.parametrize("channels", range(32, 257, 32))
+def test_r1_row_schedule_uses_one_warp_per_channel_slice(channels):
+    from foundation_stage_test_utils import _pipeline_capture_model
+
+    model = _pipeline_capture_model(channels=channels)
+    warps = channels // 32
+    for stage, default, tile in (
+        ("r1_forward", "baseline", 64),
+        ("r1_reverse", "packed_edge", 128),
+    ):
+        warp = _render(stage, "warp_rows", model)
+        block = _render(stage, "block_rows", model)
+        entry = f"symmetrix_foundation_{stage}"
+        for variant, count in (("adaptive_rows", 2), ("autotune_rows", 7)):
+            source = _render(stage, variant, model)
+            assert block in source
+            assert warp.replace(entry, f"{entry}_warp") in source
+            assert source.count('extern "C" __global__') == count
+            if variant == "autotune_rows":
+                # Each entry follows its own device helpers. Match each
+                # specialization only within the corresponding source slice.
+                _, marker, remaining = source.partition(f"void {entry}_warp(")
+                assert marker
+                for symbol, specialization in (
+                    ("r1_b16", "tile_begin += 16"),
+                    ("r1_w2", "pipeline_r1_warp_tile = 2;"),
+                    ("r1_w8", "pipeline_r1_warp_tile = 8;"),
+                    ("r1_wu2", "#pragma unroll 2"),
+                    ("r1_bu2", "#pragma unroll 2"),
+                ):
+                    helpers, marker, remaining = remaining.partition(f"void {symbol}(")
+                    assert marker and specialization in helpers, symbol
+                    if symbol.startswith("r1_w"):
+                        assert "__syncwarp();" in helpers
+                    else:
+                        assert "__syncthreads();" in helpers
+        assert _render(stage, default, model, "sm_120", tile) == warp
+        assert _render(stage, default, model, "sm_80", tile) == (
+            warp if stage == "r1_forward" else block
+        )
+        assert _render(stage, "warp_rows", model, "sm_80") == warp
+        assert f"const long long warp = {warps}LL * blockIdx.x" in warp
+        assert f"PipelineR1Stage storage[{warps}]" in warp
+        if stage == "r1_forward":
+            for axis in "xyz":
+                square = f"__fmul_rn({axis}, {axis})"
+                assert square in warp and square in block
+        assert f"__launch_bounds__({channels}" in warp
+        assert "__syncwarp();" in warp and "__syncthreads();" not in warp
+        assert "__syncthreads();" in block and "__syncwarp();" not in block
+        if channels == 32:
+            assert "tile_begin += pipeline_r1_channels" in block
+
+
+def test_r1_sparse_angular_program_uses_only_declared_components():
+    from test_r1_eb_source_harmonics import _r1_program_model
+
+    model = _r1_program_model(3, 0)
+    for variant in ("warp_rows", "block_rows"):
+        source = _render("r1_reverse", variant, model)
+        assert " * angular_8;" in source
+        assert " * angular_1;" not in source
+
+
+@pytest.mark.parametrize(
+    "variant", ["warp_rows", "block_rows", "adaptive_rows", "autotune_rows"]
+)
+def test_explicit_r1_row_schedules_require_cuda_fp32(qualified_models, variant):
+    model = qualified_models["c96"]
+    for stage in ("r1_forward", "r1_reverse"):
+        with pytest.raises(ValueError, match="CUDA FP32"):
+            _render(stage, variant, model, "gfx1151")
+        with pytest.raises(ValueError, match="CUDA FP32"):
+            symmetrix._render_stage_source(stage, variant, model, "sm_120", 64, 2, 8)
 
 
 def test_cpp_render_topology_follows_the_build_request(models):

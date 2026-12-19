@@ -3102,6 +3102,29 @@ void bind_mace_kokkos(py::module_ &m, const char* class_name)
             py::arg("coefficient_adjoints"),
             py::arg("factorized") = false,
             py::arg("final_projection_adjoints") = std::vector<double>())
+        .def("set_radial_table_cache_limits",
+            [] (MACEKokkos<Precision>& self, std::size_t max_pair_bytes,
+                std::size_t max_pair_entries, std::size_t max_set_bytes,
+                std::size_t max_set_entries) {
+                self.set_radial_table_cache_limits(max_pair_bytes,
+                    max_pair_entries, max_set_bytes, max_set_entries);
+            }, py::arg("max_pair_bytes")=256*1024*1024,
+            py::arg("max_pair_entries")=1024,
+            py::arg("max_set_bytes")=128*1024*1024,
+            py::arg("max_set_entries")=4)
+        .def("radial_table_cache_report",
+            [] (const MACEKokkos<Precision>& self) {
+                py::dict result;
+                const nlohmann::json report = self.radial_table_cache_report();
+                for (const auto& cache : report.items()) {
+                    py::dict counters;
+                    for (const auto& counter : cache.value().items())
+                        counters[py::str(counter.key())] =
+                            counter.value().get<std::size_t>();
+                    result[py::str(cache.key())] = counters;
+                }
+                return result;
+            }, "Report model-local radial pair and assembled table cache activity.")
         .def("prepare_active_types",
             [] (MACEKokkos<Precision>& self, ContiguousIntArray node_types) {
                 reject_foundation_pipeline_stage(self, "prepare_active_types");

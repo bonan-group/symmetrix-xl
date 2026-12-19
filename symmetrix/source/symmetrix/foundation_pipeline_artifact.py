@@ -232,6 +232,8 @@ def prepare_foundation_stage_artifact(
         raise ValueError("foundation stage requires edge_tile 64 or 128")
     artifact_id = f"{stage}:{variant}"
 
+    if precision is None:
+        precision = dict(registry.STAGE_BUILD).get("precision", "float32")
     launch, topology, effective_edge_tile = registry.effective_launch_topology(
         spec,
         stage=stage,
@@ -239,11 +241,11 @@ def prepare_foundation_stage_artifact(
         edge_tile=edge_tile,
         profile=profile,
         model_data=model_data,
+        target=target,
+        precision=precision,
     )
     model_identity = _stage_model_identity(model_data, spec, registry=registry)
     model_digest = _canonical_fingerprint(model_identity)
-    if precision is None:
-        precision = dict(registry.STAGE_BUILD).get("precision", "float32")
     scalar_kind, scalar_size = _scalar_policy(precision)
     fingerprint_payload = {
         "stage": stage,

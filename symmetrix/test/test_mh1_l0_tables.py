@@ -154,7 +154,7 @@ def _numpy_h0_up(model_data, model_index):
     return _numpy_linear(model_data["interactions"][0]["linear_up"], embedded)
 
 
-def _cutoff(model_data, radius):
+def _cutoff(model_data, radius, *, external=True):
     radial = model_data["radial_embedding"]
     power = int(radial["cutoff"]["p"])
     maximum = float(radial["cutoff"]["r_max"])
@@ -170,7 +170,7 @@ def _cutoff(model_data, radius):
         + power * (power + 1) * (power + 2) * x**power
         - 0.5 * power * (power + 1) * (power + 2) * x ** (power + 1)
     ) / maximum
-    if radial["apply_cutoff"]:
+    if external and radial["apply_cutoff"]:
         return np.float64(1.0), np.float64(0.0)
     return value, derivative
 
@@ -187,7 +187,7 @@ def _radial(model_data, radius):
         / radius**2
     )
     if radial["apply_cutoff"]:
-        cutoff, cutoff_derivative = _cutoff(model_data, radius)
+        cutoff, cutoff_derivative = _cutoff(model_data, radius, external=False)
         return values * cutoff, derivatives * cutoff + values * cutoff_derivative
     return values, derivatives
 
@@ -323,6 +323,156 @@ def test_active_set_dimensions_mapping_padding_and_density_column(model, indices
             for block in _blocks(model["interactions"][0]["linear_1"]["irreps_out"])
             if block["l"] == level
         )
+
+
+def test_retained_l0_source_matches_full_model_for_changing_species(model):
+    payload = json.dumps(model, separators=(",", ":"))
+    arrays, source = native._mh1_reduce_model(payload, with_l0_source=True)
+    # The retained source owns its inputs independently of the exposed arrays.
+    del arrays
+    for active in ([0, 2], [1], [0, 1, 2]):
+        expected = native._mh1_prepare_l0_tables(payload, active)
+        actual = native._mh1_prepare_l0_tables(source, active)
+        assert actual["available"], actual["unavailable_reason"]
+        assert actual.keys() == expected.keys()
+        for name in expected:
+            if name in {"Q", "Q_transpose"}:
+                for a, b in zip(actual[name], expected[name], strict=True):
+                    np.testing.assert_array_equal(a, b)
+            else:
+                np.testing.assert_equal(actual[name], expected[name])
+
+
+@pytest.mark.parametrize(
+    "evaluator_name, dtype",
+    [("MACENonlinearKokkos", np.float64), ("MACENonlinearKokkosFloat", np.float32)],
+)
+def test_pair_spline_arrays_survive_vocabulary_change(
+    model, tmp_path, evaluator_name, dtype
+):
+    payload = json.dumps(model, separators=(",", ":"))
+    path = tmp_path / "model.json"
+    path.write_text(payload)
+    evaluator = getattr(native, evaluator_name)(str(path))
+    _, source = native._mh1_reduce_model(payload, with_l0_source=True)
+    types = np.asarray([0, 2], dtype=np.int32)
+    evaluator._prepare_mh1_pair_splines(types, types)
+    expected = evaluator.mh1_pair_spline_tables()
+    evaluator._prepare_mh1_pair_splines(types[:1], types[:1])
+    evaluator._prepare_mh1_pair_splines(types, types, source)
+    actual = evaluator.mh1_pair_spline_tables(as_arrays=True)
+    evaluator._prepare_mh1_pair_splines(types[1:], types[1:], source)
+    del evaluator
+    for before, after in zip(expected["layers"], actual["layers"], strict=True):
+        assert np.isfinite(after["cutoff"])
+        assert after["cutoff"] == model["radial_embedding"]["cutoff"]["r_max"]
+        coefficients = after.pop("coefficients")
+        assert coefficients.dtype == dtype and coefficients.flags.c_contiguous
+        assert (
+            coefficients.tobytes()
+            == np.asarray(before.pop("coefficients"), dtype=dtype).tobytes()
+        )
+    assert expected == actual
+
+
+@pytest.mark.parametrize(
+    "evaluator_name", ["MACENonlinearKokkos", "MACENonlinearKokkosFloat"]
+)
+def test_pair_spline_lru_reuses_directed_pairs_and_sets(
+    model, tmp_path, evaluator_name
+):
+    path = tmp_path / "cache_model.json"
+    path.write_text(json.dumps(model))
+    evaluator = getattr(native, evaluator_name)(str(path))
+    evaluator.set_radial_table_cache_limits(max_set_entries=1)
+
+    def prepare(vocabulary):
+        types = np.asarray(vocabulary, dtype=np.int32)
+        evaluator._prepare_mh1_pair_splines(types, types)
+        return evaluator.mh1_pair_spline_tables(as_arrays=True)
+
+    first = prepare([0, 2])
+    layers = len(first["layers"])
+    report = evaluator.radial_table_cache_report()
+    assert report["pair"]["misses"] == 4 * layers
+    assert report["pair"]["entries"] == 4 * layers
+    second = prepare([1, 2])
+    report = evaluator.radial_table_cache_report()
+    assert report["pair"]["misses"] == 7 * layers
+    assert report["pair"]["hits"] == layers
+    assert report["set"]["evictions"] == 1
+    returned = prepare([0, 2])
+    report = evaluator.radial_table_cache_report()
+    assert report["pair"]["misses"] == 7 * layers
+    assert report["pair"]["hits"] == 5 * layers
+    assert report["set"]["entries"] == 1
+
+    evaluator.set_radial_table_cache_limits(max_set_entries=2)
+    prepare([1, 2])
+    before = evaluator.radial_table_cache_report()
+    reused = prepare([0, 2])
+    after = evaluator.radial_table_cache_report()
+    assert after["set"]["hits"] == before["set"]["hits"] + 1
+    assert after["pair"] == before["pair"]
+
+    evaluator.set_radial_table_cache_limits(
+        max_pair_bytes=0, max_pair_entries=0, max_set_bytes=0, max_set_entries=0
+    )
+    uncached_second = prepare([1, 2])
+    uncached_first = prepare([0, 2])
+    for expected, candidates in (
+        (first, [returned, reused, uncached_first]),
+        (second, [uncached_second]),
+    ):
+        for candidate in candidates:
+            assert candidate["global_types"] == expected["global_types"]
+            for a, b in zip(expected["layers"], candidate["layers"], strict=True):
+                np.testing.assert_array_equal(a["coefficients"], b["coefficients"])
+    report = evaluator.radial_table_cache_report()
+    for key in ("pair", "set"):
+        assert report[key]["entries"] == report[key]["bytes"] == 0
+
+
+@pytest.mark.parametrize("embed_cutoff", [False, True])
+def test_pair_spline_batch_matches_independent_nodes(model, tmp_path, embed_cutoff):
+    data = copy.deepcopy(model)
+    data["radial_embedding"].update(num_spline_points=19, apply_cutoff=embed_cutoff)
+    path = tmp_path / "conditioned.json"
+    path.write_text(json.dumps(data))
+    evaluator = native.MACENonlinearKokkos(str(path))
+    # Include a species seen only in the neighbor list, then change the active set.
+    for indices in ([1], [0, 2]):
+        evaluator._prepare_mh1_pair_splines(
+            np.asarray(indices[:1], dtype=np.int32),
+            np.asarray(indices[-1:], dtype=np.int32),
+        )
+        tables = evaluator.mh1_pair_spline_fixture_tables()
+        assert tables["global_types"] == indices
+        layer = tables["layers"][0]
+        assert layer["intervals"] == 18
+        coefficients = np.asarray(layer["coefficients"]).reshape(
+            len(indices), len(indices), 18, 4, layer["functions"]
+        )
+        for i, source in enumerate(indices):
+            for j, target in enumerate(indices):
+                for node in (1, 8, 17):
+                    radius = layer["x0"] + node * layer["h"]
+                    cutoff, dc = _cutoff(data, radius)
+                    w, dw = _numpy_conditioned_mlp(
+                        data, "conv_tp_weights", source, target, radius
+                    )
+                    rho, drho = _numpy_conditioned_mlp(
+                        data, "density_fn", source, target, radius
+                    )
+                    density = np.tanh(rho**2)
+                    value = np.concatenate((w, density))
+                    derivative = np.concatenate((dw, (1 - density**2) * 2 * rho * drho))
+                    np.testing.assert_allclose(
+                        coefficients[i, j, node, :2],
+                        [value * cutoff, derivative * cutoff + value * dc],
+                        atol=1e-11,
+                        rtol=1e-11,
+                    )
 
 
 def test_numpy_value_derivative_density_and_final_affine_proof(model):

@@ -160,10 +160,12 @@ void AffineMLP::evaluate_conditioned_with_directional_derivative(
     const std::vector<double>& first_contribution,
     const std::vector<double>& second_contribution,
     std::vector<double>& output,
-    std::vector<double>& output_derivative) const
+    std::vector<double>& output_derivative,
+    int samples) const
 {
-    if (input_derivative.size() != input.size()
-        || !supports_conditioned_input(static_cast<int>(input.size())))
+    if (samples <= 0 || input.size()%samples != 0
+        || input_derivative.size() != input.size()
+        || !supports_conditioned_input(static_cast<int>(input.size()/samples)))
         throw std::invalid_argument(
             "AffineMLP directional derivative input dimensions are inconsistent.");
     const int first_width = layers.front().output_size;
@@ -178,54 +180,83 @@ void AffineMLP::evaluate_conditioned_with_directional_derivative(
         const auto& layer = layers[layer_index];
         if (layer.type == Layer::Type::Linear) {
             const int active_input_size = layer_index == 0
-                ? static_cast<int>(output.size()) : layer.input_size;
-            auto next = layer.bias;
-            auto next_derivative = std::vector<double>(layer.output_size, 0.0);
-            if (layer_index == 0)
-                for (int row=0; row<layer.output_size; ++row)
-                    next[row] += first_contribution[row]+second_contribution[row];
-            for (int row=0; row<layer.output_size; ++row) {
-                for (int column=0; column<active_input_size; ++column) {
-                    const double weight = layer.weight[row*layer.input_size+column];
-                    next[row] += weight*output[column];
-                    next_derivative[row] += weight*output_derivative[column];
+                ? static_cast<int>(input.size()/samples) : layer.input_size;
+            const std::size_t width = layer.output_size;
+            std::vector<double> next(samples*width), next_derivative(samples*width);
+            if (samples == 1) {
+                // Keep the scalar reference used for the L0 factoring proof.
+                for (int row=0; row<layer.output_size; ++row) {
+                    next[row] = layer.bias[row];
+                    if (layer_index == 0)
+                        next[row] += first_contribution[row]+second_contribution[row];
+                    for (int column=0; column<active_input_size; ++column) {
+                        const double weight = layer.weight[
+                            static_cast<std::size_t>(row)*layer.input_size+column];
+                        next[row] += weight*output[column];
+                        next_derivative[row] += weight*output_derivative[column];
+                    }
                 }
+            } else {
+                // Only the radial prefix varies at the first layer. The constant
+                // embeddings and bias have zero directional derivative.
+                const auto project = [&](const auto& source, auto& destination) {
+                    symmetrix_blas_gemm<double>(
+                        CblasRowMajor, CblasNoTrans, CblasTrans,
+                        samples, layer.output_size, active_input_size,
+                        1.0, source.data(), active_input_size,
+                        layer.weight.data(), layer.input_size,
+                        0.0, destination.data(), layer.output_size);
+                };
+                project(output, next);
+                project(output_derivative, next_derivative);
+                for (int sample=0; sample<samples; ++sample)
+                    for (std::size_t row=0; row<width; ++row) {
+                        double bias = layer.bias[row];
+                        if (layer_index == 0)
+                            bias += first_contribution[row]+second_contribution[row];
+                        next[sample*width+row] += bias;
+                    }
             }
             output = std::move(next);
             output_derivative = std::move(next_derivative);
         } else if (layer.type == Layer::Type::LayerNorm) {
             const int width = layer.input_size;
-            double mean = 0.0;
-            double derivative_mean = 0.0;
-            for (int index=0; index<width; ++index) {
-                mean += output[index];
-                derivative_mean += output_derivative[index];
-            }
-            mean /= width;
-            derivative_mean /= width;
-            double variance = 0.0;
-            double variance_derivative = 0.0;
-            for (int index=0; index<width; ++index) {
-                const double centered = output[index]-mean;
-                variance += centered*centered;
-                variance_derivative += 2.0*centered
-                    *(output_derivative[index]-derivative_mean);
-            }
-            variance /= width;
-            variance_derivative /= width;
-            const double inverse_stddev = 1.0/std::sqrt(variance+layer.eps);
-            const double inverse_stddev_derivative = -0.5*variance_derivative
-                *inverse_stddev*inverse_stddev*inverse_stddev;
-            for (int index=0; index<width; ++index) {
-                const double centered = output[index]-mean;
-                output[index] = centered*inverse_stddev*layer.weight[index]
-                    +layer.bias[index];
-                output_derivative[index] = layer.weight[index]
-                    *((output_derivative[index]-derivative_mean)*inverse_stddev
-                        +centered*inverse_stddev_derivative);
+            for (int sample=0; sample<samples; ++sample) {
+                const auto offset = static_cast<std::size_t>(sample)*width;
+                auto* values = output.data()+offset;
+                auto* derivatives = output_derivative.data()+offset;
+                double mean = 0.0;
+                double derivative_mean = 0.0;
+                for (int index=0; index<width; ++index) {
+                    mean += values[index];
+                    derivative_mean += derivatives[index];
+                }
+                mean /= width;
+                derivative_mean /= width;
+                double variance = 0.0;
+                double variance_derivative = 0.0;
+                for (int index=0; index<width; ++index) {
+                    const double centered = values[index]-mean;
+                    variance += centered*centered;
+                    variance_derivative += 2.0*centered
+                        *(derivatives[index]-derivative_mean);
+                }
+                variance /= width;
+                variance_derivative /= width;
+                const double inverse_stddev = 1.0/std::sqrt(variance+layer.eps);
+                const double inverse_stddev_derivative = -0.5*variance_derivative
+                    *inverse_stddev*inverse_stddev*inverse_stddev;
+                for (int index=0; index<width; ++index) {
+                    const double centered = values[index]-mean;
+                    values[index] = centered*inverse_stddev*layer.weight[index]
+                        +layer.bias[index];
+                    derivatives[index] = layer.weight[index]
+                        *((derivatives[index]-derivative_mean)*inverse_stddev
+                            +centered*inverse_stddev_derivative);
+                }
             }
         } else {
-            for (int index=0; index<static_cast<int>(output.size()); ++index) {
+            for (std::size_t index=0; index<output.size(); ++index) {
                 output_derivative[index] *= silu_derivative(output[index]);
                 output[index] = silu(output[index]);
             }

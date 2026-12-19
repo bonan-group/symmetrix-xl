@@ -1021,22 +1021,53 @@ py::class_<Evaluator> bind_mace_nonlinear_kokkos_evaluator(
             "layer, plus the layer-0 node_embedding prefix length. Prepares "
             "the model-static packs on demand; values only.")
         .def(
-            "mh1_pair_spline_tables",
+            "radial_table_cache_report",
             [](const Evaluator& self) {
-                return mh1_json_to_py(self.mh1_pair_spline_tables());
+                return mh1_json_to_py(self.radial_table_cache_report());
             },
+            "Report model-local radial pair and assembled table cache activity.")
+        .def(
+            "set_radial_table_cache_limits",
+            &Evaluator::set_radial_table_cache_limits,
+            py::arg("max_pair_bytes")=256*1024*1024,
+            py::arg("max_pair_entries")=1024,
+            py::arg("max_set_bytes")=128*1024*1024,
+            py::arg("max_set_entries")=4)
+        .def(
+            "mh1_pair_spline_tables",
+            [](const Evaluator& self, bool as_arrays) {
+                if (!as_arrays)
+                    return mh1_json_to_py(self.mh1_pair_spline_tables());
+                using Precision = typename Evaluator::precision_type;
+                std::vector<py::array_t<Precision>> arrays;
+                auto metadata = self.mh1_pair_spline_tables(
+                    [&](std::size_t layer, std::size_t count) {
+                        arrays.resize(layer+1);
+                        arrays[layer] = py::array_t<Precision>(count);
+                        return arrays[layer].mutable_data();
+                    });
+                py::object result = mh1_json_to_py(metadata);
+                auto layers = result["layers"].cast<py::list>();
+                for (std::size_t i=0; i<arrays.size(); ++i)
+                    if (arrays[i].size())
+                        layers[i]["coefficients"] = arrays[i];
+                return result;
+            },
+            py::arg("as_arrays") = false,
             "Production projection of the fitted pair-spline tables (M3 "
             "Task 6): per-layer coefficients, extents, and the compact type "
             "vocabulary the bundle-path walk's r artifact consumes.")
         .def(
             "_prepare_mh1_pair_splines",
-            [](Evaluator& self, IntArray node_types, IntArray neigh_types) {
+            [](Evaluator& self, IntArray node_types, IntArray neigh_types,
+                    const Mh1L0Source* source) {
                 self.prepare_mh1_pair_spline_for_graph(
                     create_kokkos_view("MH-1 spline node types", node_types),
-                    create_kokkos_view("MH-1 spline neigh types", neigh_types));
+                    create_kokkos_view("MH-1 spline neigh types", neigh_types), source);
             },
             py::arg("node_types"),
             py::arg("neigh_types"),
+            py::arg("source") = nullptr,
             "Prepare the lazy MH-1 pair-spline tables for the graph's "
             "species (the whole-module fast path's own preparation, exposed "
             "for the bundle-path walk).")
@@ -1747,6 +1778,20 @@ py::class_<Evaluator> bind_mace_nonlinear_kokkos_evaluator(
             "Native fixed-load census: runtime parameter copies, retained "
             "model JSON dump/tree estimate, L0 cache bytes, stage modules.")
         .def(
+            "_mh1_walk_model_reduction",
+            [](const Evaluator& self) {
+                const auto& reduced = self.mh1_walk_reduction();
+                py::dict arrays;
+                for (const auto& [key, values] : reduced.arrays)
+                    arrays[py::str(key)] = py::array_t<double>(
+                        static_cast<py::ssize_t>(values.size()), values.data());
+                arrays["source_sha"] = py::int_(reduced.source_sha);
+                return py::make_tuple(arrays, self.mh1_walk_l0_source(),
+                                      self.mh1_walk_model_identity());
+            },
+            "Return owned copies of the evaluator's reduced model arrays and "
+            "radial preparation source for the staged walk.")
+        .def(
             "_release_staged_model_json",
             &Evaluator::release_staged_model_json,
             "Drop the parsed model JSON tree on the staged arm; the prepare "
@@ -2445,20 +2490,29 @@ void bind_mace_nonlinear_kokkos(py::module_& module)
         py::arg("phi0"), py::arg("q"), py::arg("pre_gate"),
         py::arg("num_nodes"), py::arg("rows_per_node"),
         py::arg("k0"), py::arg("width"));
+    py::class_<Mh1L0Source>(module, "_Mh1L0Source", py::module_local());
     module.def(
         "_mh1_prepare_l0_tables",
-        [](const std::string& model_json,
-                const std::vector<int>& active_model_indices) {
-            py::object parsed;
-            try {
-                parsed = py::module_::import("json").attr("loads")(model_json);
-            } catch (const py::error_already_set& error) {
-                throw std::invalid_argument(
-                    "MH1 model JSON is malformed: "
-                    + std::string(error.what()));
+        [](py::object model_json, const std::vector<int>& active_model_indices) {
+            Mh1L0TablePreparation preparation;
+            if (py::isinstance<Mh1L0Source>(model_json)) {
+                const auto& source = model_json.cast<const Mh1L0Source&>();
+                if (source.unavailable_reason.empty())
+                    preparation = prepare_mh1_l0_tables(
+                        source.model, active_model_indices, &source.reduced);
+                else
+                    preparation.unavailable_reason = source.unavailable_reason;
+            } else {
+                py::object parsed;
+                try {
+                    parsed = py::module_::import("json").attr("loads")(model_json);
+                } catch (const py::error_already_set& error) {
+                    throw std::invalid_argument(
+                        "MH1 model JSON is malformed: " + std::string(error.what()));
+                }
+                preparation = prepare_mh1_l0_tables(
+                    mh1_py_to_json(parsed), active_model_indices);
             }
-            const auto preparation = prepare_mh1_l0_tables(
-                mh1_py_to_json(parsed), active_model_indices);
             py::dict result;
             result["available"] = preparation.tables.has_value();
             result["unavailable_reason"] = preparation.unavailable_reason;
@@ -2513,7 +2567,7 @@ void bind_mace_nonlinear_kokkos(py::module_& module)
         "Prepare deterministic FP64 MH1 layer-0 factored tables and proof.");
     module.def(
         "_mh1_reduce_model",
-        [](const std::string& model_json) {
+        [](const std::string& model_json, bool with_l0_source) -> py::object {
             py::object parsed;
             try {
                 parsed = py::module_::import("json").attr("loads")(model_json);
@@ -2522,16 +2576,19 @@ void bind_mace_nonlinear_kokkos(py::module_& module)
                     "MH1 model JSON is malformed: "
                     + std::string(error.what()));
             }
-            const auto reduced =
-                reduce_mh1_model(mh1_py_to_json(parsed));
+            auto model = mh1_py_to_json(parsed);
+            auto reduced = reduce_mh1_model(model);
             py::dict result;
             for (const auto& [key, values] : reduced.arrays)
                 result[py::str(key)] = py::array_t<double>(
                     static_cast<py::ssize_t>(values.size()), values.data());
             result["source_sha"] = py::int_(reduced.source_sha);
+            if (with_l0_source)
+                return py::make_tuple(result, make_mh1_l0_source(
+                    std::move(model), std::move(reduced)));
             return result;
         },
-        py::arg("model_json"),
+        py::arg("model_json"), py::arg("with_l0_source") = false,
         "Reduce one serialized MH1 model to deterministic FP64 arrays.");
     module.def(
         "_analyze_mh1_family_architecture",

@@ -30,6 +30,7 @@ from .family_registry import (
     Symbol,
     Variant,
 )
+from .staged_options import validate_autotune, validate_r1_schedule
 
 # The MH-0 state-storage policies the staged surface accepts, in the same
 # spelling the native evaluator's predicate reads.
@@ -138,6 +139,16 @@ MH0_STAGED = StagedDeclaration(
         # surface gains: ``stage_variants``, ``compile_policy``, and
         # ``policy_cell`` have no calculator keyword, so no retired spelling
         # to alias; ``deterministic`` retires ``execution_deterministic``.
+        StagedOption(
+            name="autotune",
+            default=False,
+            validate=validate_autotune,
+        ),
+        StagedOption(
+            name="r1_schedule",
+            default="auto",
+            validate=validate_r1_schedule,
+        ),
         StagedOption(
             name="stage_variants",
             default=None,

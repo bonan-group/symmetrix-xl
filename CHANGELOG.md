@@ -2,6 +2,18 @@
 
 All notable changes to Symmetrix-XL are documented in this file.
 
+## Unreleased
+
+- Added opt-in R0 and R1 stage autotuning for two-layer staged CUDA FP32 MH0
+  models, with architecture-specific cached decisions, model-width R1
+  specialization, and schedule diagnostics.
+- Added bounded in-memory radial element-pair and species-set table caches
+  for MH0 and MH1, including configurable retention limits and diagnostics
+  for repeated composition-changing evaluations.
+- Reduced radial table preparation and MH1 calculator construction through
+  batched operations and reuse of model-derived parameters. See the
+  [Python API reference](docs/reference/python_api.md) for the new options.
+
 ## 0.3.0 - 2026-12-16
 
 ### Breaking changes and migration

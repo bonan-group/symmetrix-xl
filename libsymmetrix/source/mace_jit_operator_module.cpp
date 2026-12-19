@@ -19,6 +19,7 @@
 
 #if defined(KOKKOS_ENABLE_CUDA)
 #include <cuda.h>
+#include "jit_cuda_schedule_tuner.hpp"
 #elif defined(KOKKOS_ENABLE_HIP)
 #include <hip/hip_runtime_api.h>
 #elif defined(__unix__) || defined(__APPLE__)
@@ -124,6 +125,23 @@ struct OperatorModuleState {
     void* prepared_coordinate_reverse = nullptr;
     std::vector<void*> foundation_entry_points;
     std::string foundation_descriptor;
+    FoundationR1Schedule r1_schedule;
+    FoundationR0Schedule r0_stage_schedule;
+#if defined(KOKKOS_ENABLE_CUDA)
+    std::unique_ptr<CudaScheduleTuner> radial_tuner;
+#endif
+    std::atomic<std::uint64_t> r0_launches{0};
+    unsigned radial_entry_count() const {
+        return r0_stage_schedule.autotune
+            ? r0_stage_schedule.entry_count() : r1_schedule.entry_count();
+    }
+    std::atomic<unsigned> radial_last_entry{0};
+    std::atomic<bool> r1_last_warp{false};
+    std::atomic<std::uint64_t> r1_block_launches{0};
+    std::atomic<std::uint64_t> r1_warp_launches{0};
+    std::atomic<std::int64_t> radial_last_rows{-1};
+    std::atomic<std::int64_t> radial_last_edges{0};
+    std::atomic<unsigned> radial_last_grid_z{0};
     // MH1 stage artifacts (kind 5): the declared descriptor text and the one
     // resolved entry point, plus the node-program up interlude when the
     // artifact exports it.
@@ -1247,11 +1265,58 @@ nlohmann::json validate_foundation_stage_descriptor(
         }
         state.foundation_adjoint_input_is_a1 = expectation.stage == "m1_reverse";
 
+        const bool forward = expectation.stage == "r1_forward";
+        const bool cuda_r1 = (forward || expectation.stage == "r1_reverse")
+            && expectation.target.starts_with("sm_")
+            && expectation.scalar_kind == 1 && expectation.scalar_size == 4;
+        if (cuda_r1)
+            state.r1_schedule = FoundationR1Schedule::derive(
+                forward, variant, expectation.target, edge_tile);
+        if (FoundationR1Schedule::row_variant(variant)
+            && (!cuda_r1 || state.foundation_single_layer
+                || topology.value("kind", "") != "r1_receiver_channel"
+                || state.threads_per_block != topology.at("channels").get<int>()
+                || state.foundation_rows_per_block != 1 || grid_y != "adaptive_angular"
+                || state.foundation_groups != 4 || state.foundation_shared_bytes != 0
+                || state.foundation_max_receiver_split != (forward ? 1 : 4)
+                || edge_tile != (forward ? 64 : 128)
+                || alias != (forward ? "disjoint" : "exact_or_disjoint")
+                || descriptor.value("source_row_index", false)))
+            throw module_error(path, "invalid foundation R1 row schedule geometry");
+
+        const bool r0_forward = expectation.stage == "r0_forward";
+        const bool r0 = r0_forward || expectation.stage == "r0_reverse";
+        state.r0_stage_schedule = FoundationR0Schedule::derive(variant);
+        if (state.r0_stage_schedule.autotune
+            && (!r0 || !expectation.target.starts_with("sm_")
+                || expectation.scalar_kind != 1 || expectation.scalar_size != 4
+                || state.foundation_single_layer
+                || topology.value("kind", "") != "r0_row_species_basis"
+                || state.threads_per_block != (r0_forward ? 64 : 128)
+                || state.foundation_rows_per_block != (r0_forward ? 2 : 1)
+                || grid_y != "active_types" || state.foundation_groups != 1
+                || state.foundation_shared_bytes != 0
+                || state.foundation_max_receiver_split != 1 || edge_tile != 64
+                || alias != "disjoint"
+                || descriptor.value("source_row_index", false)))
+            throw module_error(path, "invalid foundation R0 autotune geometry");
+
         const auto& entry_points = descriptor.at("entry_points");
-        if (!entry_points.is_array() || entry_points.size() != 1
-            || !entry_points.front().is_string()
-            || entry_points.front().get<std::string>() != expectation.expected_entry_point)
+        const auto& schedule = state.r1_schedule;
+        const auto entry_count = state.radial_entry_count();
+        if (!entry_points.is_array() || entry_points.size() != entry_count)
             throw module_error(path, "foundation stage entry point declaration does not match");
+        for (unsigned i = 0; i < entry_count; ++i) {
+            const auto name = state.r0_stage_schedule.autotune
+                ? state.r0_stage_schedule.entry(expectation.expected_entry_point, i)
+                : schedule.entry(expectation.expected_entry_point, i);
+            if (entry_points[i] != name)
+                throw module_error(path, "foundation stage entry point declaration does not match");
+        }
+        if (schedule.multiple_entries && !schedule.autotune)
+            state.r1_schedule.warp_min_rows = foundation_row_threshold_override(
+                expectation.stage, forward ? "SYMMETRIX_R1_FORWARD_WARP_MIN_ROWS"
+                                           : "SYMMETRIX_R1_REVERSE_WARP_MIN_ROWS");
         // The optional source-row index declaration: absent means the
         // kernel takes the packet alone, as every existing module does.
         state.foundation_source_row_index =
@@ -1489,6 +1554,31 @@ void load_foundation_stage_metadata(
             || static_shared+state.foundation_shared_bytes > device_shared)
             throw module_error(path, "foundation stage launch exceeds CUDA limits");
         state.foundation_entry_points.push_back(reinterpret_cast<void*>(function));
+    }
+    if (state.r1_schedule.autotune || state.r0_stage_schedule.autotune) {
+        const bool r0 = state.r0_stage_schedule.autotune;
+        int driver = 0;
+        check_backend(cuDriverGetVersion(&driver), "cuDriverGetVersion");
+        // Graph extents are deliberately absent. The cubin digest also
+        // separates live source overrides that preserve stage topology.
+        nlohmann::json identity = {
+            {"policy", r0 ? "r0-cuda-events-v1" : "r1-cuda-events-v2"},
+            {"target", state.target}, {"driver", driver},
+            {"stage", state.artifact_id}, {"precision", "float32"},
+            {"structure", state.structure_fingerprint},
+            {"cubin_sha256", std::string(expectation.cubin_sha256)}};
+        // Retain the original R1 cache identity. R0 has fixed launch geometry.
+        if (!r0) {
+            identity["group_threshold"] = state.foundation_group_threshold;
+            identity["group_override"] = state.foundation_group_threshold_source != 0;
+        }
+        const int candidates = r0 ? state.r0_stage_schedule.entry_count()
+            : state.r1_schedule.entry_count() *
+                (state.foundation_group_threshold_source ? 1 : 2);
+        state.radial_tuner = std::make_unique<CudaScheduleTuner>(
+            ScheduleCache(path, identity, expectation.source_free),
+            !r0 && state.r1_schedule.default_warp ? 1 : 0,
+            candidates, std::string(expectation.stage));
     }
 }
 #elif defined(KOKKOS_ENABLE_HIP)
@@ -3437,6 +3527,131 @@ std::int64_t OperatorModule::foundation_last_launch_grid_y() const noexcept
         ? 0
         : state_->foundation_last_launch_grid_y.load(
             std::memory_order_relaxed);
+}
+
+std::string OperatorModule::foundation_r1_schedule_report() const
+{
+    if (!state_ || !state_->r1_schedule.enabled)
+        return {};
+    const auto& state = *state_;
+    const auto& schedule = state.r1_schedule;
+    const auto descriptor = nlohmann::json::parse(state.foundation_descriptor);
+    const auto rows = state.radial_last_rows.load(std::memory_order_acquire);
+    const bool warp = state.r1_last_warp.load(std::memory_order_relaxed);
+    const auto source = schedule.warp_min_rows ? "environment"
+        : schedule.explicit_choice ? "explicit" : "target";
+    nlohmann::json result = {
+        {"mode", schedule.autotune ? "autotune"
+            : schedule.multiple_entries ? "adaptive" : "static"},
+        {"variant", descriptor.at("variant")}, {"target", state.target},
+        {"channels", state.threads_per_block}, {"threads", state.threads_per_block},
+        {"threshold_source", source}, {"warp_min_rows", nullptr},
+        {"selected", nullptr}, {"entry_point", nullptr}, {"reason", "pending"},
+        {"rows", nullptr}, {"edges", nullptr}, {"grid", nullptr},
+        {"block_launches", state.r1_block_launches.load(std::memory_order_relaxed)},
+        {"warp_launches", state.r1_warp_launches.load(std::memory_order_relaxed)}};
+    if (schedule.warp_min_rows)
+        result["warp_min_rows"] = *schedule.warp_min_rows;
+    if (rows >= 0) {
+        result["selected"] = warp ? "warp" : "block";
+        result["entry_point"] = descriptor.at("entry_points").at(
+            state.radial_last_entry.load(std::memory_order_relaxed));
+        result["reason"] = schedule.warp_min_rows
+            ? (warp ? "rows >= warp_min_rows" : "rows < warp_min_rows") : source;
+        result["rows"] = rows;
+        result["edges"] = state.radial_last_edges.load(std::memory_order_relaxed);
+        result["grid"] = {rows,
+            state.foundation_last_launch_grid_y.load(std::memory_order_relaxed),
+            state.radial_last_grid_z.load(std::memory_order_relaxed)};
+    }
+#if defined(KOKKOS_ENABLE_CUDA)
+    if (state.radial_tuner) {
+        auto tuning = state.radial_tuner->report();
+        auto& decision = tuning["result"];
+        if (!decision.is_null()) {
+            const unsigned winner = decision.at("index").get<unsigned>();
+            const auto times = decision.at("median_us");
+            const unsigned entries = schedule.entry_count();
+            auto& candidates = decision["candidates"];
+            for (unsigned i = 0; i < times.size(); ++i) {
+                const unsigned entry = i % entries;
+                const auto& kernel = schedule.kernels[entry];
+                nlohmann::json candidate = {
+                    {"entry_point", descriptor.at("entry_points").at(entry)},
+                    {"schedule", kernel.warp ? "warp" : "block"},
+                    {"staging_edges", kernel.staging_edges(
+                        state.foundation_stage == 2, state.threads_per_block)},
+                    {"unroll", kernel.unroll}, {"median_us", times[i]},
+                    {"angular_groups", i < entries ? 1 : state.foundation_groups}};
+                if (state.foundation_group_threshold_source)
+                    candidate["angular_groups"] = nullptr;
+                candidates.push_back(std::move(candidate));
+            }
+            decision["configuration"] = candidates.at(winner);
+            decision["winner"] = candidates.at(winner).at("schedule");
+            // Preserve the original pair of default-kernel measurements.
+            decision["median_us"] = {{"block", times[0]}, {"warp", times[1]}};
+            decision.erase("index");
+        }
+        result["threshold_source"] = nullptr;
+        if (rows >= 0)
+            result["reason"] = decision.is_null() ? "empty_window" :
+                tuning.at("status") == "hit" ? "cache_hit" : "measured";
+        result["tuning"] = std::move(tuning);
+    }
+#endif
+    return result.dump();
+}
+
+std::string OperatorModule::foundation_stage_schedule_report() const
+{
+    if (!state_ || !state_->r0_stage_schedule.autotune)
+        return foundation_r1_schedule_report();
+#if defined(KOKKOS_ENABLE_CUDA)
+    const auto& state = *state_;
+    const auto descriptor = nlohmann::json::parse(state.foundation_descriptor);
+    const auto rows = state.radial_last_rows.load(std::memory_order_acquire);
+    nlohmann::json result = {
+        {"mode", "autotune"}, {"variant", descriptor.at("variant")},
+        {"target", state.target}, {"basis_width", state.foundation_declared_basis_width},
+        {"threads", state.threads_per_block}, {"selected", nullptr},
+        {"entry_point", nullptr}, {"reason", "pending"}, {"rows", nullptr},
+        {"edges", nullptr}, {"grid", nullptr},
+        {"launches", state.r0_launches.load(std::memory_order_relaxed)}};
+    auto tuning = state.radial_tuner->report();
+    auto& decision = tuning["result"];
+    if (!decision.is_null()) {
+        const unsigned winner = decision.at("index").get<unsigned>();
+        const auto times = decision.at("median_us");
+        auto& candidates = decision["candidates"];
+        for (unsigned entry = 0; entry < times.size(); ++entry) {
+            const auto& kernel = state.r0_stage_schedule.kernels[entry];
+            const auto symbol = descriptor.at("entry_points").at(entry);
+            candidates.push_back({
+                {"entry_point", symbol}, {"candidate", symbol},
+                {"staging_edges", kernel.staging_edges}, {"median_us", times[entry]}});
+        }
+        decision["configuration"] = candidates.at(winner);
+        decision["winner"] = candidates.at(winner).at("entry_point");
+    }
+    if (rows >= 0) {
+        result["entry_point"] = descriptor.at("entry_points").at(
+            state.radial_last_entry.load(std::memory_order_relaxed));
+        result["selected"] = result["entry_point"];
+        result["reason"] = decision.is_null() ? "empty_window" :
+            tuning.at("status") == "hit" ? "cache_hit" : "measured";
+        result["rows"] = rows;
+        result["edges"] = state.radial_last_edges.load(std::memory_order_relaxed);
+        result["grid"] = {
+            (rows + state.foundation_rows_per_block - 1) / state.foundation_rows_per_block,
+            state.foundation_last_launch_grid_y.load(std::memory_order_relaxed),
+            state.radial_last_grid_z.load(std::memory_order_relaxed)};
+    }
+    result["tuning"] = std::move(tuning);
+    return result.dump();
+#else
+    return {};
+#endif
 }
 
 std::string OperatorModule::mh1_stage_descriptor() const
@@ -5758,6 +5973,76 @@ void validate_foundation_stage_launch(
     validate_owner(state);
 }
 
+#if defined(KOKKOS_ENABLE_CUDA)
+bool validate_radial_trials(const float* storage, std::size_t count,
+    std::size_t primary, bool forward)
+{
+    // The trial stream is synchronized before this scalar reduction.
+    using Policy = Kokkos::RangePolicy<Kokkos::Cuda, Kokkos::IndexType<std::size_t>>;
+    std::size_t errors = 0;
+    Kokkos::parallel_reduce("Radial autotune parity", Policy(0, count),
+        KOKKOS_LAMBDA(std::size_t i, std::size_t& failures) {
+            const float a = storage[i];
+            const float b = storage[count+i];
+            const auto u = Kokkos::bit_cast<std::uint32_t>(a);
+            const auto v = Kokkos::bit_cast<std::uint32_t>(b);
+            constexpr unsigned exponent = 0x7f800000u;
+            const float tolerance = i < primary ? 7.0e-6f : 1.0e-5f;
+            if ((u & exponent) == exponent || (v & exponent) == exponent
+                || (forward ? u != v : Kokkos::abs(a-b) > tolerance))
+                ++failures;
+        }, errors);
+    return errors == 0;
+}
+
+// Trial output arenas are private, including any prior-tile or ZBL force
+// contributions. The only production launch writes into the live packet.
+template<class Launch>
+int tune_radial_stage(CudaScheduleTuner& tuner, bool r0, bool forward,
+    const SymmetrixFoundationPipelineArgsV1& args,
+    OperatorModule::RadialOutputExtents sizes, CUstream stream, Launch launch)
+{
+    const auto primary = forward ? (r0 ? sizes.phi0 : sizes.phi1)
+        : r0 ? std::size_t(0) : sizes.h1_adj;
+    const auto forces = forward ? std::size_t(0) : sizes.directed_forces;
+    if ((forward && !primary) || (!forward && (!forces || (!r0 && !primary)))
+        || primary > SIZE_MAX-forces
+        || primary+forces > SIZE_MAX/(2*sizeof(float)))
+        throw std::runtime_error("Radial autotune requires valid output extents");
+    const auto count = primary + forces;
+    Kokkos::View<float*, Kokkos::CudaSpace> scratch(
+        Kokkos::view_alloc(Kokkos::WithoutInitializing, "Radial autotune outputs"),
+        2*count);
+    auto* const storage = scratch.data();
+    const auto prepare = [&](int index) {
+        check_backend(cuMemsetD32Async(
+            reinterpret_cast<CUdeviceptr>(storage + index*count), 0, count, stream),
+            "cuMemsetD32Async(radial autotune)");
+    };
+    const auto trial = [&](int index, int slot) {
+        auto packet = args;
+        float* output = storage + slot*count;
+        if (forward) {
+            if (r0)
+                packet.phi0 = output;
+            else
+                packet.phi1 = output;
+        } else {
+            if (!r0)
+                packet.h1_adj = output;
+            packet.directed_forces = output + primary;
+        }
+        launch(index, packet);
+    };
+    const auto validate = [&]() {
+        return validate_radial_trials(storage, count, primary, forward);
+    };
+    return tuner.measure(stream, prepare, trial, validate,
+        {{"rows", args.row_count}, {"edges", args.edge_count},
+         {"active_types", args.active_types}});
+}
+#endif
+
 // The shared launch tail: grid shape, stream dispatch, and the entry call.
 // A module that declares the source-row index takes the two index pointers
 // as kernel arguments after the packet; a plain kernel's signature stops at
@@ -5765,7 +6050,8 @@ void validate_foundation_stage_launch(
 void launch_foundation_stage_entry(
     OperatorModuleState& state,
     const SymmetrixFoundationPipelineArgsV1& args, void* stream,
-    const int* source_row_offsets, const int* source_row_edges)
+    const int* source_row_offsets, const int* source_row_edges,
+    [[maybe_unused]] OperatorModule::RadialOutputExtents sizes = {})
 {
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
     // The tile window bounds the launch: one block row set per window row
@@ -5788,16 +6074,17 @@ void launch_foundation_stage_entry(
         && row_extent < static_cast<std::uint64_t>(
             state.foundation_group_threshold))
         grid_y = static_cast<unsigned>(state.foundation_groups);
-    unsigned grid_z = 1;
-    if (state.foundation_max_receiver_split > 1) {
-        const auto denominator = std::max<std::uint64_t>(
-            row_extent*grid_y, 1);
+    const auto receiver_splits = [&](unsigned groups) -> unsigned {
+        if (state.foundation_max_receiver_split <= 1)
+            return 1;
+        const auto denominator = std::max<std::uint64_t>(row_extent*groups, 1);
         const auto occupancy = static_cast<std::uint64_t>(16)
             * static_cast<std::uint64_t>(state.foundation_multiprocessors)
             / denominator;
-        grid_z = static_cast<unsigned>(std::clamp<std::uint64_t>(
+        return static_cast<unsigned>(std::clamp<std::uint64_t>(
             occupancy, 1, state.foundation_max_receiver_split));
-    }
+    };
+    unsigned grid_z = receiver_splits(grid_y);
     // The last-launch dispatch decision the pipeline report surfaces.
     state.foundation_last_launch_nodes.store(
         static_cast<std::int64_t>(row_extent), std::memory_order_relaxed);
@@ -5813,13 +6100,74 @@ void launch_foundation_stage_entry(
         const_cast<SymmetrixFoundationPipelineArgsV1*>(&args),
         &offsets_argument, &edges_argument};
 #if defined(KOKKOS_ENABLE_CUDA)
-    check_backend(cuLaunchKernel(
-        reinterpret_cast<CUfunction>(state.foundation_entry_points.front()),
-        grid_x, grid_y, grid_z,
-        static_cast<unsigned>(state.threads_per_block), 1, 1,
-        static_cast<unsigned>(state.foundation_shared_bytes),
-        reinterpret_cast<CUstream>(stream),
-        parameters, nullptr), "cuLaunchKernel(foundation stage)");
+    // Use the actual window length, independent of the tile's row offset.
+    const auto& schedule = state.r1_schedule;
+    const auto cuda_stream = reinterpret_cast<CUstream>(stream);
+    const auto launch = [&](unsigned entry, unsigned groups, unsigned splits,
+                            const SymmetrixFoundationPipelineArgsV1& packet) {
+        parameters[0] = const_cast<SymmetrixFoundationPipelineArgsV1*>(&packet);
+        check_backend(cuLaunchKernel(
+            reinterpret_cast<CUfunction>(state.foundation_entry_points[entry]),
+            grid_x, groups, splits,
+            static_cast<unsigned>(state.threads_per_block), 1, 1,
+            static_cast<unsigned>(state.foundation_shared_bytes),
+            cuda_stream, parameters, nullptr), "cuLaunchKernel(foundation stage)");
+    };
+    bool warp = schedule.enabled && schedule.use_warp(args.row_count);
+    unsigned entry = schedule.multiple_entries && warp ? 1 : 0;
+    if (state.r0_stage_schedule.autotune) {
+        int index = state.radial_tuner->winner();
+        if (index < 0 && args.edge_count > 0) {
+            const auto trial = [&](unsigned i,
+                                   const SymmetrixFoundationPipelineArgsV1& packet) {
+                launch(i, grid_y, grid_z, packet);
+            };
+            index = tune_radial_stage(*state.radial_tuner, true,
+                state.foundation_stage == 0, args, sizes, cuda_stream, trial);
+        }
+        if (index >= 0)
+            entry = static_cast<unsigned>(index);
+    } else if (state.radial_tuner) {
+        // A user-specified group threshold keeps the original per-window
+        // dispatch. Otherwise compare both complete angular partitions.
+        const unsigned entries = schedule.entry_count();
+        const auto groups = [&](unsigned index) -> unsigned {
+            return index < entries ? grid_y : state.foundation_groups;
+        };
+        int index = state.radial_tuner->winner();
+        if (index < 0 && args.edge_count > 0) {
+            const auto trial = [&](unsigned i,
+                                   const SymmetrixFoundationPipelineArgsV1& packet) {
+                const unsigned y = groups(i);
+                launch(i % entries, y, receiver_splits(y), packet);
+            };
+            index = tune_radial_stage(*state.radial_tuner, false,
+                state.foundation_stage == 2, args, sizes, cuda_stream, trial);
+        }
+        if (index >= 0) {
+            entry = static_cast<unsigned>(index) % entries;
+            warp = schedule.kernels[entry].warp;
+            grid_y = groups(index);
+            grid_z = receiver_splits(grid_y);
+            state.foundation_last_launch_grid_y.store(grid_y, std::memory_order_relaxed);
+        }
+    }
+    launch(entry, grid_y, grid_z, args);
+    if (state.r0_stage_schedule.autotune) {
+        state.radial_last_entry.store(entry, std::memory_order_relaxed);
+        state.r0_launches.fetch_add(1, std::memory_order_relaxed);
+        state.radial_last_edges.store(args.edges, std::memory_order_relaxed);
+        state.radial_last_grid_z.store(grid_z, std::memory_order_relaxed);
+        state.radial_last_rows.store(args.row_count, std::memory_order_release);
+    } else if (schedule.enabled) {
+        state.radial_last_entry.store(entry, std::memory_order_relaxed);
+        state.r1_last_warp.store(warp, std::memory_order_relaxed);
+        auto& launches = warp ? state.r1_warp_launches : state.r1_block_launches;
+        launches.fetch_add(1, std::memory_order_relaxed);
+        state.radial_last_edges.store(args.edges, std::memory_order_relaxed);
+        state.radial_last_grid_z.store(grid_z, std::memory_order_relaxed);
+        state.radial_last_rows.store(args.row_count, std::memory_order_release);
+    }
 #elif defined(KOKKOS_ENABLE_HIP)
     check_backend(hipModuleLaunchKernel(
         reinterpret_cast<hipFunction_t>(state.foundation_entry_points.front()),
@@ -5856,10 +6204,11 @@ void launch_foundation_stage_entry(
 } // namespace
 
 void OperatorModule::launch_foundation_stage(
-    const SymmetrixFoundationPipelineArgsV1& args, void* stream) const
+    const SymmetrixFoundationPipelineArgsV1& args, void* stream,
+    RadialOutputExtents sizes) const
 {
     if (!state_ || state_->kind != SYMMETRIX_JIT_OPERATOR_KIND_FOUNDATION_STAGE_V1
-        || state_->foundation_entry_points.size() != 1)
+        || state_->foundation_entry_points.size() != state_->radial_entry_count())
         throw std::logic_error("Foundation stage module is unavailable.");
     if (state_->foundation_source_row_index)
         throw std::logic_error(
@@ -5869,7 +6218,7 @@ void OperatorModule::launch_foundation_stage(
     validate_foundation_stage_launch(*state_, args);
     if (args.nodes == 0)
         return;
-    launch_foundation_stage_entry(*state_, args, stream, nullptr, nullptr);
+    launch_foundation_stage_entry(*state_, args, stream, nullptr, nullptr, sizes);
 }
 
 void OperatorModule::launch_foundation_stage_with_source_row_index(

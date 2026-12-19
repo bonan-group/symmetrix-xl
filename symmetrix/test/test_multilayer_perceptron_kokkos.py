@@ -65,75 +65,38 @@ def test_evaluate():
 
 
 def test_evaluate_gradient_batch():
-    ### Batch size: 11, input dimension: 8, hidden layers: 1
-    x = np.random.random([11, 8])
-    shape = [8, 32, 1]
-    w0 = np.random.random([8, 32]).T
-    w1 = np.random.random([32, 1]).T
-    weights = [w0.flatten(), w1.flatten()]
-    scale = 0.9
-    # compute result with gradient
-    mlp = MultilayerPerceptron(shape, weights, scale)
-    f1 = np.empty(x.shape[0])
-    g1 = np.empty(x.shape)
-    mlp.evaluate_gradient(x, f1, g1)
+    # The three-hidden-layer seed also exercises a case where a central
+    # difference with step 1e-3 has relative truncation error above 1e-6.
+    for seed, batch, shape, scale in (
+        (20261219, 11, [8, 32, 1], 0.9),
+        (195, 32, [5, 8, 8, 4, 1], 1.3),
+        (20261219, 32, [5, 8, 8, 4, 1], 1.3),
+    ):
+        rng = np.random.default_rng(seed)
+        x = rng.random((batch, shape[0]))
+        weights = [
+            rng.random((input_width, output_width)).T.copy()
+            for input_width, output_width in zip(shape, shape[1:])
+        ]
+        mlp = MultilayerPerceptron(shape, [w.flatten() for w in weights], scale)
+        output = np.empty(batch)
+        gradient = np.empty_like(x)
+        mlp.evaluate_gradient(x, output, gradient)
 
-    # compute reference result with gradient
-    def act(x):
-        return scale * x / (1 + np.exp(-x))
-
-    def MLP(x):
-        return w1.dot(act(w0.dot(x)))
-
-    f2 = np.empty(x.shape[0])
-    g2 = np.empty(x.shape)
-    for i in range(x.shape[0]):
-        f2[i] = MLP(x[i, :]).item()
-        for j in range(x.shape[1]):
-            x[i, j] += 1e-3
-            fp = MLP(x[i, :]).item()
-            x[i, j] -= 2e-3
-            fm = MLP(x[i, :]).item()
-            x[i, j] += 1e-3
-            g2[i, j] = (fp - fm) / 2e-3
-    assert f1 == pytest.approx(f2)
-    assert g1 == pytest.approx(g2)
-
-    ### Batch size: 32, input dimension: 5, hidden layers: 3
-    x = np.random.random([32, 5])
-    shape = [5, 8, 8, 4, 1]
-    w0 = np.random.random([5, 8]).T
-    w1 = np.random.random([8, 8]).T
-    w2 = np.random.random([8, 4]).T
-    w3 = np.random.random([4, 1]).T
-    weights = [w0.flatten(), w1.flatten(), w2.flatten(), w3.flatten()]
-    scale = 1.3
-    # compute result with gradient
-    mlp = MultilayerPerceptron(shape, weights, scale)
-    f1 = np.empty(x.shape[0])
-    g1 = np.empty(x.shape)
-    mlp.evaluate_gradient(x, f1, g1)
-
-    # compute reference result with gradient
-    def act(x):
-        return scale * x / (1 + np.exp(-x))
-
-    def MLP(x):
-        return w3.dot(act(w2.dot(act(w1.dot(act(w0.dot(x)))))))
-
-    f2 = np.empty(x.shape[0])
-    g2 = np.empty(x.shape)
-    for i in range(x.shape[0]):
-        f2[i] = MLP(x[i, :]).item()
-        for j in range(x.shape[1]):
-            x[i, j] += 1e-3
-            fp = MLP(x[i, :]).item()
-            x[i, j] -= 2e-3
-            fm = MLP(x[i, :]).item()
-            x[i, j] += 1e-3
-            g2[i, j] = (fp - fm) / 2e-3
-    assert f1 == pytest.approx(f2)
-    assert g1 == pytest.approx(g2)
+        # Independent forward-mode Jacobian through the affine maps and
+        # scaled SiLU activations. No finite-difference step size is needed.
+        values = x
+        jacobian = np.broadcast_to(np.eye(shape[0]), (batch, shape[0], shape[0]))
+        for layer, weight in enumerate(weights):
+            values = values @ weight.T
+            jacobian = weight @ jacobian
+            if layer < len(weights) - 1:
+                sigmoid = 1 / (1 + np.exp(-values))
+                derivative = scale * sigmoid * (1 + values * (1 - sigmoid))
+                jacobian *= derivative[:, :, None]
+                values = scale * values * sigmoid
+        np.testing.assert_allclose(output, values[:, 0], rtol=1e-10, atol=1e-11)
+        np.testing.assert_allclose(gradient, jacobian[:, 0, :], rtol=1e-10, atol=1e-11)
 
 
 def test_direct_linear_gradient_and_empty_batch():

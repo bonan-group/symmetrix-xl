@@ -129,9 +129,10 @@ frozen oracle reports through this public schema with a null origin and a
 
 ## Source-keyed stage preparation
 
-This source-keyed stage preparation covers staged MH0 (nine stages) and MH1
-(seventeen stages) with one identity rule:
-`stage_key = SHA-256(semantic generated source)`. The semantic bytes are the
+This source-keyed stage preparation covers staged MH0 (five or nine stages)
+and MH1 (nine, seventeen, or twenty-five stages for one, two, or three
+interactions). Each uses `stage_key = SHA-256(semantic generated source)`.
+The semantic bytes are the
 exact generated source with exactly one delimited query-only metadata block
 removed. Target, portability, ISA, ABI, JIT generation, precision, numerical
 policy, and effective compile options stay inside the hash; package version,
@@ -259,6 +260,26 @@ can replace code. Production and qualification should treat that warning as a
 failure, use one user-owned task/backend cache, and never use cache contents as
 evidence of what a wheel shipped. Cache quarantine/rebuild is valid only for
 mutable cache artifacts; package data is never modified or quarantined.
+
+### Schedule decisions
+
+Staged MH0 CUDA FP32 autotuning reuses the existing per-stage artifact
+identity and stores its measured schedule decisions as separate JSON records
+under `schedules/` in the private user JIT cache. A source-retaining
+`Pipeline` cache takes precedence when explicitly supplied. Each record's
+identity binds the CUDA architecture, driver version, stage, precision,
+structure fingerprint, cubin digest, applicable launch-policy overrides,
+and tuning policy version. Reads validate ownership, permissions, record
+identity, and the digest of the decision. Malformed or incompatible
+records trigger fresh measurement. Publication replaces a complete data
+record atomically; a write failure leaves the measured decision in memory.
+
+The first nonempty launch isolates trial outputs in scratch, checks numerical
+parity and times candidates with CUDA events. Later launches invoke the
+resolved kernel. The model's prepared numerical radial tables use bounded
+evaluator-owned in-memory caches, independent of the artifact and schedule
+cache on disk. See {doc}`/reference/python_api` for options and diagnostic
+fields.
 
 Host artifacts are model-, precision-, ABI-, generation-, and target-specific.
 Automatic CUDA and HIP specialization uses NVRTC and hipRTC. Deprecated

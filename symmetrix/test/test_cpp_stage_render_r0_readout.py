@@ -386,6 +386,48 @@ def test_cpp_render_r0_accepts_the_declared_angular_matrix(
                 assert "s[15]" not in source
 
 
+@pytest.mark.parametrize("basis_width", (32, 64, 96, 128, 256))
+def test_r0_autotune_keeps_baseline_and_emits_staging_candidates(tmp_path, basis_width):
+    model = {
+        "num_channels": 128,
+        "execution_contracts": {
+            "R0": {
+                "edge_harmonics": {"l_max": 3},
+                "radial_embedding": basis_width,
+            }
+        },
+    }
+    path = tmp_path / "r0-autotune.json"
+    path.write_text(json.dumps(model))
+    for direction in ("forward", "reverse"):
+        stage = f"r0_{direction}"
+        baseline = _cpp_render(stage, "baseline", path, "sm_120")
+        tuned = _cpp_render(stage, "autotune", path, "sm_120")
+        assert baseline.returncode == 0, baseline.stderr
+        assert tuned.returncode == 0, tuned.stderr
+        assert tuned.stdout.startswith(baseline.stdout)
+        candidates = tuned.stdout[len(baseline.stdout) :]
+        assert re.findall(r"void (r0_t\d+)\(", candidates) == [
+            "r0_t16",
+            "r0_t8",
+            "r0_t64",
+        ]
+        for tile in (16, 8, 64):
+            body = candidates.split(f"void r0_t{tile}(", 1)[1].split(
+                'extern "C" __global__', 1
+            )[0]
+            assert f"tile += {tile})" in body
+            if direction == "forward":
+                assert f"staged[2][{tile}]" in body
+                assert f"min({tile}, end - tile)" in body
+                if tile == 64:
+                    assert "for (int load = lane; load < count; load += 32)" in body
+                    assert "staged[warp][load]" in body
+            else:
+                assert f"staged[{tile}]" in body
+                assert f"threadIdx.x < {tile} &&" in body
+
+
 @pytest.mark.parametrize(
     ("l_max", "match"),
     (

@@ -32,13 +32,15 @@ public:
         const std::vector<double>& input,
         const std::vector<double>& first_contribution,
         const std::vector<double>& second_contribution) const;
+    // Row-major samples share one species pair's conditioning contributions.
     void evaluate_conditioned_with_directional_derivative(
         const std::vector<double>& input,
         const std::vector<double>& input_derivative,
         const std::vector<double>& first_contribution,
         const std::vector<double>& second_contribution,
         std::vector<double>& output,
-        std::vector<double>& output_derivative) const;
+        std::vector<double>& output_derivative,
+        int samples = 1) const;
     std::vector<double> evaluate_gradient(
         const std::vector<double>& input,
         const std::vector<double>& output_adjoint) const;

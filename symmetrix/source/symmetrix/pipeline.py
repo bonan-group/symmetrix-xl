@@ -44,7 +44,12 @@ from .neighbor_graph import (
     use_device_neighbor_graph,
 )
 from .pipeline_artifacts import RouteInfo
-from .staged_options import resolve_staged_options
+from .staged_options import (
+    radial_schedule_variants,
+    read_autotune_report,
+    read_r1_schedule_report,
+    resolve_staged_options,
+)
 
 __all__ = [
     "CheckpointReport",
@@ -251,6 +256,20 @@ class Pipeline:
                 "pass it through the calculator's execution_staged mapping "
                 "to set it"
             )
+        self._radial_variants = radial_schedule_variants(
+            resolved.get("r1_schedule", "auto"),
+            resolved.get("autotune", False),
+            target=target,
+            precision=precision,
+            single_layer=self._route.is_single_layer,
+            deterministic=resolved.get("deterministic", False),
+            stage_variants=resolved.get("stage_variants"),
+        )
+        if self._radial_variants:
+            resolved["stage_variants"] = {
+                **(resolved["stage_variants"] or {}),
+                **self._radial_variants,
+            }
         if self._route.route == "polar":
             if request.get("l0_route", "auto") != "auto":
                 raise ValueError("Polar transactions own the layer-0 route")
@@ -442,6 +461,11 @@ class Pipeline:
                         deterministic=bool(
                             self.staged_options.get("deterministic", False)
                         ),
+                    )
+                elif self._radial_variants:
+                    raise ValueError(
+                        "a session prepared over a shared handle cannot apply "
+                        "r1_schedule or autotune overrides; the owner admits its own bundle"
                     )
                 elif overrides:
                     raise ValueError(
@@ -1203,6 +1227,7 @@ class PipelineSession(_SessionLifecycle):
         self._cursor = None
         self._carrier = None
         self._handle.mh1_layer_tables = None
+        self._handle.mh1_spline_store = None
         if self._owns_handle:
             _release_handle(self._handle)
 
@@ -1485,6 +1510,18 @@ class PipelineSession(_SessionLifecycle):
                 self._cursor_reuse_key = None
                 self._prepare_evaluation(atoms, field, backend, alchemical)
                 prepared_this_call = True
+            if (
+                tiled
+                and not prepared_this_call
+                and self._graph.positions_geometry
+                and self._final_result is not None
+            ):
+                # A tiled walk creates a new native cursor on every call.
+                # Its predecessor consumed the positions generation, even
+                # when the graph and coordinates have not changed.
+                evaluator._prepare_prepared_factorized_positions(
+                    np.ascontiguousarray(self._prepared_positions).reshape(-1)
+                )
             self._final_result = None
             self._failure = None
             if tiled:
@@ -2062,6 +2099,22 @@ class PipelineSession(_SessionLifecycle):
         return getattr(carrier, "l0_store", None)
 
     # -- inspection ------------------------------------------------------
+    def autotune_report(self) -> dict[str, dict[str, Any]]:
+        """Return tuning diagnostics for the active stage modules."""
+
+        with self._operation():
+            if self._route.cursor_family != "foundation":
+                return {}
+            return read_autotune_report(self._cursor._r1_schedule_records())
+
+    def r1_schedule_report(self) -> dict[str, dict[str, Any]]:
+        """Return available R1 schedule diagnostics keyed by stage name."""
+
+        with self._operation():
+            if self._route.cursor_family != "foundation":
+                return {}
+            return read_r1_schedule_report(self._cursor._r1_schedule_records())
+
     def state_summary(self) -> dict[str, Any]:
         """Checkpoint, valid fields, extents, graph metadata, and generations.
 

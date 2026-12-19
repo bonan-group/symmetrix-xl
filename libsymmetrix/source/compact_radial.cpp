@@ -54,7 +54,7 @@ CompactRadialModel::Network parse_network(
 
 }  // namespace
 
-RadialSplineData FactorizedRadialData::reconstruct_projected() const
+void FactorizedRadialData::validate() const
 {
     if (projection_layout
         != CompactRadialProjectionLayout::row_major_output_by_embedding)
@@ -67,9 +67,7 @@ RadialSplineData FactorizedRadialData::reconstruct_projected() const
             != static_cast<std::size_t>(embedding_width)*output_width)
         throw std::invalid_argument("Compact radial factorization has inconsistent extents.");
 
-    std::size_t node_count = 0;
-    if (!penultimate.values.empty())
-        node_count = penultimate.values.front().size();
+    const std::size_t node_count = penultimate.values.front().size();
     for (int embedding=0; embedding<embedding_width; ++embedding) {
         if (penultimate.values[embedding].size() != node_count
             || penultimate.derivatives[embedding].size() != node_count)
@@ -87,15 +85,23 @@ RadialSplineData FactorizedRadialData::reconstruct_projected() const
                 "Compact radial penultimate splines contain a non-finite value.");
     }
 
+    for (const double weight : final_projection)
+        if (!std::isfinite(weight))
+            throw std::invalid_argument(
+                "Compact radial final projection contains a non-finite value.");
+}
+
+RadialSplineData FactorizedRadialData::reconstruct_projected() const
+{
+    validate();
+    const std::size_t node_count = penultimate.values.front().size();
     RadialSplineData result;
     result.values.assign(output_width, std::vector<double>(node_count, 0.0));
     result.derivatives.assign(output_width, std::vector<double>(node_count, 0.0));
     for (int output=0; output<output_width; ++output) {
         for (int embedding=0; embedding<embedding_width; ++embedding) {
-            const double weight = final_projection[output*embedding_width+embedding];
-            if (!std::isfinite(weight))
-                throw std::invalid_argument(
-                    "Compact radial final projection contains a non-finite value.");
+            const double weight = final_projection[
+                static_cast<std::size_t>(output)*embedding_width+embedding];
             for (std::size_t node=0; node<node_count; ++node) {
                 result.values[output][node] +=
                     weight*penultimate.values[embedding][node];
@@ -402,7 +408,7 @@ FactorizedRadialData CompactRadialModel::evaluate_factorized_network(
             spline_derivatives(result.penultimate.values[embedding], spacing);
     }
     // Validate the complete contract before it can reach device planning.
-    static_cast<void>(result.reconstruct_projected());
+    result.validate();
     return result;
 }
 
@@ -447,6 +453,78 @@ std::vector<double> CompactRadialModel::spline_derivatives(
     derivatives[0] = derivatives[2]+left_not_a_knot;
     derivatives.back() = 0.0;
     return derivatives;
+}
+
+namespace {
+
+std::size_t spline_data_bytes(const RadialSplineData& data)
+{
+    const auto bytes = [](const std::vector<std::vector<double>>& rows) {
+        std::size_t size = rows.capacity()*sizeof(std::vector<double>);
+        for (const auto& row : rows)
+            size += row.capacity()*sizeof(double);
+        return size;
+    };
+    return bytes(data.values)+bytes(data.derivatives);
+}
+
+std::size_t radial_pair_bytes(const CompactRadialPairTables& data)
+{
+    return sizeof(data)+spline_data_bytes(data.R0)+spline_data_bytes(data.R1)
+        +spline_data_bytes(data.A0)+spline_data_bytes(data.A1);
+}
+
+std::size_t radial_pair_bytes(const FactorizedRadialData& data)
+{
+    return sizeof(data)+spline_data_bytes(data.penultimate)
+        +data.final_projection.capacity()*sizeof(double);
+}
+
+std::size_t radial_pair_bytes(const CompactRadialFactorizedPairTables& data)
+{
+    return radial_pair_bytes(data.R0)+radial_pair_bytes(data.R1);
+}
+
+}  // namespace
+
+template <typename Table, typename Build>
+std::shared_ptr<const Table> CompactRadialModel::cached_pair(
+    int type_i, int type_j, PairTableKind kind, Build build)
+{
+    if (type_i > type_j)
+        std::swap(type_i, type_j);
+    const PairTableKey key{type_i, type_j, kind};
+    auto entry = pair_cache.find(key);
+    if (!entry) {
+        auto table = build(type_i, type_j);
+        const auto bytes = radial_pair_bytes(table);
+        entry = pair_cache.insert(key, PairTable(std::move(table)), bytes);
+    }
+    return std::shared_ptr<const Table>(entry, &std::get<Table>(*entry));
+}
+
+std::shared_ptr<const CompactRadialPairTables>
+CompactRadialModel::cached_projected_pair(int type_i, int type_j)
+{
+    return cached_pair<CompactRadialPairTables>(
+        type_i, type_j, PairTableKind::projected,
+        [this](int i, int j) { return materialize_projected_pair(i, j); });
+}
+
+std::shared_ptr<const FactorizedRadialData>
+CompactRadialModel::cached_factorized_r0(int type_i, int type_j)
+{
+    return cached_pair<FactorizedRadialData>(
+        type_i, type_j, PairTableKind::factorized_r0,
+        [this](int i, int j) { return materialize_factorized_r0(i, j); });
+}
+
+std::shared_ptr<const CompactRadialFactorizedPairTables>
+CompactRadialModel::cached_factorized_pair(int type_i, int type_j)
+{
+    return cached_pair<CompactRadialFactorizedPairTables>(
+        type_i, type_j, PairTableKind::factorized_both,
+        [this](int i, int j) { return materialize_factorized_pair(i, j); });
 }
 
 CompactRadialPairTables CompactRadialModel::materialize_pair(int type_i, int type_j)

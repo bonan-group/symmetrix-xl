@@ -32,6 +32,12 @@ class _Evaluator:
     mh1_pipeline_bundle_ready = True
     mh1_pipeline_table_generation = 7
 
+    def __init__(self):
+        self.reduction = object()
+
+    def _mh1_walk_model_reduction(self):
+        return self.reduction
+
 
 def _bundle_calculator(*, compile_policy="prepare-on-miss"):
     resolution = resolve_policy("MACE_Nonlinear", "host", "float32")
@@ -118,7 +124,7 @@ def _patch_configuration(monkeypatch, tmp_path):
     from symmetrix import mh1_pipeline_topology as topology
     from symmetrix import mh1_pipeline_walk as walk
 
-    captured = {"lookup": [], "load": []}
+    captured = {"lookup": [], "load": [], "prepare": []}
     package_root = tmp_path / "package"
     cache_root = tmp_path / "cache"
 
@@ -131,15 +137,19 @@ def _patch_configuration(monkeypatch, tmp_path):
     )
     monkeypatch.setattr(topology, "mh1_packet_extents", lambda contract: {"layers": 2})
     monkeypatch.setattr(topology, "mh1_model_extents", lambda model: {})
-    monkeypatch.setattr(
-        walk, "prepare_walk", lambda model, **kwargs: SimpleNamespace(layouts=())
-    )
+
+    def fake_prepare_walk(model, *, precision, reduction):
+        captured["prepare"].append((precision, reduction))
+        return SimpleNamespace(layouts=())
+
+    monkeypatch.setattr(walk, "prepare_walk", fake_prepare_walk)
 
     def fake_resolve(model_data, **kwargs):
         captured["lookup"].append(kwargs)
         return _ready_selection("package", list(stage_order()))
 
-    def fake_load(evaluator, bundle, packet, model):
+    def fake_load(evaluator, bundle, packet, model, *, return_manifest=True):
+        assert return_manifest is False
         captured["load"].append((bundle, packet, model))
 
     monkeypatch.setattr(artifact, "resolve_mh1_stage_set_bundle", fake_resolve)
@@ -164,6 +174,9 @@ def test_calculator_forwards_the_explicit_recipe_map_to_lookup(monkeypatch, tmp_
     assert lookup["precision"] == "float32"
     assert lookup["cache_root"] == cache_root
     assert captured["load"], "a ready lookup must load its records"
+    assert captured["prepare"] == [
+        ("float32", calculator_under_test.evaluator.reduction)
+    ]
     assert calculator_under_test._mh1_pipeline_bundle_source == "package"
     assert calculator_under_test._mh1_pipeline_active is True
     assert calculator_under_test.jit_artifact_id.startswith("mh1-pipeline-bundle-")
@@ -237,4 +250,6 @@ def test_package_only_miss_is_loud_naming_cell_target_and_roots(monkeypatch, tmp
     assert str(package_root) in message
     assert str(cache_root) in message
     assert "package-only" in message
+    assert not captured["load"]
+    assert not captured["prepare"]
     assert calculator_under_test._mh1_pipeline_active is False
