@@ -60,9 +60,10 @@ Convert an old artifact by re-exporting the checkpoint with
 `MACE_Nonlinear` models, including MACE-MH-1, run on
 `pair_style symmetrix/mace/kk` in `no_domain_decomposition` mode on one MPI rank.
 For CPU or CUDA domain decomposition, select `mpi_message_passing` with
-`newton on` and a full neighbor list. Each rank evaluates owned receivers,
-exchanges hidden features after intermediate layers, and returns summed ghost
-adjoints to their owners before reversing the preceding layer. The
+`newton on` and a full neighbor list. Each rank runs the node programs and
+readouts on its owned atoms. The first interaction uses species tables.
+Later interactions exchange projected source features before radial evaluation
+and return their adjoints to the owners before reversing the projection. The
 [MPI transport](#mh-1-and-polar-mpi-transport) is shared with Polar.
 The portable
 whole-module route is the default. Staged execution is an explicit opt-in through
@@ -430,8 +431,14 @@ and reduces device-resident graph sums there. MPI still bootstraps NCCL
 and exchanges routing metadata. A new step reads one particle count per
 rank from the device and reuses the stencil through the recursive updates
 and their adjoints. Neighbor rebuilds refresh the hidden-row ownership map.
-Multiple periodic images of an atom share a message slot per peer.
-LAMMPS manages its own position and Newton force communication separately.
+
+The first `MH-1 graph receivers R features F ghosts G` line describes rank
+zero. `R` counts owned atoms, `F` includes one additional row per distinct
+remote atom, and `G` counts all LAMMPS ghost images. Local images use their
+owner's row. Each edge keeps its own image displacement for the force and
+virial. LAMMPS returns each remote atom's net force through one representative
+ghost during Newton reverse communication. Polar runs its charge and spin
+updates and computes the backbone seeds on the `R` owned rows.
 
 For diagnostic runs set `SYMMETRIX_POLAR_PROFILE=1`. Each rank writes
 `Polar phases_us` to standard error with exclusive wall times in microseconds.
