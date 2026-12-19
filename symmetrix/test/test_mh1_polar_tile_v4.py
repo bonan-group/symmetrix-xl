@@ -854,3 +854,86 @@ def test_polar_auto_selects_pme_above_threshold_untiled_and_tile_v4(
         tol=5e-4,
         label="auto-pme tile-v4 vs untiled energy",
     )
+
+
+@pytest.mark.parametrize("variant", ["S", "M"])
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+def test_polar_tile_v4_chunked_delta_and_pme_memory_reduction(
+    variant, dtype, tmp_path_factory
+):
+    """Polar tile-v4 chunks 1-body delta MLPs and uses lane-chunked PME, cutting both workspaces."""
+    _require_staged_backend("MACE_Polar")
+    native = symmetrix.load_backend()
+    if not native._kokkos_is_initialized():
+        native._init_kokkos()
+    if not native._particle_mesh_capability()["available"]:
+        pytest.skip("requires a particle-mesh FFT provider")
+
+    model_path = _resolve_polar_model(variant, tmp_path_factory)
+    z0, z1 = _model_two_species(model_path)
+    atoms = _make_skewed_periodic((z0, z1), repeats=2)
+    assert len(atoms) >= 32
+    props = ["energy", "forces", "stress", "dipole"]
+    common = {
+        "dtype": dtype,
+        "execution_pipeline": "staged",
+        "polar_electrostatics": "pme",
+        "polar_pme_mesh": (32, 32, 32),
+        "polar_pme_order": 6,
+    }
+
+    untiled = symmetrix.Symmetrix(str(model_path), **common)
+    untiled.calculate(atoms, properties=props)
+    untiled_diag = untiled.polar_electrostatics_diagnostics
+
+    t4 = symmetrix.Symmetrix(
+        str(model_path),
+        execution_staged={"tile_mode": "tile-v4", "tile_atoms": 32},
+        **common,
+    )
+    t4.calculate(atoms, properties=props)
+    diag_32 = t4.polar_electrostatics_diagnostics
+
+    t4.execution_tile_atoms = 7
+    t4.calculate(atoms, properties=props)
+    diag_7 = t4.polar_electrostatics_diagnostics
+
+    assert diag_7["plan"] == "polar-pipeline-v4-tiled"
+    assert diag_7["resolved_solver"] == "pme"
+    # Lane-chunked PME (4 lanes + zero cell_bin_adjoints) cuts PME grid bytes
+    # by >2x compared to the 16-lane monolithic PME workspace.
+    assert diag_7["particle_mesh_active_bytes"] > 0
+    assert (
+        diag_7["particle_mesh_active_bytes"]
+        < 0.55 * untiled_diag["particle_mesh_active_bytes"]
+    )
+    # Chunked 1-body delta MLPs shrink delta_chain_workspace_bytes strictly as
+    # tile_atoms drops from N=64 -> 32 -> 7 (including non-dividing tail chunk).
+    assert diag_7["delta_chain_workspace_bytes"] > 0
+    assert (
+        diag_7["delta_chain_workspace_bytes"]
+        < 0.5 * untiled_diag["delta_chain_workspace_bytes"]
+    )
+    assert (
+        diag_7["delta_chain_workspace_bytes"] < diag_32["delta_chain_workspace_bytes"]
+    )
+
+    tols = _parity_tolerances(dtype)
+    for key in props:
+        _assert_close(
+            t4.results[key],
+            untiled.results[key],
+            tol=tols[key],
+            label=f"polar-{variant} {dtype} chunked tile-v4 B=7 vs untiled PME {key}",
+        )
+
+    # Energy-only call on a larger PME mesh after a smaller force call must
+    # keep usage() diagnostics valid without throwing active > capacity.
+    t4.polar_pme_mesh = (48, 48, 48)
+    t4.calculate(atoms, properties=["energy"])
+    grown_diag = t4.polar_electrostatics_diagnostics
+    assert grown_diag["particle_mesh_shape"] == [48, 48, 48]
+    assert (
+        grown_diag["particle_mesh_active_bytes"]
+        <= grown_diag["particle_mesh_capacity_bytes"]
+    )

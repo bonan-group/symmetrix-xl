@@ -1290,6 +1290,8 @@ void bind_polar_delta_surface(py::class_<Evaluator>& cls)
                 diagnostics.particle_mesh_inverse_plan_builds;
             result["particle_mesh_inverse_plan_reuses"]=
                 diagnostics.particle_mesh_inverse_plan_reuses;
+            result["delta_chain_workspace_bytes"]=
+                diagnostics.delta_chain_workspace_bytes;
             result["backbone_fallback_count"]=
                 diagnostics.backbone_fallback_count;
             result["polar_fallback_count"]=
@@ -1429,6 +1431,8 @@ void bind_polar_delta_surface(py::class_<Evaluator>& cls)
                 diagnostics.particle_mesh_inverse_plan_builds;
             result["particle_mesh_inverse_plan_reuses"]=
                 diagnostics.particle_mesh_inverse_plan_reuses;
+            result["delta_chain_workspace_bytes"]=
+                diagnostics.delta_chain_workspace_bytes;
             result["backbone_fallback_count"]=
                 diagnostics.backbone_fallback_count;
             result["polar_fallback_count"]=

@@ -40,6 +40,7 @@ class MacePolarFrontendAdapter:
         "particle_mesh_forward_plan_reuses",
         "particle_mesh_inverse_plan_builds",
         "particle_mesh_inverse_plan_reuses",
+        "delta_chain_workspace_bytes",
         "backbone_fallback_count",
         "polar_fallback_count",
         "fallback_count",

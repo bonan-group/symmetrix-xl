@@ -27,6 +27,8 @@ public:
     // it remains physics-neutral and is never replaced by the LES adapter.
     std::shared_ptr<symmetrix::mace_polar::PolarParticleMeshWorkspaceT<Precision>>
         particle_mesh_workspace;
+    std::shared_ptr<symmetrix::mace_polar::PolarParticleMeshWorkspaceT<Precision>>
+        tile_v4_particle_mesh_workspace;
     Kokkos::View<double*> public_outputs_storage;
     std::size_t public_outputs_storage_replacements=0;
 };

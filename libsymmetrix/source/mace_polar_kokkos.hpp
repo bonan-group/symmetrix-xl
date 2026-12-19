@@ -98,6 +98,7 @@ struct PreparedEvaluationDiagnostics {
     std::uint64_t particle_mesh_forward_plan_reuses=0;
     std::uint64_t particle_mesh_inverse_plan_builds=0;
     std::uint64_t particle_mesh_inverse_plan_reuses=0;
+    std::uint64_t delta_chain_workspace_bytes=0;
     std::size_t realspace_retained_elements=0;
     std::size_t realspace_retained_bytes=0;
     std::size_t diagnostic_materialization_count=0;
@@ -473,6 +474,7 @@ void MacePolarKokkosT<Precision>::set_polar_long_range_contract(
     } else {
         polar_state_.particle_mesh_workspace.reset();
     }
+    polar_state_.tile_v4_particle_mesh_workspace.reset();
     if(polar_state_.deltas)
         polar_state_.deltas->set_particle_mesh_workspace(
             polar_state_.particle_mesh_workspace);
@@ -911,6 +913,8 @@ MacePolarKokkosT<Precision>::evaluate_prepared_device(
             result.diagnostics.particle_mesh_inverse_plan_reuses=
                 mesh.inverse_plan_reuses;
         }
+        result.diagnostics.delta_chain_workspace_bytes=
+            static_cast<std::uint64_t>(chain.delta_chain_workspace_bytes());
         result.diagnostics.realspace_retained_elements=realspace.elements;
         result.diagnostics.realspace_retained_bytes=realspace.bytes;
         result.diagnostics.diagnostic_materialization_count=
@@ -1048,6 +1052,31 @@ MacePolarKokkosT<Precision>::evaluate_tile_v4(
 
     ++whole_model_transaction_count_;
     try {
+#if defined(SYMMETRIX_PARTICLE_MESH_AVAILABLE) && SYMMETRIX_PARTICLE_MESH_AVAILABLE
+        struct RestorePmeWorkspace {
+            symmetrix::mace_polar::PolarDeltaChainKokkosT<Precision>& chain;
+            std::shared_ptr<
+                symmetrix::mace_polar::PolarParticleMeshWorkspaceT<Precision>>
+                previous;
+            ~RestorePmeWorkspace() {
+                chain.set_particle_mesh_workspace(std::move(previous));
+            }
+        } restore_pme{chain, polar_state_.particle_mesh_workspace};
+        if(polar_state_.particle_mesh_workspace) {
+            if(!polar_state_.tile_v4_particle_mesh_workspace) {
+                polar_state_.tile_v4_particle_mesh_workspace=std::make_shared<
+                    symmetrix::mace_polar::PolarParticleMeshWorkspaceT<Precision>>(
+                        Kokkos::DefaultExecutionSpace{},
+                        long_range.density_max_l,long_range.feature_max_l,
+                        long_range.spin_channel_count,
+                        static_cast<std::int64_t>(
+                            long_range.feature_smearing_widths.size()),
+                        /*lane_chunked=*/true);
+            }
+            chain.set_particle_mesh_workspace(
+                polar_state_.tile_v4_particle_mesh_workspace);
+        }
+#endif
         const std::size_t polar_fallback_before=
             chain.e3linear_diagnostics().fallback_count;
         const std::size_t polar_reverse_before=chain.resident_reverse_count();
@@ -1080,6 +1109,16 @@ MacePolarKokkosT<Precision>::evaluate_tile_v4(
                 request.external_potential.end());
             inputs.pme_mesh=request.pme_mesh;
             inputs.pme_spline_order=request.pme_spline_order;
+            const std::int64_t active_tile=
+                this->mh1_tile_v4_active_workspace_tile_atoms();
+            const std::int64_t chunk_cap=active_tile>0
+                ?std::min<std::int64_t>(active_tile,2048)
+                :(request.tile_atoms>0
+                    ?std::min<std::int64_t>(request.tile_atoms,2048):2048);
+            inputs.chunk_nodes=static_cast<int>(
+                std::max<std::int64_t>(
+                    1,std::min<std::int64_t>(
+                        static_cast<std::int64_t>(nodes),chunk_cap)));
 
             const auto composed=chain.forward_composed_energy(
                 inputs,/*materialize_public_state=*/false,
@@ -1194,6 +1233,8 @@ MacePolarKokkosT<Precision>::evaluate_tile_v4(
             result.diagnostics.particle_mesh_inverse_plan_reuses=
                 mesh.inverse_plan_reuses;
         }
+        result.diagnostics.delta_chain_workspace_bytes=
+            static_cast<std::uint64_t>(chain.delta_chain_workspace_bytes());
         result.diagnostics.realspace_retained_elements=realspace.elements;
         result.diagnostics.realspace_retained_bytes=realspace.bytes;
         result.diagnostics.diagnostic_materialization_count=

@@ -1891,6 +1891,7 @@ class Symmetrix(Calculator):
             "particle_mesh_forward_plan_reuses": 0,
             "particle_mesh_inverse_plan_builds": 0,
             "particle_mesh_inverse_plan_reuses": 0,
+            "delta_chain_workspace_bytes": 0,
         }
         identity_model_data = self._read_json_model(model_file)
         if identity_model_data is not None and (
@@ -5555,6 +5556,7 @@ class Symmetrix(Calculator):
             "particle_mesh_forward_plan_reuses",
             "particle_mesh_inverse_plan_builds",
             "particle_mesh_inverse_plan_reuses",
+            "delta_chain_workspace_bytes",
         )
         # Staged programs can report the selected solver without allocating a
         # particle mesh.  Merge the workspace and call result per field rather
@@ -5576,6 +5578,7 @@ class Symmetrix(Calculator):
             "particle_mesh_forward_plan_reuses": 0,
             "particle_mesh_inverse_plan_builds": 0,
             "particle_mesh_inverse_plan_reuses": 0,
+            "delta_chain_workspace_bytes": 0,
         }
         solver_diagnostics = {
             key: diagnostic_source.get(key, particle_mesh_defaults[key])

@@ -8,6 +8,33 @@
 #include <type_traits>
 
 namespace symmetrix::mace_polar {
+
+struct CellGrad9 {
+    double v[9];
+    KOKKOS_INLINE_FUNCTION CellGrad9()
+    {
+        for (int i = 0; i < 9; ++i) v[i] = 0.0;
+    }
+    KOKKOS_INLINE_FUNCTION CellGrad9& operator+=(const CellGrad9& rhs)
+    {
+        for (int i = 0; i < 9; ++i) v[i] += rhs.v[i];
+        return *this;
+    }
+};
+
+}  // namespace symmetrix::mace_polar
+
+namespace Kokkos {
+template <>
+struct reduction_identity<symmetrix::mace_polar::CellGrad9> {
+    KOKKOS_FORCEINLINE_FUNCTION static symmetrix::mace_polar::CellGrad9 sum()
+    {
+        return symmetrix::mace_polar::CellGrad9{};
+    }
+};
+}  // namespace Kokkos
+
+namespace symmetrix::mace_polar {
 namespace {
 
 constexpr double field_constant = 1.0 / 5.526349406e-3;
@@ -535,6 +562,18 @@ PolarParticleMeshWorkspaceT<Precision>::forward_impl(
 
         stencil_valid_ = chain_geometry_ && resident_positions;
     }
+    if (lane_chunked_) {
+        if (source_spectrum_snapshot != nullptr) {
+            throw std::logic_error(
+                "POLAR lane-chunked particle-mesh forward does not expose a "
+                "multi-channel source spectrum snapshot.");
+        }
+        return forward_impl_chunked(
+            source_multipoles, active_channels, volume, source_sigma,
+            receiver_sigmas, include_feature_self_interaction,
+            include_energy_self_interaction, resident_sources,
+            resident_features, resident_energies, nodes, compute_features);
+    }
     if (resident_sources != nullptr) {
         const auto sources = *resident_sources;
         const auto weights = transform_weights_;
@@ -583,6 +622,7 @@ PolarParticleMeshWorkspaceT<Precision>::forward_impl(
         host_sigmas(index) = receiver_sigmas[index];
     }
     Kokkos::deep_copy(execution_space_, receiver_sigmas_, host_sigmas);
+    execution_space_.fence("POLAR particle-mesh chunked sigma staging");
     const auto sigmas = receiver_sigmas_;
     const std::int64_t bins = grid.bins;
     if (source_spectrum_snapshot != nullptr) {
@@ -832,7 +872,8 @@ PolarParticleMeshWorkspaceT<Precision>::forward_impl(
                         output_features(node, feature_offset + width) -=
                             static_cast<Precision>(scalar_self)
                             * sources(node, source_offset);
-                        if (receiver_components == 4) {
+                        if (receiver_components == 4
+                            && source_components == 4) {
                             for (int component = 0; component < 3; ++component) {
                                 const std::int64_t feature = widths
                                     + width * 3 + component;
@@ -953,7 +994,8 @@ PolarParticleMeshWorkspaceT<Precision>::forward_impl(
                         double vector = static_cast<double>(host_features(
                             node * layout_.transform_lanes
                             + feature_offset + feature));
-                        if (!include_feature_self_interaction) {
+                        if (!include_feature_self_interaction
+                            && source_components == 4) {
                             vector -= feature_self_l1[
                                 static_cast<std::size_t>(width)]
                                 * source_multipoles[static_cast<std::size_t>(
@@ -1306,6 +1348,18 @@ PolarParticleMeshWorkspaceT<Precision>::reverse_impl(
     neutral_.validate_reserve(mesh[0], mesh[1], mesh[2], nodes,
         layout_.transform_lanes, spline_order);
 
+    if (lane_chunked_) {
+        return reverse_impl_chunked(
+            positions, source_multipoles, feature_seeds, energy_seeds, cell,
+            source_sigma, receiver_sigmas, mesh, spline_order,
+            include_feature_self_interaction, include_energy_self_interaction,
+            active_channels, resident_sources, resident_feature_seeds,
+            resident_energy_seeds, resident_forward_features,
+            resident_forward_energies, resident_source_adjoints,
+            resident_position_adjoints, resident_cell_adjoints,
+            resident_positions, feature_seed_active, energy_seed_active);
+    }
+
     // Reserve the reverse-only spectrum snapshot before forward_impl can
     // commit an incompatible mesh.  Keep the candidate local until that
     // forward succeeds, so either allocation failure leaves the complete
@@ -1477,6 +1531,8 @@ PolarParticleMeshWorkspaceT<Precision>::reverse_impl(
         }
         Kokkos::deep_copy(
             execution_space_, device_energy_seeds, host_energy_seeds);
+        execution_space_.fence(
+            "POLAR particle-mesh chunked rev host energy seed staging");
     } else {
         const auto active_energy_seeds = Kokkos::subview(
             device_energy_seeds,
@@ -1976,7 +2032,8 @@ PolarParticleMeshWorkspaceT<Precision>::reverse_impl(
                             scalar_self * feature_seeds[
                                 static_cast<std::size_t>(node * feature_lanes
                                     + feature_offset + width)];
-                        if (source_components == 4) {
+                        if (source_components == 4
+                            && receiver_components == 4) {
                             for (int component = 0; component < 3; ++component) {
                                 const std::int64_t feature = widths
                                     + width * 3 + component;
@@ -2008,7 +2065,8 @@ PolarParticleMeshWorkspaceT<Precision>::reverse_impl(
                         output_source(node, source_offset) -=
                             static_cast<Precision>(scalar_self)
                             * seed_view(node, feature_offset + width);
-                        if (source_components == 4) {
+                        if (source_components == 4
+                            && receiver_components == 4) {
                             for (int component = 0; component < 3; ++component) {
                                 const std::int64_t feature = widths
                                     + width * 3 + component;
@@ -2082,6 +2140,1642 @@ PolarParticleMeshWorkspaceT<Precision>::reverse_impl(
             result.cell_adjoints[component] = host_cell_adjoints(component);
         }
     } else {
+        ++resident_completion_fences_;
+    }
+    return result;
+}
+
+template <typename Precision>
+PolarParticleMeshChannelsForwardResult
+PolarParticleMeshWorkspaceT<Precision>::forward_impl_chunked(
+    const std::span<const double> source_multipoles,
+    const std::int64_t active_channels,
+    const double volume,
+    const double source_sigma,
+    const std::span<const double> receiver_sigmas,
+    const bool include_feature_self_interaction,
+    const bool include_energy_self_interaction,
+    const const_device_matrix* const resident_sources,
+    const device_matrix* const resident_features,
+    const device_vector* const resident_energies,
+    const std::int64_t nodes,
+    const bool compute_features)
+{
+    const std::int64_t source_components = layout_.source_components;
+    const std::int64_t receiver_components = layout_.receiver_components;
+    const std::int64_t widths = layout_.receiver_widths;
+    const std::int64_t transform_lanes = layout_.transform_lanes;
+    const std::int64_t source_columns = particle_mesh::detail::checked_product(
+        active_channels, source_components,
+        "POLAR particle-mesh chunked active source lanes");
+    const std::int64_t feature_dimension =
+        particle_mesh::detail::checked_product(
+            widths, receiver_components,
+            "POLAR particle-mesh chunked feature dimension");
+    const std::int64_t active_feature_lanes =
+        particle_mesh::detail::checked_product(
+            active_channels, feature_dimension,
+            "POLAR particle-mesh chunked active feature lanes");
+    const std::int64_t transform_elements =
+        particle_mesh::detail::checked_product(
+            nodes, transform_lanes,
+            "POLAR particle-mesh chunked transform elements");
+
+    const auto grid = neutral_.reciprocal_grid();
+    const std::int64_t bins = grid.bins;
+    auto host_sigmas = Kokkos::create_mirror_view(receiver_sigmas_);
+    for (std::size_t index = 0; index < receiver_sigmas.size(); ++index) {
+        host_sigmas(index) = receiver_sigmas[index];
+    }
+    Kokkos::deep_copy(execution_space_, receiver_sigmas_, host_sigmas);
+    execution_space_.fence("POLAR particle-mesh chunked sigma staging");
+
+    const double source_sigma_squared = source_sigma * source_sigma;
+    const double source_l0 = fourier_l0_constant(source_sigma, false);
+    const double source_l1 = layout_.density_max_l == 0
+        ? 0.0
+        : fourier_l1_coefficient(source_sigma, false);
+    const double feature_prefactor = field_constant / volume;
+    const double energy_prefactor = 0.5 * field_constant / volume;
+    const double receiver_l0_prefactor = 2.0 * std::sqrt(std::numbers::pi);
+    const double receiver_l1_prefactor = std::numbers::pi * std::sqrt(1.5);
+    using complex_type = Kokkos::complex<Precision>;
+
+    const typename particle_mesh::ParticleMeshWorkspace<Precision>::weights_view
+        weights(transform_weights_.data(), nodes, transform_lanes);
+    const typename particle_mesh::ParticleMeshWorkspace<
+        Precision>::weight_adjoints_view gathered(
+        receiver_features_.data(), nodes, transform_lanes);
+    const typename particle_mesh::ParticleMeshWorkspace<
+        Precision>::position_forces_view forces(
+        transform_position_forces_.data(), nodes, 3);
+    const auto no_groups = typename particle_mesh::ParticleMeshWorkspace<
+        Precision>::groups_view();
+
+    PolarParticleMeshChannelsForwardResult result;
+    result.nodes = nodes;
+    result.channels = active_channels;
+    result.feature_dimension = feature_dimension;
+    Kokkos::View<Precision*, Kokkos::HostSpace> host_weights;
+    if (resident_sources == nullptr) {
+        host_weights = Kokkos::create_mirror_view(transform_weights_);
+        if (compute_features) {
+            result.features.assign(
+                static_cast<std::size_t>(nodes * active_feature_lanes), 0.0);
+        }
+        result.energies.assign(static_cast<std::size_t>(active_channels), 0.0);
+    }
+
+    const auto spectrum = neutral_.spectrum();
+    const auto density_k = density_k_;
+    const auto channel_energies = channel_energies_;
+
+    for (std::int64_t channel = 0; channel < active_channels; ++channel) {
+        const std::int64_t source_offset = channel * source_components;
+        const std::int64_t feature_offset = channel * feature_dimension;
+        if (resident_sources != nullptr) {
+            const auto sources = *resident_sources;
+            const auto dst_weights = transform_weights_;
+            Kokkos::parallel_for(
+                "POLAR particle-mesh chunked resident source lanes",
+                Kokkos::RangePolicy<execution_space>(
+                    execution_space_, 0, transform_elements),
+                KOKKOS_LAMBDA(const std::int64_t element) {
+                    const std::int64_t node = element / transform_lanes;
+                    const std::int64_t lane = element % transform_lanes;
+                    dst_weights(element) = lane < source_components
+                        ? sources(node, source_offset + lane)
+                        : Precision(0);
+                });
+        } else {
+            std::fill(host_weights.data(),
+                host_weights.data() + host_weights.extent(0), Precision(0));
+            for (std::int64_t node = 0; node < nodes; ++node) {
+                for (std::int64_t lane = 0; lane < source_components; ++lane) {
+                    host_weights(node * transform_lanes + lane) =
+                        static_cast<Precision>(source_multipoles[
+                            static_cast<std::size_t>(
+                                node * source_columns + source_offset + lane)]);
+                }
+            }
+            Kokkos::deep_copy(
+                execution_space_, transform_weights_, host_weights);
+            execution_space_.fence(
+                "POLAR particle-mesh chunked host weight staging");
+        }
+
+        try {
+            neutral_.spread(weights);
+        } catch (const std::exception& error) {
+            throw std::runtime_error(
+                std::string("POLAR particle-mesh source spread failed: ")
+                + error.what());
+        }
+        neutral_.transform_forward();
+        neutral_.deconvolve_amplitudes();
+
+        const auto energy = Kokkos::subview(channel_energies, channel);
+        Kokkos::parallel_reduce(
+            "POLAR particle-mesh chunked density and energy",
+            Kokkos::RangePolicy<execution_space>(execution_space_, 0, bins),
+            KOKKOS_LAMBDA(const std::int64_t bin, double& sum) {
+                const double norm = grid.k_norm(bin);
+                const double squared = norm * norm;
+                if (!(squared > 0.0)) {
+                    density_k(bin) = Kokkos::complex<double>(0.0, 0.0);
+                    return;
+                }
+                const double source_gaussian = Kokkos::exp(
+                    -0.5 * source_sigma_squared * squared);
+                double wave[3];
+                particle_mesh::wave_vector(grid.global_bin(bin), grid.nx,
+                    grid.ny, grid.spectrum_extent, grid.cell_inverse, wave);
+                const auto scalar = spectrum.data()[bin];
+                double density_real = source_l0 * source_gaussian
+                    * static_cast<double>(scalar.real());
+                double density_imaginary = source_l0 * source_gaussian
+                    * static_cast<double>(scalar.imag());
+                if (source_components == 4) {
+                    const double permuted_wave[3] = {
+                        wave[1], wave[2], wave[0]};
+                    for (int component = 0; component < 3; ++component) {
+                        const auto dipole = spectrum.data()[
+                            (1 + component) * bins + bin];
+                        const double factor = source_l1 * source_gaussian
+                            * permuted_wave[component];
+                        density_real += factor
+                            * static_cast<double>(dipole.imag());
+                        density_imaginary -= factor
+                            * static_cast<double>(dipole.real());
+                    }
+                }
+                density_k(bin) = Kokkos::complex<double>(
+                    density_real, density_imaginary);
+                sum += static_cast<double>(grid.hermitian_weight(bin))
+                    * energy_prefactor / squared
+                    * (density_real * density_real
+                        + density_imaginary * density_imaginary);
+            }, energy);
+
+        if (compute_features) {
+            for (std::int64_t width = 0; width < widths; ++width) {
+                const double receiver_sigma =
+                    receiver_sigmas[static_cast<std::size_t>(width)];
+                const double receiver_sigma_sq =
+                    receiver_sigma * receiver_sigma;
+                Kokkos::parallel_for(
+                    "POLAR particle-mesh chunked receiver spectrum",
+                    Kokkos::RangePolicy<execution_space>(
+                        execution_space_, 0, bins),
+                    KOKKOS_LAMBDA(const std::int64_t bin) {
+                        const double norm = grid.k_norm(bin);
+                        const double squared = norm * norm;
+                        if (!(squared > 0.0)) {
+                            for (std::int64_t lane = 0;
+                                lane < transform_lanes; ++lane) {
+                                spectrum.data()[lane * bins + bin] =
+                                    complex_type(0, 0);
+                            }
+                            return;
+                        }
+                        const auto d = density_k(bin);
+                        const double receiver_gaussian = Kokkos::exp(
+                            -0.5 * receiver_sigma_sq * squared);
+                        const double kernel = feature_prefactor / squared
+                            / static_cast<double>(grid.deconvolution(bin));
+                        const double receiver_l0 =
+                            receiver_l0_prefactor * receiver_gaussian;
+                        spectrum.data()[bin] = complex_type(
+                            static_cast<Precision>(
+                                kernel * receiver_l0 * d.real()),
+                            static_cast<Precision>(
+                                kernel * receiver_l0 * d.imag()));
+                        if (receiver_components == 4) {
+                            double wave[3];
+                            particle_mesh::wave_vector(grid.global_bin(bin),
+                                grid.nx, grid.ny, grid.spectrum_extent,
+                                grid.cell_inverse, wave);
+                            const double permuted_wave[3] = {
+                                wave[1], wave[2], wave[0]};
+                            const double receiver_l1 = receiver_l1_prefactor
+                                * receiver_sigma * receiver_gaussian;
+                            for (int component = 0; component < 3; ++component) {
+                                const double factor = kernel * receiver_l1
+                                    * permuted_wave[component];
+                                spectrum.data()[(1 + component) * bins + bin] =
+                                    complex_type(
+                                        static_cast<Precision>(
+                                            -factor * d.imag()),
+                                        static_cast<Precision>(
+                                            factor * d.real()));
+                            }
+                        }
+                        for (std::int64_t lane = receiver_components;
+                            lane < transform_lanes; ++lane) {
+                            spectrum.data()[lane * bins + bin] =
+                                complex_type(0, 0);
+                        }
+                    });
+                neutral_.transform_inverse();
+                try {
+                    neutral_.gather(weights, no_groups, 0, gathered, forces);
+                } catch (const std::exception& error) {
+                    throw std::runtime_error(
+                        std::string("POLAR particle-mesh receiver gather "
+                                    "failed: ")
+                        + error.what());
+                }
+                if (resident_sources != nullptr) {
+                    const auto output_features = *resident_features;
+                    const auto workspace_features = receiver_features_;
+                    Kokkos::parallel_for(
+                        "POLAR particle-mesh chunked resident feature scatter",
+                        Kokkos::RangePolicy<execution_space>(
+                            execution_space_, 0, nodes),
+                        KOKKOS_LAMBDA(const std::int64_t node) {
+                            output_features(node, feature_offset + width) =
+                                workspace_features(node * transform_lanes);
+                            if (receiver_components == 4) {
+                                for (int component = 0; component < 3;
+                                    ++component) {
+                                    output_features(node,
+                                        feature_offset + widths
+                                            + width * 3 + component) =
+                                        workspace_features(
+                                            node * transform_lanes
+                                            + 1 + component);
+                                }
+                            }
+                        });
+                } else {
+                    auto host_features = Kokkos::create_mirror_view_and_copy(
+                        Kokkos::HostSpace(), receiver_features_);
+                    for (std::int64_t node = 0; node < nodes; ++node) {
+                        result.features[static_cast<std::size_t>(
+                            node * active_feature_lanes
+                            + feature_offset + width)] =
+                            static_cast<double>(
+                                host_features(node * transform_lanes));
+                        if (receiver_components == 4) {
+                            for (int component = 0; component < 3; ++component) {
+                                result.features[static_cast<std::size_t>(
+                                    node * active_feature_lanes + feature_offset
+                                    + widths + width * 3 + component)] =
+                                    static_cast<double>(host_features(
+                                        node * transform_lanes + 1 + component));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (resident_sources != nullptr) {
+        const auto output_features = *resident_features;
+        const auto output_energies = *resident_energies;
+        const auto workspace_energies = channel_energies_;
+        Kokkos::parallel_for(
+            "POLAR particle-mesh chunked resident energy outputs",
+            Kokkos::RangePolicy<execution_space>(
+                execution_space_, 0, active_channels),
+            KOKKOS_LAMBDA(const std::int64_t channel) {
+                output_energies(channel) = workspace_energies(channel);
+            });
+        if (compute_features && !include_feature_self_interaction) {
+            for (std::int64_t width = 0; width < widths; ++width) {
+                const double scalar_self = self_constant(0, source_sigma,
+                    receiver_sigmas[static_cast<std::size_t>(width)], true);
+                const double vector_self = receiver_components == 4
+                    ? self_constant(1, source_sigma,
+                        receiver_sigmas[static_cast<std::size_t>(width)], true)
+                    : 0.0;
+                const auto sources = *resident_sources;
+                Kokkos::parallel_for(
+                    "POLAR particle-mesh chunked resident feature self",
+                    Kokkos::RangePolicy<execution_space>(execution_space_, 0,
+                        particle_mesh::detail::checked_product(nodes,
+                            active_channels,
+                            "POLAR particle-mesh resident self range")),
+                    KOKKOS_LAMBDA(const std::int64_t element) {
+                        const std::int64_t node = element / active_channels;
+                        const std::int64_t channel = element % active_channels;
+                        const std::int64_t source_offset =
+                            channel * source_components;
+                        const std::int64_t feature_offset =
+                            channel * feature_dimension;
+                        output_features(node, feature_offset + width) -=
+                            static_cast<Precision>(scalar_self)
+                            * sources(node, source_offset);
+                        if (receiver_components == 4
+                            && source_components == 4) {
+                            for (int component = 0; component < 3; ++component) {
+                                const std::int64_t feature = widths
+                                    + width * 3 + component;
+                                output_features(node,
+                                    feature_offset + feature) -=
+                                    static_cast<Precision>(vector_self)
+                                    * sources(
+                                        node, source_offset + 1 + component);
+                            }
+                        }
+                    });
+            }
+        }
+        if (!include_energy_self_interaction) {
+            const double scalar_self = self_constant(
+                0, source_sigma, source_sigma, false);
+            const double vector_self = source_components == 4
+                ? self_constant(1, source_sigma, source_sigma, false)
+                : 0.0;
+            const auto sources = *resident_sources;
+            using EnergyPolicy = Kokkos::TeamPolicy<execution_space>;
+            using EnergyMember = typename EnergyPolicy::member_type;
+            Kokkos::parallel_for(
+                "POLAR particle-mesh chunked resident energy self",
+                EnergyPolicy(execution_space_, active_channels, Kokkos::AUTO),
+                KOKKOS_LAMBDA(const EnergyMember& team) {
+                    const std::int64_t channel = team.league_rank();
+                    const std::int64_t offset = channel * source_components;
+                    double correction = 0.0;
+                    Kokkos::parallel_reduce(
+                        Kokkos::TeamThreadRange(team, nodes),
+                        [=](const std::int64_t node, double& sum) {
+                            const double scalar = sources(node, offset);
+                            sum += 0.5 * scalar_self * scalar * scalar;
+                            if (source_components == 4) {
+                                for (int component = 0; component < 3;
+                                    ++component) {
+                                    const double src = sources(
+                                        node, offset + 1 + component);
+                                    sum += 0.5 * vector_self * src * src;
+                                }
+                            }
+                        }, correction);
+                    Kokkos::single(Kokkos::PerTeam(team), [=]() {
+                        output_energies(channel) -= correction;
+                    });
+                });
+        }
+        execution_space_.fence("POLAR particle-mesh resident completion");
+        ++resident_completion_fences_;
+        return result;
+    }
+
+    execution_space_.fence("POLAR particle-mesh chunked forward outputs");
+    auto host_energies = Kokkos::create_mirror_view_and_copy(
+        Kokkos::HostSpace(), channel_energies_);
+    for (std::int64_t channel = 0; channel < active_channels; ++channel) {
+        result.energies[static_cast<std::size_t>(channel)] =
+            host_energies(channel);
+    }
+    if (compute_features && !include_feature_self_interaction) {
+        for (std::int64_t width = 0; width < widths; ++width) {
+            const double scalar_self = self_constant(0, source_sigma,
+                receiver_sigmas[static_cast<std::size_t>(width)], true);
+            const double vector_self = receiver_components == 4
+                ? self_constant(1, source_sigma,
+                    receiver_sigmas[static_cast<std::size_t>(width)], true)
+                : 0.0;
+            for (std::int64_t node = 0; node < nodes; ++node) {
+                for (std::int64_t channel = 0;
+                    channel < active_channels; ++channel) {
+                    const std::int64_t source_offset =
+                        channel * source_components;
+                    const std::int64_t feature_offset =
+                        channel * feature_dimension;
+                    result.features[static_cast<std::size_t>(
+                        node * active_feature_lanes + feature_offset + width)] -=
+                        scalar_self * source_multipoles[
+                            static_cast<std::size_t>(
+                                node * source_columns + source_offset)];
+                    if (receiver_components == 4 && source_components == 4) {
+                        for (int component = 0; component < 3; ++component) {
+                            const std::int64_t feature = widths
+                                + width * 3 + component;
+                            result.features[static_cast<std::size_t>(
+                                node * active_feature_lanes + feature_offset
+                                + feature)] -= vector_self
+                                * source_multipoles[static_cast<std::size_t>(
+                                    node * source_columns + source_offset
+                                    + 1 + component)];
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if (!include_energy_self_interaction) {
+        const double energy_self_l0 = self_constant(
+            0, source_sigma, source_sigma, false);
+        const double energy_self_l1 = source_components == 4
+            ? self_constant(1, source_sigma, source_sigma, false)
+            : 0.0;
+        for (std::int64_t node = 0; node < nodes; ++node) {
+            for (std::int64_t channel = 0;
+                channel < active_channels; ++channel) {
+                const std::int64_t source_offset = channel * source_components;
+                const double scalar = source_multipoles[
+                    static_cast<std::size_t>(
+                        node * source_columns + source_offset)];
+                result.energies[static_cast<std::size_t>(channel)] -=
+                    0.5 * energy_self_l0 * scalar * scalar;
+                if (source_components == 4) {
+                    for (int component = 0; component < 3; ++component) {
+                        const double src = source_multipoles[
+                            static_cast<std::size_t>(node * source_columns
+                                + source_offset + 1 + component)];
+                        result.energies[static_cast<std::size_t>(channel)] -=
+                            0.5 * energy_self_l1 * src * src;
+                    }
+                }
+            }
+        }
+    }
+    return result;
+}
+
+template <typename Precision>
+PolarParticleMeshReverseResult
+PolarParticleMeshWorkspaceT<Precision>::reverse_impl_chunked(
+    const std::span<const double> positions,
+    const std::span<const double> source_multipoles,
+    const std::span<const double> feature_seeds,
+    const std::span<const double> energy_seeds,
+    const std::array<double, 9>& cell,
+    const double source_sigma,
+    const std::span<const double> receiver_sigmas,
+    const std::array<std::int64_t, 3>& mesh,
+    const std::int64_t spline_order,
+    const bool include_feature_self_interaction,
+    const bool include_energy_self_interaction,
+    const std::int64_t active_channels,
+    const const_device_matrix* const resident_sources,
+    const const_device_matrix* const resident_feature_seeds,
+    const const_device_vector* const resident_energy_seeds,
+    const device_matrix* const resident_forward_features,
+    const device_vector* const resident_forward_energies,
+    const device_matrix* const resident_source_adjoints,
+    const device_double_matrix* const resident_position_adjoints,
+    const device_vector* const resident_cell_adjoints,
+    const const_device_double_matrix* const resident_positions,
+    const bool feature_seed_active,
+    const bool energy_seed_active)
+{
+    const bool resident = resident_sources != nullptr;
+    const std::int64_t nodes = resident_positions != nullptr
+        ? static_cast<std::int64_t>(resident_positions->extent(0))
+        : static_cast<std::int64_t>(positions.size() / 3);
+    const std::int64_t coordinates = particle_mesh::detail::checked_product(
+        nodes, 3, "POLAR particle-mesh chunked reverse coordinates");
+    const std::int64_t source_components = layout_.source_components;
+    const std::int64_t receiver_components = layout_.receiver_components;
+    const std::int64_t widths = layout_.receiver_widths;
+    const std::int64_t transform_lanes = layout_.transform_lanes;
+    const std::int64_t source_lanes = particle_mesh::detail::checked_product(
+        active_channels, source_components,
+        "POLAR particle-mesh chunked reverse source lanes");
+    const std::int64_t feature_dimension =
+        particle_mesh::detail::checked_product(
+            widths, receiver_components,
+            "POLAR particle-mesh chunked reverse feature dimension");
+    const std::int64_t feature_lanes = particle_mesh::detail::checked_product(
+        active_channels, feature_dimension,
+        "POLAR particle-mesh chunked reverse feature lanes");
+    const std::int64_t source_elements = particle_mesh::detail::checked_product(
+        nodes, source_lanes,
+        "POLAR particle-mesh chunked reverse source elements");
+    const std::int64_t transform_elements =
+        particle_mesh::detail::checked_product(
+            nodes, transform_lanes,
+            "POLAR particle-mesh chunked reverse transform elements");
+    const std::int64_t channel_elements =
+        particle_mesh::detail::checked_product(
+            nodes, active_channels,
+            "POLAR particle-mesh chunked reverse channel elements");
+
+    const double volume = determinant(cell);
+    const auto cell_inverse = inverse(cell, volume);
+
+    if (resident_positions != nullptr) {
+        Kokkos::fence("POLAR particle-mesh chunked rev position readiness");
+        std::size_t invalid_positions = 0;
+        const auto position_view = *resident_positions;
+        Kokkos::parallel_reduce(
+            "POLAR particle-mesh chunked rev resident position validation",
+            Kokkos::RangePolicy<execution_space>(
+                execution_space_, 0, position_view.size()),
+            KOKKOS_LAMBDA(const std::size_t element, std::size_t& invalid) {
+                const std::size_t row = element / 3;
+                const std::size_t column = element % 3;
+                if (!finite_device(position_view(row, column))) invalid = 1;
+            },
+            Kokkos::Sum<std::size_t>(invalid_positions));
+        ++resident_scalar_validation_transfers_;
+        if (invalid_positions != 0) {
+            throw std::invalid_argument(
+                "POLAR particle-mesh requires finite resident positions.");
+        }
+    }
+
+    // Reserve single-channel snapshot and density_cotangent before committing
+    // mesh changes.
+    const particle_mesh::MeshShape requested_shape(
+        mesh[0], mesh[1], mesh[2], transform_lanes,
+        particle_mesh::MeshLayout::right);
+    const std::int64_t local_bins = neutral_.local_bins(requested_shape);
+    const std::int64_t requested_snapshot_elements =
+        particle_mesh::detail::checked_product(source_components, local_bins,
+            "POLAR particle-mesh chunked reverse source spectrum snapshot");
+    auto snapshot_candidate = replacement(source_spectrum_snapshot_,
+        requested_snapshot_elements,
+        "symmetrix_polar_pme_source_spectrum_snapshot",
+        "POLAR particle-mesh source spectrum snapshot");
+    auto cotangent_candidate = replacement(density_cotangent_, local_bins,
+        "symmetrix_polar_pme_density_cotangent",
+        "POLAR particle-mesh density cotangent");
+
+    reserve(mesh[0], mesh[1], mesh[2], nodes, spline_order);
+    if (snapshot_candidate.extent(0) != 0) {
+        source_spectrum_snapshot_ = std::move(snapshot_candidate);
+        allocation_ids_[16] = ++allocation_serial_;
+    }
+    if (cotangent_candidate.extent(0) != 0) {
+        density_cotangent_ = std::move(cotangent_candidate);
+        allocation_ids_[19] = ++allocation_serial_;
+    }
+
+    neutral_.prepare_transforms();
+    neutral_.set_cell(cell_inverse, volume);
+    neutral_.prepare_reciprocal_grid();
+
+    const auto active_positions = Kokkos::subview(
+        positions_, std::make_pair(std::int64_t{0}, coordinates));
+    if (!stencil_valid_ || !resident_positions) {
+        if (resident_positions != nullptr) {
+            const auto cartesian = *resident_positions;
+            const auto grid_coords = active_positions;
+            const double inverse_00 = cell_inverse[0];
+            const double inverse_01 = cell_inverse[1];
+            const double inverse_02 = cell_inverse[2];
+            const double inverse_10 = cell_inverse[3];
+            const double inverse_11 = cell_inverse[4];
+            const double inverse_12 = cell_inverse[5];
+            const double inverse_20 = cell_inverse[6];
+            const double inverse_21 = cell_inverse[7];
+            const double inverse_22 = cell_inverse[8];
+            const double extent_x = static_cast<double>(mesh[0]);
+            const double extent_y = static_cast<double>(mesh[1]);
+            const double extent_z = static_cast<double>(mesh[2]);
+            Kokkos::parallel_for(
+                "POLAR particle-mesh chunked resident grid coordinates",
+                Kokkos::RangePolicy<execution_space>(
+                    execution_space_, 0, coordinates),
+                KOKKOS_LAMBDA(const std::int64_t element) {
+                    const std::int64_t node = element / 3;
+                    const std::int64_t axis = element % 3;
+                    const double x = cartesian(node, 0);
+                    const double y = cartesian(node, 1);
+                    const double z = cartesian(node, 2);
+                    if (axis == 0)
+                        grid_coords(element) = extent_x
+                            * (x * inverse_00 + y * inverse_10 + z * inverse_20);
+                    else if (axis == 1)
+                        grid_coords(element) = extent_y
+                            * (x * inverse_01 + y * inverse_11 + z * inverse_21);
+                    else
+                        grid_coords(element) = extent_z
+                            * (x * inverse_02 + y * inverse_12 + z * inverse_22);
+                });
+        } else {
+            auto host_positions = Kokkos::create_mirror_view(active_positions);
+            for (std::int64_t node = 0; node < nodes; ++node) {
+                for (int axis = 0; axis < 3; ++axis) {
+                    if (!resident) {
+                        host_positions(3 * node + axis) =
+                            positions[static_cast<std::size_t>(3 * node + axis)];
+                        continue;
+                    }
+                    host_positions(3 * node + axis) =
+                        particle_mesh::detail::host_grid_coordinate(positions,
+                            node, axis, cell_inverse,
+                            mesh[static_cast<std::size_t>(axis)]);
+                }
+            }
+            Kokkos::deep_copy(
+                execution_space_, active_positions, host_positions);
+            execution_space_.fence(
+                "POLAR particle-mesh chunked rev host position staging");
+        }
+        if (resident) {
+            neutral_.prepare_stencil_grid_coordinates_device(active_positions);
+            resident_stencil_path_ = resident_positions == nullptr
+                ? "device_host_grid_coordinates"
+                : "device_resident_grid_coordinates";
+        } else {
+            const auto stencil_path =
+                neutral_.prepare_stencil(positions, active_positions);
+            static_cast<void>(stencil_path);
+        }
+        stencil_valid_ = chain_geometry_ && resident_positions;
+    }
+
+    auto host_sigmas = Kokkos::create_mirror_view(receiver_sigmas_);
+    for (std::size_t index = 0; index < receiver_sigmas.size(); ++index) {
+        host_sigmas(index) = receiver_sigmas[index];
+    }
+    Kokkos::deep_copy(execution_space_, receiver_sigmas_, host_sigmas);
+    execution_space_.fence("POLAR particle-mesh chunked sigma staging");
+
+    const auto device_energy_seeds = channel_energies_;
+    if (!resident) {
+        auto host_energy_seeds =
+            Kokkos::create_mirror_view(device_energy_seeds);
+        for (std::int64_t channel = 0; channel < active_channels; ++channel) {
+            host_energy_seeds(channel) =
+                energy_seeds[static_cast<std::size_t>(channel)];
+        }
+        Kokkos::deep_copy(
+            execution_space_, device_energy_seeds, host_energy_seeds);
+        execution_space_.fence(
+            "POLAR particle-mesh chunked rev host energy seed staging");
+    } else {
+        const auto active_energy_seeds = Kokkos::subview(
+            device_energy_seeds,
+            std::make_pair(std::int64_t(0), active_channels));
+        Kokkos::deep_copy(
+            execution_space_, active_energy_seeds, *resident_energy_seeds);
+    }
+
+    PolarParticleMeshReverseResult result;
+    result.nodes = nodes;
+    result.source_lanes = source_lanes;
+    if (!resident) {
+        result.source_multipole_adjoints.assign(
+            static_cast<std::size_t>(source_elements), 0.0);
+        result.position_adjoints.assign(
+            static_cast<std::size_t>(coordinates), 0.0);
+        result.cell_adjoints.assign(9, 0.0);
+    } else {
+        Kokkos::deep_copy(
+            execution_space_, *resident_source_adjoints, Precision(0));
+        Kokkos::deep_copy(
+            execution_space_, *resident_position_adjoints, 0.0);
+        Kokkos::deep_copy(execution_space_, *resident_cell_adjoints, 0.0);
+    }
+
+    const auto grid = neutral_.reciprocal_grid();
+    const std::int64_t bins = grid.bins;
+    const auto spectrum = neutral_.spectrum();
+    const auto density_k = density_k_;
+    const auto density_cotangent = density_cotangent_;
+    const auto source_snapshot = source_spectrum_snapshot_;
+    const std::int64_t single_channel_snapshot_elements =
+        particle_mesh::detail::checked_product(source_components, bins,
+            "POLAR particle-mesh chunked single-channel snapshot");
+
+    const double source_sigma_squared = source_sigma * source_sigma;
+    const double source_l0 = fourier_l0_constant(source_sigma, false);
+    const double source_l1 = layout_.density_max_l == 0
+        ? 0.0
+        : fourier_l1_coefficient(source_sigma, false);
+    const double feature_prefactor = field_constant / volume;
+    const double energy_prefactor = 0.5 * field_constant / volume;
+    const double receiver_l0_prefactor = 2.0 * std::sqrt(std::numbers::pi);
+    const double receiver_l1_prefactor = std::numbers::pi * std::sqrt(1.5);
+    using complex_type = Kokkos::complex<Precision>;
+
+    const auto weights = typename particle_mesh::ParticleMeshWorkspace<
+        Precision>::weights_view(
+        transform_weights_.data(), nodes, transform_lanes);
+    const auto gathered = typename particle_mesh::ParticleMeshWorkspace<
+        Precision>::weight_adjoints_view(
+        receiver_features_.data(), nodes, transform_lanes);
+    const auto forces = typename particle_mesh::ParticleMeshWorkspace<
+        Precision>::position_forces_view(
+        transform_position_forces_.data(), nodes, 3);
+    const auto no_groups = typename particle_mesh::ParticleMeshWorkspace<
+        Precision>::groups_view();
+
+    Kokkos::View<Precision*, Kokkos::HostSpace> host_weights;
+    if (!resident) {
+        host_weights = Kokkos::create_mirror_view(transform_weights_);
+    }
+
+    CellGrad9 total_cell_grad{};
+
+    for (std::int64_t channel = 0; channel < active_channels; ++channel) {
+        const std::int64_t source_offset = channel * source_components;
+        const std::int64_t feature_offset = channel * feature_dimension;
+
+        // 1. Transform channel's source multipoles to k-space.
+        if (resident) {
+            const auto sources = *resident_sources;
+            const auto dst_weights = transform_weights_;
+            Kokkos::parallel_for(
+                "POLAR particle-mesh chunked rev source lanes",
+                Kokkos::RangePolicy<execution_space>(
+                    execution_space_, 0, transform_elements),
+                KOKKOS_LAMBDA(const std::int64_t element) {
+                    const std::int64_t node = element / transform_lanes;
+                    const std::int64_t lane = element % transform_lanes;
+                    dst_weights(element) = lane < source_components
+                        ? sources(node, source_offset + lane)
+                        : Precision(0);
+                });
+        } else {
+            std::fill(host_weights.data(),
+                host_weights.data() + host_weights.extent(0), Precision(0));
+            for (std::int64_t node = 0; node < nodes; ++node) {
+                for (std::int64_t lane = 0; lane < source_components; ++lane) {
+                    host_weights(node * transform_lanes + lane) =
+                        static_cast<Precision>(source_multipoles[
+                            static_cast<std::size_t>(
+                                node * source_lanes + source_offset + lane)]);
+                }
+            }
+            Kokkos::deep_copy(
+                execution_space_, transform_weights_, host_weights);
+            execution_space_.fence(
+                "POLAR particle-mesh chunked rev host source weight staging");
+        }
+        neutral_.spread(weights);
+        neutral_.transform_forward();
+        neutral_.deconvolve_amplitudes();
+
+        // Save single-channel source spectrum (source_components * bins).
+        Kokkos::View<complex_type*, typename execution_space::memory_space,
+            Kokkos::MemoryTraits<Kokkos::Unmanaged>> src_spec_view(
+            spectrum.data(), single_channel_snapshot_elements);
+        Kokkos::View<complex_type*, typename execution_space::memory_space,
+            Kokkos::MemoryTraits<Kokkos::Unmanaged>> snap_view(
+            source_spectrum_snapshot_.data(), single_channel_snapshot_elements);
+        Kokkos::deep_copy(execution_space_, snap_view, src_spec_view);
+
+        // Compute density_k_(bin), clear density_cotangent_(bin), and record
+        // channel energy if resident_forward_energies is populated.
+        double ch_energy = 0.0;
+        Kokkos::parallel_reduce(
+            "POLAR particle-mesh chunked rev density_k",
+            Kokkos::RangePolicy<execution_space>(execution_space_, 0, bins),
+            KOKKOS_LAMBDA(const std::int64_t bin, double& sum) {
+                density_cotangent(bin) = Kokkos::complex<double>(0.0, 0.0);
+                const double norm = grid.k_norm(bin);
+                const double squared = norm * norm;
+                if (!(squared > 0.0)) {
+                    density_k(bin) = Kokkos::complex<double>(0.0, 0.0);
+                    return;
+                }
+                const double source_gaussian = Kokkos::exp(
+                    -0.5 * source_sigma_squared * squared);
+                double wave[3];
+                particle_mesh::wave_vector(grid.global_bin(bin), grid.nx,
+                    grid.ny, grid.spectrum_extent, grid.cell_inverse, wave);
+                const auto scalar = source_snapshot(bin);
+                double density_real = source_l0 * source_gaussian
+                    * static_cast<double>(scalar.real());
+                double density_imaginary = source_l0 * source_gaussian
+                    * static_cast<double>(scalar.imag());
+                if (source_components == 4) {
+                    const double permuted_wave[3] = {
+                        wave[1], wave[2], wave[0]};
+                    for (int component = 0; component < 3; ++component) {
+                        const auto dipole = source_snapshot(
+                            (1 + component) * bins + bin);
+                        const double factor = source_l1 * source_gaussian
+                            * permuted_wave[component];
+                        density_real += factor
+                            * static_cast<double>(dipole.imag());
+                        density_imaginary -= factor
+                            * static_cast<double>(dipole.real());
+                    }
+                }
+                density_k(bin) = Kokkos::complex<double>(
+                    density_real, density_imaginary);
+                sum += static_cast<double>(grid.hermitian_weight(bin))
+                    * energy_prefactor / squared
+                    * (density_real * density_real
+                        + density_imaginary * density_imaginary);
+            }, ch_energy);
+        if (resident && resident_forward_energies != nullptr) {
+            const auto out_e = *resident_forward_energies;
+            Kokkos::parallel_for(
+                "POLAR particle-mesh chunked rev record energy",
+                Kokkos::RangePolicy<execution_space>(execution_space_, 0, 1),
+                KOKKOS_LAMBDA(const std::int64_t) {
+                    out_e(channel) = ch_energy;
+                });
+        }
+
+        // 2. Feature branch: loop over receiver widths (4 lanes each).
+        if (feature_seed_active) {
+            for (std::int64_t width = 0; width < widths; ++width) {
+                const double receiver_sigma =
+                    receiver_sigmas[static_cast<std::size_t>(width)];
+                const double receiver_squared =
+                    receiver_sigma * receiver_sigma;
+
+                // 2a. Reconstruct receiver real mesh for (channel, width).
+                Kokkos::parallel_for(
+                    "POLAR particle-mesh chunked rev receiver spectrum",
+                    Kokkos::RangePolicy<execution_space>(
+                        execution_space_, 0, bins),
+                    KOKKOS_LAMBDA(const std::int64_t bin) {
+                        const double norm = grid.k_norm(bin);
+                        const double squared = norm * norm;
+                        if (!(squared > 0.0)) {
+                            for (std::int64_t lane = 0;
+                                lane < transform_lanes; ++lane) {
+                                spectrum.data()[lane * bins + bin] =
+                                    complex_type(0, 0);
+                            }
+                            return;
+                        }
+                        const auto d = density_k(bin);
+                        const double receiver_gaussian = Kokkos::exp(
+                            -0.5 * receiver_squared * squared);
+                        const double kernel = feature_prefactor / squared
+                            / static_cast<double>(grid.deconvolution(bin));
+                        const double receiver_l0 =
+                            receiver_l0_prefactor * receiver_gaussian;
+                        spectrum.data()[bin] = complex_type(
+                            static_cast<Precision>(
+                                kernel * receiver_l0 * d.real()),
+                            static_cast<Precision>(
+                                kernel * receiver_l0 * d.imag()));
+                        if (receiver_components == 4) {
+                            double wave[3];
+                            particle_mesh::wave_vector(grid.global_bin(bin),
+                                grid.nx, grid.ny, grid.spectrum_extent,
+                                grid.cell_inverse, wave);
+                            const double permuted_wave[3] = {
+                                wave[1], wave[2], wave[0]};
+                            const double receiver_l1 = receiver_l1_prefactor
+                                * receiver_sigma * receiver_gaussian;
+                            for (int component = 0; component < 3; ++component) {
+                                const double factor = kernel * receiver_l1
+                                    * permuted_wave[component];
+                                spectrum.data()[(1 + component) * bins + bin] =
+                                    complex_type(
+                                        static_cast<Precision>(
+                                            -factor * d.imag()),
+                                        static_cast<Precision>(
+                                            factor * d.real()));
+                            }
+                        }
+                        for (std::int64_t lane = receiver_components;
+                            lane < transform_lanes; ++lane) {
+                            spectrum.data()[lane * bins + bin] =
+                                complex_type(0, 0);
+                        }
+                    });
+                neutral_.transform_inverse();
+
+                // 2b. Pack feature seeds for (channel, width) into weights.
+                if (resident) {
+                    const auto seed_view = *resident_feature_seeds;
+                    const auto dst_weights = transform_weights_;
+                    Kokkos::parallel_for(
+                        "POLAR particle-mesh chunked rev seed pack",
+                        Kokkos::RangePolicy<execution_space>(
+                            execution_space_, 0, transform_elements),
+                        KOKKOS_LAMBDA(const std::int64_t element) {
+                            const std::int64_t node = element / transform_lanes;
+                            const std::int64_t lane = element % transform_lanes;
+                            if (lane == 0) {
+                                dst_weights(element) =
+                                    seed_view(node, feature_offset + width);
+                            } else if (lane < receiver_components) {
+                                dst_weights(element) = seed_view(node,
+                                    feature_offset + widths + width * 3
+                                        + (lane - 1));
+                            } else {
+                                dst_weights(element) = Precision(0);
+                            }
+                        });
+                } else {
+                    std::fill(host_weights.data(),
+                        host_weights.data() + host_weights.extent(0),
+                        Precision(0));
+                    for (std::int64_t node = 0; node < nodes; ++node) {
+                        host_weights(node * transform_lanes) =
+                            static_cast<Precision>(feature_seeds[
+                                static_cast<std::size_t>(
+                                    node * feature_lanes
+                                    + feature_offset + width)]);
+                        if (receiver_components == 4) {
+                            for (int component = 0; component < 3; ++component) {
+                                host_weights(
+                                    node * transform_lanes + 1 + component) =
+                                    static_cast<Precision>(feature_seeds[
+                                        static_cast<std::size_t>(
+                                            node * feature_lanes
+                                            + feature_offset + widths
+                                            + width * 3 + component)]);
+                            }
+                        }
+                    }
+                    Kokkos::deep_copy(
+                        execution_space_, transform_weights_, host_weights);
+                    execution_space_.fence(
+                        "POLAR particle-mesh chunked rev host feature seed "
+                        "staging");
+                }
+
+                // 2c. Gather receiver-side position adjoint (and forward feats).
+                neutral_.gather(weights, no_groups, 0, gathered, forces);
+                if (!resident) {
+                    auto host_forces = Kokkos::create_mirror_view_and_copy(
+                        Kokkos::HostSpace(), transform_position_forces_);
+                    for (std::size_t index = 0;
+                        index < result.position_adjoints.size(); ++index) {
+                        result.position_adjoints[index] -=
+                            static_cast<double>(host_forces(index));
+                    }
+                } else {
+                    const auto output_position = *resident_position_adjoints;
+                    const auto receiver_forces = transform_position_forces_;
+                    Kokkos::parallel_for(
+                        "POLAR particle-mesh chunked rev receiver pos adj",
+                        Kokkos::RangePolicy<execution_space>(
+                            execution_space_, 0, coordinates),
+                        KOKKOS_LAMBDA(const std::int64_t element) {
+                            output_position(element / 3, element % 3) -=
+                                static_cast<double>(receiver_forces(element));
+                        });
+                    if (resident_forward_features != nullptr) {
+                        const auto out_feat = *resident_forward_features;
+                        const auto ws_feat = receiver_features_;
+                        Kokkos::parallel_for(
+                            "POLAR particle-mesh chunked rev record fwd feats",
+                            Kokkos::RangePolicy<execution_space>(
+                                execution_space_, 0, nodes),
+                            KOKKOS_LAMBDA(const std::int64_t node) {
+                                out_feat(node, feature_offset + width) =
+                                    ws_feat(node * transform_lanes);
+                                if (receiver_components == 4) {
+                                    for (int component = 0; component < 3;
+                                        ++component) {
+                                        out_feat(node,
+                                            feature_offset + widths
+                                                + width * 3 + component) =
+                                            ws_feat(node * transform_lanes
+                                                + 1 + component);
+                                    }
+                                }
+                            });
+                    }
+                }
+
+                // 2d. Transform feature seeds for (channel, width) to k-space.
+                neutral_.spread(weights);
+                neutral_.transform_forward();
+                neutral_.deconvolve_amplitudes();
+
+                // 2e. Accumulate density_cotangent and 9-double cell strain.
+                CellGrad9 width_cell_grad{};
+                Kokkos::parallel_reduce(
+                    "POLAR particle-mesh chunked rev width cotangent and cell",
+                    Kokkos::RangePolicy<execution_space>(
+                        execution_space_, 0, bins),
+                    KOKKOS_LAMBDA(const std::int64_t bin, CellGrad9& acc) {
+                        double wave[3];
+                        particle_mesh::wave_vector(grid.global_bin(bin),
+                            grid.nx, grid.ny, grid.spectrum_extent,
+                            grid.cell_inverse, wave);
+                        const double squared = wave[0] * wave[0]
+                            + wave[1] * wave[1] + wave[2] * wave[2];
+                        if (!(squared > 0.0)) {
+                            return;
+                        }
+                        const double kernel = feature_prefactor / squared;
+                        const double source_gaussian = Kokkos::exp(
+                            -0.5 * source_sigma_squared * squared);
+                        const double permuted_wave[3] = {
+                            wave[1], wave[2], wave[0]};
+                        double squared_derivatives[9];
+                        double kernel_derivatives[9];
+                        double source_gaussian_derivatives[9];
+                        for (int tensor = 0; tensor < 9; ++tensor) {
+                            const int row = tensor / 3;
+                            const int column = tensor % 3;
+                            const double squared_derivative =
+                                -2.0 * wave[row] * wave[column];
+                            squared_derivatives[tensor] = squared_derivative;
+                            kernel_derivatives[tensor] = kernel
+                                * (-(row == column ? 1.0 : 0.0)
+                                    - squared_derivative / squared);
+                            source_gaussian_derivatives[tensor] =
+                                source_gaussian * (-0.5 * source_sigma_squared
+                                    * squared_derivative);
+                        }
+                        const auto scalar_source = source_snapshot(bin);
+                        const double scalar_real =
+                            static_cast<double>(scalar_source.real());
+                        const double scalar_imaginary =
+                            static_cast<double>(scalar_source.imag());
+                        double density_real =
+                            source_l0 * source_gaussian * scalar_real;
+                        double density_imaginary =
+                            source_l0 * source_gaussian * scalar_imaginary;
+                        double density_real_derivatives[9];
+                        double density_imaginary_derivatives[9];
+                        for (int tensor = 0; tensor < 9; ++tensor) {
+                            density_real_derivatives[tensor] = source_l0
+                                * source_gaussian_derivatives[tensor]
+                                * scalar_real;
+                            density_imaginary_derivatives[tensor] = source_l0
+                                * source_gaussian_derivatives[tensor]
+                                * scalar_imaginary;
+                        }
+                        if (source_components == 4) {
+                            for (int component = 0; component < 3; ++component) {
+                                const auto dipole = source_snapshot(
+                                    (1 + component) * bins + bin);
+                                const double dipole_real =
+                                    static_cast<double>(dipole.real());
+                                const double dipole_imaginary =
+                                    static_cast<double>(dipole.imag());
+                                const double factor = source_l1
+                                    * source_gaussian
+                                    * permuted_wave[component];
+                                density_real += factor * dipole_imaginary;
+                                density_imaginary -= factor * dipole_real;
+                                const int wave_axis = component == 0 ? 1
+                                    : (component == 1 ? 2 : 0);
+                                for (int tensor = 0; tensor < 9; ++tensor) {
+                                    const int row = tensor / 3;
+                                    const int column = tensor % 3;
+                                    const double permuted_derivative =
+                                        wave_axis == row ? -wave[column] : 0.0;
+                                    const double factor_derivative = source_l1
+                                        * (source_gaussian_derivatives[tensor]
+                                                * permuted_wave[component]
+                                            + source_gaussian
+                                                * permuted_derivative);
+                                    density_real_derivatives[tensor] +=
+                                        factor_derivative * dipole_imaginary;
+                                    density_imaginary_derivatives[tensor] -=
+                                        factor_derivative * dipole_real;
+                                }
+                            }
+                        }
+
+                        const double receiver_gaussian = Kokkos::exp(
+                            -0.5 * receiver_squared * squared);
+                        const double scalar_factor = kernel
+                            * receiver_l0_prefactor * receiver_gaussian;
+                        const auto scalar_seed = spectrum.data()[bin];
+                        const double scalar_seed_real =
+                            static_cast<double>(scalar_seed.real());
+                        const double scalar_seed_imaginary =
+                            static_cast<double>(scalar_seed.imag());
+                        double cot_real = scalar_factor * scalar_seed_real;
+                        double cot_imag = scalar_factor * scalar_seed_imaginary;
+
+                        double bin_derivatives[9] = {
+                            0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
+                        for (int tensor = 0; tensor < 9; ++tensor) {
+                            const double receiver_gaussian_derivative =
+                                receiver_gaussian * (-0.5 * receiver_squared
+                                    * squared_derivatives[tensor]);
+                            const double scalar_factor_derivative =
+                                receiver_l0_prefactor
+                                * (kernel_derivatives[tensor]
+                                        * receiver_gaussian
+                                    + kernel * receiver_gaussian_derivative);
+                            bin_derivatives[tensor] += scalar_seed_real
+                                    * (scalar_factor_derivative * density_real
+                                        + scalar_factor
+                                            * density_real_derivatives[tensor])
+                                + scalar_seed_imaginary
+                                    * (scalar_factor_derivative
+                                            * density_imaginary
+                                        + scalar_factor
+                                            * density_imaginary_derivatives[
+                                                tensor]);
+                        }
+                        if (receiver_components == 4) {
+                            const double vector_scale =
+                                receiver_l1_prefactor * receiver_sigma;
+                            const double vector_base =
+                                kernel * vector_scale * receiver_gaussian;
+                            for (int component = 0; component < 3; ++component) {
+                                const auto vector_seed = spectrum.data()[
+                                    (1 + component) * bins + bin];
+                                const double vector_seed_real =
+                                    static_cast<double>(vector_seed.real());
+                                const double vector_seed_imaginary =
+                                    static_cast<double>(vector_seed.imag());
+                                const double factor =
+                                    vector_base * permuted_wave[component];
+                                cot_real += factor * vector_seed_imaginary;
+                                cot_imag -= factor * vector_seed_real;
+                                const int wave_axis = component == 0 ? 1
+                                    : (component == 1 ? 2 : 0);
+                                for (int tensor = 0; tensor < 9; ++tensor) {
+                                    const int row = tensor / 3;
+                                    const int column = tensor % 3;
+                                    const double receiver_gaussian_derivative =
+                                        receiver_gaussian
+                                        * (-0.5 * receiver_squared
+                                            * squared_derivatives[tensor]);
+                                    const double permuted_derivative =
+                                        wave_axis == row ? -wave[column] : 0.0;
+                                    const double factor_derivative =
+                                        vector_scale
+                                        * ((kernel_derivatives[tensor]
+                                                    * receiver_gaussian
+                                                + kernel
+                                                    * receiver_gaussian_derivative)
+                                                * permuted_wave[component]
+                                            + kernel * receiver_gaussian
+                                                * permuted_derivative);
+                                    bin_derivatives[tensor] += vector_seed_real
+                                            * (-factor_derivative
+                                                    * density_imaginary
+                                                - factor
+                                                    * density_imaginary_derivatives[
+                                                        tensor])
+                                        + vector_seed_imaginary
+                                            * (factor_derivative * density_real
+                                                + factor
+                                                    * density_real_derivatives[
+                                                        tensor]);
+                                }
+                            }
+                        }
+                        const auto prev_cot = density_cotangent(bin);
+                        density_cotangent(bin) = Kokkos::complex<double>(
+                            prev_cot.real() + cot_real,
+                            prev_cot.imag() + cot_imag);
+                        const double weight =
+                            static_cast<double>(grid.hermitian_weight(bin));
+                        for (int tensor = 0; tensor < 9; ++tensor) {
+                            acc.v[tensor] += weight * bin_derivatives[tensor];
+                        }
+                    }, Kokkos::Sum<CellGrad9>(width_cell_grad));
+                total_cell_grad += width_cell_grad;
+            }
+        }
+
+        // 3. Energy branch: accumulate into density_cotangent and cell strain.
+        if (energy_seed_active) {
+            CellGrad9 energy_cell_grad{};
+            Kokkos::parallel_reduce(
+                "POLAR particle-mesh chunked rev energy cotangent and cell",
+                Kokkos::RangePolicy<execution_space>(execution_space_, 0, bins),
+                KOKKOS_LAMBDA(const std::int64_t bin, CellGrad9& acc) {
+                    double wave[3];
+                    particle_mesh::wave_vector(grid.global_bin(bin), grid.nx,
+                        grid.ny, grid.spectrum_extent, grid.cell_inverse, wave);
+                    const double squared = wave[0] * wave[0]
+                        + wave[1] * wave[1] + wave[2] * wave[2];
+                    if (!(squared > 0.0)) {
+                        return;
+                    }
+                    const double e_seed = device_energy_seeds(channel);
+                    const double kernel = feature_prefactor / squared;
+                    const double source_gaussian = Kokkos::exp(
+                        -0.5 * source_sigma_squared * squared);
+                    const double permuted_wave[3] = {
+                        wave[1], wave[2], wave[0]};
+                    double kernel_derivatives[9];
+                    double source_gaussian_derivatives[9];
+                    for (int tensor = 0; tensor < 9; ++tensor) {
+                        const int row = tensor / 3;
+                        const int column = tensor % 3;
+                        const double squared_derivative =
+                            -2.0 * wave[row] * wave[column];
+                        kernel_derivatives[tensor] = kernel
+                            * (-(row == column ? 1.0 : 0.0)
+                                - squared_derivative / squared);
+                        source_gaussian_derivatives[tensor] = source_gaussian
+                            * (-0.5 * source_sigma_squared
+                                * squared_derivative);
+                    }
+                    const auto scalar_source = source_snapshot(bin);
+                    const double scalar_real =
+                        static_cast<double>(scalar_source.real());
+                    const double scalar_imaginary =
+                        static_cast<double>(scalar_source.imag());
+                    double density_real =
+                        source_l0 * source_gaussian * scalar_real;
+                    double density_imaginary =
+                        source_l0 * source_gaussian * scalar_imaginary;
+                    double density_real_derivatives[9];
+                    double density_imaginary_derivatives[9];
+                    for (int tensor = 0; tensor < 9; ++tensor) {
+                        density_real_derivatives[tensor] = source_l0
+                            * source_gaussian_derivatives[tensor] * scalar_real;
+                        density_imaginary_derivatives[tensor] = source_l0
+                            * source_gaussian_derivatives[tensor]
+                            * scalar_imaginary;
+                    }
+                    if (source_components == 4) {
+                        for (int component = 0; component < 3; ++component) {
+                            const auto dipole = source_snapshot(
+                                (1 + component) * bins + bin);
+                            const double dipole_real =
+                                static_cast<double>(dipole.real());
+                            const double dipole_imaginary =
+                                static_cast<double>(dipole.imag());
+                            const double factor = source_l1 * source_gaussian
+                                * permuted_wave[component];
+                            density_real += factor * dipole_imaginary;
+                            density_imaginary -= factor * dipole_real;
+                            const int wave_axis = component == 0 ? 1
+                                : (component == 1 ? 2 : 0);
+                            for (int tensor = 0; tensor < 9; ++tensor) {
+                                const int row = tensor / 3;
+                                const int column = tensor % 3;
+                                const double permuted_derivative =
+                                    wave_axis == row ? -wave[column] : 0.0;
+                                const double factor_derivative = source_l1
+                                    * (source_gaussian_derivatives[tensor]
+                                            * permuted_wave[component]
+                                        + source_gaussian
+                                            * permuted_derivative);
+                                density_real_derivatives[tensor] +=
+                                    factor_derivative * dipole_imaginary;
+                                density_imaginary_derivatives[tensor] -=
+                                    factor_derivative * dipole_real;
+                            }
+                        }
+                    }
+                    const auto prev_cot = density_cotangent(bin);
+                    density_cotangent(bin) = Kokkos::complex<double>(
+                        prev_cot.real() + e_seed * kernel * density_real,
+                        prev_cot.imag() + e_seed * kernel * density_imaginary);
+                    const double norm_squared = density_real * density_real
+                        + density_imaginary * density_imaginary;
+                    const double weight =
+                        static_cast<double>(grid.hermitian_weight(bin));
+                    for (int tensor = 0; tensor < 9; ++tensor) {
+                        const double norm_squared_derivative = 2.0
+                            * (density_real * density_real_derivatives[tensor]
+                                + density_imaginary
+                                    * density_imaginary_derivatives[tensor]);
+                        acc.v[tensor] += weight * e_seed
+                            * (0.5 * kernel_derivatives[tensor] * norm_squared
+                                + 0.5 * kernel * norm_squared_derivative);
+                    }
+                }, Kokkos::Sum<CellGrad9>(energy_cell_grad));
+            total_cell_grad += energy_cell_grad;
+        }
+
+        // 4. Single combined source adjoint inverse FFT + gather per channel!
+        if (feature_seed_active || energy_seed_active) {
+            Kokkos::parallel_for(
+                "POLAR particle-mesh chunked rev source spectrum",
+                Kokkos::RangePolicy<execution_space>(execution_space_, 0, bins),
+                KOKKOS_LAMBDA(const std::int64_t bin) {
+                    const double norm = grid.k_norm(bin);
+                    const double squared = norm * norm;
+                    if (!(squared > 0.0)) {
+                        for (std::int64_t lane = 0;
+                            lane < transform_lanes; ++lane) {
+                            spectrum.data()[lane * bins + bin] =
+                                complex_type(0, 0);
+                        }
+                        return;
+                    }
+                    const auto cot = density_cotangent(bin);
+                    const double source_gaussian = Kokkos::exp(
+                        -0.5 * source_sigma_squared * squared);
+                    spectrum.data()[bin] = complex_type(
+                        static_cast<Precision>(
+                            source_l0 * source_gaussian * cot.real()),
+                        static_cast<Precision>(
+                            source_l0 * source_gaussian * cot.imag()));
+                    if (source_components == 4) {
+                        double wave[3];
+                        particle_mesh::wave_vector(grid.global_bin(bin),
+                            grid.nx, grid.ny, grid.spectrum_extent,
+                            grid.cell_inverse, wave);
+                        const double permuted_wave[3] = {
+                            wave[1], wave[2], wave[0]};
+                        for (int component = 0; component < 3; ++component) {
+                            const double factor = source_l1 * source_gaussian
+                                * permuted_wave[component];
+                            spectrum.data()[(1 + component) * bins + bin] =
+                                complex_type(
+                                    static_cast<Precision>(
+                                        -factor * cot.imag()),
+                                    static_cast<Precision>(
+                                        factor * cot.real()));
+                        }
+                    }
+                    for (std::int64_t lane = source_components;
+                        lane < transform_lanes; ++lane) {
+                        spectrum.data()[lane * bins + bin] = complex_type(0, 0);
+                    }
+                });
+            neutral_.deconvolve_cotangent();
+            neutral_.transform_inverse();
+
+            // Pack channel's source multipoles into weights for source gather.
+            if (resident) {
+                const auto sources = *resident_sources;
+                const auto dst_weights = transform_weights_;
+                Kokkos::parallel_for(
+                    "POLAR particle-mesh chunked rev gather source weights",
+                    Kokkos::RangePolicy<execution_space>(
+                        execution_space_, 0, transform_elements),
+                    KOKKOS_LAMBDA(const std::int64_t element) {
+                        const std::int64_t node = element / transform_lanes;
+                        const std::int64_t lane = element % transform_lanes;
+                        dst_weights(element) = lane < source_components
+                            ? sources(node, source_offset + lane)
+                            : Precision(0);
+                    });
+            } else {
+                std::fill(host_weights.data(),
+                    host_weights.data() + host_weights.extent(0),
+                    Precision(0));
+                for (std::int64_t node = 0; node < nodes; ++node) {
+                    for (std::int64_t lane = 0;
+                        lane < source_components; ++lane) {
+                        host_weights(node * transform_lanes + lane) =
+                            static_cast<Precision>(source_multipoles[
+                                static_cast<std::size_t>(
+                                    node * source_lanes
+                                    + source_offset + lane)]);
+                    }
+                }
+                Kokkos::deep_copy(
+                    execution_space_, transform_weights_, host_weights);
+                execution_space_.fence(
+                    "POLAR particle-mesh chunked rev host gather weight "
+                    "staging");
+            }
+            neutral_.gather(weights, no_groups, 0, gathered, forces);
+            if (!resident) {
+                auto host_gathered = Kokkos::create_mirror_view_and_copy(
+                    Kokkos::HostSpace(), receiver_features_);
+                auto pass_forces = Kokkos::create_mirror_view_and_copy(
+                    Kokkos::HostSpace(), transform_position_forces_);
+                for (std::int64_t node = 0; node < nodes; ++node) {
+                    for (std::int64_t lane = 0;
+                        lane < source_components; ++lane) {
+                        result.source_multipole_adjoints[
+                            static_cast<std::size_t>(
+                                node * source_lanes + source_offset + lane)] +=
+                            static_cast<double>(
+                                host_gathered(node * transform_lanes + lane));
+                    }
+                    for (int component = 0; component < 3; ++component) {
+                        const std::size_t index = static_cast<std::size_t>(
+                            3 * node + component);
+                        result.position_adjoints[index] -=
+                            static_cast<double>(pass_forces(index));
+                    }
+                }
+            } else {
+                const auto output_source = *resident_source_adjoints;
+                const auto output_position = *resident_position_adjoints;
+                const auto pass_gathered = receiver_features_;
+                const auto pass_forces = transform_position_forces_;
+                Kokkos::parallel_for(
+                    "POLAR particle-mesh chunked rev source accumulate",
+                    Kokkos::RangePolicy<execution_space>(
+                        execution_space_, 0, nodes),
+                    KOKKOS_LAMBDA(const std::int64_t node) {
+                        for (std::int64_t lane = 0;
+                            lane < source_components; ++lane) {
+                            output_source(node, source_offset + lane) +=
+                                pass_gathered(node * transform_lanes + lane);
+                        }
+                        for (int component = 0; component < 3; ++component) {
+                            output_position(node, component) -=
+                                static_cast<double>(
+                                    pass_forces(3 * node + component));
+                        }
+                    });
+            }
+        }
+    }
+
+    // Write accumulated affine cell adjoints.
+    if (!resident) {
+        for (int tensor = 0; tensor < 9; ++tensor) {
+            result.cell_adjoints[static_cast<std::size_t>(tensor)] =
+                total_cell_grad.v[tensor];
+        }
+    } else {
+        auto host_cell = Kokkos::create_mirror_view(*resident_cell_adjoints);
+        for (int tensor = 0; tensor < 9; ++tensor) {
+            host_cell(tensor) = total_cell_grad.v[tensor];
+        }
+        Kokkos::deep_copy(
+            execution_space_, *resident_cell_adjoints, host_cell);
+        execution_space_.fence(
+            "POLAR particle-mesh chunked rev cell adjoint staging");
+    }
+
+    // Apply self-interaction subtractions to resident forward outputs if
+    // requested (matching untiled reverse_impl behavior).
+    if (resident && feature_seed_active && !include_feature_self_interaction
+        && resident_forward_features != nullptr) {
+        const auto output_features = *resident_forward_features;
+        const auto sources = *resident_sources;
+        for (std::int64_t width = 0; width < widths; ++width) {
+            const double scalar_self = self_constant(0, source_sigma,
+                receiver_sigmas[static_cast<std::size_t>(width)], true);
+            const double vector_self = receiver_components == 4
+                ? self_constant(1, source_sigma,
+                    receiver_sigmas[static_cast<std::size_t>(width)], true)
+                : 0.0;
+            Kokkos::parallel_for(
+                "POLAR particle-mesh chunked rev fwd feature self",
+                Kokkos::RangePolicy<execution_space>(
+                    execution_space_, 0, channel_elements),
+                KOKKOS_LAMBDA(const std::int64_t element) {
+                    const std::int64_t node = element / active_channels;
+                    const std::int64_t channel = element % active_channels;
+                    const std::int64_t source_offset =
+                        channel * source_components;
+                    const std::int64_t feature_offset =
+                        channel * feature_dimension;
+                    output_features(node, feature_offset + width) -=
+                        static_cast<Precision>(scalar_self)
+                        * sources(node, source_offset);
+                    if (receiver_components == 4 && source_components == 4) {
+                        for (int component = 0; component < 3; ++component) {
+                            const std::int64_t feature = widths
+                                + width * 3 + component;
+                            output_features(node, feature_offset + feature) -=
+                                static_cast<Precision>(vector_self)
+                                * sources(node, source_offset + 1 + component);
+                        }
+                    }
+                });
+        }
+    }
+    if (resident && !include_energy_self_interaction
+        && resident_forward_energies != nullptr) {
+        const double scalar_self = self_constant(
+            0, source_sigma, source_sigma, false);
+        const double vector_self = source_components == 4
+            ? self_constant(1, source_sigma, source_sigma, false)
+            : 0.0;
+        const auto sources = *resident_sources;
+        const auto output_energies = *resident_forward_energies;
+        using EnergyPolicy = Kokkos::TeamPolicy<execution_space>;
+        using EnergyMember = typename EnergyPolicy::member_type;
+        Kokkos::parallel_for(
+            "POLAR particle-mesh chunked rev fwd energy self",
+            EnergyPolicy(execution_space_, active_channels, Kokkos::AUTO),
+            KOKKOS_LAMBDA(const EnergyMember& team) {
+                const std::int64_t channel = team.league_rank();
+                const std::int64_t offset = channel * source_components;
+                double correction = 0.0;
+                Kokkos::parallel_reduce(
+                    Kokkos::TeamThreadRange(team, nodes),
+                    [=](const std::int64_t node, double& sum) {
+                        const double scalar = sources(node, offset);
+                        sum += 0.5 * scalar_self * scalar * scalar;
+                        if (source_components == 4) {
+                            for (int component = 0; component < 3; ++component) {
+                                const double src = sources(
+                                    node, offset + 1 + component);
+                                sum += 0.5 * vector_self * src * src;
+                            }
+                        }
+                    }, correction);
+                Kokkos::single(Kokkos::PerTeam(team), [=]() {
+                    output_energies(channel) -= correction;
+                });
+            });
+    }
+
+    // Apply reverse self-interaction terms to source adjoints.
+    if (feature_seed_active && !include_feature_self_interaction) {
+        for (std::int64_t width = 0; width < widths; ++width) {
+            const double scalar_self = self_constant(0, source_sigma,
+                receiver_sigmas[static_cast<std::size_t>(width)], true);
+            const double vector_self = receiver_components == 4
+                ? self_constant(1, source_sigma,
+                    receiver_sigmas[static_cast<std::size_t>(width)], true)
+                : 0.0;
+            if (!resident) {
+                for (std::int64_t node = 0; node < nodes; ++node) {
+                    for (std::int64_t channel = 0;
+                        channel < active_channels; ++channel) {
+                        const std::int64_t source_offset =
+                            channel * source_components;
+                        const std::int64_t feature_offset =
+                            channel * feature_dimension;
+                        result.source_multipole_adjoints[
+                            static_cast<std::size_t>(
+                                node * source_lanes + source_offset)] -=
+                            scalar_self * feature_seeds[
+                                static_cast<std::size_t>(node * feature_lanes
+                                    + feature_offset + width)];
+                        if (source_components == 4
+                            && receiver_components == 4) {
+                            for (int component = 0; component < 3; ++component) {
+                                const std::int64_t feature = widths
+                                    + width * 3 + component;
+                                result.source_multipole_adjoints[
+                                    static_cast<std::size_t>(node * source_lanes
+                                        + source_offset + 1 + component)] -=
+                                    vector_self * feature_seeds[
+                                        static_cast<std::size_t>(
+                                            node * feature_lanes
+                                            + feature_offset + feature)];
+                            }
+                        }
+                    }
+                }
+            } else {
+                const auto seed_view = *resident_feature_seeds;
+                const auto output_source = *resident_source_adjoints;
+                Kokkos::parallel_for(
+                    "POLAR particle-mesh chunked resident feature self rev",
+                    Kokkos::RangePolicy<execution_space>(
+                        execution_space_, 0, channel_elements),
+                    KOKKOS_LAMBDA(const std::int64_t element) {
+                        const std::int64_t node = element / active_channels;
+                        const std::int64_t channel = element % active_channels;
+                        const std::int64_t source_offset =
+                            channel * source_components;
+                        const std::int64_t feature_offset =
+                            channel * feature_dimension;
+                        output_source(node, source_offset) -=
+                            static_cast<Precision>(scalar_self)
+                            * seed_view(node, feature_offset + width);
+                        if (source_components == 4
+                            && receiver_components == 4) {
+                            for (int component = 0; component < 3; ++component) {
+                                const std::int64_t feature = widths
+                                    + width * 3 + component;
+                                output_source(
+                                    node, source_offset + 1 + component) -=
+                                    static_cast<Precision>(vector_self)
+                                    * seed_view(node, feature_offset + feature);
+                            }
+                        }
+                    });
+            }
+        }
+    }
+    if (energy_seed_active && !include_energy_self_interaction) {
+        const double scalar_self = self_constant(
+            0, source_sigma, source_sigma, false);
+        const double vector_self = source_components == 4
+            ? self_constant(1, source_sigma, source_sigma, false)
+            : 0.0;
+        if (!resident) {
+            for (std::int64_t node = 0; node < nodes; ++node) {
+                for (std::int64_t channel = 0;
+                    channel < active_channels; ++channel) {
+                    const std::int64_t offset = channel * source_components;
+                    const double seed =
+                        energy_seeds[static_cast<std::size_t>(channel)];
+                    result.source_multipole_adjoints[
+                        static_cast<std::size_t>(
+                            node * source_lanes + offset)] -=
+                        seed * scalar_self * source_multipoles[
+                            static_cast<std::size_t>(
+                                node * source_lanes + offset)];
+                    for (int component = 0; component < source_components - 1;
+                        ++component) {
+                        result.source_multipole_adjoints[
+                            static_cast<std::size_t>(node * source_lanes
+                                + offset + 1 + component)] -= seed * vector_self
+                            * source_multipoles[static_cast<std::size_t>(
+                                node * source_lanes + offset + 1 + component)];
+                    }
+                }
+            }
+        } else {
+            const auto seed_view = *resident_energy_seeds;
+            const auto source_view = *resident_sources;
+            const auto output_source = *resident_source_adjoints;
+            Kokkos::parallel_for(
+                "POLAR particle-mesh chunked resident energy self rev",
+                Kokkos::RangePolicy<execution_space>(
+                    execution_space_, 0, channel_elements),
+                KOKKOS_LAMBDA(const std::int64_t element) {
+                    const std::int64_t node = element / active_channels;
+                    const std::int64_t channel = element % active_channels;
+                    const std::int64_t offset = channel * source_components;
+                    const double seed = seed_view(channel);
+                    output_source(node, offset) -= static_cast<Precision>(
+                        seed * scalar_self * source_view(node, offset));
+                    for (int component = 0; component < source_components - 1;
+                        ++component) {
+                        output_source(node, offset + 1 + component) -=
+                            static_cast<Precision>(seed * vector_self
+                                * source_view(node, offset + 1 + component));
+                    }
+                });
+        }
+    }
+
+    execution_space_.fence("POLAR particle-mesh chunked reverse outputs");
+    if (resident) {
         ++resident_completion_fences_;
     }
     return result;
