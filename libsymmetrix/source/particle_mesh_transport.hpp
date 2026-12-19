@@ -15,6 +15,7 @@
 #include <type_traits>
 #include <utility>
 
+#include "particle_mesh_collective.hpp"
 #include "particle_mesh_geometry.hpp"
 #include "particle_mesh_stencil.hpp"
 #include "particle_mesh_storage.hpp"
@@ -198,9 +199,22 @@ public:
         const groups_view& groups = groups_view(),
         std::int32_t selected_group = 0);
 
+    void set_collective(std::shared_ptr<MeshCollective<Float>> collective)
+    {
+        if (collective_ != collective) {
+            distributed_.reset();
+            collective_ = std::move(collective);
+        }
+    }
+
     void transform_forward()
     {
         require_reserved("the forward transform");
+        if (collective_) {
+            prepare_transforms();
+            distributed_->transform(storage_, FftPlanRole::forward_r2c);
+            return;
+        }
         plans_.acquire(storage_, FftPlanRole::forward_r2c);
         plans_.execute(storage_, FftPlanRole::forward_r2c);
     }
@@ -208,6 +222,13 @@ public:
     void prepare_transforms()
     {
         require_reserved("transform preparation");
+        if (collective_) {
+            const auto shape = *storage_.shape();
+            if (!distributed_ || distributed_->shape() != shape) {
+                distributed_ = build_distributed_fft(execution_space_, shape, collective_);
+            }
+            return;
+        }
         plans_.acquire(storage_, FftPlanRole::forward_r2c);
         plans_.acquire(storage_, FftPlanRole::inverse_c2r);
     }
@@ -215,6 +236,11 @@ public:
     void transform_inverse()
     {
         require_reserved("the inverse transform");
+        if (collective_) {
+            prepare_transforms();
+            distributed_->transform(storage_, FftPlanRole::inverse_c2r);
+            return;
+        }
         plans_.acquire(storage_, FftPlanRole::inverse_c2r);
         plans_.execute(storage_, FftPlanRole::inverse_c2r);
     }
@@ -309,6 +335,8 @@ private:
     execution_space execution_space_;
     MeshStorage<Float> storage_;
     FftPlanDomain<Float> plans_;
+    std::shared_ptr<MeshCollective<Float>> collective_;
+    std::unique_ptr<DistributedFft<Float>> distributed_;
     ParticleStencil<Float> stencil_;
     ReciprocalGridDeviceView<Float> grid_;
     std::int64_t particles_ = 0;

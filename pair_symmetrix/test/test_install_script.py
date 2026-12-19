@@ -10,6 +10,7 @@ PAIR_SOURCES = (
     "pair_symmetrix_mace_polar_kokkos.h",
     "pair_symmetrix_mace_polar_kokkos.cpp",
     "pair_symmetrix_mace_polar_admission.hpp",
+    "polar_mesh_mpi.hpp",
 )
 RETIRED_PAIR_SOURCES = (
     "pair_symmetrix_mace.h",
@@ -51,7 +52,7 @@ def test_installer_is_location_independent_and_idempotent(tmp_path):
     for source in PAIR_SOURCES:
         destination = (
             lammps / "src" / "KOKKOS" / source
-            if "kokkos" in source or source.endswith("_admission.hpp")
+            if "kokkos" in source or source.endswith(".hpp")
             else lammps / "src" / source
         )
         assert destination.is_symlink()

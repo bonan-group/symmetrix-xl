@@ -175,6 +175,8 @@ NATIVE_UNPREFIXED = frozenset(
         "multivariate_polynomial_kokkos.hpp",
         "neighbor_graph_kokkos.cpp",
         "neighbor_graph_kokkos.hpp",
+        "particle_mesh_collective.hpp",
+        "particle_mesh_distributed.cpp",
         "particle_mesh_geometry.hpp",
         "particle_mesh_stencil.hpp",
         "particle_mesh_storage.cpp",
