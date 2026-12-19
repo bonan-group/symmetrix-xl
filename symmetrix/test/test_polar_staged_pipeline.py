@@ -902,7 +902,10 @@ def test_polar_pipeline_transaction(compact_polar_backbone, dtype):
 
 
 @pytest.mark.parametrize("dtype", ("float64", "float32"))
-def test_staged_polar_tiled_seeded_reverse(compact_polar_backbone, dtype):
+@pytest.mark.parametrize(
+    "policy", ["full-retention-v1", "retain-interaction-v1", "recompute-v1"]
+)
+def test_staged_polar_tiled_seeded_reverse(compact_polar_backbone, dtype, policy):
     path, depth = compact_polar_backbone
     properties = ["energy", "forces", "stress", "dipole"]
     whole = _calculate(path, staged=False, dtype=dtype, properties=properties)
@@ -912,7 +915,7 @@ def test_staged_polar_tiled_seeded_reverse(compact_polar_backbone, dtype):
         dtype=dtype,
         properties=properties,
         use_tiled_execution=True,
-        execution_staged={"tile_rows": 2, "node_state_policy": "recompute-v1"},
+        execution_staged={"tile_rows": 2, "node_state_policy": policy},
     )
     # Three receivers span one full tile and a one-row tail. The reverse
     # has to consume both tiles after the graph-wide charge updates.
