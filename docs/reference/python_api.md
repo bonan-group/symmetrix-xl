@@ -672,8 +672,9 @@ as its one implicit candidate, so the report is never an empty plan.
 
 MH0 compact radial and MH1 pair-spline evaluators retain prepared element-pair
 tables and assembled tables in memory. The caches belong to the evaluator and
-its staged calculator session. A species set is the sorted set of element
-types and is independent of atom count, ordering, and stoichiometry.
+its staged calculator session. MH0 element-pair keys are symmetric and MH1
+pair keys are directed. A species set is the sorted set of element types and
+is independent of atom count, ordering, and stoichiometry.
 
 ```python
 # Set limits for each cache, in bytes and entries.
@@ -692,9 +693,11 @@ The report includes `pair` and `set` statistics (hits, misses, evictions,
 entries, retained bytes, and configured limits). MH0 counts its native base and
 staged representations as separate assembled entries. MH1 counts its native
 assembled tables and, for the ASE staged calculator, also reports a
-`launch_set` cache of converted tables with the same assembled limits.
-Active tables required by an evaluation are kept alive independently of these
-retention budgets. The caches are released with their owning evaluator or calculator.
+`launch_set` cache of converted tables with its own assembled-cache budget.
+The configured set limits apply independently to both MH1 stores, so each
+can retain up to the requested number of entries and bytes. Active tables
+required by an evaluation are kept alive independently of these retention
+budgets. The caches are released with their owning evaluator or calculator.
 
 ## Alchemical Message Mixing
 
@@ -916,26 +919,26 @@ with no alias.
 
 - `mace` — the foundation cursor family declared by `MACE`, `MACEField`, and
   `MACELES`: `state_policy`, `stage_variants`, `compile_policy`,
-  `policy_cell`, `deterministic`, `r1_schedule`, `autotune`. `stage_variants`, `compile_policy`, and
-  `policy_cell` are admission knobs of the staged bundle and have no
-  calculator keyword of their own.
+  `policy_cell`, `deterministic`, `r1_schedule`, `autotune`.
+  `stage_variants`, `compile_policy`, and `policy_cell` are admission knobs
+  of the staged bundle and have no calculator keyword of their own.
 - `mace_nonlinear` — the MH-1 cursor family declared by `MACE_Nonlinear` and
   mounted by `MACE_Polar`: `pipeline_walk`, `node_state_policy`,
   `node_arena_policy`, `tile_mode`, `tile_rows`, `l0_route`,
   `scratch_budget_bytes`.
 
 Each surface consumes only the keys it honors. `Symmetrix` honors
-`state_policy`, `deterministic`, `r1_schedule`, `autotune`, `pipeline_walk`, `node_state_policy`,
-`node_arena_policy`, `tile_mode`, `tile_rows`, `l0_route`, and
+`state_policy`, `deterministic`, `r1_schedule`, `autotune`, `pipeline_walk`,
+`node_state_policy`, `node_arena_policy`, `tile_mode`, `tile_rows`, `l0_route`, and
 `scratch_budget_bytes`.
 It derives `stage_variants`, `compile_policy`, and `policy_cell` from the
 model's artifact recipe, so an explicitly supplied one of those three is a
 `ValueError` naming the key and `Pipeline`'s `staged` mapping, the surface
 that honors them. `Pipeline` honors `state_policy`, `node_state_policy`,
 `tile_mode`, `tile_rows`, `l0_route`, `stage_variants`, `compile_policy`,
-`policy_cell`, `r1_schedule`, `autotune`, and `deterministic`, threading them into every session it
-prepares; it never consumes `pipeline_walk`, `node_arena_policy`, or
-`scratch_budget_bytes`, so an explicitly supplied one of those three is a
+`policy_cell`, `r1_schedule`, `autotune`, and `deterministic`, threading them
+into every session it prepares; it never consumes `pipeline_walk`,
+`node_arena_policy`, or `scratch_budget_bytes`, so an explicitly supplied one of those three is a
 `ValueError` naming the key and the calculator's `execution_staged` mapping,
 the surface that honors them. No staged key is accepted and ignored.
 

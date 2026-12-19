@@ -51,6 +51,12 @@ thread count, sampling protocol, and optional MACE-Torch correctness check.
 On Apple silicon, `--metal` runs the GPU stages on the Metal backend and
 reports the device and the stages it executes.
 
+Radial-stage autotuning is available through the Python `Symmetrix` and
+`Pipeline` interfaces. The calculator also exposes radial table-cache
+controls. See {doc}`/reference/python_api` and {doc}`/user/execution` for
+configuration and reports. The schedule measurements run during evaluation,
+after artifact preparation.
+
 ## Prepare execution artifacts
 
 Use a compact JSON exported for the model you will run. For example, preview
@@ -63,10 +69,11 @@ symmetrix prepare model.json --stages --backend host --precision float32
 
 `--stages` selects the foundation bundle for supported `MACE` (MH0),
 `MACEField`, and `MACELES` models. It selects the MH1 stage set for
-`MACE_Nonlinear` and the backbone stage set for two-layer `MACE_Polar`.
+`MACE_Nonlinear` and the backbone stage set for `MACE_Polar`.
 One-layer foundation bundles have five stages, two-layer foundation bundles
-have nine, and the MH1 backbone has seventeen prepared stages plus a native
-interlude. Without `--stages`, the command prepares the selected whole-module
+have nine, and MH1 backbones have nine, seventeen, or twenty-five prepared
+stages for one, two, or three interactions, plus native interludes.
+Without `--stages`, the command prepares the selected whole-module
 artifact for standard MACE or the MH1 host plugin. Families with retained
 routes outside those defaults report the route in the refusal.
 

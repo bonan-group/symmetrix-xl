@@ -875,6 +875,74 @@ receivers and grow only by the inverse row map, four bytes per feature node.
 Two-layer staged refuses this shape by name until its hidden-state exchange
 exists.
 
+## Radial stage tuning and table reuse
+
+For two-layer MH0 CUDA FP32 staged execution, opt in to autotuning with the
+calculator's staged options.
+
+```python
+from symmetrix import Symmetrix
+
+calc = Symmetrix(
+    "model.json",
+    dtype="float32",
+    execution_pipeline="staged",
+    execution_staged={"autotune": True},
+)
+atoms.calc = calc
+atoms.get_forces()
+print(calc.autotune_report())
+```
+
+The tuner measures R0 and R1 forward and reverse independently and checks each
+candidate's numerical agreement. R0 varies the number of edges staged at
+once. R1 also varies block or warp ownership, inner-loop unrolling, and
+angular partitioning. To tune only R0, pass
+`execution_staged={"autotune": ["r0_forward", "r0_reverse"]}`.
+With deterministic execution, select forward stages explicitly to preserve the
+deterministic reverse variants.
+
+Use a representative structure for the first evaluation. Each selected stage
+tunes on its first nonempty launch window, which may be one tile of a larger
+evaluation. The initial call can take longer and needs temporary output
+storage for numerical comparison. Subsequent evaluations reuse the selected
+configuration. A new process also reuses a valid decision stored under
+`schedules/` in its JIT cache. The decision is architecture- and
+artifact-specific and is currently shared across different atom counts,
+species sets, and neighbor degrees. Choose a fresh `SYMMETRIX_JIT_CACHE`
+if a substantially different workload warrants retuning.
+
+The default staged recipe is unchanged; autotuning occurs only when requested
+through the staged options or the corresponding stage variants. For manual R1
+schedule selection, candidate details, and cache diagnostics, see
+{doc}`/reference/python_api`.
+
+For composition-changing workloads such as structure screening, reuse one
+calculator for the same model. MH0 compact radial evaluators and MH1
+pair-spline evaluators retain recently prepared element-pair and assembled
+species-set tables. MH0 shares symmetric pairs, and MH1 uses directed pairs.
+Changing positions or atom counts with the same active species can reuse the
+tables. Revisiting a set or adding a species also benefits from previously
+retained pairs.
+
+```python
+print(calc.radial_table_cache_report())
+calc.set_radial_table_cache_limits(
+    max_pair_bytes=256 * 1024**2,
+    max_pair_entries=1024,
+    max_set_bytes=128 * 1024**2,
+    max_set_entries=4,
+)
+```
+
+These are the default limits. Least-recently-used entries are evicted as
+needed. Set the byte or entry limit of a cache to zero to disable its
+retention. Active evaluation storage stays alive independently of the cache
+limits. MH1 staged two-layer calculators also retain converted launch tables
+under an independent assembled-cache budget. Numerical radial tables are held
+in memory for the lifetime of their owner. The JIT cache stores compiled
+artifacts and tuning decisions across processes.
+
 ## Staged source-keyed preparation
 
 Runtime JIT is the primary staged lifecycle. Each generated stage source is
@@ -882,8 +950,9 @@ identified by the SHA-256 of the semantic generated source: the exact source
 with exactly one delimited, query-only metadata block removed. No bundle key,
 request key, model-file hash, or path participates. MH0 has five stage sources
 for a one-interaction model and nine for a two-interaction model. MH1 has
-seventeen. Identical semantic source reuses an existing artifact, and changed
-semantic source produces a different key.
+nine, seventeen, or twenty-five for one, two, or three interactions,
+respectively. Identical semantic source reuses an existing artifact, and
+changed semantic source produces a different key.
 
 Resolution is independent per stage and ordered: explicitly requested
 source-retaining roots, installed source-free package roots, the user stage
