@@ -918,8 +918,8 @@ def project_product_tree(
     fallback for the folded table.
     """
 
-    if int(layer) not in (0, 1):
-        raise ValueError("the staged tree contract covers layers 0 and 1")
+    if not 0 <= int(layer) < min(3, len(model_data["products"])):
+        raise ValueError("staged tree layer is outside the model depth")
     try:
         symmetric = model_data["products"][int(layer)]["symmetric_contractions"]
     except (KeyError, TypeError, IndexError) as error:

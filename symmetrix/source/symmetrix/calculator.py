@@ -1114,7 +1114,9 @@ class Symmetrix(Calculator):
         is available as :attr:`execution_plan` after graph preparation.
     use_tiled_execution : bool, default=False
         Permit capacity planning to select bounded tiled workspace execution.
-        For staged MACE_Nonlinear this requests the native node tile grid.
+        For staged MACE_Nonlinear and MACE_Polar this requests the native
+        node tile grid. Polar retains the full graph for its global updates
+        and uses the unfactored staged first layer for tiled reverse.
         Pin its row count with execution_staged={"tile_rows": ...}.
         For staged standard MACE this selects the tiled foundation walk.
         Whole-module planning may still choose an untiled plan.
@@ -1784,6 +1786,7 @@ class Symmetrix(Calculator):
         self.neighbor_cache_geometry_update_count = 0
         self.neighbor_cache_host_geometry_materialization_count = 0
         self.neighbor_graph_backend = "unresolved"
+        self._pipeline_neighbor_backend = None
         self._execution_native_geometry_identity = None
         self._execution_native_cell_identity = None
         self._execution_graph_identity = None
@@ -2209,7 +2212,7 @@ class Symmetrix(Calculator):
         mh1_tiled_request = (
             self.use_tiled_execution
             and self.execution_pipeline == _EXECUTION_PIPELINE_STAGED
-            and self._native_model_type == "MACE_Nonlinear"
+            and self._native_model_type in ("MACE_Nonlinear", "MACE_Polar")
         )
         if mh1_tiled_request:
             if self.mh1_pipeline_walk != _MH1_WALK_NATIVE:
@@ -2710,11 +2713,19 @@ class Symmetrix(Calculator):
         backend = _policy_backend_key(True)
 
         if family in ("MACE_Nonlinear", "MACE_Polar"):
-            if self.use_tiled_execution and family == "MACE_Polar":
+            if (
+                family == "MACE_Nonlinear"
+                and self.mh1_pipeline_walk == _MH1_WALK_PYTHON
+                and len(model_data["interactions"]) != 2
+            ):
                 raise PolicyAdmissionError(
-                    "use_tiled_execution=True is unavailable for the staged "
-                    "MACE_Polar backbone transaction"
+                    "The Python reference walk requires two MH1 interactions. "
+                    "Use the native staged walk for one or three interactions."
                 )
+            if family == "MACE_Polar" and self.execution_mh1_tile_mode == "tiled":
+                if self.mh1_pipeline_walk != _MH1_WALK_NATIVE:
+                    raise ValueError("Tiled Polar requires the native MH1 walk")
+                self.execution_mh1_l0_route = "legacy"
             if self.execution_deterministic:
                 # The MH-1 stage set has no deterministic variants, and the
                 # ordered finalize/stress fold is an MH-0 staged selection.
@@ -5771,7 +5782,10 @@ class Symmetrix(Calculator):
             device_builder = getattr(
                 self.evaluator, "_prepare_periodic_factorized_graph", None
             )
-            neighbor_backend = _neighbor_backend_request()
+            neighbor_backend = (
+                getattr(self, "_pipeline_neighbor_backend", None)
+                or _neighbor_backend_request()
+            )
             # The native periodic builder prepares only the direct-profile
             # source schedule. A stateful profile (the factorized observer or
             # execution parameter gradients) reads the stateful schedule, which
@@ -6469,7 +6483,7 @@ class Symmetrix(Calculator):
                     + ", ".join(missing)
                 )
             stage_requests = []
-            for stage in mh1_pipeline_artifact_stages():
+            for stage in mh1_pipeline_artifact_stages(packet_extents["layers"]):
                 record = dict(prepared["stages"][stage])
                 record.setdefault(
                     "artifact_sha256",
@@ -6526,13 +6540,14 @@ class Symmetrix(Calculator):
             self.staged_recipe,
             len(prepared["stages"]),
         )
-        # A mounted family keeps its own route: the bundle is its backbone's
-        # stage set, and its own native transaction consumes it, so the MH-1
-        # compute dispatch stays off and nothing about its default changes.
-        self._mh1_pipeline_active = (
-            self._native_model_type not in _STAGE_BUNDLE_MOUNTED_FAMILIES
+        # The lockstep cursor exposes two layers. Other depths are owned
+        # directly by the native evaluator, as is the Polar transaction.
+        self._polar_pipeline_active = (
+            self._native_model_type in _STAGE_BUNDLE_MOUNTED_FAMILIES
         )
-        self._polar_pipeline_active = not self._mh1_pipeline_active
+        self._mh1_pipeline_active = (
+            not self._polar_pipeline_active and packet_extents["layers"] == 2
+        )
         self._mh1_pipeline_records = prepared["stages"]
         self._mh1_pipeline_model_data = model_data
         self._mh1_pipeline_target = target
@@ -6546,18 +6561,20 @@ class Symmetrix(Calculator):
         from .mh1_pipeline_topology import mh1_pipeline_artifact_stages
 
         self._mh1_pipeline_prepared = _pipeline_artifacts.admitted_mh1_artifacts(
-            mh1_pipeline_artifact_stages(), prepared["stages"], cache_root=None
+            mh1_pipeline_artifact_stages(packet_extents["layers"]),
+            prepared["stages"],
+            cache_root=None,
         )
         self._mh1_pipeline_packet_extents = packet_extents
         self._retire_mh1_session()
-        if self._native_model_type in _STAGE_BUNDLE_MOUNTED_FAMILIES:
-            # A derived family mounts this bundle as its backbone's stages and
-            # drives the walk from its own native transaction, so no Python
-            # walk preparation or driver belongs on this route: the native
-            # composition derives every width from the loaded bundle. The
-            # selection is still explicit, and a missing bundle has already
-            # failed above.
+        if not self._mh1_pipeline_active:
+            # Native staged execution requires the loaded bundle. No Python
+            # reference walk or cursor session is involved on these paths.
             self.evaluator.set_mh1_pipeline_walk(_MH1_WALK_NATIVE)
+            if self.execution_mh1_tile_mode == "tiled":
+                self.evaluator._configure_mh1_walk_tiling(
+                    self.execution_mh1_tile_rows, self.execution_mh1_node_state_policy
+                )
             if self.evaluator.mh1_pipeline_walk != _MH1_WALK_NATIVE:
                 raise RuntimeError(
                     "the evaluator did not retain the native stage walk the "
@@ -6729,8 +6746,16 @@ class Symmetrix(Calculator):
                 f"Model does not support atomic numbers {unsupported}. "
                 f"Supported atomic numbers are {mace_atomic_numbers}."
             )
-        neighbor_backend = _neighbor_backend_request()
-        if self.neighbor_skin > 0.0 or native_geometry:
+        neighbor_backend = (
+            getattr(self, "_pipeline_neighbor_backend", None)
+            or _neighbor_backend_request()
+        )
+        # Polar always binds a prepared graph, even at the exact cutoff.
+        if (
+            self.neighbor_skin > 0.0
+            or native_geometry
+            or getattr(self, "_native_model_type", "MACE") == "MACE_Polar"
+        ):
             if neighbor_backend == "kokkos" and self.neighbor_skin <= 0.0:
                 raise RuntimeError(
                     "SYMMETRIX_NEIGHBOR_BACKEND=kokkos requires a positive "

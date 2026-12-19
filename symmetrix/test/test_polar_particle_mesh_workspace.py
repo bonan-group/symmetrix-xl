@@ -976,8 +976,12 @@ def test_polar_l1_pme_reverse_source_and_position_adjoints_match_finite_differen
         ("float64", 2, True, False),
     ),
 )
+@pytest.mark.parametrize(
+    "previous_nodes", [0, 5], ids=["fresh", "shrink-after-migration"]
+)
 def test_polar_l1_pme_resident_reverse_matches_diagnostic_reverse(
     native,
+    previous_nodes,
     precision,
     active_channels,
     include_feature_self,
@@ -1000,6 +1004,9 @@ def test_polar_l1_pme_resident_reverse_matches_diagnostic_reverse(
     energy_seeds = np.array([0.43, -0.19], dtype=np.float64)[:active_channels]
     host_workspace = _workspace(native, precision=precision, receiver_widths=2)
     resident_workspace = _workspace(native, precision=precision, receiver_widths=2)
+    if previous_nodes:
+        host_workspace.reserve(18, 18, 18, previous_nodes, 6)
+        resident_workspace.reserve(18, 18, 18, previous_nodes, 6)
     arguments = (
         positions,
         sources,

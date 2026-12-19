@@ -135,6 +135,13 @@ struct ReciprocalGridDeviceView {
     Kokkos::View<double*> k_norm;
     Kokkos::View<Float*> deconvolution;
     Kokkos::View<Float*> hermitian_weight;
+    std::int64_t pencil_start = -1;
+
+    KOKKOS_INLINE_FUNCTION std::int64_t global_bin(std::int64_t local) const
+    {
+        if (pencil_start < 0) return local;
+        return (local % nx) * (ny * spectrum_extent) + pencil_start + local / nx;
+    }
 };
 
 template <typename ExecutionSpace, typename Float>
@@ -150,15 +157,15 @@ void prepare_reciprocal_grid(
         KOKKOS_LAMBDA(const std::int64_t bin) {
             double wave[3];
             wave_vector(
-                bin, grid.nx, grid.ny, grid.spectrum_extent, grid.cell_inverse, wave);
+                grid.global_bin(bin), grid.nx, grid.ny, grid.spectrum_extent, grid.cell_inverse, wave);
             double norm = 0.0;
             for (const double component : wave) {
                 norm += component * component;
             }
             grid.k_norm(bin) = Kokkos::sqrt(norm);
 
-            const std::int64_t i = bin / (grid.ny * grid.spectrum_extent);
-            const std::int64_t rest = bin % (grid.ny * grid.spectrum_extent);
+            const std::int64_t i = grid.global_bin(bin) / (grid.ny * grid.spectrum_extent);
+            const std::int64_t rest = grid.global_bin(bin) % (grid.ny * grid.spectrum_extent);
             const std::int64_t j = rest / grid.spectrum_extent;
             const std::int64_t k = rest % grid.spectrum_extent;
             const std::int64_t miller[3] = {

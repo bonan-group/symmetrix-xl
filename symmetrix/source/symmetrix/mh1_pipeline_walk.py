@@ -64,7 +64,6 @@ from .mh1_pipeline_stages import (
     _message_render_payload,
     _node_program_render_payload,
     _radial_render_payload,
-    _readout_render_payload,
     get_stage_spec,
 )
 
@@ -1624,53 +1623,62 @@ def _readout_l0_block(descriptor):
 
 
 def readout_pack(model_data):
-    """Both layers' COMPOSED readout packs (M2.2).
+    """Project the scalar heads independently of stage bundle admission.
 
-    Layer 0's arena is `q = readout_1_weights_for_M0` `[CN]`; layer 1's is
-    `U^T` `[CN][H]`, `V^T` `[CN][H]`, `B` `[T][H]`, optionally `Wmid` `[H][H]`
-    and `bmid` `[H]` for the NonLinearBiasReadoutBlock, then `w2` `[H]` and the
-    bare SiLU constant `c` `[1]`. The layer output widths are still the
-    descriptor input dimensions (the full l-major M0/M1 buffers the readout
-    reads).
+    Linear heads accumulate one vector per product. The nonlinear head, when
+    present, takes a matrix from each product plus one bias row per species.
     """
 
-    payload = _readout_render_payload(model_data)
-    linear0 = payload["readouts"][0]["descriptor"]["linear"]
-    linear1 = payload["readouts"][1]["descriptor"]["linear_1"]
-    has_mid = "linear_mid" in payload["readouts"][1]["descriptor"]
-    cn = int(_readout_l0_block(linear0)["multiplicity"])
-    hidden = int(linear1["dimensions"]["output"])
-    species = int(payload["species"])
-    if cn <= 0 or hidden <= 0 or species <= 0:
+    from .mace_nonlinear_execution_contract import _readout_descriptor
+
+    depth = len(model_data["interactions"])
+    if not 1 <= depth <= 3 or len(model_data["readouts"]) != depth:
+        raise ValueError("MH1 readout requires one head per layer at depth 1 to 3")
+    descriptors = [
+        _readout_descriptor(
+            index, definition, last=index == depth - 1, allow_linear_final=depth == 1
+        )
+        for index, definition in enumerate(model_data["readouts"])
+    ]
+    linears = [
+        descriptor["linear"] if "linear" in descriptor else descriptor["linear_1"]
+        for descriptor in descriptors
+    ]
+    channels = {int(_readout_l0_block(linear)["multiplicity"]) for linear in linears}
+    if len(channels) != 1 or "linear" not in descriptors[0]:
+        raise ValueError(
+            "MH1 readout requires a linear first head and tied scalar widths"
+        )
+    cn = channels.pop()
+    has_mid = "linear_mid" in descriptors[-1]
+    species = len(model_data["model_indices"])
+    hidden = int(linears[-1]["dimensions"]["output"]) if depth > 1 else 0
+    if cn <= 0 or species <= 0 or (depth > 1 and hidden <= 0):
         raise ValueError("MH1 composed readout dimensions must be positive")
-    layer1_count = (
-        2 * cn * hidden
-        + species * hidden
-        + (hidden * hidden + hidden if has_mid else 0)
-        + hidden
-        + 1
-    )
+    layers = [
+        {
+            "linear": {
+                "input_dimension": int(linear["dimensions"]["input"]),
+                "output_dimension": int(linear["dimensions"]["output"]),
+            },
+            "parameter_count": cn,
+        }
+        for linear in linears
+    ]
+    if depth > 1:
+        layers[-1]["parameter_count"] = (
+            depth * cn * hidden
+            + species * hidden
+            + (hidden * hidden + hidden if has_mid else 0)
+            + hidden
+            + 1
+        )
     return {
         "cn": cn,
         "hidden": hidden,
         "species": species,
         "has_mid": has_mid,
-        "layers": [
-            {
-                "linear": {
-                    "input_dimension": int(linear0["dimensions"]["input"]),
-                    "output_dimension": int(linear0["dimensions"]["output"]),
-                },
-                "parameter_count": cn,
-            },
-            {
-                "linear": {
-                    "input_dimension": int(linear1["dimensions"]["input"]),
-                    "output_dimension": int(linear1["dimensions"]["output"]),
-                },
-                "parameter_count": layer1_count,
-            },
-        ],
+        "layers": layers,
     }
 
 
@@ -1963,57 +1971,18 @@ def _layer_output_width(model_data, layer):
 
 
 def packed_readout_parameters(model_data, *, precision="float32"):
-    """The model-static composed readout parameters (M2.2).
-
-    Layer 0 carries ``q = readout_1_weights_for_M0``; layer 1 carries the
-    transposed ``U``/``V`` tables, the species ``B`` table, optionally the
-    ``linear_mid`` weight ``[H×H]`` and bias ``[H]`` for the
-    ``NonLinearBiasReadoutBlock``, then ``readout_2_weights_2`` and the bare
-    SiLU constant. Every table is model data (the reducer emits it once) and
-    follows the pipeline precision; no composed table is rebuilt per evaluation.
-    """
+    """Cast the native composed arenas once, including folded mid weights."""
 
     pack = readout_pack(model_data)
     dtype = _pipeline_scalar_dtype(precision)
     reduced = _reduced_model_arrays(model_data)
-    cn = int(pack["cn"])
-    hidden = int(pack["hidden"])
-    species = int(pack["species"])
-    layer0 = np.asarray(reduced["readout_1_weights_for_M0"], dtype=dtype).reshape(cn)
-    u_transposed = (
-        np.asarray(reduced["U"], dtype=np.float64).reshape(hidden, cn).T.copy()
-    )
-    v_transposed = (
-        np.asarray(reduced["V"], dtype=np.float64).reshape(hidden, cn).T.copy()
-    )
-    bias = np.asarray(reduced["B"], dtype=dtype).reshape(species, hidden)
-    second = np.asarray(reduced["readout_2_weights_2"], dtype=dtype).reshape(hidden)
-    constant = np.asarray(reduced["readout_2_scale_factor"], dtype=dtype).reshape(1)
-    # Bias class: splice Wmid [H×H] then bmid [H] between B and w2.
-    payload = _readout_render_payload(model_data)
-    has_mid = "linear_mid" in payload["readouts"][1]["descriptor"]
-    mid_parts: list[np.ndarray] = []
-    if has_mid:
-        readout1_def = model_data["readouts"][1]
-        linear_mid = readout1_def["linear_mid"]
-        wmid = np.asarray(linear_mid["weight"]["values"], dtype=dtype).reshape(
-            hidden, hidden
-        )
-        bmid = np.asarray(linear_mid["bias"]["values"], dtype=dtype).reshape(hidden)
-        mid_parts = [wmid.reshape(-1), bmid]
-    layer1 = np.concatenate(
-        (
-            u_transposed.astype(dtype).reshape(-1),
-            v_transposed.astype(dtype).reshape(-1),
-            bias.reshape(-1),
-            *mid_parts,
-            second,
-            constant,
-        )
-    )
-    assert layer0.size == int(pack["layers"][0]["parameter_count"])
-    assert layer1.size == int(pack["layers"][1]["parameter_count"])
-    return pack, [layer0, layer1]
+    arenas = []
+    for index, layer in enumerate(pack["layers"]):
+        values = np.array(reduced[f"layer_{index}.readout"], dtype=dtype, copy=True)
+        if values.size != layer["parameter_count"]:
+            raise ValueError(f"MH1 readout arena size mismatch at layer {index}")
+        arenas.append(values)
+    return pack, arenas
 
 
 def readout_energy_scale(model_data, *, precision="float32"):

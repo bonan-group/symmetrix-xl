@@ -301,15 +301,14 @@ struct Mh1PipelineForwardReport {
     // the stage's "resolve to num_edges" sentinel, so its receiver body runs
     // one block spanning all of the receiver's edges; layer 0 and the
     // factored r0 route keep the streamed 1024-edge blocks.
-    std::array<std::size_t, mh1_pipeline_layer_count>
-        radial_edge_block_size{};
+    std::vector<std::size_t> radial_edge_block_size = {0, 0};
     std::size_t node_program_launches = 0;
     // The tiled forward's own accounting (Task 3), per layer: the number of
     // `[first, first + rows)` tile launches of the h stage and the sum of
     // their rows. Both are zero in an untiled walk, where the one full-N
     // launch is counted by `node_program_launches`/`legacy_l0_h0_launches`.
-    std::array<std::size_t, mh1_pipeline_layer_count> tile_launches{};
-    std::array<std::size_t, mh1_pipeline_layer_count> tile_node_rows{};
+    std::vector<std::size_t> tile_launches = {0, 0};
+    std::vector<std::size_t> tile_node_rows = {0, 0};
     std::size_t up_interludes = 0;
     std::size_t up_validation_launches = 0;
     std::size_t linear_parameter_packs = 0;

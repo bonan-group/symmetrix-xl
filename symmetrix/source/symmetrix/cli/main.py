@@ -918,8 +918,9 @@ def main(argv=None):
         help=(
             "Prepare the model's staged bundle. Foundation: MACE (MH0), "
             "MACEField and MACELES. MH1 backbone: MACE_Nonlinear and "
-            "two-layer MACE_Polar. Check the family and backend precision "
-            "requirements; use --precision float32 for MACEField and MACELES."
+            "MACE_Polar with one to three interactions. Check the family and "
+            "backend precision requirements. Use --precision float32 for "
+            "MACEField and MACELES."
         ),
     )
     prepare.add_argument(

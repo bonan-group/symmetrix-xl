@@ -365,9 +365,9 @@ void bind_jit_codegen_core(py::module_& module)
                 symmetrix::mh1_pipeline::mh1_pipeline_layer_count;
             return result;
         });
-    module.def("_mh1_pipeline_sequence", [] {
-        return symmetrix::mh1_pipeline::mh1_pipeline_sequence_manifest().dump();
-    });
+    module.def("_mh1_pipeline_sequence", [](std::size_t layers) {
+        return symmetrix::mh1_pipeline::mh1_pipeline_sequence_manifest(layers).dump();
+    }, py::arg("layers") = 2);
     module.def("_mh1_pipeline_stage_kind", [](const std::string& name) {
         symmetrix::mh1_pipeline::Mh1StageKind kind{};
         if (!symmetrix::mh1_pipeline::mh1_stage_kind_from_name(name, kind))

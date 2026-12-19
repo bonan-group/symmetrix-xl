@@ -356,6 +356,7 @@ public:
                  Kokkos::View<Precision**,Kokkos::LayoutRight> input_2_adjoint,
                  Kokkos::View<Precision**,Kokkos::LayoutRight> weights_adjoint) const;
     // Adds source-node adjoints and overwrites both edge-adjoint outputs.
+    // A null source adjoint denotes a constant (species-indexed) input.
     bool try_reverse_from_nodes(
         Kokkos::View<const Precision**,Kokkos::LayoutRight> source_node_values,
         Kokkos::View<const int*> source_indices,

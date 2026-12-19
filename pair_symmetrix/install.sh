@@ -89,6 +89,10 @@ ln -sfn -- "$script_dir/pair_symmetrix_mace_kokkos.h" \
     "$lammps_dir/src/KOKKOS/pair_symmetrix_mace_kokkos.h"
 ln -sfn -- "$script_dir/pair_symmetrix_mace_kokkos.cpp" \
     "$lammps_dir/src/KOKKOS/pair_symmetrix_mace_kokkos.cpp"
+ln -sfn -- "$script_dir/polar_mesh_mpi.hpp" \
+    "$lammps_dir/src/KOKKOS/polar_mesh_mpi.hpp"
+ln -sfn -- "$script_dir/mh1_halo_plan.hpp" \
+    "$lammps_dir/src/KOKKOS/mh1_halo_plan.hpp"
 ln -sfn -- "$script_dir/pair_symmetrix_mace_polar_admission.hpp" \
     "$lammps_dir/src/KOKKOS/pair_symmetrix_mace_polar_admission.hpp"
 ln -sfn -- "$script_dir/pair_symmetrix_mace_polar_kokkos.h" \
@@ -163,6 +167,14 @@ function(symmetrix_add_lammps_library)
   set(SYMMETRIX_BUILD_SOURCE_CONTENT_SHA256 "$source_content_sha256")
   set(SYMMETRIX_BUILD_NATIVE_SOURCE_CONTENT_SHA256 "$native_source_content_sha256")
   add_subdirectory("$script_dir/../libsymmetrix" "\${CMAKE_BINARY_DIR}/libsymmetrix")
+  if(BUILD_MPI AND SYMMETRIX_PARTICLE_MESH_AVAILABLE)
+    add_executable(symmetrix_polar_mesh_mpi_test EXCLUDE_FROM_ALL
+        "$script_dir/test/polar_mesh_mpi.cpp")
+    target_include_directories(symmetrix_polar_mesh_mpi_test PRIVATE "$script_dir")
+    target_link_libraries(symmetrix_polar_mesh_mpi_test PRIVATE
+        symmetrix MPI::MPI_CXX Kokkos::kokkos)
+    target_compile_features(symmetrix_polar_mesh_mpi_test PRIVATE cxx_std_20)
+  endif()
 endfunction()
 symmetrix_add_lammps_library()
 target_include_directories(lammps BEFORE PRIVATE "$script_dir/../libsymmetrix/external/json/single_include")

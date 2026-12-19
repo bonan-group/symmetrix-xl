@@ -42,6 +42,7 @@ _WORKER = textwrap.dedent(
 
     model_path, output_path, repeat = sys.argv[1], sys.argv[2], int(sys.argv[3])
     dtype = sys.argv[4] if len(sys.argv) > 4 else "float32"
+    deterministic = len(sys.argv) > 5 and sys.argv[5] == "1"
     properties = ["energy", "energies", "forces", "stress"]
     atoms = Atoms(
         "OH2",
@@ -49,11 +50,15 @@ _WORKER = textwrap.dedent(
         cell=[12.0, 12.0, 12.0],
         pbc=True,
     ).repeat((repeat, 1, 1))
-    if dtype == "float64":
+    if dtype == "float64" or deterministic:
+        # Multi-worker bitwise comparisons need deterministic force/stress
+        # reduction so OpenMP atomic scatter order cannot introduce 1-ULP
+        # thread-schedule drift unrelated to host GEMM selection.
         calculator = Symmetrix(
             model_path,
-            dtype="float64",
+            dtype=dtype,
             execution_pipeline="staged",
+            execution_staged={"deterministic": True} if deterministic else None,
         )
     else:
         calculator = Symmetrix(
@@ -91,7 +96,14 @@ _WORKER = textwrap.dedent(
 
 
 def _run(
-    model_path, output_path, *, repeat=1, overrides=None, threads=1, dtype="float32"
+    model_path,
+    output_path,
+    *,
+    repeat=1,
+    overrides=None,
+    threads=1,
+    dtype="float32",
+    deterministic=False,
 ):
     environment = dict(os.environ)
     environment.update(
@@ -119,6 +131,7 @@ def _run(
             str(output_path),
             str(repeat),
             dtype,
+            "1" if deterministic else "0",
         ],
         capture_output=True,
         text=True,
@@ -236,12 +249,19 @@ def test_default_at_several_workers_matches_blas_and_is_repeatable(
         tmp_path / f"off-{workers}.json",
         overrides={"SYMMETRIX_HOST_GEMM_BLOCKED": "off"},
         threads=workers,
+        deterministic=True,
     )
     first = _run(
-        single_layer_path, tmp_path / f"default-{workers}-a.json", threads=workers
+        single_layer_path,
+        tmp_path / f"default-{workers}-a.json",
+        threads=workers,
+        deterministic=True,
     )
     second = _run(
-        single_layer_path, tmp_path / f"default-{workers}-b.json", threads=workers
+        single_layer_path,
+        tmp_path / f"default-{workers}-b.json",
+        threads=workers,
+        deterministic=True,
     )
 
     assert reference["blocked_selected"] is False
@@ -351,6 +371,7 @@ def test_fp64_staged_walk_ignores_forced_on_knob(two_layer_path, tmp_path):
         overrides={"SYMMETRIX_HOST_GEMM_BLOCKED": "off"},
         threads=2,
         dtype="float64",
+        deterministic=True,
     )
     forced = _run(
         two_layer_path,
@@ -358,6 +379,7 @@ def test_fp64_staged_walk_ignores_forced_on_knob(two_layer_path, tmp_path):
         overrides={"SYMMETRIX_HOST_GEMM_BLOCKED": "on"},
         threads=2,
         dtype="float64",
+        deterministic=True,
     )
     assert off["blocked_selected"] is False
     assert forced["blocked_selected"] is True

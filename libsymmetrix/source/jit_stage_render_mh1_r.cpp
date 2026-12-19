@@ -101,6 +101,7 @@ struct Mh1RadialLmajorSlot {
 };
 
 struct Mh1RadialProgram {
+    bool mask_halo_address = false;
     long long channels = 0;
     long long edge_harmonics = 0;
     long long source_harmonics = 0;
@@ -238,6 +239,27 @@ std::string mh1_radial_lmajor_index(const Mh1RadialLmajorSlot& slot,
     if (slot.within != 0)
         text += " + " + std::to_string(slot.within);
     return text + " + " + channel + ")";
+}
+
+// The owned projection is level-major, but remote rows arrive packed
+// contiguously after it. Use the same address for reads and reverse adds.
+std::string mh1_radial_source_index(const Mh1RadialProgram& program,
+    const Mh1RadialLmajorSlot& slot, const std::string& node,
+    const std::string& nodes, const std::string& channel)
+{
+    const auto local = mh1_radial_lmajor_index(slot, node, nodes, channel);
+    const auto width = program.source_harmonics * program.channels;
+    if (slot.rows * slot.width == width)
+        return local;
+    const auto halo = "static_cast<std::size_t>(" + node + ") * "
+        + std::to_string(width) + " + "
+        + std::to_string(slot.prefix + slot.m * slot.width + slot.within);
+    if (program.mask_halo_address)
+        return "(mh1_radial_source_base(" + node + " >= " + nodes + ", "
+            + mh1_radial_lmajor_index(slot, node, nodes, "0") + ", "
+            + halo + ") + " + channel + ")";
+    return "(" + node + " < " + nodes + " ? " + local
+        + " : " + halo + " + " + channel + ")";
 }
 
 Mh1RadialProgram mh1_radial_program(const nlohmann::json& model)
@@ -744,7 +766,7 @@ std::string mh1_forward_receiver_source(
                 + " = radial_" + std::to_string(path_index) + "\n"
                 + "                * state.harmonic_" + std::to_string(row.lm1) + "\n"
                 + "                * static_cast<const Scalar*>(args->neighbor_features)["
-                + mh1_radial_lmajor_index(
+                + mh1_radial_source_index(program,
                     program.source_slots[static_cast<std::size_t>(row.lm2)],
                     "state.source", "args->num_nodes", "channel")
                 + "];\n";
@@ -917,6 +939,11 @@ std::string mh1_forward_owner_host_source(const Mh1RadialProgram& program)
                 + std::to_string(lm1) + "];\n";
     }
 
+    // Choose the owner or halo address once per edge. A conditional
+    // inside the SIMD loop changes contraction of the FP32 arithmetic
+    // even for purely local graphs with no remote sources.
+    std::string source_bases;
+    std::vector<bool> declared(static_cast<std::size_t>(source_harmonics));
     std::string blocks;
     for (std::size_t path_index = 0; path_index < program.paths.size();
          ++path_index) {
@@ -927,16 +954,21 @@ std::string mh1_forward_owner_host_source(const Mh1RadialProgram& program)
               "                    args->radial, edge_type, point, "
             + std::to_string(path.weight_offset) + " + channel);\n";
         for (const Mh1RadialRow& row : path.rows) {
+            const auto lm = static_cast<std::size_t>(row.lm2);
+            const auto base = "source_base_" + std::to_string(lm);
+            if (!declared[lm]) {
+                declared[lm] = true;
+                source_bases += "        const std::size_t " + base + " = "
+                    + mh1_radial_source_index(program, program.source_slots[lm],
+                        "source", "args->num_nodes", "0") + ";\n";
+            }
             statements += "                const Scalar product_"
                 + std::to_string(row.row) + " = radial_"
                 + std::to_string(path_index) + "\n"
                           + "                    * harmonic_value_"
                 + std::to_string(row.lm1) + "\n"
                           + "                    * static_cast<const Scalar*>(args->neighbor_features)["
-                + mh1_radial_lmajor_index(
-                    program.source_slots[static_cast<std::size_t>(row.lm2)],
-                    "source", "args->num_nodes", "channel")
-                + "];\n";
+                + base + " + channel];\n";
             for (const Mh1RadialTerm& term : row.terms) {
                 const std::string mask =
                     program.output_mask_identity
@@ -1000,7 +1032,8 @@ std::string mh1_forward_owner_host_source(const Mh1RadialProgram& program)
          << "        for (std::int64_t edge = clipped_begin;\n"
             "             edge < clipped_end; ++edge) {\n"
             "        const std::int32_t source = args->neigh_indices[edge];\n"
-            "        const std::size_t edge_offset =\n"
+         << source_bases
+         << "        const std::size_t edge_offset =\n"
             "            static_cast<std::size_t>(edge) * "
          << edge_harmonics << ";\n"
          << "        const std::int32_t source_type = args->neigh_types[edge];\n"
@@ -1896,7 +1929,7 @@ std::string mh1_render_bands(
                     text += "                weighted_" + p + "_" + h
                           + " +=\n"
                             "                    static_cast<const Scalar*>(edge_args.neighbor_features)["
-                          + mh1_radial_lmajor_index(
+                          + mh1_radial_source_index(program,
                               program.source_slots[static_cast<std::size_t>(row->lm2)],
                               "source", std::string(neighbor_nodes), "channel")
                           + "]\n"
@@ -2021,7 +2054,7 @@ std::string mh1_render_bands_blocked(
                     text += "                weighted_" + p + "_" + h
                           + " +=\n"
                             "                    neighbor_features_ptr["
-                          + mh1_radial_lmajor_index(
+                          + mh1_radial_source_index(program,
                               program.source_slots[static_cast<std::size_t>(row->lm2)],
                               "source", std::string(neighbor_nodes), "channel")
                           + "]\n"
@@ -2169,7 +2202,7 @@ std::string mh1_reverse_edge_body(
             continue;
         text += "                source_acc_" + std::to_string(lm2)
               + "[lane] = source_adjoint["
-              + mh1_radial_lmajor_index(
+              + mh1_radial_source_index(program,
                   program.source_slots[lm2], "source",
                   std::string(receiver_nodes), "channel")
               + "];\n";
@@ -2205,7 +2238,7 @@ std::string mh1_reverse_edge_body(
         if (!used_lm2[lm2])
             continue;
         text += "                source_adjoint["
-              + mh1_radial_lmajor_index(
+              + mh1_radial_source_index(program,
                   program.source_slots[lm2], "source",
                   std::string(receiver_nodes), "channel")
               + "] = source_acc_" + std::to_string(lm2) + "[lane];\n";
@@ -2551,7 +2584,7 @@ std::string mh1_reverse_receiver_kernel(
     for (std::size_t lm2 = 0; lm2 < used_lm2.size(); ++lm2)
         if (used_lm2[lm2])
             text << "                atomicAdd(source_adjoint + "
-                 << mh1_radial_lmajor_index(
+                 << mh1_radial_source_index(program,
                         program.source_slots[lm2], "source",
                         "source_args.num_nodes", "channel")
                  << ", source_acc_" << lm2 << ");\n";
@@ -2725,7 +2758,7 @@ std::string mh1_reverse_tile_receiver_kernel(
     for (std::size_t lm2 = 0; lm2 < used_lm2.size(); ++lm2)
         if (used_lm2[lm2])
             text << "                atomicAdd(source_adjoint + "
-                 << mh1_radial_lmajor_index(
+                 << mh1_radial_source_index(program,
                         program.source_slots[lm2], "source",
                         "source_args.tile_node_stride", "channel")
                  << ", source_acc_" << lm2 << ");\n";
@@ -2810,7 +2843,8 @@ std::string render_mh1_radial_stage_source(
             + (named_reverse ? "reverse" : "forward") + "'");
     const bool forward = !reverse;
     const bool factored_r0 = stage == "r0_forward" || stage == "r0_reverse";
-    if (stage.find("r0_") != 0 && stage.find("r1_") != 0)
+    if (stage.find("r0_") != 0 && stage.find("r1_") != 0
+        && stage.find("r2_") != 0)
         reject(
             "MH1 radial renderer renders the radial slots r0_forward, "
             "r0_reverse, r1_forward, r1_reverse, got '" + stage + "'");
@@ -2823,7 +2857,8 @@ std::string render_mh1_radial_stage_source(
     // fwd_blocks = 640 / 128 = 5 regressed r1_forward on the 5,000-atom graph
     // in both schedules (R1 closure: +124.5 us, 1,379.6 -> 1,504.1; one-block:
     // +111.2 us, 1,389.3 -> 1,500.6), so the base emission is retained.
-    const Mh1RadialProgram program = mh1_radial_program(model);
+    Mh1RadialProgram program = mh1_radial_program(model);
+    program.mask_halo_address = is_gfx_target(target) && !factored_r0;
     const std::vector<Mh1Band> bands = mh1_reverse_bands(program);
     const std::string qualifier =
         device ? "__device__ __attribute__((always_inline)) inline\n"
@@ -2902,6 +2937,17 @@ std::string render_mh1_radial_stage_source(
          << mh1_spline_helpers_source(qualifier) << "\n"
          << mh1_harmonic_gradients_source(qualifier, program.edge_harmonics)
          << "\n";
+
+    // Keeping the channel out of the address selection avoids hipRTC
+    // spilling the R1 reverse accumulators on gfx1151. Both bases are
+    // unsigned element offsets, so only the selected one is dereferenced.
+    if (program.mask_halo_address)
+        text << qualifier
+             << "std::size_t mh1_radial_source_base(bool remote, std::size_t owned, std::size_t halo)\n"
+                "{\n"
+                "    const auto mask = -static_cast<std::size_t>(remote);\n"
+                "    return owned ^ ((owned ^ halo) & mask);\n"
+                "}\n\n";
 
     if (forward) {
         if (device)

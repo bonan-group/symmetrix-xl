@@ -15,6 +15,8 @@
 #include <type_traits>
 #include <utility>
 
+#include "particle_mesh_collective.hpp"
+#include "phase_timer.hpp"
 #include "particle_mesh_geometry.hpp"
 #include "particle_mesh_stencil.hpp"
 #include "particle_mesh_storage.hpp"
@@ -133,6 +135,7 @@ public:
                 "Particle-mesh host and device positions must both have shape "
                 "[particles, 3].");
         }
+        stencil_pending_ = true;
         return stencil_.prepare_safe(
             execution_space_, particles_, spline_order_, cell_inverse_, host_positions,
             device_positions, *storage_.shape());
@@ -165,6 +168,7 @@ public:
                 "Particle-mesh device grid coordinates must have shape "
                 "[particles, 3].");
         }
+        stencil_pending_ = true;
         stencil_.prepare_device_grid_coordinates(execution_space_, particles_,
             spline_order_, device_grid_coordinates, *storage_.shape());
     }
@@ -176,6 +180,7 @@ public:
             throw std::runtime_error(
                 "Particle-mesh assignment requires a cell; call set_cell first.");
         }
+        stencil_pending_ = true;
         stencil_.prepare_host_diagnostic_baseline(
             execution_space_, particles_, spline_order_, cell_inverse_, host_positions,
             *storage_.shape());
@@ -198,9 +203,30 @@ public:
         const groups_view& groups = groups_view(),
         std::int32_t selected_group = 0);
 
+    std::int64_t local_bins(const MeshShape& shape) const
+    {
+        if (!collective_) return shape.spectrum_point_count();
+        const MeshPartition p(collective_->rank(),
+            shape.extent(1) * shape.spectrum_extent(), collective_->size());
+        return p.length * shape.extent(0);
+    }
+
+    void set_collective(std::shared_ptr<MeshCollective<Float>> collective)
+    {
+        if (collective_ != collective) {
+            distributed_.reset();
+            collective_ = std::move(collective);
+        }
+    }
+
     void transform_forward()
     {
         require_reserved("the forward transform");
+        if (collective_) {
+            prepare_transforms();
+            distributed_->transform(storage_, FftPlanRole::forward_r2c);
+            return;
+        }
         plans_.acquire(storage_, FftPlanRole::forward_r2c);
         plans_.execute(storage_, FftPlanRole::forward_r2c);
     }
@@ -208,6 +234,16 @@ public:
     void prepare_transforms()
     {
         require_reserved("transform preparation");
+        if (collective_) {
+            const auto shape = *storage_.shape();
+            if (!distributed_ || distributed_->shape() != shape
+                || distributed_->order() != spline_order_) {
+                distributed_ = build_distributed_fft(
+                    execution_space_, storage_, spline_order_, collective_);
+                stencil_pending_ = true;
+            }
+            return;
+        }
         plans_.acquire(storage_, FftPlanRole::forward_r2c);
         plans_.acquire(storage_, FftPlanRole::inverse_c2r);
     }
@@ -215,6 +251,11 @@ public:
     void transform_inverse()
     {
         require_reserved("the inverse transform");
+        if (collective_) {
+            prepare_transforms();
+            distributed_->transform(storage_, FftPlanRole::inverse_c2r);
+            return;
+        }
         plans_.acquire(storage_, FftPlanRole::inverse_c2r);
         plans_.execute(storage_, FftPlanRole::inverse_c2r);
     }
@@ -309,6 +350,9 @@ private:
     execution_space execution_space_;
     MeshStorage<Float> storage_;
     FftPlanDomain<Float> plans_;
+    std::shared_ptr<MeshCollective<Float>> collective_;
+    std::unique_ptr<DistributedFft<Float>> distributed_;
+    bool stencil_pending_ = true;
     ParticleStencil<Float> stencil_;
     ReciprocalGridDeviceView<Float> grid_;
     std::int64_t particles_ = 0;
@@ -357,7 +401,7 @@ void ParticleMeshWorkspace<Float>::validate_reserve(
         detail::checked_product(3, particles, "particle-mesh stencil offsets");
     const std::int64_t stencil_elements = detail::checked_product(
         offsets, spline_order, "particle-mesh stencil values");
-    const std::int64_t bins = requested.spectrum_point_count();
+    const std::int64_t bins = local_bins(requested);
     static_cast<void>(detail::checked_flat_index(offsets, "stencil_base"));
     static_cast<void>(detail::checked_flat_index(stencil_elements, "stencil_weight"));
     static_cast<void>(detail::checked_flat_index(bins, "k_norm"));
@@ -378,7 +422,7 @@ auto ParticleMeshWorkspace<Float>::plan_reserve(
         detail::checked_product(3, particles, "particle-mesh stencil offsets");
     const std::int64_t stencil_elements = detail::checked_product(
         offsets, spline_order, "particle-mesh stencil values");
-    const std::int64_t bins = requested.spectrum_point_count();
+    const std::int64_t bins = local_bins(requested);
 
     Reservation reservation;
     reservation.shape = requested;
@@ -407,13 +451,25 @@ auto ParticleMeshWorkspace<Float>::plan_reserve(
     reservation.hermitian =
         Kokkos::View<Float*>("symmetrix_particle_mesh_hermitian_weight", bins);
 
-    reservation.storage = storage_.plan_reserve(nx, ny, nz, lanes);
+    if (collective_) {
+        const auto ranks = collective_->size();
+        if (ranks < 2 || collective_->rank() < 0 || collective_->rank() >= ranks
+            || ranks > nx || ranks > ny * requested.spectrum_extent())
+            throw std::invalid_argument("Distributed PME requires nonempty slabs and pencils.");
+        const MeshPartition x(collective_->rank(), nx, ranks);
+        reservation.storage = storage_.plan_reserve(nx, ny, nz, lanes,
+            x.length + spline_order - 1, bins / nx);
+    } else {
+        reservation.storage = storage_.plan_reserve(nx, ny, nz, lanes);
+    }
     return reservation;
 }
 
 template <typename Float>
 void ParticleMeshWorkspace<Float>::commit(Reservation&& reservation)
 {
+    // Distributed plans alias the storage allocation with unmanaged views.
+    if (reservation.storage.grown) distributed_.reset();
     storage_.commit(std::move(reservation.storage));
     stencil_ = ParticleStencil<Float>(
         std::move(reservation.stencil_base), std::move(reservation.stencil_weight),
@@ -424,12 +480,17 @@ void ParticleMeshWorkspace<Float>::commit(Reservation&& reservation)
         reservation.shape.extent(2),
         reservation.shape.spectrum_extent(),
         reservation.shape.point_count(),
-        reservation.shape.spectrum_point_count(),
+        local_bins(reservation.shape),
         {},
         0.0,
         std::move(reservation.k_norm),
         std::move(reservation.deconvolution),
         std::move(reservation.hermitian)};
+    if (collective_) {
+        grid_.pencil_start = MeshPartition::start(collective_->rank(),
+            grid_.ny * grid_.spectrum_extent, collective_->size());
+    }
+    stencil_pending_ = true;
     particles_ = reservation.particles;
     lanes_ = reservation.lanes;
     spline_order_ = reservation.spline_order;
@@ -457,11 +518,24 @@ void ParticleMeshWorkspace<Float>::spread(
             "Particle-mesh spread groups must be empty or hold one entry per particle.");
     }
 
+    profiling::PhaseTimer timer("spread");
+    const bool local = collective_ != nullptr;
+    auto lane_weights = weights;
+    if (local) {
+        if (groups.size()) throw std::invalid_argument("Distributed PME needs ungrouped particles.");
+        prepare_transforms();
+        if (stencil_pending_) {
+            distributed_->assign(stencil_, particles_);
+            stencil_pending_ = false;
+        }
+        lane_weights = distributed_->route(weights);
+    }
     auto field = storage_.real_field();
     Kokkos::deep_copy(execution_space_, field, Float(0));
-    const auto base = stencil_.base();
-    const auto stencil_weight = stencil_.weights();
-    const std::int64_t particles = particles_;
+    const auto& assignment = local ? distributed_->stencil() : stencil_;
+    const auto base = assignment.base();
+    const auto stencil_weight = assignment.weights();
+    const std::int64_t particles = lane_weights.extent(0);
     const std::int64_t lanes = lanes_;
     const std::int64_t nx = grid_.nx;
     const std::int64_t ny = grid_.ny;
@@ -480,13 +554,14 @@ void ParticleMeshWorkspace<Float>::spread(
             if (filter_groups && groups(particle) != selected_group) {
                 return;
             }
-            const Float particle_weight = weights(particle, lane);
+            const Float particle_weight = lane_weights(particle, lane);
             if (particle_weight == Float(0)) {
                 return;
             }
             for (int i = 0; i < order; ++i) {
                 const Float w0 = stencil_weight((particle * 3 + 0) * order + i);
-                const std::int64_t n0 = wrap_node(base(particle * 3 + 0) + i, nx);
+                const std::int64_t n0 = local ? base(particle * 3) + i
+                    : wrap_node(base(particle * 3) + i, nx);
                 for (int j = 0; j < order; ++j) {
                     const Float w1 = stencil_weight((particle * 3 + 1) * order + j);
                     const std::int64_t n1 = wrap_node(base(particle * 3 + 1) + j, ny);
@@ -495,7 +570,8 @@ void ParticleMeshWorkspace<Float>::spread(
                         const Float w2 = stencil_weight((particle * 3 + 2) * order + k);
                         const std::int64_t n2 =
                             wrap_node(base(particle * 3 + 2) + k, nz);
-                        Kokkos::atomic_add(&field(lane, n0, n1, n2), plane * w2);
+                        Kokkos::atomic_add(&field(local ? n0 : lane, local ? lane : n0, n1, n2),
+                            plane * w2);
                     }
                 }
             }
@@ -581,19 +657,30 @@ void ParticleMeshWorkspace<Float>::gather(
             "Particle-mesh gather groups must be empty or hold one entry per particle.");
     }
 
+    profiling::PhaseTimer timer("gather");
     const bool filter_groups = groups.extent(0) != 0;
-    // An ungrouped gather is a complete operation. Grouped gathers are the
-    // adapter composition form and accumulate in the caller-cleared outputs.
+    const bool local = collective_ != nullptr;
+    auto lane_weights = weights;
+    auto adjoints = weight_adjoints;
+    auto forces = position_forces;
+    if (local) {
+        if (filter_groups || !distributed_ || stencil_pending_)
+            throw std::invalid_argument("Distributed PME gather requires an assigned stencil.");
+        lane_weights = distributed_->route(weights);
+        adjoints = distributed_->adjoints();
+        forces = distributed_->forces();
+    }
     if (!filter_groups) {
-        Kokkos::deep_copy(execution_space_, weight_adjoints, Float(0));
-        Kokkos::deep_copy(execution_space_, position_forces, Float(0));
+        Kokkos::deep_copy(execution_space_, adjoints, Float(0));
+        Kokkos::deep_copy(execution_space_, forces, Float(0));
     }
 
     const auto field = storage_.real_field();
-    const auto base_view = stencil_.base();
-    const auto stencil_weight = stencil_.weights();
-    const auto stencil_slope = stencil_.slopes();
-    const std::int64_t particles = particles_;
+    const auto& assignment = local ? distributed_->stencil() : stencil_;
+    const auto base_view = assignment.base();
+    const auto stencil_weight = assignment.weights();
+    const auto stencil_slope = assignment.slopes();
+    const std::int64_t particles = lane_weights.extent(0);
     const std::int64_t lanes = lanes_;
     const std::int64_t nx = grid_.nx;
     const std::int64_t ny = grid_.ny;
@@ -626,10 +713,10 @@ void ParticleMeshWorkspace<Float>::gather(
             }
             Float accumulated_adjoint = Float(0);
             Float accumulated_force[3] = {Float(0), Float(0), Float(0)};
-            const Float particle_weight = weights(particle, lane);
+            const Float particle_weight = lane_weights(particle, lane);
             for (int i = 0; i < order; ++i) {
                 const Float w0 = weight[0][i];
-                const std::int64_t n0 = wrap_node(base[0] + i, nx);
+                const std::int64_t n0 = local ? base[0] + i : wrap_node(base[0] + i, nx);
                 for (int j = 0; j < order; ++j) {
                     const Float w1 = weight[1][j];
                     const std::int64_t n1 = wrap_node(base[1] + j, ny);
@@ -648,7 +735,7 @@ void ParticleMeshWorkspace<Float>::gather(
                                     * static_cast<Float>(inverse(c, a));
                             }
                         }
-                        const Float potential = field(lane, n0, n1, n2);
+                        const Float potential = field(local ? n0 : lane, local ? lane : n0, n1, n2);
                         accumulated_adjoint += value * potential;
                         accumulated_force[0] -=
                             particle_weight * potential * cartesian[0];
@@ -659,14 +746,15 @@ void ParticleMeshWorkspace<Float>::gather(
                     }
                 }
             }
-            weight_adjoints(particle, lane) += accumulated_adjoint;
+            adjoints(particle, lane) += accumulated_adjoint;
             Kokkos::atomic_add(
-                &position_forces(particle, 0), accumulated_force[0]);
+                &forces(particle, 0), accumulated_force[0]);
             Kokkos::atomic_add(
-                &position_forces(particle, 1), accumulated_force[1]);
+                &forces(particle, 1), accumulated_force[1]);
             Kokkos::atomic_add(
-                &position_forces(particle, 2), accumulated_force[2]);
+                &forces(particle, 2), accumulated_force[2]);
         });
+    if (local) distributed_->restore(weight_adjoints, position_forces);
 }
 
 extern template class ParticleMeshWorkspace<float>;

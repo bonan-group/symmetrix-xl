@@ -70,8 +70,8 @@ def test_scalar_polar_contract_generates_one_layer_with_linear_readout(
     )
 
 
-def test_scalar_polar_native_admission_preserves_family_identity(scalar_polar_model):
-    """The Polar-S exception must not admit ordinary scalar-final MH-1 models."""
+def test_scalar_linear_backbone_is_admitted_for_both_families(scalar_polar_model):
+    """Polar S and ordinary one-layer MH-1 share a scalar linear readout."""
 
     _, data = scalar_polar_model
     native = symmetrix.load_backend()
@@ -79,15 +79,15 @@ def test_scalar_polar_native_admission_preserves_family_identity(scalar_polar_mo
     assert descriptor["compatible"], descriptor["rejection_reason"]
     ordinary = dict(data, model_type="MACE_Nonlinear")
     ordinary.pop("polar")
-    assert not native._analyze_mh1_family_architecture(json.dumps(ordinary))[
-        "compatible"
-    ]
+    assert native._analyze_mh1_family_architecture(json.dumps(ordinary))["compatible"]
     from symmetrix.mace_nonlinear_execution_contract import (
         make_execution_mh1_v4_contract,
     )
 
-    with pytest.raises(ValueError, match="nonlinear or bias readout for the last"):
-        make_execution_mh1_v4_contract(ordinary)
+    contract = make_execution_mh1_v4_contract(ordinary)
+    assert contract["interaction_count"] == 1
+    layer = contract["node_program"]["layers"][0]
+    assert layer["readout"]["class"] == "LinearReadoutBlock"
 
 
 @pytest.mark.parametrize(

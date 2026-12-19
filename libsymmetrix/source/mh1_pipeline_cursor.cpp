@@ -1499,6 +1499,8 @@ void Mh1PipelineCursorT<Scalar>::execute_layer_up(const std::size_t layer)
         mark_consumed("h1_up");
     execute_mh1_pipeline_forward_layer_up(workspace_, plan_.graph, layer,
         plan_.tables[layer], node_program_module(layer), report_);
+    if (hidden_exchange_)
+        hidden_exchange_(layer);
     // Identity is evidence of a completed launch, never of an attempt.
     if (layer == 1)
         record_launch(slot_h1_forward, node_program_module(1));
@@ -1623,6 +1625,8 @@ void Mh1PipelineCursorT<Scalar>::execute_reverse_layer(
             layer, reverse_modules_.bundle_generation, artifact,
             reverse_plan_.tables[layer], radial, node_program,
             reverse_report_);
+    if (!h_reverse && hidden_exchange_)
+        hidden_exchange_(layer);
     record_launch(slot_index, *launched_module);
 }
 

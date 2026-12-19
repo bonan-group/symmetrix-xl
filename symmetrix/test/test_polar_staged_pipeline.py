@@ -2,13 +2,13 @@
 
 The polar family has no stage recipe of its own: its model projects through the
 shared MH-1 stage projection, so the bundle it mounts *is* the backbone's
-sequence-v3 stage set in the same identity space, and the family's own native
+depth-specific stage set in the same identity space, and the family's own native
 whole-model transaction consumes it. These gates run the prepared bundle and
 compare it against the same family's non-staged ``direct`` route, which loads
 the whole-module backbone subprogram: nothing here rebuilds the polar physics,
 and an energy-only agreement is not accepted.
 
-The architecture is the smallest one the MH-1 stage renderers support (two
+The compact fixture exercises the two-layer MH-1 stage set (two
 interactions, uniform edge channels, ``4x0e+4x1o`` node irreps, the polar
 family's ``NonLinearBiasReadoutBlock`` head). Wider backbones project too,
 because the packet carries each layer's own channel width; what still cannot
@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import os
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -43,7 +44,7 @@ READOUT_NODE_REFERENCE = np.array(
 )
 
 
-def _polar_model_data():
+def _polar_model_data(depth=2):
     pytest.importorskip("torch")
     pytest.importorskip("mace")
     from mace.modules.blocks import NonLinearBiasReadoutBlock
@@ -51,9 +52,10 @@ def _polar_model_data():
     from test_mace_polar_backbone import _build_polar_shaped_model
 
     model = _build_polar_shaped_model(
-        num_interactions=2,
+        num_interactions=depth,
         readout_cls=NonLinearBiasReadoutBlock,
-        hidden_irreps="4x0e+4x1o",
+        hidden_irreps={1: "4x0e", 2: "4x0e+4x1o", 3: "4x0e+4x1o+4x2e"}[depth],
+        edge_irreps="2x0e+2x1o+2x2e" if depth == 3 else "2x0e+2x1o",
     )
     data = extract_mace_polar_data(model)
     assert data["model_type"] == "MACE_Polar"
@@ -175,7 +177,7 @@ def staged_variable_width_polar(tmp_path_factory):
             os.environ["SYMMETRIX_JIT_CACHE"] = previous
 
 
-def _calculate(path, *, staged, dtype, properties, atoms=None):
+def _calculate(path, *, staged, dtype, properties, atoms=None, **options):
     calculator = symmetrix.Symmetrix(
         str(path),
         dtype=dtype,
@@ -185,6 +187,7 @@ def _calculate(path, *, staged, dtype, properties, atoms=None):
         total_charge=1.0,
         total_spin=3.0,
         electric_field=[0.1, -0.04, 0.02],
+        **options,
     )
     atoms = _atoms() if atoms is None else atoms
     atoms.calc = calculator
@@ -821,3 +824,241 @@ def test_the_seam_resolves_the_stage_set_the_family_mounts(staged_polar):
         compile_policy="package-only",
     )
     assert produced == expected
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+def test_whole_module_excludes_rounded_skin_distance(staged_polar, dtype):
+    """A retained candidate must stay inactive even after direction rescaling."""
+    path, _, _ = staged_polar
+    atoms = _atoms()
+    atoms.cell = [12.0] * 3
+    atoms.positions = [[0.0, 0.0, 0.0], [1.5, 0.2, 0.1], [4.27, 0.0, 0.0]]
+    # The fixture cuts off at 4 Å. Rescaling the inactive edge's length
+    # with (4 / 4.27) * 4.27 gives the double immediately below 4.
+    properties = ["energy", "forces", "stress", "dipole"]
+    reference, retained = (
+        _calculate(
+            path,
+            staged=False,
+            dtype=dtype,
+            properties=properties,
+            atoms=atoms.copy(),
+            neighbor_skin=skin,
+        )
+        for skin in (0.0, 0.5)
+    )
+    tolerance = 128 * np.finfo(dtype).eps
+    for key in properties:
+        expected = np.asarray(reference.results[key])
+        np.testing.assert_allclose(
+            retained.results[key],
+            expected,
+            rtol=0,
+            atol=tolerance * max(1.0, np.abs(expected).max()),
+            equal_nan=False,
+            err_msg=key,
+        )
+
+
+@pytest.fixture(scope="module", params=[1, 2, 3])
+def compact_polar_backbone(request, tmp_path_factory):
+    _require_staged_admission()
+    depth = request.param
+    if depth == 2:
+        path, _, _ = request.getfixturevalue("staged_polar")
+    else:
+        path = tmp_path_factory.mktemp("polar-depth") / f"polar-{depth}.json"
+        path.write_text(json.dumps(_polar_model_data(depth), separators=(",", ":")))
+    return path, depth
+
+
+@pytest.mark.parametrize("dtype", ("float64", "float32"))
+def test_polar_pipeline_transaction(compact_polar_backbone, dtype):
+    from symmetrix.pipeline import Pipeline, PolarPipelineSession
+    from symmetrix.pipeline_artifacts import _loaded_pipeline_target
+
+    path, depth = compact_polar_backbone
+    properties = ["energy", "forces", "stress", "dipole"]
+    reference = _calculate(path, staged=False, dtype=dtype, properties=properties)
+    pipeline = Pipeline(
+        path,
+        target=_loaded_pipeline_target(),
+        precision=dtype,
+        polar_electrostatics="direct_reciprocal",
+    )
+    assert pipeline.route == "polar"
+    with pytest.raises(ValueError, match="stage overrides"):
+        pipeline.override_stage("h0_forward", source_text="unused")
+    atoms = _atoms()
+    atoms.info.update(total_charge=1.0, total_spin=3.0)
+    field = np.array([0.1, -0.04, 0.02])
+    tolerance = {
+        "energy": ENERGY_TOLERANCE,
+        "forces": FORCE_TOLERANCE,
+        "stress": STRESS_TOLERANCE,
+        "dipole": FORCE_TOLERANCE,
+    }
+    if dtype == "float32":
+        tolerance["energy"] = 512 * np.finfo(np.float32).eps
+        tolerance["forces"] = 32768 * np.finfo(np.float32).eps
+    with pipeline.prepare(atoms, electric_field=field) as session:
+        assert isinstance(session, PolarPipelineSession)
+        assert session.position == "initial"
+        assert session.checkpoints == ("finalize",)
+        assert len(session.stages) == 8 * depth + 1
+        with pytest.raises(ValueError, match="finalize"):
+            session.run_until("h0_forward")
+        assert session.step().checkpoint == "finalize"
+        assert session.finished
+        first = session.finalize()
+        assert session.state_summary()["solver"]["backbone_fallback_count"] == 0
+        first["forces"][:] = np.nan
+        assert np.isfinite(session.finalize()["forces"]).all()
+        session.reset()
+        assert not session.finished
+        session.run_until("finalize")
+        for result in (
+            session.finalize(),
+            session.evaluate(atoms, electric_field=field),
+        ):
+            for key in properties:
+                expected = np.asarray(reference.results[key], dtype=np.float64)
+                np.testing.assert_allclose(
+                    result[key],
+                    expected,
+                    atol=tolerance[key] * max(1.0, np.abs(expected).max()),
+                    rtol=0,
+                    equal_nan=False,
+                    err_msg=key,
+                )
+    with pytest.raises(RuntimeError, match="closed"):
+        session.finalize()
+
+
+@pytest.mark.parametrize("dtype", ("float64", "float32"))
+@pytest.mark.parametrize(
+    "policy", ["full-retention-v1", "retain-interaction-v1", "recompute-v1"]
+)
+def test_staged_polar_tiled_seeded_reverse(compact_polar_backbone, dtype, policy):
+    path, depth = compact_polar_backbone
+    properties = ["energy", "forces", "stress", "dipole"]
+    whole = _calculate(path, staged=False, dtype=dtype, properties=properties)
+    tiled = _calculate(
+        path,
+        staged=True,
+        dtype=dtype,
+        properties=properties,
+        use_tiled_execution=True,
+        execution_staged={"tile_rows": 2, "node_state_policy": policy},
+    )
+    # Three receivers span one full tile and a one-row tail. The reverse
+    # has to consume both tiles after the graph-wide charge updates.
+    for evaluation in range(2):
+        if evaluation:
+            tiled.calculate(_atoms(), properties=properties)
+        report = tiled.evaluator.mh1_l0_diagnostics
+        assert report["tile_rows"] == 2
+        assert report["tile_count"] == 2
+        assert report["tile_launches"] == [2] * depth
+        assert report["radial_tile_launches"] == 2 * depth
+        assert report["route"] == report["reverse_l0_route"] == "legacy"
+        assert report["fallback_evaluations"] == 0
+        assert tiled.polar_electrostatics_diagnostics["backbone_fallback_count"] == 0
+        for name in properties:
+            tolerance = {
+                "energy": ENERGY_TOLERANCE,
+                "forces": FORCE_TOLERANCE,
+                "stress": STRESS_TOLERANCE,
+                "dipole": FORCE_TOLERANCE,
+            }[name]
+            if dtype == "float32" and name in ("energy", "forces"):
+                tolerance = (1024 if name == "energy" else 32768) * np.finfo(
+                    np.float32
+                ).eps
+            expected = np.asarray(whole.results[name], dtype=np.float64)
+            np.testing.assert_allclose(
+                tiled.results[name],
+                expected,
+                atol=tolerance * max(1.0, np.abs(expected).max()),
+                rtol=0,
+                err_msg=name,
+            )
+
+
+@pytest.fixture(scope="module", params=["S", "M", "L"])
+def released_polar_backbone(request, tmp_path_factory):
+    from model_downloads import test_model_cache_dir
+
+    _require_staged_admission()
+    variant = request.param
+    name = f"MACE-POLAR-1-{variant}"
+    configured = os.environ.get(f"SYMMETRIX_POLAR_MODEL_{variant}")
+    path = Path(configured) if configured else test_model_cache_dir() / f"{name}.model"
+    if not configured and not path.is_file():
+        path = path.with_suffix(".json")
+    if not path.is_file():
+        pytest.skip(f"set SYMMETRIX_POLAR_MODEL_{variant} to a checkpoint or export")
+    if path.suffix != ".json":
+        torch = pytest.importorskip("torch")
+        pytest.importorskip("mace")
+        pytest.importorskip("graph_longrange")
+        from symmetrix.extract_mace_polar import extract_mace_polar_data
+
+        # A cached JSON can predate the native product tree export. Derive
+        # the current tree from the checkpoint once for both precisions.
+        model = torch.load(path, map_location="cpu", weights_only=False)
+        data = extract_mace_polar_data(model.to(torch.float64))
+        path = tmp_path_factory.mktemp(name) / f"{name}.json"
+        path.write_text(json.dumps(data, separators=(",", ":")))
+    return path, "SML".index(variant) + 1
+
+
+@pytest.mark.extended
+@pytest.mark.parametrize("dtype", ["float64", "float32"])
+def test_released_polar_staged_matches_whole_module(released_polar_backbone, dtype):
+    _assert_staged_matches_whole_module(*released_polar_backbone, dtype)
+
+
+@pytest.mark.parametrize("dtype", ["float64", "float32"])
+def test_compact_polar_staged_matches_whole_module(compact_polar_backbone, dtype):
+    _assert_staged_matches_whole_module(*compact_polar_backbone, dtype)
+
+
+def _assert_staged_matches_whole_module(path, depth, dtype):
+    properties = ["energy", "forces", "stress", "dipole"]
+    whole = _calculate(path, staged=False, dtype=dtype, properties=properties)
+    staged = _calculate(path, staged=True, dtype=dtype, properties=properties)
+
+    assert staged._polar_pipeline_active
+    assert staged.evaluator.mh1_layer_count == depth
+    assert staged.evaluator.mh1_pipeline_bundle_ready
+    assert staged.evaluator.mh1_walk_evaluation_count > 0
+    diagnostics = staged.polar_electrostatics_diagnostics
+    assert diagnostics["backbone_fallback_count"] == 0
+    assert diagnostics["seeded_backbone_evaluation_count"] > 0
+    assert diagnostics["product_seed_cleared"]
+    for key in ("requested_solver", "resolved_solver", "n_k"):
+        assert diagnostics[key] == whole.polar_electrostatics_diagnostics[key]
+
+    # Use the same route reassociation bands as the 512/128 fixture.
+    tolerance = {
+        "energy": ENERGY_TOLERANCE,
+        "forces": FORCE_TOLERANCE,
+        "stress": STRESS_TOLERANCE,
+        "dipole": FORCE_TOLERANCE,
+    }
+    if dtype == "float32":
+        tolerance["energy"] = 512 * np.finfo(np.float32).eps
+        tolerance["forces"] = 32768 * np.finfo(np.float32).eps
+    for name in properties:
+        expected = np.asarray(whole.results[name], dtype=np.float64)
+        actual = np.asarray(staged.results[name], dtype=np.float64)
+        assert actual.shape == expected.shape
+        np.testing.assert_allclose(
+            actual,
+            expected,
+            rtol=0.0,
+            atol=tolerance[name] * max(1.0, np.abs(expected).max()),
+            equal_nan=False,
+            err_msg=name,
+        )

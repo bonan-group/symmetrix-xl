@@ -37,6 +37,8 @@ struct ConsumerSystemRequest {
     bool include_forces=false;
     bool include_stress=false;
     bool include_dipole=false;
+    std::array<std::int64_t,3> pme_mesh{64,64,64};
+    std::int64_t pme_spline_order=6;
 };
 
 inline std::array<double,4> consumer_scientific_external_potential(
@@ -193,6 +195,13 @@ public:
             values.size(),sizeof(int),"model atomic-number metadata");
     }
 
+    int mh1_halo_width() const { return evaluator_.mh1_halo_width(); }
+    void set_partition(int owned,int global,
+        std::shared_ptr<particle_mesh::MeshCollective<Precision>> collective,
+        typename Evaluator::HaloExchange exchange)
+    {
+        evaluator_.set_polar_partition(owned,global,std::move(collective),std::move(exchange));
+    }
     double cutoff() const { return evaluator_.polar_cutoff(); }
     int interaction_count() const
     {
@@ -225,6 +234,10 @@ public:
     void set_mh1_pipeline_walk(const std::string& mode)
     {
         evaluator_.set_mh1_pipeline_walk(mode);
+    }
+    void configure_mh1_walk_tiling(std::size_t rows)
+    {
+        evaluator_.configure_mh1_walk_tiling(rows,"recompute-v1");
     }
     std::string mh1_pipeline_walk() const
     {
@@ -497,7 +510,9 @@ public:
         const execution::long_range::LongRangeSolverRequest solver_request,
         const bool include_forces,const bool include_stress,
         const bool include_dipole,const ForceView& forces,
-        const StressView& stress,const DipoleView& dipole)
+        const StressView& stress,const DipoleView& dipole,
+        const std::array<std::int64_t,3>& pme_mesh={64,64,64},
+        const std::int64_t pme_spline_order=6)
     {
         static_assert(AtomicNumberView::rank==1&&PositionView::rank==1
             &&CellView::rank==1&&PbcView::rank==1&&ForceView::rank==1
@@ -522,7 +537,7 @@ public:
         ConsumerSystemRequest request{
             atomic,position_values,cell_values,pbc_values,total_charge,total_spin,
             fermi_level,electric_field,solver_request,include_forces,
-            include_stress,include_dipole};
+            include_stress,include_dipole,pme_mesh,pme_spline_order};
         const auto device=evaluate_device(request);
         ConsumerResult result;
         result.diagnostics=device.diagnostics;
@@ -576,7 +591,9 @@ public:
         const execution::long_range::LongRangeSolverRequest solver_request,
         const bool include_forces,const bool include_stress,
         const bool include_dipole,const ForceView& forces,
-        const StressView& stress,const DipoleView& dipole)
+        const StressView& stress,const DipoleView& dipole,
+        const std::array<std::int64_t,3>& pme_mesh={64,64,64},
+        const std::int64_t pme_spline_order=6)
     {
         static_assert(AtomicNumberView::rank==1&&PositionView::rank==1
             &&CellView::rank==1&&PbcView::rank==1&&DegreeView::rank==1
@@ -641,7 +658,7 @@ public:
         ConsumerSystemRequest request{
             atomic,position_values,cell_values,pbc_values,total_charge,total_spin,
             fermi_level,electric_field,solver_request,include_forces,
-            include_stress,include_dipole};
+            include_stress,include_dipole,pme_mesh,pme_spline_order};
         ConsumerPreparedGraphRequest graph{
             degrees,source_values,source_type_values,reference_values};
         const auto device=evaluate_prepared_device(request,graph,replace_graph);
@@ -725,6 +742,8 @@ private:
         prepared.include_stress=request.include_stress;
         prepared.include_dipole=request.include_dipole;
         prepared.solver_request=request.solver_request;
+        prepared.pme_mesh=request.pme_mesh;
+        prepared.pme_spline_order=request.pme_spline_order;
         auto native=evaluator_.evaluate_prepared_device(prepared);
         ConsumerDeviceResult result;
         result.public_outputs=native.public_outputs;

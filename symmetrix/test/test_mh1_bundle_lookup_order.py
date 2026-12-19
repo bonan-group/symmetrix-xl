@@ -129,7 +129,7 @@ def _patch_configuration(monkeypatch, tmp_path):
         "make_execution_mh1_v4_contract",
         lambda model: {},
     )
-    monkeypatch.setattr(topology, "mh1_packet_extents", lambda contract: {})
+    monkeypatch.setattr(topology, "mh1_packet_extents", lambda contract: {"layers": 2})
     monkeypatch.setattr(topology, "mh1_model_extents", lambda model: {})
     monkeypatch.setattr(
         walk, "prepare_walk", lambda model, **kwargs: SimpleNamespace(layouts=())

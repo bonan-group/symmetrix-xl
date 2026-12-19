@@ -2033,10 +2033,9 @@ def test_polar_solver_routing_precedes_reciprocal_allocation(polar_model_path):
         "graph_pbc": np.asarray([[1, 1, 1]], dtype=np.int32),
     }
     capability = _native_module()._particle_mesh_capability()
-    if (
-        capability["available"]
-        and _native_module()._kokkos_default_execution_space() == "Cuda"
-    ):
+    if capability[
+        "available"
+    ] and _native_module()._kokkos_default_execution_space() in ("Cuda", "OpenMP"):
         admitted = evaluator.polar_delta_composed_forward(
             **fully_periodic_inputs,
             polar_electrostatics="pme",
@@ -3248,11 +3247,11 @@ def _native_polar_prepared_kwargs(calculator, atoms):
 
 @pytest.mark.parametrize("dtype", ("float64", "float32"))
 def test_cuda_forced_pme_whole_model_matches_direct_reciprocal(polar_model_path, dtype):
-    if _native_module()._kokkos_default_execution_space() != "Cuda":
-        pytest.skip("POLAR PME is first qualified on CUDA")
+    if _native_module()._kokkos_default_execution_space() not in ("Cuda", "OpenMP"):
+        pytest.skip("POLAR PME requires CUDA or OpenMP")
     capability = _native_module()._particle_mesh_capability()
     if not capability["available"]:
-        pytest.skip("requires the CUDA particle-mesh FFT provider")
+        pytest.skip("requires a particle-mesh FFT provider")
     atoms = _molecule()
     atoms.set_cell(np.eye(3) * WATER_BOX)
     atoms.set_pbc(True)
@@ -3293,10 +3292,10 @@ def test_cuda_forced_pme_whole_model_matches_direct_reciprocal(polar_model_path,
 def test_cuda_forced_pme_whole_model_reuses_and_rebuilds_runtime_mesh(
     polar_model_path,
 ):
-    if _native_module()._kokkos_default_execution_space() != "Cuda":
-        pytest.skip("POLAR PME is first qualified on CUDA")
+    if _native_module()._kokkos_default_execution_space() not in ("Cuda", "OpenMP"):
+        pytest.skip("POLAR PME requires CUDA or OpenMP")
     if not _native_module()._particle_mesh_capability()["available"]:
-        pytest.skip("requires the CUDA particle-mesh FFT provider")
+        pytest.skip("requires a particle-mesh FFT provider")
     atoms = _molecule()
     atoms.set_cell(np.eye(3) * WATER_BOX)
     atoms.set_pbc(True)
@@ -3327,10 +3326,10 @@ def test_cuda_forced_pme_whole_model_reuses_and_rebuilds_runtime_mesh(
 def test_cuda_automatic_pme_uses_atom_mode_threshold_and_scaled_mesh(
     polar_model_path, tmp_path
 ):
-    if _native_module()._kokkos_default_execution_space() != "Cuda":
-        pytest.skip("POLAR PME automatic dispatch is first qualified on CUDA")
+    if _native_module()._kokkos_default_execution_space() not in ("Cuda", "OpenMP"):
+        pytest.skip("POLAR PME requires CUDA or OpenMP")
     if not _native_module()._particle_mesh_capability()["available"]:
-        pytest.skip("requires the CUDA particle-mesh FFT provider")
+        pytest.skip("requires a particle-mesh FFT provider")
 
     from ase import Atoms
 
@@ -3374,10 +3373,10 @@ def test_cuda_automatic_pme_uses_atom_mode_threshold_and_scaled_mesh(
 def test_cuda_forced_pme_whole_model_force_and_triclinic_stress_finite_difference(
     polar_model_path,
 ):
-    if _native_module()._kokkos_default_execution_space() != "Cuda":
-        pytest.skip("POLAR PME is first qualified on CUDA")
+    if _native_module()._kokkos_default_execution_space() not in ("Cuda", "OpenMP"):
+        pytest.skip("POLAR PME requires CUDA or OpenMP")
     if not _native_module()._particle_mesh_capability()["available"]:
-        pytest.skip("requires the CUDA particle-mesh FFT provider")
+        pytest.skip("requires a particle-mesh FFT provider")
     atoms = _molecule()
     atoms.set_cell(
         np.array(
@@ -3921,7 +3920,7 @@ def test_polar_model_retains_alchemical_rejection(polar_model_path):
 
     with pytest.raises(
         ValueError,
-        match="standard two-interaction compact MACE model",
+        match="Alchemical execution does not support MACE_Polar models",
     ):
         Symmetrix(
             polar_model_path,

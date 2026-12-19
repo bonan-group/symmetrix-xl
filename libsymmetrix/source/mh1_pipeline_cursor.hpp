@@ -459,6 +459,9 @@ public:
     // not a loaded stage -- so they are the cursor's, not the module set's: the
     // cursor owns when they run, the evaluator owns what they compute. Unset,
     // the matching checkpoint publishes nothing and reports `executed == false`.
+    void set_hidden_exchange(std::function<void(std::size_t)> exchange) {
+        hidden_exchange_=std::move(exchange);
+    }
     void set_retained_product_publisher(
         std::function<void(Mh1PipelineWorkspaceT<Scalar>&)> publisher);
     void set_product_seed_publisher(
@@ -604,6 +607,7 @@ private:
     Mh1PipelineForwardModules modules_;
     std::function<void(Mh1PipelineWorkspaceT<Scalar>&)>
         retained_product_publisher_;
+    std::function<void(std::size_t)> hidden_exchange_;
     std::function<void(Mh1PipelineWorkspaceT<Scalar>&, std::size_t)>
         product_seed_publisher_;
     // The admitted module set exactly as the evaluator/binding supplied it;

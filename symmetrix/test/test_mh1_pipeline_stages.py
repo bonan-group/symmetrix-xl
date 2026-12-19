@@ -70,6 +70,9 @@ from symmetrix.mh1_pipeline_topology import (
     LAYER_COUNT,
     MH1_PIPELINE_ABI_TAG,
     MH1_SEQUENCE_VERSION,
+    MH1_VARIABLE_PIPELINE_ABI_TAG,
+    MH1_VARIABLE_PIPELINE_ABI_VERSION,
+    MH1_VARIABLE_SEQUENCE_VERSION,
     mh1_pipeline_artifact_stages,
     mh1_packet_extents,
 )
@@ -273,15 +276,31 @@ class _FakeCudaDevice:
     ("code", "dotted", "target"),
     [(120, "12.0", "sm_120"), (80, "8.0", "sm_80")],
 )
-def test_mh1_stage_set_policy_keys_the_loaded_device_capability(code, dotted, target):
+@pytest.mark.parametrize("depth", [1, 2, 3])
+def test_mh1_stage_set_policy_keys_the_loaded_device_capability(
+    code, dotted, target, depth
+):
     policy = _mh1_stage_set_policy(
-        {"model_type": "MACE_Nonlinear"},
+        {"model_type": "MACE_Nonlinear", "interactions": [{} for _ in range(depth)]},
         variants={},
         source_root=None,
         target=target,
         evaluator=_FakeCudaDevice(code, dotted),
     )
     assert policy["target"] == target
+    expected_abi = (
+        STAGE_ABI
+        if depth == 2
+        else {
+            "tag": MH1_VARIABLE_PIPELINE_ABI_TAG,
+            "version": MH1_VARIABLE_PIPELINE_ABI_VERSION,
+        }
+    )
+    assert policy["abi"] == expected_abi
+    assert policy["build_base"]["pipeline"] == expected_abi["tag"]
+    assert policy["sequence_version"] == (
+        MH1_SEQUENCE_VERSION if depth == 2 else MH1_VARIABLE_SEQUENCE_VERSION
+    )
     assert policy["compute_capability"] == {
         "available": True,
         "compute_capability": dotted,
@@ -1093,7 +1112,7 @@ _REJECTIONS = {
     ),
     "layers": (
         lambda model: model["execution_contracts"]["MH1_UVU"]["interactions"].pop(),
-        "exactly two layers",
+        "one product and readout per interaction",
     ),
     "missing_contract": (
         lambda model: model.pop("execution_contracts"),

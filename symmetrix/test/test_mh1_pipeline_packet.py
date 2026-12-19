@@ -27,12 +27,14 @@ from symmetrix.mh1_pipeline_topology import (
     LAYER_COUNT,
     MH1_PIPELINE_ABI_TAG,
     MH1_PIPELINE_ABI_VERSION,
+    MH1_VARIABLE_PIPELINE_ABI_VERSION,
     admit_mh1_pipeline_packet,
     mh1_model_extents,
     mh1_packet_extents,
     mh1_packet_field_elements,
     mh1_pipeline_fields,
     mh1_pipeline_identity,
+    mh1_pipeline_sequence_manifest,
 )
 
 TEST_DIRECTORY = Path(__file__).resolve().parent
@@ -130,6 +132,43 @@ def test_identity_is_single_sourced_python_native():
     assert mh1_pipeline_identity() == MH1_PIPELINE_ABI_TAG
     assert information["abi_version"] == MH1_PIPELINE_ABI_VERSION
     assert information["layer_count"] == LAYER_COUNT
+
+
+@pytest.mark.parametrize("depth", [1, 3])
+def test_variable_depth_packet_and_sequence(depth):
+    """Depth controls the ABI, the active arena rows and the mirrored order."""
+    _mace()
+    from test_mh1 import _make_generalized_mh1
+
+    _, model = _make_generalized_mh1((8, 4, 8, 2, [7, 9]), num_interactions=depth)
+    extents = mh1_model_extents(model)
+    assert mh1_packet_extents(make_execution_mh1_v4_contract(model)) == extents
+    assert extents["identity"] == mh1_pipeline_identity(depth)
+    assert extents["identity"] != MH1_PIPELINE_ABI_TAG
+    admitted = admit_mh1_pipeline_packet(extents, extents, extents)
+    assert admitted["layers"] == depth
+    packet = _native()._mh1_pipeline_build_packet(extents)
+    assert packet["abi_version"] == MH1_VARIABLE_PIPELINE_ABI_VERSION
+    fields = mh1_pipeline_fields(depth)
+    assert len(fields) == 1 + 14 * depth
+    assert set(packet["arena_addresses"]) == set(mh1_packet_field_elements(extents))
+    for field in fields:
+        slot = packet["slots"][field["axis"]]
+        if field["axis"] != "node_embedding":
+            assert len(slot) == depth
+            slot = slot[field["layer"]]
+        assert packet["arena_addresses"][field["name"]] == slot
+
+    manifest = mh1_pipeline_sequence_manifest(depth)
+    assert manifest["artifact_stage_count"] == 8 * depth + 1
+    codes = [slot["stage_code"] for slot in manifest["slots"]]
+    assert len(set(codes)) == len(codes)
+    forward = [f"{kind}{i}_forward" for i in range(depth) for kind in "rcmh"]
+    reverse = [name.replace("_forward", "_reverse") for name in reversed(forward)]
+    assert manifest["artifact_stages"] == [*forward, "readout", *reverse]
+    wrong = dict(extents, identity=MH1_PIPELINE_ABI_TAG)
+    with pytest.raises(ValueError, match="identity"):
+        admit_mh1_pipeline_packet(extents, wrong, extents)
 
 
 def test_native_field_table_covers_every_layer_axis():
@@ -353,16 +392,17 @@ def test_v1_packet_is_refused_by_name():
     assert MH1_PIPELINE_ABI_TAG in str(error.value)
 
 
-def test_admission_rejects_layer_count_invariant(mh1_extents):
+def test_admission_rejects_variable_depth_with_legacy_identity(mh1_extents):
     packet, model = mh1_extents
     triple = (
         _mutated(packet, "layers", None, delta=1),
         _mutated(copy.deepcopy(packet), "layers", None, delta=1),
         _mutated(model, "layers", None, delta=1),
     )
-    with pytest.raises(ValueError, match="contract invariant") as error:
+    with pytest.raises(ValueError, match="identity") as error:
         admit_mh1_pipeline_packet(*triple)
-    assert "layers: 3 != 2" in str(error.value)
+    assert "for layers: 3" in str(error.value)
+    assert mh1_pipeline_identity(3) in str(error.value)
 
 
 def test_admission_rejects_empty_layer_one_embedding(mh1_extents):

@@ -343,7 +343,7 @@ py::dict topology_to_dict(const Mh1PipelineTopology& topology)
     result["edge_channels"] = *std::max_element(
         topology.edge_channels.begin(), topology.edge_channels.end());
     py::list layers;
-    for (std::size_t layer = 0; layer < mh1_pipeline_layer_count; ++layer) {
+    for (std::size_t layer = 0; layer < topology.layers; ++layer) {
         py::dict entry;
         entry["channels"] = topology.channels[layer];
         entry["edge_channels"] = topology.edge_channels[layer];
@@ -370,16 +370,17 @@ py::dict topology_to_dict(const Mh1PipelineTopology& topology)
     return result;
 }
 
-Mh1PipelineWalkWidths walk_widths_from_python(const py::object& declared)
+Mh1PipelineWalkWidths walk_widths_from_python(
+    const py::object& declared, const std::size_t depth)
 {
     const py::sequence layers = declared.cast<py::sequence>();
-    if (static_cast<std::size_t>(layers.size()) != mh1_pipeline_layer_count)
+    if (static_cast<std::size_t>(layers.size()) != depth)
         throw py::value_error(
             "the declared widths must name exactly "
-            + std::to_string(mh1_pipeline_layer_count) + " layers, not "
+            + std::to_string(depth) + " layers, not "
             + std::to_string(layers.size()));
     Mh1PipelineWalkWidths widths;
-    for (std::size_t layer = 0; layer < mh1_pipeline_layer_count; ++layer) {
+    for (std::size_t layer = 0; layer < depth; ++layer) {
         const py::dict entry = layers[layer].cast<py::dict>();
         const auto value = [&entry, layer](const char* name) {
             if (!entry.contains(name))
@@ -606,7 +607,7 @@ void bind_workspace_class(py::module_& module)
                const std::size_t num_edges) {
                 const auto declared = mh1_pipeline_topology_from_json(
                     to_json(topology), "workspace");
-                const auto declared_widths = walk_widths_from_python(widths);
+                const auto declared_widths = walk_widths_from_python(widths, declared.layers);
                 self.visit([&](auto& ws, const auto&) {
                     ensure_mh1_pipeline_workspace(
                         ws, declared, declared_widths, num_nodes, num_edges);
@@ -959,51 +960,53 @@ void bind_workspace_class(py::module_& module)
         .def("packet", [](Mh1PipelineWorkspaceHandle& self) {
             return self.visit_as<py::dict>(
                 [](auto& workspace, const auto&) {
-                    const auto packet =
+                    const auto carrier =
                         build_mh1_pipeline_workspace_packet(workspace);
-                    py::dict result;
-                    result["struct_size"] = packet.struct_size;
-                    result["abi_version"] = packet.abi_version;
-                    result["layers"] = packet.layers;
-                    result["types"] = packet.types;
-                    result["channels"] = packet.channels;
-                    result["l_max"] = packet.l_max;
-                    result["radial"] = packet.radial;
-                    result["edge_channels"] = packet.edge_channels;
-                    result["field_type"] = mh1_pipeline_field_type_name(
-                        workspace.packet_storage.field_type);
-                    result["field_type_size"] =
-                        mh1_pipeline_storage_scalar_size(
-                            workspace.packet_storage);
-                    py::list correlations;
-                    for (std::size_t layer = 0;
-                         layer < mh1_pipeline_layer_count; ++layer)
-                        correlations.append(packet.product_correlation[layer]);
-                    result["product_correlation"] = correlations;
-                    py::dict arenas;
-                    for (const auto& spec : mh1_pipeline_field_specs) {
-                        const std::size_t index =
-                            static_cast<std::size_t>(spec.field);
-                        py::dict entry;
-                        entry["pointer"] = reinterpret_cast<std::uintptr_t>(
-                            workspace.packet_storage.data[index]);
-                        entry["elements"] =
-                            workspace.packet_storage.allocation_elements[index];
-                        arenas[spec.name] = entry;
-                    }
-                    result["arenas"] = arenas;
-                    result["radial_basis"] = reinterpret_cast<std::uintptr_t>(
-                        packet.radial_basis);
-                    result["atomic_energies"] =
-                        reinterpret_cast<std::uintptr_t>(
-                            packet.atomic_energies);
-                    result["atomic_energies_device"] =
-                        reinterpret_cast<std::uintptr_t>(
-                            workspace.read_only_tables.atomic_energies_device);
-                    result["cutoff"] = packet.cutoff;
-                    result["scale"] = packet.scale;
-                    result["shift"] = packet.shift;
-                    return result;
+                    return std::visit([&](const auto& packet) {
+                        py::dict result;
+                        result["struct_size"] = packet.struct_size;
+                        result["abi_version"] = packet.abi_version;
+                        result["layers"] = packet.layers;
+                        result["types"] = packet.types;
+                        result["channels"] = packet.channels;
+                        result["l_max"] = packet.l_max;
+                        result["radial"] = packet.radial;
+                        result["edge_channels"] = packet.edge_channels;
+                        result["field_type"] = mh1_pipeline_field_type_name(
+                            workspace.packet_storage.field_type);
+                        result["field_type_size"] =
+                            mh1_pipeline_storage_scalar_size(
+                                workspace.packet_storage);
+                        py::list correlations;
+                        for (std::size_t layer = 0;
+                             layer < static_cast<std::size_t>(packet.layers); ++layer)
+                            correlations.append(packet.product_correlation[layer]);
+                        result["product_correlation"] = correlations;
+                        py::dict arenas;
+                        for (const auto& spec : mh1_pipeline_fields(packet.layers)) {
+                            const std::size_t index =
+                                static_cast<std::size_t>(spec.field);
+                            py::dict entry;
+                            entry["pointer"] = reinterpret_cast<std::uintptr_t>(
+                                workspace.packet_storage.data[index]);
+                            entry["elements"] =
+                                workspace.packet_storage.allocation_elements[index];
+                            arenas[spec.name] = entry;
+                        }
+                        result["arenas"] = arenas;
+                        result["radial_basis"] = reinterpret_cast<std::uintptr_t>(
+                            packet.radial_basis);
+                        result["atomic_energies"] =
+                            reinterpret_cast<std::uintptr_t>(
+                                packet.atomic_energies);
+                        result["atomic_energies_device"] =
+                            reinterpret_cast<std::uintptr_t>(
+                                workspace.read_only_tables.atomic_energies_device);
+                        result["cutoff"] = packet.cutoff;
+                        result["scale"] = packet.scale;
+                        result["shift"] = packet.shift;
+                        return result;
+                    }, carrier);
                 });
         })
         .def("factored_scratch", [](Mh1PipelineWorkspaceHandle& self) {
@@ -1374,7 +1377,7 @@ void bind_mh1_pipeline_executor(py::module_& module)
             handle.precision = precision;
             const auto declared = mh1_pipeline_topology_from_json(
                 to_json(topology), "workspace");
-            const auto declared_widths = walk_widths_from_python(widths);
+            const auto declared_widths = walk_widths_from_python(widths, declared.layers);
             // The configured policy, tile mode, pinned row count, and device
             // window are all installed before the first sizing, so the initial
             // allocation already reflects them instead of the defaults
@@ -1425,9 +1428,9 @@ void bind_mh1_pipeline_executor(py::module_& module)
         "`free_bytes`/`total_bytes` window are applied before sizing too; "
         "zero `tile_rows` selects from the recorded window.");
 
-    module.def("_mh1_pipeline_sequence", [] {
-        return mh1_pipeline_sequence_manifest().dump();
-    });
+    module.def("_mh1_pipeline_sequence", [](std::size_t layers) {
+        return mh1_pipeline_sequence_manifest(layers).dump();
+    }, py::arg("layers") = 2);
     module.def("_mh1_pipeline_stage_kind", [](const std::string& name) {
         Mh1StageKind kind{};
         if (!mh1_stage_kind_from_name(name, kind))

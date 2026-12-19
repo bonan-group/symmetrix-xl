@@ -52,6 +52,7 @@
 #include <cstdint>
 #include <limits>
 #include <nlohmann/json.hpp>
+#include <span>
 #include <string>
 #include <string_view>
 
@@ -137,7 +138,10 @@ inline constexpr std::size_t mh1_pipeline_direction_count = 2;
 constexpr std::uint32_t mh1_stage_code(
     const Mh1StageKind kind, const std::size_t layer, const bool reverse)
 {
-    return SYMMETRIX_MH1_STAGE_CODE_V1(kind, layer,
+    // Codes through layer one are part of the v1 cache identity. A
+    // separate high bit prevents layer two from aliasing the next kind.
+    return (layer == 2 ? 0x100u : 0u)
+        | SYMMETRIX_MH1_STAGE_CODE_V1(kind, layer % 2,
         reverse ? SYMMETRIX_MH1_STAGE_DIRECTION_REVERSE_V1
                 : SYMMETRIX_MH1_STAGE_DIRECTION_FORWARD_V1);
 }
@@ -369,7 +373,18 @@ mh1_pipeline_interlude_stages();
 // The whole sequence as the JSON manifest the Python registry and the
 // qualification harness read: version, counts, ordered slot table with each
 // slot's packed stage code, artifact/interlude/superseded/executed orders.
-nlohmann::json mh1_pipeline_sequence_manifest();
+std::span<const Mh1StageSlot> mh1_pipeline_sequence_for(std::size_t layers);
+std::span<const Mh1StageSlot* const> mh1_pipeline_artifact_stages(std::size_t layers);
+std::string_view mh1_pipeline_sequence_version_for(std::size_t layers);
+nlohmann::json mh1_pipeline_sequence_manifest(std::size_t layers = 2);
+constexpr std::uint32_t mh1_stage_code_kind(std::uint32_t code)
+{
+    return (code & 0xffu) / (2u * SYMMETRIX_MH1_PIPELINE_LAYER_COUNT_V1);
+}
+constexpr std::uint32_t mh1_stage_code_layer(std::uint32_t code)
+{
+    return (code & 0x100u) ? 2u : (code/2u)%SYMMETRIX_MH1_PIPELINE_LAYER_COUNT_V1;
+}
 
 // Validate one declared stage name against sequence v3 and, when a bundle
 // names a layer/kind, against the slot's own identity. Rejects

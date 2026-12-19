@@ -8,12 +8,15 @@
 #include "atom.h"
 #include "atom_masks.h"
 #include "comm.h"
+#include "polar_mesh_mpi.hpp"
 #include "device_backend.hpp"
 #include "domain.h"
 #include "error.h"
 #include "force.h"
 #include "jit_bundle_lookup.hpp"
 #include "jit_stage_bundle.hpp"
+#include "kokkos.h"
+#include "phase_timer.hpp"
 #include "memory.h"
 #include "memory_kokkos.h"
 #include "model_metadata.hpp"
@@ -146,6 +149,7 @@ PairSymmetrixMACEPolarKokkos(LAMMPS *lmp) : Pair(lmp)
   manybody_flag=1;
   no_virial_fdotr_compute=1;
   kokkosable=1;
+  reverse_comm_device=1;
   atomKK=static_cast<AtomKokkos *>(atom);
   execution_space=ExecutionSpaceFromDevice<DeviceType>::space;
   datamask_read=X_MASK|TYPE_MASK;
@@ -177,17 +181,8 @@ template<class DeviceType,typename Precision>
 void PairSymmetrixMACEPolarKokkos<DeviceType,Precision>::settings(
   int narg,char **arg)
 {
-  try {
-    symmetrix::lammps::PolarAdmissionRequest admission{
-      comm->nprocs,atom->nlocal,static_cast<std::int64_t>(atom->natoms)};
-    admission.hybrid_substyle=polar_hybrid_substyle(lmp);
-    admission.atom_count_fits_native_index=
-      symmetrix::lammps::polar_atom_count_fits_native_index(
-        static_cast<std::int64_t>(atom->natoms));
-    symmetrix::lammps::admit_polar_pair_style(admission);
-  } catch(const std::exception& exception) {
-    error->all(FLERR,"{}",exception.what());
-  }
+  distributed_=false;
+  bool mode_set=false;
   graph_settings_={};
   stage_settings_={};
   prediction_head_.clear();
@@ -225,6 +220,12 @@ void PairSymmetrixMACEPolarKokkos<DeviceType,Precision>::settings(
   symmetrix::lammps::PolarJitArtifactSelection artifact_selection;
   for(int i=0;i<narg;++i) {
     const std::string token(arg[i]);
+    if(token=="mpi_message_passing"||token=="no_domain_decomposition") {
+      if(mode_set)error->all(FLERR,"Specify only one Polar domain decomposition mode");
+      mode_set=true;
+      distributed_=token=="mpi_message_passing";
+      continue;
+    }
     const auto scalar=[&](double& value,const char *name) {
       if(i+1>=narg)error->all(FLERR,"pair_style symmetrix/mace/polar/kk {} requires a value",name);
       try {value=symmetrix::lammps::parse_finite_polar_setting(arg[++i],name);}
@@ -245,6 +246,26 @@ void PairSymmetrixMACEPolarKokkos<DeviceType,Precision>::settings(
       } catch(const std::exception&) {
         error->all(FLERR,"pair_style symmetrix/mace/polar/kk electric_field must be numeric");
       }
+    } else if(token=="polar_pme_mesh") {
+      if(i+3>=narg||graph_settings_.mesh_set)
+        error->all(FLERR,"polar_pme_mesh requires three integers and may appear only once");
+      for(auto &extent:graph_settings_.pme_mesh)
+        extent=utils::inumeric(FLERR,arg[++i],false,lmp);
+      graph_settings_.mesh_set=true;
+    } else if(token=="polar_pme_order") {
+      if(i+1>=narg||graph_settings_.order_set)
+        error->all(FLERR,"polar_pme_order requires one integer and may appear only once");
+      graph_settings_.pme_order=utils::inumeric(FLERR,arg[++i],false,lmp);
+      graph_settings_.order_set=true;
+    } else if(token=="use_tiled_execution") {
+      if(i+1>=narg)error->all(FLERR,"use_tiled_execution requires yes or no");
+      stage_settings_.use_tiled_execution=utils::logical(FLERR,arg[++i],false,lmp);
+    } else if(token=="polar_tile_rows") {
+      if(i+1>=narg)error->all(FLERR,"polar_tile_rows requires one integer");
+      stage_settings_.tile_rows=utils::inumeric(FLERR,arg[++i],false,lmp);
+    } else if(token=="polar_dipole") {
+      if(i+1>=narg)error->all(FLERR,"polar_dipole requires yes or no");
+      graph_settings_.report_dipole=utils::logical(FLERR,arg[++i],false,lmp);
     } else if(token=="polar_electrostatics") {
       if(i+1>=narg)error->all(FLERR,"pair_style symmetrix/mace/polar/kk polar_electrostatics requires a value");
       graph_settings_.electrostatics=arg[++i];
@@ -302,7 +323,25 @@ void PairSymmetrixMACEPolarKokkos<DeviceType,Precision>::settings(
     }
   }
   try {
+    symmetrix::lammps::PolarAdmissionRequest admission{
+      comm->nprocs,atom->nlocal,static_cast<std::int64_t>(atom->natoms)};
+    admission.domain_decomposition_requested=distributed_;
+    admission.hybrid_substyle=polar_hybrid_substyle(lmp);
+    admission.atom_count_fits_native_index=
+      symmetrix::lammps::polar_atom_count_fits_native_index(
+        static_cast<std::int64_t>(atom->natoms));
+    symmetrix::lammps::admit_polar_pair_style(admission);
+  } catch(const std::exception& exception) {
+    error->all(FLERR,"{}",exception.what());
+  }
+  try {
     symmetrix::lammps::validate_polar_graph_settings(graph_settings_);
+    if(distributed_&&stage_settings_.use_tiled_execution)
+      throw std::invalid_argument("Tiled Polar requires single-rank execution");
+    if(distributed_&&graph_settings_.electrostatics!="pme")
+      throw std::invalid_argument("Polar mpi_message_passing requires polar_electrostatics pme");
+    if(distributed_&&!jit_artifact_.empty())
+      throw std::invalid_argument("Polar mpi_message_passing does not support whole-module JIT artifacts");
     symmetrix::lammps::validate_polar_jit_artifact_selection(artifact_selection);
     symmetrix::lammps::validate_polar_stage_pipeline_settings(
       stage_settings_,artifact_selection);
@@ -314,6 +353,8 @@ void PairSymmetrixMACEPolarKokkos<DeviceType,Precision>::settings(
   // keeps the loaded model, so init_style() compares the two.
   settings_key_=prediction_head_+'\n'+jit_target_+'\n'+jit_artifact_
     +'\n'+stage_settings_.execution_stage_pipeline
+    +'\n'+std::to_string(stage_settings_.use_tiled_execution)
+    +'\n'+std::to_string(stage_settings_.tile_rows)
     +'\n'+stage_settings_.stage_compile_policy
     +'\n'+stage_settings_.stage_prepare_request;
   for(const std::string &root:stage_settings_.stage_package_roots)
@@ -330,6 +371,7 @@ void PairSymmetrixMACEPolarKokkos<DeviceType,Precision>::coeff(
 {
   symmetrix::lammps::PolarAdmissionRequest preflight{
     comm->nprocs,atom->nlocal,static_cast<std::int64_t>(atom->natoms)};
+  preflight.domain_decomposition_requested=distributed_;
   preflight.hybrid_substyle=polar_hybrid_substyle(lmp);
   preflight.atom_count_fits_native_index=
     symmetrix::lammps::polar_atom_count_fits_native_index(
@@ -346,6 +388,7 @@ void PairSymmetrixMACEPolarKokkos<DeviceType,Precision>::coeff(
   const bool model_is_polar=symmetrix_model_type(arg[2])=="MACE_Polar";
   symmetrix::lammps::PolarAdmissionRequest admission{
     comm->nprocs,atom->nlocal,static_cast<std::int64_t>(atom->natoms)};
+  admission.domain_decomposition_requested=distributed_;
   admission.hybrid_substyle=polar_hybrid_substyle(lmp);
   admission.atom_count_fits_native_index=
     symmetrix::lammps::polar_atom_count_fits_native_index(
@@ -377,6 +420,8 @@ void PairSymmetrixMACEPolarKokkos<DeviceType,Precision>::coeff(
       auto staged=prepare_staged_set(std::string(arg[2]));
       load_staged_mh1_set(staged);
       consumer_->set_mh1_pipeline_walk("native");
+      if(stage_settings_.use_tiled_execution)
+        consumer_->configure_mh1_walk_tiling(stage_settings_.tile_rows);
       if(!consumer_->mh1_staged_walk_active())
         throw std::invalid_argument(
           "MACE Polar staged MH1 walk did not activate after loading the stage "
@@ -425,6 +470,23 @@ void PairSymmetrixMACEPolarKokkos<DeviceType,Precision>::coeff(
   type_metadata_upload_pending_=true;
   for(int i=1;i<=atom->ntypes;++i)
     for(int j=i;j<=atom->ntypes;++j)setflag[i][j]=1;
+  if(distributed_) {
+#ifndef MPI_STUBS
+    try {
+      auto transport=std::make_shared<PolarMeshMPI<Precision>>(world,
+        lmp->kokkos && lmp->kokkos->gpu_aware_flag);
+      if(comm->me==0)utils::logmesg(lmp,"MACE Polar PME transport {} ({})\n",
+        transport->transport_name(),transport->transport_reason());
+      collective_=std::move(transport);
+    } catch(const std::exception& exception) {
+      error->one(FLERR,"Polar MPI transport initialization failed: {}",exception.what());
+    }
+    comm_forward=comm_reverse=0;
+    halo_plan_.invalidate();
+#else
+    error->all(FLERR,"Polar mpi_message_passing requires an MPI build");
+#endif
+  }
   coeff_settings_key_=settings_key_;
 }
 
@@ -443,12 +505,15 @@ void PairSymmetrixMACEPolarKokkos<DeviceType,Precision>::init_style()
     error->all(FLERR,"symmetrix/mace/polar/kk requires 'units metal'");
   symmetrix::lammps::PolarAdmissionRequest admission{
     comm->nprocs,atom->nlocal,static_cast<std::int64_t>(atom->natoms)};
+  admission.domain_decomposition_requested=distributed_;
   admission.hybrid_substyle=polar_hybrid_substyle(lmp);
   try {symmetrix::lammps::admit_polar_pair_style(admission);}
   catch(const std::exception& exception) {error->all(FLERR,"{}",exception.what());}
   if(!consumer_)error->all(FLERR,"Pair coefficients are not set for symmetrix/mace/polar/kk");
   if(coeff_settings_key_!=settings_key_)
     error->all(FLERR,"pair_style symmetrix/mace/polar/kk options changed after pair_coeff; issue pair_coeff again");
+  if(distributed_&&!force->newton_pair)
+    error->all(FLERR,"Polar mpi_message_passing requires newton pair on");
   if(atom->map_style==Atom::MAP_NONE) {
     atom->map_user=Atom::MAP_YES;
     atom->map_style=Atom::MAP_YES;
@@ -471,6 +536,7 @@ void PairSymmetrixMACEPolarKokkos<DeviceType,Precision>::compute(
       comm->nprocs,atom->nlocal,static_cast<std::int64_t>(atom->natoms)};
     admission.per_atom_energy_requested=eflag_atom;
     admission.per_atom_virial_requested=vflag_atom;
+    admission.domain_decomposition_requested=distributed_;
     admission.hybrid_substyle=polar_hybrid_substyle(lmp);
     admission.atom_count_fits_native_index=
       symmetrix::lammps::polar_atom_count_fits_native_index(
@@ -482,7 +548,32 @@ void PairSymmetrixMACEPolarKokkos<DeviceType,Precision>::compute(
   auto *k_list=static_cast<NeighListKokkos<DeviceType> *>(list);
   if(!k_list||list->inum!=atom->nlocal)
     error->all(FLERR,"MACE Polar requires one full neighbor-list entry per owned atom");
-  const int nodes=atom->nlocal;
+  const int owned_nodes=atom->nlocal;
+  const bool distributed=distributed_;
+  if(distributed) {
+    int min_owned=0;
+    MPI_Allreduce(&owned_nodes,&min_owned,1,MPI_INT,MPI_MIN,world);
+    if(min_owned<=0)
+      error->all(FLERR,"Polar mpi_message_passing requires at least one owned atom per rank");
+    if(atom->nghost>std::numeric_limits<int>::max()-owned_nodes)
+      error->one(FLERR,"Polar halo exceeds local index capacity");
+  }
+  int nodes=owned_nodes;
+  if(distributed) {
+    const bool first_graph=!halo_plan_.source_index().data();
+    try {
+      if(!collective_)throw std::logic_error("Missing MH-1 halo transport");
+      nodes=halo_plan_.prepare(comm,world,*collective_,owned_nodes,atom->nghost,
+                               neighbor->ago==0);
+    } catch(const std::exception& exception) {
+      error->one(FLERR,"Polar MH-1 halo preparation failed: {}",exception.what());
+    }
+    if(first_graph&&comm->me==0)
+      utils::logmesg(lmp,"MH-1 graph receivers {} features {} ghosts {}\n",
+                     owned_nodes,nodes,atom->nghost);
+  }
+  const auto source_index=halo_plan_.source_index();
+  const auto representative=halo_plan_.representative();
   if(nodes<0||static_cast<std::size_t>(nodes)
       >static_cast<std::size_t>(std::numeric_limits<int>::max()/3))
     error->all(FLERR,"MACE Polar atom count exceeds native index capacity");
@@ -509,7 +600,7 @@ void PairSymmetrixMACEPolarKokkos<DeviceType,Precision>::compute(
     Kokkos::realloc(atomic_numbers_,nodes);
   if(node_indices_.extent(0)!=static_cast<std::size_t>(nodes))
     Kokkos::realloc(node_indices_,nodes);
-  if(atom_to_node_.extent(0)!=static_cast<std::size_t>(nodes))
+  if(!distributed&&atom_to_node_.extent(0)!=static_cast<std::size_t>(nodes))
     Kokkos::realloc(atom_to_node_,nodes);
   if(num_neigh_.extent(0)!=static_cast<std::size_t>(nodes))
     Kokkos::realloc(num_neigh_,nodes);
@@ -540,12 +631,12 @@ void PairSymmetrixMACEPolarKokkos<DeviceType,Precision>::compute(
   const auto node_indices=node_indices_;
   const auto atom_to_node=atom_to_node_;
   const auto positions=positions_;
-  Kokkos::deep_copy(atom_to_node,-1);
+  if(!distributed)Kokkos::deep_copy(atom_to_node,-1);
   Kokkos::parallel_for("MACE Polar LAMMPS compact inputs",nodes,
     KOKKOS_LAMBDA(const int node) {
-      const int atom_index=d_ilist(node);
-      node_indices(node)=d_ilist(node);
-      atom_to_node(atom_index)=node;
+      const int atom_index=distributed?representative(node):d_ilist(node);
+      node_indices(node)=atom_index;
+      if(!distributed)atom_to_node(atom_index)=node;
       for(int component=0;component<3;++component)
         positions(std::size_t{3}*static_cast<std::size_t>(node)
           +static_cast<std::size_t>(component))=x(atom_index,component);
@@ -566,7 +657,8 @@ void PairSymmetrixMACEPolarKokkos<DeviceType,Precision>::compute(
     Kokkos::deep_copy(invalid_mapping_,0);
     Kokkos::parallel_for("MACE Polar LAMMPS receiver degrees",nodes,
       KOKKOS_LAMBDA(const int node) {
-        const int receiver=d_ilist(node);
+        if(node>=owned_nodes) {degrees(node)=0;return;}
+        const int receiver=distributed?node:d_ilist(node);
         const int degree=d_numneigh(receiver);
         if(degree<0) {
           Kokkos::atomic_exchange(&invalid(),1);
@@ -598,27 +690,27 @@ void PairSymmetrixMACEPolarKokkos<DeviceType,Precision>::compute(
     const auto sources=sources_;
     const auto source_types=source_types_;
     const auto reference_xyz=reference_xyz_;
-    Kokkos::parallel_for("MACE Polar LAMMPS full neighbor graph",nodes,
+    Kokkos::parallel_for("MACE Polar LAMMPS full neighbor graph",owned_nodes,
       KOKKOS_LAMBDA(const int node) {
-        const int receiver=d_ilist(node);
+        const int receiver=distributed?node:d_ilist(node);
         int edge=offsets(node);
         for(int jj=0;jj<d_numneigh(receiver);++jj,++edge) {
           const int neighbor=d_neighbors(receiver,jj)&NEIGHMASK;
-          const int owned=AtomKokkos::map_kokkos<DeviceType>(
+          const int owned=distributed?source_index(neighbor):AtomKokkos::map_kokkos<DeviceType>(
             tag(neighbor),map_style,k_map_array,k_map_hash);
           if(owned<0||owned>=nodes) {
             Kokkos::atomic_exchange(&invalid(),1);
             sources(edge)=0;
             source_types(edge)=0;
           } else {
-            const int source=atom_to_node(owned);
+            const int source=distributed?owned:atom_to_node(owned);
             if(source<0||source>=nodes) {
               Kokkos::atomic_exchange(&invalid(),1);
               sources(edge)=0;
               source_types(edge)=0;
             } else {
               sources(edge)=source;
-              source_types(edge)=mapping(type(owned)-1);
+              source_types(edge)=mapping(type(neighbor)-1);
             }
           }
           // Retain the raw displacement for every neighbor-list candidate so
@@ -642,14 +734,42 @@ void PairSymmetrixMACEPolarKokkos<DeviceType,Precision>::compute(
   const bool need_stress=vflag_global;
   symmetrix::mace_polar::ConsumerResult result;
   try {
+    if(distributed) {
+      consumer_->set_partition(owned_nodes,static_cast<int>(atom->natoms),collective_,
+        [this](bool reverse,auto rows) {
+          symmetrix::profiling::PhaseTimer timer("hidden");
+          halo_plan_.exchange(*collective_,reverse,rows);
+        });
+    }
     result=consumer_->evaluate_prepared_views(
       atomic_numbers_,positions_,cell_,pbc_,num_neigh_,sources_,source_types_,
       reference_xyz_,rebuild_topology,graph_settings_.total_charge,
       graph_settings_.total_spin,graph_settings_.fermi_level,
-      graph_settings_.electric_field,solver,need_forces,need_stress,false,
-      forces_,stress_,dipole_);
+      graph_settings_.electric_field,solver,need_forces,need_stress,
+      graph_settings_.report_dipole,forces_,stress_,dipole_,
+      graph_settings_.pme_mesh,graph_settings_.pme_order);
   } catch(const std::exception& exception) {
+    if(distributed)error->one(FLERR,"MACE Polar evaluation failed: {}",exception.what());
     error->all(FLERR,"MACE Polar evaluation failed: {}",exception.what());
+  }
+  symmetrix::profiling::PhaseTimer::report(comm->me,update->ntimestep);
+  const auto &evaluation=result.diagnostics.evaluation;
+  if(!prepared_graph_valid_||evaluation.resolved_solver!=last_solver_
+      ||evaluation.particle_mesh_shape!=last_mesh_) {
+    last_solver_=evaluation.resolved_solver;
+    last_mesh_=evaluation.particle_mesh_shape;
+    if(comm->me==0)utils::logmesg(lmp,"MACE Polar solver {} ({}) mesh {} {} {} order {}\n",
+      symmetrix::execution::long_range::to_string(last_solver_),
+      evaluation.solver_reason,last_mesh_[0],last_mesh_[1],last_mesh_[2],
+      evaluation.particle_mesh_volume?graph_settings_.pme_order:0);
+  }
+  if(graph_settings_.report_dipole) {
+    if(distributed)collective_->sum_device(Kokkos::DefaultExecutionSpace{},dipole_.data(),3);
+    if(comm->me==0) {
+      const auto host=Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(),dipole_);
+      utils::logmesg(lmp,"MACE Polar dipole {:.17g} {:.17g} {:.17g}\n",
+        host(0),host(1),host(2));
+    }
   }
   if(consumer_->mh1_staged_walk_active()&&!staged_execution_reported_) {
     const auto l0=consumer_->mh1_l0_diagnostics();

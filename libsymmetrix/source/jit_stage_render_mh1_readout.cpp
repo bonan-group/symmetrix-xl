@@ -1047,6 +1047,143 @@ std::string mh1_readout_warp_reduce_body(const Mh1ReadoutContract& contract)
     return text;
 }
 
+// V2 uses one independent node per worker. The scalar band leads every
+// l-major source, including a retained l=2 final product. The caller clears
+// the other bands before launching the readout.
+std::string render_depth_readout(const nlohmann::json& model, bool device)
+{
+    const auto& readouts = model.at("readouts");
+    const auto depth = readouts.size();
+    if (!readouts.is_array() || (depth != 1 && depth != 3)
+        || model.at("layer_count") != depth)
+        reject("MH1 V2 readout expects one or three source layers");
+    int channels = 0;
+    for (std::size_t layer = 0; layer < depth; ++layer) {
+        const auto& descriptor = readouts[layer].at("descriptor");
+        const bool linear = layer == 0 || layer + 1 < depth;
+        if (linear && descriptor.at("class") != "LinearReadoutBlock")
+            reject("MH1 V2 readout needs a linear head on every prefix");
+        auto input = mh1_readout_linear(
+            descriptor.at(linear ? "linear" : "linear_1"), "source");
+        mh1_readout_assign_lmajor_input(input, "source");
+        if (mh1_readout_l0_block(input, "source") != 0
+            || (linear && input.output_dimension != 1))
+            reject("MH1 V2 readout needs a leading scalar block");
+        const int width = input.input_blocks.front().multiplicity;
+        if (layer && width != channels)
+            reject("MH1 V2 readout needs equal scalar widths");
+        channels = width;
+    }
+
+    std::ostringstream text;
+    text << R"MH1(
+#if !defined(__CUDACC_RTC__) && !defined(__HIPCC_RTC__)
+#include <cmath>
+#include <cstdint>
+#endif
+using Scalar = float;
+)MH1";
+    if (device)
+        text << R"MH1(
+extern "C" __global__ void symmetrix_mh1_readout(SymmetrixMh1ReadoutArgsV2 value)
+{
+    const auto* args = &value;
+    const int64_t first = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const int64_t stride = static_cast<int64_t>(gridDim.x) * blockDim.x;
+)MH1";
+    else
+        text << R"MH1(
+extern "C" void symmetrix_mh1_readout(const SymmetrixMh1ReadoutArgsV2* args)
+{
+    const int64_t first = 0, stride = 1;
+)MH1";
+    text << "    constexpr int C = " << channels << ", D = " << depth << ";\n";
+    text << R"MH1(
+    if (args->struct_size != sizeof(*args) || args->layer_count != D) return;
+    for (int64_t node = first; node < args->num_nodes; node += stride) {
+        Scalar energy = 0;
+        for (int layer = 0; layer < (D == 1 ? 1 : D-1); ++layer) {
+            const Scalar* x = static_cast<const Scalar*>(args->layer_output[layer]) + node*C;
+            const Scalar* q = static_cast<const Scalar*>(args->readout_parameters[layer]);
+            Scalar* seed = static_cast<Scalar*>(args->layer_output_adjoint[layer]) + node*C;
+            for (int i=0; i<C; ++i) {
+                energy += x[i] * q[i];
+                seed[i] = q[i];
+            }
+        }
+)MH1";
+    if (depth == 3) {
+        // Reuse the same validation of the nonlinear scalar tail and the
+        // activation constants as in V1. All three input widths were checked.
+        const auto tail = mh1_readout_contract({
+            {"readouts", nlohmann::json::array({readouts.front(), readouts.back()})},
+            {"species", model.at("species")}});
+        text << "        constexpr int H = " << tail.hidden << ", T = "
+             << tail.species << ";\n"
+             << "        constexpr bool mid = " << (tail.has_mid ? "true" : "false")
+             << ";\n";
+        text << R"MH1(
+        const auto* weights = static_cast<const Scalar*>(args->readout_parameters[D-1]);
+        const auto* bias = weights + D*C*H;
+        const auto* wmid = bias + T*H;
+        const auto* bmid = wmid + (mid ? H*H : 0);
+        const auto* last = bmid + (mid ? H : 0);
+        const Scalar scale = last[H];
+        Scalar z[H], dz[H], act[H], derivative[H];
+        for (int h=0; h<H; ++h)
+            z[h] = bias[args->node_species[node]*H + h];
+        for (int l=0; l<D; ++l) {
+            const auto* x = static_cast<const Scalar*>(args->layer_output[l]) + node*C;
+            for (int i=0; i<C; ++i)
+                for (int h=0; h<H; ++h)
+                    z[h] += x[i] * weights[(l*C+i)*H+h];
+        }
+        for (int h=0; h<H; ++h) {
+            const Scalar exponent = expf(-z[h]);
+            const Scalar sig = exponent <= Scalar(1.0e38f)
+                ? Scalar(1) / (Scalar(1) + exponent) : Scalar(0);
+            act[h] = scale * z[h] * sig;
+            derivative[h] = scale * sig * (Scalar(1) + z[h] * (Scalar(1)-sig));
+            dz[h] = mid ? Scalar(0) : last[h];
+        }
+        if (mid) {
+            for (int j=0; j<H; ++j) {
+                Scalar value = bmid[j];
+                for (int h=0; h<H; ++h)
+                    value += act[h] * wmid[h*H+j];
+                const Scalar exponent = expf(-value);
+                const Scalar sig = exponent <= Scalar(1.0e38f)
+                    ? Scalar(1) / (Scalar(1) + exponent) : Scalar(0);
+                energy += last[j] * scale * value * sig;
+                const Scalar g = last[j] * scale * sig * (Scalar(1)+value*(Scalar(1)-sig));
+                for (int h=0; h<H; ++h)
+                    dz[h] += g * wmid[h*H+j];
+            }
+        } else {
+            for (int h=0; h<H; ++h)
+                energy += act[h] * last[h];
+        }
+        for (int h=0; h<H; ++h)
+            dz[h] *= derivative[h];
+        for (int l=0; l<D; ++l) {
+            auto* seed = static_cast<Scalar*>(args->layer_output_adjoint[l]) + node*C;
+            for (int i=0; i<C; ++i) {
+                Scalar correction = 0;
+                for (int h=0; h<H; ++h)
+                    correction += dz[h] * weights[(l*C+i)*H+h];
+                seed[i] += correction;
+            }
+        }
+)MH1";
+    }
+    text << R"MH1(
+        static_cast<double*>(args->node_energies)[node] = static_cast<double>(energy);
+    }
+}
+)MH1";
+    return text.str();
+}
+
 // ---------------------------------------------------------------------------
 // Source assembly (global scope: the exported entry has C linkage).
 // ---------------------------------------------------------------------------
@@ -1070,6 +1207,8 @@ std::string render_mh1_readout_stage_source(
     if (!is_supported_target(target))
         reject("MH1 stage target must be host, a CUDA sm_<arch>, or a gfx target");
     const bool device = is_device_target(target);
+    if (model.contains("layer_count") && model.at("layer_count") != 2)
+        return render_depth_readout(model, device);
     const Mh1ReadoutContract contract = mh1_readout_contract(model);
     // One block handles one node. NVRTC needs the launch width to budget
     // registers for wide FP64 readouts, including the Polar-M head.

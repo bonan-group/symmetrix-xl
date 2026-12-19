@@ -59,7 +59,7 @@ def test_foundation_sm120_policy_drops_runtime_diagnostics():
 
 def test_mh1_sm120_policy_drops_runtime_diagnostics():
     policy = _mh1_stage_set_policy(
-        {"model_type": "MACE_Nonlinear"},
+        {"model_type": "MACE_Nonlinear", "interactions": [{}, {}]},
         variants={},
         source_root=None,
         target="sm_120",

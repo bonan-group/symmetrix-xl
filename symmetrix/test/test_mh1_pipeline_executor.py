@@ -546,7 +546,7 @@ def test_admission_rejects_a_bundle_topology_that_disagrees_with_the_packet(
     assert "layer_0.channels:" in message and "(packet != bundle)" in message
 
 
-def test_admission_rejects_a_layer_repetition_the_sequence_cannot_host(
+def test_admission_rejects_two_layer_artifacts_for_three_interactions(
     mh1_extents,
     artifact_slots,
 ):
@@ -556,15 +556,11 @@ def test_admission_rejects_a_layer_repetition_the_sequence_cannot_host(
         widened = copy.deepcopy(source)
         widened["layers"] += 1
         triple.append(widened)
-    bundle = mh1_pipeline_bundle_json(
-        triple[1], _stages := _stage_requests(artifact_slots)
-    )
-    with pytest.raises(ValueError) as error:
+    bundle = mh1_pipeline_bundle_json(triple[1], _stage_requests(artifact_slots))
+    with pytest.raises(
+        ValueError, match="declares 17 stages.*requires 25 artifact stages"
+    ):
         admit_mh1_pipeline_bundle(bundle, triple[0], triple[2])
-    message = str(error.value)
-    # The three-party admission refuses the non-contract layer count first;
-    # either way the sequence's own repetition is never adapted to it.
-    assert "layers: 3 != 2" in message or "repeats 2 layers" in message
 
 
 @pytest.mark.parametrize("field", ["artifact_id", "path"])
@@ -683,6 +679,23 @@ def test_execution_reports_the_liveness_aware_order(qualified_bundle):
         "h0_reverse",
         "r0_reverse",
     ]
+
+
+@pytest.mark.parametrize("depth", [1, 3])
+def test_execution_uses_the_admitted_depth(depth):
+    _mace()
+    from test_mh1 import _make_generalized_mh1
+
+    _, model = _make_generalized_mh1(QUALIFIED_SHAPE, num_interactions=depth)
+    packet = mh1_packet_extents(make_execution_mh1_v4_contract(model))
+    manifest = mh1_pipeline_sequence_manifest(depth)
+    artifacts = [slot for slot in manifest["slots"] if slot["artifact"]]
+    bundle = mh1_pipeline_bundle_json(packet, _stage_requests(artifacts))
+    result = execute_mh1_pipeline(bundle, packet, mh1_model_extents(model))
+    assert result["payload"].layer_count == depth
+    assert result["order"] == manifest["executed_stages"]
+    assert len(result["launches"]) == 4 * depth + 1
+    assert len(result["interludes"]) == 1
 
 
 def test_execution_hands_every_slot_the_same_payload(qualified_bundle):

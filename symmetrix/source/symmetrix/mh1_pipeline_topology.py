@@ -28,6 +28,8 @@ MH1_PIPELINE_ABI_TAG = "symmetrix.mh1-pipeline/3"
 MH1_PIPELINE_ABI_VERSION = 2
 
 LAYER_COUNT = 2
+MH1_VARIABLE_PIPELINE_ABI_TAG = "symmetrix.mh1-pipeline/4"
+MH1_VARIABLE_PIPELINE_ABI_VERSION = 4
 SCALAR_AXES = (
     "layers",
     "types",
@@ -141,30 +143,38 @@ def _mlp_parameter_count(mlp: Any, name: str) -> int:
     return total
 
 
-def mh1_pipeline_identity() -> str:
+def _identity(layers: int) -> str:
+    if layers not in (1, 2, 3):
+        raise ValueError("MH1 pipeline packets require one to three layers")
+    return (
+        MH1_PIPELINE_ABI_TAG if layers == LAYER_COUNT else MH1_VARIABLE_PIPELINE_ABI_TAG
+    )
+
+
+def mh1_pipeline_identity(layers: int = LAYER_COUNT) -> str:
     """Return the packet identity after the fail-closed native cross-check."""
 
-    information = _native()._mh1_pipeline_information()
+    information = _native()._mh1_pipeline_information(layers)
     identity = information["identity"]
-    if identity != MH1_PIPELINE_ABI_TAG:
+    if identity != _identity(layers):
         raise ValueError(
             "the native MH1 pipeline packet identity "
             f"{identity!r} does not match the Python literal "
-            f"{MH1_PIPELINE_ABI_TAG!r}"
+            f"{_identity(layers)!r}"
         )
     return identity
 
 
-def mh1_pipeline_fields() -> list[dict[str, Any]]:
+def mh1_pipeline_fields(layers: int = LAYER_COUNT) -> list[dict[str, Any]]:
     """Native dynamic-field table (name, type, axis, layer)."""
 
-    return list(_native()._mh1_pipeline_information()["fields"])
+    return list(_native()._mh1_pipeline_information(layers)["fields"])
 
 
 def mh1_packet_field_elements(extents: Mapping[str, Any]) -> dict[str, int]:
     """Logical element count of every packet arena at the declared extents."""
 
-    mh1_pipeline_identity()
+    mh1_pipeline_identity(extents["layers"])
     return dict(_native()._mh1_pipeline_field_elements(extents))
 
 
@@ -234,8 +244,9 @@ def mh1_packet_extents(contract: Mapping[str, Any]) -> dict[str, Any]:
     """Project a v4 MH1 contract onto MH1 pipeline packet V1 extents."""
 
     node_program = contract["node_program"]
-    if int(node_program["layer_count"]) != LAYER_COUNT:
-        raise ValueError("MH1 pipeline packets require the two-layer v4 node program")
+    depth = int(node_program["layer_count"])
+    if len(node_program["layers"]) != depth or len(contract["interactions"]) != depth:
+        raise ValueError("MH1 node program and interaction depths disagree")
     embedding = node_program["input"]["embedding"]
     layer_channels = {
         int(layer["index"]): int(layer["linears"]["linear_up"]["dimensions"]["input"])
@@ -263,7 +274,7 @@ def mh1_packet_extents(contract: Mapping[str, Any]) -> dict[str, Any]:
             )
         layer_edge_channels.append(declared)
     extents: dict[str, Any] = {
-        "identity": MH1_PIPELINE_ABI_TAG,
+        "identity": _identity(depth),
         "layers": int(node_program["layer_count"]),
         "types": int(embedding["dimensions"]["input"]),
         "channels": max(layer_channels.values()),
@@ -277,7 +288,8 @@ def mh1_packet_extents(contract: Mapping[str, Any]) -> dict[str, Any]:
         readout = layer["readout"]
         # M2.2 composed readout arenas: layer 0 carries `q` [CN]; layer 1
         # carries U^T, V^T [CN][H], B [T][H], w2 [H], and c [1].
-        linear0 = readout["linear"] if index == 0 else readout["linear_1"]
+        linear_head = index == 0 or index + 1 < depth
+        linear0 = readout["linear"] if linear_head else readout["linear_1"]
         l0_blocks = [
             block
             for block in linear0["blocks"]["input"]
@@ -289,13 +301,13 @@ def mh1_packet_extents(contract: Mapping[str, Any]) -> dict[str, Any]:
                 "block per layer"
             )
         readout_cn = int(l0_blocks[0]["multiplicity"])
-        if index == 0:
+        if linear_head:
             readout_parameters = readout_cn
         else:
             hidden = int(linear0["dimensions"]["output"])
             has_mid = "linear_mid" in readout
             readout_parameters = (
-                2 * readout_cn * hidden
+                depth * readout_cn * hidden
                 + int(extents["types"]) * hidden
                 + (hidden * hidden + hidden if has_mid else 0)
                 + hidden
@@ -452,7 +464,7 @@ def _folded_coefficient_count(product: Mapping[str, Any], name: str) -> int:
         # weights_max carries shape [elements, parameters, channels].
         element_count = weights_max["shape"][0]
         width = 2 * output_block[1] + 1
-        terms: set[tuple[int, tuple[int, ...]]] = set()
+        terms: set[tuple[int, int, tuple[int, ...]]] = set()
         for degree in range(1, correlation + 1):
             u = u_tensors[degree - 1]
             shape = u.get("shape") if isinstance(u, Mapping) else None
@@ -481,7 +493,7 @@ def _folded_coefficient_count(product: Mapping[str, Any], name: str) -> int:
                         for axis in range(degree - 1, -1, -1):
                             angular_indices[axis] = remainder % angular
                             remainder //= angular
-                        terms.add((degree, tuple(sorted(angular_indices))))
+                        terms.add((component, degree, tuple(sorted(angular_indices))))
         total += len(terms) * element_count * channels
     return total
 
@@ -492,8 +504,9 @@ def mh1_model_extents(model_data: Mapping[str, Any]) -> dict[str, Any]:
     interactions = model_data["interactions"]
     products = model_data["products"]
     readouts = model_data["readouts"]
-    if len(interactions) != LAYER_COUNT or len(products) != LAYER_COUNT:
-        raise ValueError("MH1 pipeline packets require exactly two layers")
+    depth = len(interactions)
+    if len(products) != depth or len(readouts) != depth:
+        raise ValueError("MH1 pipeline depth does not match products and readouts")
     radial = _tensor_count(
         model_data["radial_embedding"]["basis"]["weights"],
         "radial_embedding.basis.weights",
@@ -529,8 +542,8 @@ def mh1_model_extents(model_data: Mapping[str, Any]) -> dict[str, Any]:
     )
     native_stages = (model_data.get("native_tree_stage") or {}).get("stages", {})
     extents: dict[str, Any] = {
-        "identity": MH1_PIPELINE_ABI_TAG,
-        "layers": LAYER_COUNT,
+        "identity": _identity(depth),
+        "layers": depth,
         "types": len(model_data["atomic_numbers"]),
         "channels": max(layer_channels),
         "l_max": _model_l_max(model_data),
@@ -538,7 +551,7 @@ def mh1_model_extents(model_data: Mapping[str, Any]) -> dict[str, Any]:
         "edge_channels": max(layer_edge_channels),
         "product_tree_species": tree_species,
     }
-    for index in range(LAYER_COUNT):
+    for index in range(depth):
         interaction = interactions[index]
         product = products[index]
         readout = readouts[index]
@@ -557,7 +570,8 @@ def mh1_model_extents(model_data: Mapping[str, Any]) -> dict[str, Any]:
         # nonlinear readout linear's output width — the same quantities
         # `mh1_packet_extents` derives from the projected contract, which sizes
         # the mid arena from the packet's own `linear_mid` entry.
-        linear0 = readout["linear"] if index == 0 else readout["linear_1"]
+        linear_head = index == 0 or index + 1 < depth
+        linear0 = readout["linear"] if linear_head else readout["linear_1"]
         l0_blocks = [
             block
             for block in _irreps_blocks(
@@ -571,7 +585,7 @@ def mh1_model_extents(model_data: Mapping[str, Any]) -> dict[str, Any]:
                 "block per layer"
             )
         readout_cn = l0_blocks[0][0]
-        if index == 0:
+        if linear_head:
             readout_parameters = readout_cn
         else:
             hidden = _dimension(
@@ -585,7 +599,7 @@ def mh1_model_extents(model_data: Mapping[str, Any]) -> dict[str, Any]:
             # the native reducer refuses a plain class that carries one.
             has_mid = readout.get("class") == "NonLinearBiasReadoutBlock"
             readout_parameters = (
-                2 * readout_cn * hidden
+                depth * readout_cn * hidden
                 + int(extents["types"]) * hidden
                 + (hidden * hidden + hidden if has_mid else 0)
                 + hidden
@@ -657,48 +671,52 @@ def admit_mh1_pipeline_packet(
     cross-check runs first and fails closed on Python<->native drift.
     """
 
-    mh1_pipeline_identity()
+    mh1_pipeline_identity(packet_extents["layers"])
     return dict(
         _native()._mh1_pipeline_admit(packet_extents, bundle_topology, model_extents)
     )
 
 
 MH1_SEQUENCE_VERSION = "symmetrix.mh1-sequence/3"
+MH1_VARIABLE_SEQUENCE_VERSION = "symmetrix.mh1-sequence/4"
 
 
-def mh1_pipeline_sequence_manifest() -> dict[str, Any]:
+def mh1_pipeline_sequence_manifest(layers: int = LAYER_COUNT) -> dict[str, Any]:
     """Native MH1 sequence v3 table, after the fail-closed version check."""
 
-    manifest = json.loads(_native()._mh1_pipeline_sequence())
+    manifest = json.loads(_native()._mh1_pipeline_sequence(layers))
+    expected = (
+        MH1_SEQUENCE_VERSION if layers == LAYER_COUNT else MH1_VARIABLE_SEQUENCE_VERSION
+    )
     version = manifest["sequence_version"]
-    if version != MH1_SEQUENCE_VERSION:
+    if version != expected or manifest["layer_count"] != layers:
         raise ValueError(
             "the native MH1 sequence version "
             f"{version!r} does not match the Python literal "
-            f"{MH1_SEQUENCE_VERSION!r}"
+            f"{expected!r}"
         )
     return manifest
 
 
-def mh1_pipeline_sequence_version() -> str:
+def mh1_pipeline_sequence_version(layers: int = LAYER_COUNT) -> str:
     """Return the MH1 sequence version after the fail-closed cross-check."""
 
-    return mh1_pipeline_sequence_manifest()["sequence_version"]
+    return mh1_pipeline_sequence_manifest(layers)["sequence_version"]
 
 
-def mh1_pipeline_artifact_stages() -> list[str]:
+def mh1_pipeline_artifact_stages(layers: int = LAYER_COUNT) -> list[str]:
     """The bundle's required stage order (sequence v3 artifact slots)."""
 
-    return list(mh1_pipeline_sequence_manifest()["artifact_stages"])
+    return list(mh1_pipeline_sequence_manifest(layers)["artifact_stages"])
 
 
-def mh1_pipeline_interlude_stages() -> list[str]:
+def mh1_pipeline_interlude_stages(layers: int = LAYER_COUNT) -> list[str]:
     """The sequence's native interlude dispatch points (sequence v3: ``e``)."""
 
-    return list(mh1_pipeline_sequence_manifest()["interlude_stages"])
+    return list(mh1_pipeline_sequence_manifest(layers)["interlude_stages"])
 
 
-def mh1_pipeline_executed_stages() -> list[str]:
+def mh1_pipeline_executed_stages(layers: int = LAYER_COUNT) -> list[str]:
     """The executed walk order (live artifact slots plus the interlude).
 
     Superseded artifact slots stay in `mh1_pipeline_artifact_stages()` (the
@@ -706,13 +724,13 @@ def mh1_pipeline_executed_stages() -> list[str]:
     walk's reported order is this list, in sequence order.
     """
 
-    return list(mh1_pipeline_sequence_manifest()["executed_stages"])
+    return list(mh1_pipeline_sequence_manifest(layers)["executed_stages"])
 
 
-def mh1_pipeline_superseded_stages() -> list[str]:
+def mh1_pipeline_superseded_stages(layers: int = LAYER_COUNT) -> list[str]:
     """The artifact slots the walk reports as skipped (sequence supersession)."""
 
-    return list(mh1_pipeline_sequence_manifest()["superseded_stages"])
+    return list(mh1_pipeline_sequence_manifest(layers)["superseded_stages"])
 
 
 def mh1_pipeline_bundle_json(
@@ -733,7 +751,7 @@ def mh1_pipeline_bundle_json(
 
     return {
         "sequence_version": (
-            mh1_pipeline_sequence_version()
+            mh1_pipeline_sequence_version(topology["layers"])
             if sequence_version is None
             else sequence_version
         ),
@@ -801,8 +819,8 @@ def admit_mh1_pipeline_bundle(
     literal is cross-checked first and fails closed on drift.
     """
 
-    mh1_pipeline_sequence_version()
-    mh1_pipeline_identity()
+    mh1_pipeline_sequence_version(packet_extents["layers"])
+    mh1_pipeline_identity(packet_extents["layers"])
     return dict(
         _native()._mh1_pipeline_admit_bundle(bundle, packet_extents, model_extents)
     )
@@ -825,8 +843,8 @@ def load_mh1_pipeline_bundle(
     flip is a later M3 task.
     """
 
-    mh1_pipeline_sequence_version()
-    mh1_pipeline_identity()
+    mh1_pipeline_sequence_version(packet_extents["layers"])
+    mh1_pipeline_identity(packet_extents["layers"])
     evaluator._load_mh1_pipeline_bundle(bundle, packet_extents, model_extents)
     return dict(evaluator.mh1_pipeline_bundle_manifest)
 
@@ -853,8 +871,8 @@ def execute_mh1_pipeline(
     stays on the whole-module path until the M3 execution flip.
     """
 
-    mh1_pipeline_sequence_version()
-    mh1_pipeline_identity()
+    mh1_pipeline_sequence_version(packet_extents["layers"])
+    mh1_pipeline_identity(packet_extents["layers"])
     return dict(
         _native()._mh1_pipeline_execute(
             bundle,

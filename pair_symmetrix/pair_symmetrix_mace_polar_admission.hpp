@@ -42,11 +42,12 @@ inline void ensure_polar_scalar_view_allocated(View &view, const char *label)
 
 inline void admit_polar_pair_style(const PolarAdmissionRequest &request)
 {
-  if (request.rank_count != 1)
+  if (!request.domain_decomposition_requested && request.rank_count != 1)
     throw std::invalid_argument(
       "pair_style symmetrix/mace/polar/kk requires exactly one MPI rank");
   if (request.local_atoms < 0 || request.global_atoms < 0 ||
-      request.local_atoms != request.global_atoms)
+      request.local_atoms > request.global_atoms ||
+      (!request.domain_decomposition_requested && request.local_atoms != request.global_atoms))
     throw std::invalid_argument(
       "pair_style symmetrix/mace/polar/kk requires the complete system on its one rank");
   if (request.per_atom_energy_requested)
@@ -55,9 +56,9 @@ inline void admit_polar_pair_style(const PolarAdmissionRequest &request)
   if (request.per_atom_virial_requested)
     throw std::invalid_argument(
       "pair_style symmetrix/mace/polar/kk does not support per-atom virial");
-  if (request.domain_decomposition_requested)
+  if (request.domain_decomposition_requested && request.rank_count < 2)
     throw std::invalid_argument(
-      "pair_style symmetrix/mace/polar/kk does not support domain decomposition");
+      "pair_style symmetrix/mace/polar/kk domain decomposition requires multiple ranks");
   if (request.hybrid_substyle)
     throw std::invalid_argument(
       "pair_style symmetrix/mace/polar/kk cannot be used as a hybrid substyle");
@@ -124,6 +125,11 @@ struct PolarGraphSettings {
   double fermi_level = 0.0;
   std::array<double, 3> electric_field{0.0, 0.0, 0.0};
   std::string electrostatics = "auto";
+  std::array<std::int64_t, 3> pme_mesh{64, 64, 64};
+  std::int64_t pme_order = 6;
+  bool mesh_set = false;
+  bool order_set = false;
+  bool report_dipole = false;
 };
 
 // One generated product (M0 or M1) module of the prepared backbone: the
@@ -219,6 +225,8 @@ inline double parse_finite_polar_setting(
 struct PolarStagePipelineSettings {
   std::string execution_stage_pipeline = "whole-module";
   bool execution_stage_pipeline_set = false;
+  bool use_tiled_execution = false;
+  int tile_rows = 0;
   std::string stage_compile_policy = "prepare-on-miss";
   bool stage_compile_on_miss_set = false;
   std::string stage_prepare_request;
@@ -236,6 +244,12 @@ inline void validate_polar_stage_pipeline_settings(
     throw std::invalid_argument(
       "pair_style symmetrix/mace/polar/kk execution_stage_pipeline requires "
       "staged or whole-module");
+  if (staged.use_tiled_execution && staged.execution_stage_pipeline != "staged")
+    throw std::invalid_argument(
+      "Polar use_tiled_execution yes requires execution_stage_pipeline staged");
+  if (staged.tile_rows < 0 || (staged.tile_rows && !staged.use_tiled_execution))
+    throw std::invalid_argument(
+      "polar_tile_rows requires use_tiled_execution yes and a nonnegative row count");
   if ((staged.stage_prepare_request_set || staged.stage_package_roots_set ||
        staged.stage_compile_on_miss_set) &&
       staged.execution_stage_pipeline != "staged")
@@ -253,14 +267,10 @@ inline void validate_polar_stage_pipeline_settings(
 
 inline void admit_polar_staged_layer_count(const int interaction_count)
 {
-  if (interaction_count != 2)
+  if (interaction_count < 1 || interaction_count > 3)
     throw std::invalid_argument(
       "pair_style symmetrix/mace/polar/kk execution_stage_pipeline staged "
-      "requires a two-layer MACE_Polar model (got " +
-      std::to_string(interaction_count) +
-      (interaction_count == 1 ? " interaction layer" : " interaction layers") +
-      "); use execution_stage_pipeline whole-module for single-layer or "
-      "three-layer MACE_Polar models");
+      "requires one to three interaction layers");
 }
 
 inline void validate_polar_graph_settings(const PolarGraphSettings &settings)
@@ -271,6 +281,16 @@ inline void validate_polar_graph_settings(const PolarGraphSettings &settings)
       !std::isfinite(settings.electric_field[1]) ||
       !std::isfinite(settings.electric_field[2]))
     throw std::invalid_argument("MACE Polar graph settings must be finite");
+  if (settings.mesh_set && settings.electrostatics != "pme")
+    throw std::invalid_argument("polar_pme_mesh requires polar_electrostatics pme");
+  if (settings.order_set && settings.electrostatics != "pme" &&
+      settings.electrostatics != "auto")
+    throw std::invalid_argument("polar_pme_order requires polar_electrostatics pme or auto");
+  if (settings.pme_order < 2 || settings.pme_order > 6)
+    throw std::invalid_argument("polar_pme_order must be between 2 and 6");
+  for (const auto extent : settings.pme_mesh)
+    if (extent < settings.pme_order)
+      throw std::invalid_argument("each polar_pme_mesh extent must be at least polar_pme_order");
   if (settings.electrostatics != "auto" && settings.electrostatics != "realspace" &&
       settings.electrostatics != "periodic" &&
       settings.electrostatics != "direct_reciprocal" &&

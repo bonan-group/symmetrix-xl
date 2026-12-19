@@ -233,7 +233,7 @@ template <typename Scalar>
 void launch_topology_validation(Mh1PipelineCompactGraphT<Scalar>& graph,
     const Mh1PipelineCompactTopologyT<Scalar>& topology)
 {
-    const auto num_nodes = static_cast<std::int32_t>(topology.num_nodes);
+    const auto num_nodes = static_cast<std::int32_t>(topology.source_count());
     const auto capacity = static_cast<std::int64_t>(topology.capacity);
     const auto* sources = topology.sources;
     const auto* neigh_types = topology.neigh_types;
@@ -502,7 +502,8 @@ void compact_mh1_pipeline_graph(Mh1PipelineCompactGraphT<Scalar>& graph,
         reject("the harmonic extent "
             + std::to_string(graph.harmonics_extent)
             + " is not an l_max 0-6 harmonic width");
-    if (topology.num_nodes > graph.num_nodes
+    if (topology.source_count() < topology.num_nodes
+        || topology.source_count() > graph.num_nodes
         || topology.capacity > graph.capacity)
         reject("the candidate topology extents ("
             + std::to_string(topology.num_nodes) + ", "
@@ -591,7 +592,7 @@ void compact_mh1_pipeline_graph(Mh1PipelineCompactGraphT<Scalar>& graph,
         launch_topology_validation(graph, topology);
         ++graph.topology_generation;
     } else if (graph.node_types.extent(0)
-        < static_cast<std::size_t>(topology.num_nodes)) {
+        < topology.source_count()) {
         // The workspace is growth-only: a shrunk graph keeps the larger
         // allocation, and its current species rows are still valid. Only a
         // request larger than the allocation needs a re-validation.
@@ -615,7 +616,7 @@ void compact_mh1_pipeline_graph(Mh1PipelineCompactGraphT<Scalar>& graph,
 
     // The minimum-image atom displacements of the positions route.
     if (geometry.mode == Mh1PipelineCompactMode::positions)
-        launch_atom_displacements(graph, geometry, topology.num_nodes);
+        launch_atom_displacements(graph, geometry, topology.source_count());
 
     GeometryEvaluator<Scalar> evaluator;
     evaluator.geometry = geometry;

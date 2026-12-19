@@ -260,7 +260,7 @@ def test_the_document_keeps_the_recorded_public_requests(matrix):
         assert removed not in request_table
 
 
-def test_polar_lammps_rows_state_the_qualified_one_rank_boundary(matrix):
+def test_polar_lammps_rows_distinguish_mpi_and_single_rank(matrix):
     """Every Polar routing documents its narrow native LAMMPS contract."""
 
     rows = {row.mode: row for row in matrix.FAMILY_REQUESTS["MACE_Polar"]}
@@ -270,6 +270,8 @@ def test_polar_lammps_rows_state_the_qualified_one_rank_boundary(matrix):
         assert "one MPI rank" in row.lammps
         assert "complete system" in row.lammps
         assert "domain decomposition" in row.lammps
+        assert "mpi_message_passing" in row.lammps
+        assert "polar_pme_mesh" in row.lammps
     assert "artifact-free portable `pair_spline_v1`" in rows["direct"].lammps
 
     capabilities = {row.key: row for row in matrix.FAMILY_CAPABILITIES["MACE_Polar"]}
@@ -326,12 +328,15 @@ def test_generated_matrix_documents_lammps_staged_execution_space(matrix):
     assert "## LAMMPS staged execution" in generated
     assert (
         "`execution_stage_pipeline staged` is admitted on host CPU, HIP, "
-        "and CUDA builds for MH0, MH1, and two-layer `MACE_Polar`, with "
+        "and CUDA builds for MH0, MH1, and `MACE_Polar`, with "
         "the device stage target derived from the loaded device's "
         "architecture" in generated
     )
     assert "`symmetrix/mace/polar/kk`" in generated
     assert "`symmetrix/mace/polar/float32/kk`" in generated
+    assert "`SYMMETRIX_MPI_TRANSPORT`" in generated
+    for transport in ("nccl", "gpu-aware-mpi", "host-staged-mpi"):
+        assert f"`{transport}`" in generated
     assert (
         "Development and qualification happen on `sm_120`, `sm_80`, and "
         "`gfx1151`; those are the architectures with recorded evidence, not "

@@ -20,6 +20,9 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <variant>
+#include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 
@@ -43,6 +46,17 @@ inline constexpr std::uint32_t mh1_pipeline_abi_version_v1 =
 // address a layer the packet cannot hold.
 inline constexpr std::size_t mh1_pipeline_layer_count =
     SYMMETRIX_MH1_PIPELINE_LAYER_COUNT_V1;
+
+inline constexpr std::size_t mh1_pipeline_layer_capacity =
+    SYMMETRIX_MH1_PIPELINE_LAYER_CAPACITY_V2;
+
+inline constexpr std::string_view mh1_pipeline_identity_for(std::size_t layers)
+{
+    if (!layers || layers > mh1_pipeline_layer_capacity)
+        throw std::invalid_argument("MH1 packet layers must be in [1, 3]");
+    return layers == mh1_pipeline_layer_count ? mh1_pipeline_identity_v1
+        : "symmetrix.mh1-pipeline/4";
+}
 
 static_assert(sizeof(SymmetrixMh1PipelineArgsV1::product_correlation)
         / sizeof(std::int32_t) == mh1_pipeline_layer_count,
@@ -119,6 +133,20 @@ enum class Mh1PipelineDynamicField : std::size_t {
     layer_1_readout,
     layer_1_conditioned_mlp,
     layer_1_density_mlp,
+    layer_2_linear_up,
+    layer_2_linear_res,
+    layer_2_skip,
+    layer_2_linear_1,
+    layer_2_linear_2,
+    layer_2_product_linear,
+    layer_2_folded_correlation_coefficients,
+    layer_2_product_tree_weights,
+    layer_2_normalization_alpha_beta,
+    layer_2_gate_scalars,
+    layer_2_gate_channels,
+    layer_2_readout,
+    layer_2_conditioned_mlp,
+    layer_2_density_mlp,
     count
 };
 
@@ -130,7 +158,7 @@ struct Mh1PipelineFieldSpec {
     std::size_t layer;
 };
 
-inline constexpr std::array<Mh1PipelineFieldSpec, 29> mh1_pipeline_field_specs = {{
+inline constexpr std::array<Mh1PipelineFieldSpec, 43> mh1_pipeline_field_specs = {{
     {Mh1PipelineDynamicField::layer_0_node_embedding, "layer_0.node_embedding",
      Mh1PipelineFieldType::float32, Mh1PipelineAxis::node_embedding, 0},
     {Mh1PipelineDynamicField::layer_0_linear_up, "layer_0.linear_up",
@@ -195,7 +223,44 @@ inline constexpr std::array<Mh1PipelineFieldSpec, 29> mh1_pipeline_field_specs =
      Mh1PipelineFieldType::float32, Mh1PipelineAxis::conditioned_mlp, 1},
     {Mh1PipelineDynamicField::layer_1_density_mlp, "layer_1.density_mlp",
      Mh1PipelineFieldType::float32, Mh1PipelineAxis::density_mlp, 1},
+    {Mh1PipelineDynamicField::layer_2_linear_up, "layer_2.linear_up",
+     Mh1PipelineFieldType::float32, Mh1PipelineAxis::linear_up, 2},
+    {Mh1PipelineDynamicField::layer_2_linear_res, "layer_2.linear_res",
+     Mh1PipelineFieldType::float32, Mh1PipelineAxis::linear_res, 2},
+    {Mh1PipelineDynamicField::layer_2_skip, "layer_2.skip",
+     Mh1PipelineFieldType::float32, Mh1PipelineAxis::skip, 2},
+    {Mh1PipelineDynamicField::layer_2_linear_1, "layer_2.linear_1",
+     Mh1PipelineFieldType::float32, Mh1PipelineAxis::linear_1, 2},
+    {Mh1PipelineDynamicField::layer_2_linear_2, "layer_2.linear_2",
+     Mh1PipelineFieldType::float32, Mh1PipelineAxis::linear_2, 2},
+    {Mh1PipelineDynamicField::layer_2_product_linear, "layer_2.product_linear",
+     Mh1PipelineFieldType::float32, Mh1PipelineAxis::product_linear, 2},
+    {Mh1PipelineDynamicField::layer_2_folded_correlation_coefficients,
+     "layer_2.folded_correlation_coefficients", Mh1PipelineFieldType::float32,
+     Mh1PipelineAxis::folded_correlation_coefficients, 2},
+    {Mh1PipelineDynamicField::layer_2_product_tree_weights,
+     "layer_2.product_tree_weights", Mh1PipelineFieldType::float32,
+     Mh1PipelineAxis::product_tree_weights, 2},
+    {Mh1PipelineDynamicField::layer_2_normalization_alpha_beta,
+     "layer_2.normalization_alpha_beta", Mh1PipelineFieldType::float32,
+     Mh1PipelineAxis::normalization_alpha_beta, 2},
+    {Mh1PipelineDynamicField::layer_2_gate_scalars, "layer_2.gate_scalars",
+     Mh1PipelineFieldType::float32, Mh1PipelineAxis::gate_scalars, 2},
+    {Mh1PipelineDynamicField::layer_2_gate_channels, "layer_2.gate_channels",
+     Mh1PipelineFieldType::float32, Mh1PipelineAxis::gate_channels, 2},
+    {Mh1PipelineDynamicField::layer_2_readout, "layer_2.readout",
+     Mh1PipelineFieldType::float32, Mh1PipelineAxis::readout, 2},
+    {Mh1PipelineDynamicField::layer_2_conditioned_mlp, "layer_2.conditioned_mlp",
+     Mh1PipelineFieldType::float32, Mh1PipelineAxis::conditioned_mlp, 2},
+    {Mh1PipelineDynamicField::layer_2_density_mlp, "layer_2.density_mlp",
+     Mh1PipelineFieldType::float32, Mh1PipelineAxis::density_mlp, 2},
 }};
+
+inline std::span<const Mh1PipelineFieldSpec> mh1_pipeline_fields(std::size_t layers)
+{
+    mh1_pipeline_identity_for(layers);
+    return {mh1_pipeline_field_specs.data(), 1 + 14 * layers};
+}
 
 // Declared packet topology: every axis the v4 contract projection (or a
 // bundle / loaded-model topology) declares. Admission compares three of
@@ -207,36 +272,36 @@ struct Mh1PipelineTopology {
     // Node width (the layer's linear-up input) and UVU message width, per
     // layer. The packet's ABI struct keeps scalar maxima for the same axes;
     // these arrays are the declared per-layer values those maxima bound.
-    std::array<std::size_t, mh1_pipeline_layer_count> channels{};
+    std::array<std::size_t, mh1_pipeline_layer_capacity> channels{};
     std::size_t l_max = 0;
     std::size_t radial = 0;
     // Per-layer UVU message width. The declared packet JSON carries a scalar
     // maximum of this array; the array is what admission compares per layer.
-    std::array<std::size_t, mh1_pipeline_layer_count> edge_channels{};
+    std::array<std::size_t, mh1_pipeline_layer_capacity> edge_channels{};
     // Species count of the raw product tree (descriptor 5). It sizes each
     // layer's `product_tree_weights` arena and is packet-global, not per-layer.
     std::size_t product_tree_species = 0;
-    std::array<std::size_t, mh1_pipeline_layer_count> product_correlation{};
-    std::array<std::size_t, mh1_pipeline_layer_count> node_embedding{};
-    std::array<std::size_t, mh1_pipeline_layer_count> linear_up{};
-    std::array<std::size_t, mh1_pipeline_layer_count> linear_res{};
-    std::array<std::size_t, mh1_pipeline_layer_count> skip{};
-    std::array<std::size_t, mh1_pipeline_layer_count> linear_1{};
-    std::array<std::size_t, mh1_pipeline_layer_count> linear_2{};
-    std::array<std::size_t, mh1_pipeline_layer_count> product_linear{};
-    std::array<std::size_t, mh1_pipeline_layer_count>
+    std::array<std::size_t, mh1_pipeline_layer_capacity> product_correlation{};
+    std::array<std::size_t, mh1_pipeline_layer_capacity> node_embedding{};
+    std::array<std::size_t, mh1_pipeline_layer_capacity> linear_up{};
+    std::array<std::size_t, mh1_pipeline_layer_capacity> linear_res{};
+    std::array<std::size_t, mh1_pipeline_layer_capacity> skip{};
+    std::array<std::size_t, mh1_pipeline_layer_capacity> linear_1{};
+    std::array<std::size_t, mh1_pipeline_layer_capacity> linear_2{};
+    std::array<std::size_t, mh1_pipeline_layer_capacity> product_linear{};
+    std::array<std::size_t, mh1_pipeline_layer_capacity>
         folded_correlation_coefficients{};
-    std::array<std::size_t, mh1_pipeline_layer_count> product_tree_weights{};
+    std::array<std::size_t, mh1_pipeline_layer_capacity> product_tree_weights{};
     // alpha and the M2.4 fold's derived beta/alpha per layer: the
     // runtime-scalar pair of the linear-over-density normalization
     // (M2.4 Task 4; the axis keeps its historical name).
-    std::array<std::size_t, mh1_pipeline_layer_count> normalization_alpha_beta{
+    std::array<std::size_t, mh1_pipeline_layer_capacity> normalization_alpha_beta{
         2, 2};
-    std::array<std::size_t, mh1_pipeline_layer_count> gate_scalars{};
-    std::array<std::size_t, mh1_pipeline_layer_count> gate_channels{};
-    std::array<std::size_t, mh1_pipeline_layer_count> readout{};
-    std::array<std::size_t, mh1_pipeline_layer_count> conditioned_mlp{};
-    std::array<std::size_t, mh1_pipeline_layer_count> density_mlp{};
+    std::array<std::size_t, mh1_pipeline_layer_capacity> gate_scalars{};
+    std::array<std::size_t, mh1_pipeline_layer_capacity> gate_channels{};
+    std::array<std::size_t, mh1_pipeline_layer_capacity> readout{};
+    std::array<std::size_t, mh1_pipeline_layer_capacity> conditioned_mlp{};
+    std::array<std::size_t, mh1_pipeline_layer_capacity> density_mlp{};
 };
 
 const Mh1PipelineFieldSpec* mh1_pipeline_field_spec(std::string_view name);
@@ -248,7 +313,7 @@ const char* mh1_pipeline_axis_name(Mh1PipelineAxis axis);
 bool mh1_pipeline_axis_is_scalar(Mh1PipelineAxis axis);
 
 // Per-layer axis array of a topology (scalar axes have none).
-const std::array<std::size_t, mh1_pipeline_layer_count>&
+const std::array<std::size_t, mh1_pipeline_layer_capacity>&
 mh1_pipeline_layer_axis(
     const Mh1PipelineTopology& topology, Mh1PipelineAxis axis);
 
@@ -316,7 +381,9 @@ void validate_mh1_pipeline_storage(const Mh1PipelinePacketStorage& storage);
 
 // The single packet-field mapping used by production and replay; every
 // production packet flows through here after storage validation.
-SymmetrixMh1PipelineArgsV1 build_mh1_pipeline_packet(
+using Mh1PipelinePacket = std::variant<SymmetrixMh1PipelineArgsV1,
+    SymmetrixMh1PipelineArgsV2>;
+Mh1PipelinePacket build_mh1_pipeline_packet(
     const Mh1PipelinePacketStorage& storage,
     const Mh1PipelineReadOnlyTables& read_only_tables);
 

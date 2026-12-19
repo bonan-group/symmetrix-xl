@@ -1155,6 +1155,36 @@ def _compact_projection(evaluator):
     return evaluator.mh1_pipeline_fixture_intermediates()
 
 
+def test_spline_reuse_tracks_species_across_rebuilds(walk_case):
+    """Changing the edge order preserves tables. Changing the species invalidates them."""
+
+    reused = _load_walk_bundle(walk_case)
+    mixed = np.arange(len(CUTOFF_COUNTS), dtype=np.int32) % 2
+    for step, types in enumerate(
+        (mixed, mixed, np.zeros_like(mixed), np.ones_like(mixed), mixed)
+    ):
+        graph = _cutoff_graph(
+            walk_case, node_types=types, sources=np.roll(CUTOFF_SOURCES, step)
+        )
+        receivers = np.repeat(np.arange(types.size, dtype=np.int32), graph["num_neigh"])
+        fresh = _load_walk_bundle(walk_case)
+        outputs = []
+        for evaluator in (reused, fresh):
+            token = _walk_explicit(evaluator, graph)
+            table = evaluator.mh1_pair_spline_fixture_tables()
+            np.testing.assert_array_equal(table["global_types"], np.unique(types))
+            directed = np.asarray(evaluator.node_forces).reshape(-1, 3)
+            forces = evaluator._reduce_atom_forces(
+                types.size, receivers, graph["sources"], token
+            )
+            virial = directed.T @ graph["xyz"].reshape(-1, 3)
+            outputs.append(
+                (np.array(evaluator.node_energies), np.array(forces), virial)
+            )
+        for actual, expected in zip(*outputs):
+            np.testing.assert_array_equal(actual, expected)
+
+
 def test_compact_graph_filters_cutoff_and_preserves_candidate_order(
     compact_evaluator, walk_case
 ):

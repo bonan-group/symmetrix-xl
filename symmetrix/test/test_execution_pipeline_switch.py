@@ -344,9 +344,14 @@ def test_mh1_tiled_request_refuses_conflicts(model_paths, options, reason):
         )
 
 
-def test_polar_staged_refuses_tiling(polar_path):
-    with pytest.raises(PolicyAdmissionError, match="MACE_Polar backbone transaction"):
-        _calculator(polar_path, execution_pipeline="staged", use_tiled_execution=True)
+def test_polar_staged_refuses_conflicting_tile_mode(polar_path):
+    with pytest.raises(ValueError, match="conflicts with tile_mode"):
+        _calculator(
+            polar_path,
+            execution_pipeline="staged",
+            use_tiled_execution=True,
+            execution_staged={"tile_mode": "untiled"},
+        )
 
 
 def test_staged_automatic_capacity_selects_capacity_retained(model_paths):
@@ -496,13 +501,7 @@ def test_polar_staged_is_admitted_by_name_on_device_backends(polar_path, monkeyp
     The selection policy admits ``MACE_Polar`` through ``MACE_Nonlinear``'s
     cells, whose device cells are ``whole-module`` and admitted, so the
     device backends select the same ``polar-mh1-backbone-bundle`` the host
-    selects and the staged target follows the loaded device. What stays
-    unsupported is refused by name here too: the released single-layer
-    contract has no MH-1 node program to stage, so a device request that is
-    admitted by policy still stops at the contract's own arity gate.
-
-    Host admission itself is exercised end to end by the staged polar suite,
-    which needs a two-layer polar model.
+    selects and the staged target follows the loaded device.
     """
 
     from symmetrix import calculator as calculator_module
@@ -515,9 +514,16 @@ def test_polar_staged_is_admitted_by_name_on_device_backends(polar_path, monkeyp
         assert recipe.id == "polar-mh1-backbone-bundle"
         assert recipe.pipeline == "bundle"
 
-    # Admission, not a policy refusal: with the target the loaded device
-    # defines stubbed in, construction reaches the single-layer contract's own
-    # refusal instead of the removed "no explicit MH1 stage-bundle recipe".
+    # Stop at the compiler boundary so the policy test needs no device.
+    class BundleRequested(Exception):
+        pass
+
+    def capture_request(self, *, model_data, model_identity, target):
+        assert self.staged_recipe == "polar-mh1-backbone-bundle"
+        assert len(model_data["interactions"]) == 1
+        raise BundleRequested(target)
+
+    monkeypatch.setattr(Symmetrix, "_configure_mh1_pipeline_bundle", capture_request)
     for device, target in (("cuda", "sm_120"), ("hip", "gfx90a")):
         monkeypatch.setattr(
             calculator_module, "_policy_backend_key", lambda _, key=device: key
@@ -525,10 +531,7 @@ def test_polar_staged_is_admitted_by_name_on_device_backends(polar_path, monkeyp
         monkeypatch.setattr(
             Symmetrix, "_mh1_pipeline_bundle_target", lambda _, key=target: key
         )
-        with pytest.raises(
-            calculator_module._JitRequiredError,
-            match="two-layer v4 node program",
-        ):
+        with pytest.raises(BundleRequested, match=target):
             _calculator(
                 polar_path, execution_pipeline="staged", streamed_edges="direct"
             )
@@ -540,10 +543,10 @@ def test_polar_staged_refuses_a_malformed_gfx_target(polar_path, monkeypatch):
     The policy admits the device request, so the target is what decides next:
     it follows the loaded device, and a malformed architecture fails closed
     with the family and backend named rather than selecting another route. A
-    well-formed gfx architecture is the positive control -- the same request
-    passes the target gate and stops only at the released single-layer
-    contract's own arity refusal.
+    well-formed gfx architecture is the positive control.
     """
+
+    from types import SimpleNamespace
 
     from symmetrix import calculator as calculator_module
     from symmetrix import symmetrix as native
@@ -569,11 +572,10 @@ def test_polar_staged_refuses_a_malformed_gfx_target(polar_path, monkeypatch):
         _calculator(polar_path, execution_pipeline="staged", streamed_edges="direct")
 
     loaded_on("gfx90a")
-    with pytest.raises(
-        calculator_module._JitRequiredError,
-        match="two-layer v4 node program",
-    ):
-        _calculator(polar_path, execution_pipeline="staged", streamed_edges="direct")
+    assert (
+        Symmetrix._mh1_pipeline_bundle_target(SimpleNamespace(policy_resolution=None))
+        == "gfx90a"
+    )
 
 
 def test_retired_names_are_gone(model_paths):
@@ -1463,3 +1465,38 @@ def test_execution_deterministic_admits_the_parameter_gradient_replay(model_path
         np.testing.assert_array_equal(samples[1][2], first[2])
     finally:
         staged.evaluator = None
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+@pytest.mark.parametrize("depth", [1, 3])
+def test_variable_depth_mh1_native_calculator(depth, dtype, tmp_path):
+    from test_mh1 import _make_generalized_mh1
+
+    _, model = _make_generalized_mh1(MH1_SHAPE, num_interactions=depth)
+    path = _write_model(tmp_path, "mh1", model)
+    atoms = Atoms(
+        "SiH2",
+        positions=[[0.2, 0.0, 0.0], [1.3, 0.2, 0.1], [0.3, 1.6, 0.4]],
+        cell=[6.0, 6.0, 6.0],
+        pbc=True,
+    )
+    properties = ["energy", "forces", "stress"]
+    options = {"dtype": dtype, "streamed_edges": "direct"}
+    whole = Symmetrix(str(path), **options, execution_pipeline="whole-module")
+    staged = Symmetrix(str(path), **options, execution_pipeline="staged")
+    assert staged.evaluator.mh1_pipeline_bundle_ready
+    assert staged.evaluator.mh1_pipeline_walk == "native"
+    for _ in range(2):
+        staged.calculate(atoms, properties=properties)
+        whole.calculate(atoms, properties=properties)
+        for name in properties:
+            np.testing.assert_allclose(
+                staged.results[name],
+                whole.results[name],
+                atol=5e-4 if dtype == "float32" else 2e-8,
+                rtol=5e-4 if dtype == "float32" else 2e-8,
+                equal_nan=False,
+                err_msg=name,
+            )
+        atoms.positions[1, 0] += 0.02
+    assert staged.evaluator.mh1_walk_evaluation_count == 2

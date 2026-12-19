@@ -55,7 +55,7 @@ bool same_topology(const Mh1PipelineTopology& left,
         return false;
     // Every remaining per-layer axis appears in the packet's field table
     // exactly once per layer, so that table is the comparison list.
-    for (const auto& spec : mh1_pipeline_field_specs) {
+    for (const auto& spec : mh1_pipeline_fields(left.layers)) {
         const auto& axis = mh1_pipeline_layer_axis(left, spec.axis);
         const auto& other = mh1_pipeline_layer_axis(right, spec.axis);
         if (axis != other)
@@ -67,7 +67,7 @@ bool same_topology(const Mh1PipelineTopology& left,
 bool same_widths(const Mh1PipelineWalkWidths& left,
     const Mh1PipelineWalkWidths& right)
 {
-    for (std::size_t layer = 0; layer < mh1_pipeline_layer_count; ++layer) {
+    for (std::size_t layer = 0; layer < mh1_pipeline_layer_capacity; ++layer) {
         const auto& a = left.layers[layer];
         const auto& b = right.layers[layer];
         // The edge-weight width is not a sizing input: no workspace buffer
@@ -85,9 +85,9 @@ bool same_widths(const Mh1PipelineWalkWidths& left,
     return true;
 }
 
-void validate_widths(const Mh1PipelineWalkWidths& widths)
+void validate_widths(const Mh1PipelineWalkWidths& widths, std::size_t depth)
 {
-    for (std::size_t layer = 0; layer < mh1_pipeline_layer_count; ++layer) {
+    for (std::size_t layer = 0; layer < depth; ++layer) {
         const auto& entry = widths.layers[layer];
         require_width(entry.layer_input, layer, "layer_input");
         require_width(entry.messages, layer, "messages");
@@ -202,7 +202,7 @@ std::size_t Mh1PipelineWorkspaceT<Scalar>::tile_bytes_for_rows(
                 "MH-1 live tile byte count exceeds size_t.");
         total += bytes;
     };
-    for (std::size_t layer = 0; layer < mh1_pipeline_layer_count; ++layer) {
+    for (std::size_t layer = 0; layer < topology.layers; ++layer) {
         for (const char* field : tile_forward_fields)
             add(layer, field);
         for (const char* field : tile_reverse_fields)
@@ -215,7 +215,7 @@ template <typename Scalar>
 bool Mh1PipelineWorkspaceT<Scalar>::field_is_resident(
     const std::size_t layer, const std::string& field) const
 {
-    if (layer >= mh1_pipeline_layer_count)
+    if (layer >= topology.layers)
         throw std::out_of_range(
             "MH-1 node-state field layer is outside the walk's layers.");
     // The design's per-policy table: pre_gate is retained by
@@ -257,19 +257,24 @@ template <typename Scalar>
 void ensure_mh1_pipeline_workspace(Mh1PipelineWorkspaceT<Scalar>& workspace,
     const Mh1PipelineTopology& topology,
     const Mh1PipelineWalkWidths& widths, const std::size_t num_nodes,
-    const std::size_t num_edges)
+    const std::size_t num_edges, std::size_t num_feature_nodes)
 {
-    if (topology.layers != mh1_pipeline_layer_count)
+    if (!num_feature_nodes)
+        num_feature_nodes = num_nodes;
+    if (num_feature_nodes < num_nodes)
+        reject("MH1 radial sources must include every owned receiver");
+    if (topology.layers == 0 || topology.layers > mh1_pipeline_layer_capacity)
         reject(std::string(reject_prefix) + " topology declares "
             + std::to_string(topology.layers) + " layers but the MH1 packet "
-            "contract has " + std::to_string(mh1_pipeline_layer_count));
-    validate_widths(widths);
+            "contract has " + std::to_string(mh1_pipeline_layer_capacity));
+    validate_widths(widths, topology.layers);
     // Growth-only: a request the current capacities already cover allocates
     // nothing, so a walk never moves a buffer (R3). The recorded extents
     // still track the current graph.
     const bool sized = same_topology(workspace.topology, topology)
         && same_widths(workspace.widths, widths)
         && workspace.capacity_nodes >= num_nodes
+        && workspace.capacity_feature_nodes >= num_feature_nodes
         && workspace.capacity_edges >= num_edges
         && workspace.sized_tile_mode == workspace.tile_mode
         && workspace.sized_node_state_policy == workspace.node_state_policy
@@ -277,11 +282,12 @@ void ensure_mh1_pipeline_workspace(Mh1PipelineWorkspaceT<Scalar>& workspace,
     workspace.topology = topology;
     workspace.widths = widths;
     workspace.num_nodes = num_nodes;
+    workspace.num_feature_nodes = num_feature_nodes;
     workspace.num_edges = num_edges;
     // The compact graph is the evaluation's active-edge workspace. It is
     // exact-sized (same graph extents reuse it in place; a growing graph
     // reallocates once) and always covers the current candidate list.
-    workspace.compact.ensure(num_nodes, num_edges,
+    workspace.compact.ensure(num_feature_nodes, num_edges,
         (topology.l_max + 1) * (topology.l_max + 1), topology.types);
     // The explicit factored layer-0 scratch grows with the graph exactly like
     // the rest of the workspace and is a no-op unless the route was bound.
@@ -291,6 +297,8 @@ void ensure_mh1_pipeline_workspace(Mh1PipelineWorkspaceT<Scalar>& workspace,
         workspace.slot->num_edges = num_edges;
         return;
     }
+    workspace.capacity_feature_nodes = std::max(
+        workspace.capacity_feature_nodes, num_feature_nodes);
     workspace.capacity_nodes = std::max(workspace.capacity_nodes, num_nodes);
     workspace.capacity_edges = std::max(workspace.capacity_edges, num_edges);
 
@@ -358,7 +366,7 @@ void ensure_mh1_pipeline_workspace(Mh1PipelineWorkspaceT<Scalar>& workspace,
             release_tile(tile.interaction_adjoint);
             release_tile(tile.contracted_adjoint);
             release_tile(tile.up_input_adjoint);
-            scratch.up.reserve(layer_extent(entry.up));
+            scratch.up.reserve(checked_extent({num_feature_nodes, entry.up}, "radial sources"));
             scratch.pre_gate.reserve(layer_extent(entry.pre_gate));
             scratch.interaction_output.reserve(
                 layer_extent(entry.interaction_output));
@@ -489,7 +497,7 @@ void ensure_mh1_pipeline_workspace(Mh1PipelineWorkspaceT<Scalar>& workspace,
         layer_extent(widths.layers[0].layer_input));
     workspace.slot->node_energies.reserve(num_nodes);
     workspace.slot->node_forces.reserve(
-        checked_extent({3u, num_nodes}, "node forces"));
+        checked_extent({3u, num_feature_nodes}, "node forces"));
     // Edge-extent buffers that a stage binding addresses unconditionally keep
     // at least one element: a zero-edge graph still hands the reverse's r
     // stage a non-null directed-forces pointer (the message/r bindings reject
@@ -501,7 +509,7 @@ void ensure_mh1_pipeline_workspace(Mh1PipelineWorkspaceT<Scalar>& workspace,
     // Parameter arenas are exact: the packet's storage validation compares
     // each arena's element count against the declared topology, so a model
     // swap re-sizes them instead of keeping a larger predecessor.
-    for (const auto& spec : mh1_pipeline_field_specs) {
+    for (const auto& spec : mh1_pipeline_fields(topology.layers)) {
         const std::size_t elements =
             mh1_pipeline_field_logical_elements(spec, topology);
         workspace.parameters[static_cast<std::size_t>(spec.field)].resize(
@@ -1066,7 +1074,7 @@ void fill_mh1_pipeline_h1_tables(
     const std::size_t rows = workspace.h0_table_rows;
     if (rows == 0)
         fail("need the h0 species domain (fill the h0 tables first)");
-    if (h1_bias_width == 0)
+    if (workspace.topology.layers > 1 && h1_bias_width == 0)
         fail("declare a zero-width H1_bias row");
     if (h1_bias_rows.size() % rows != 0)
         fail("H1_bias holds " + std::to_string(h1_bias_rows.size())
@@ -1091,7 +1099,7 @@ void fill_mh1_pipeline_h1_tables(
 }
 
 template <typename Scalar>
-SymmetrixMh1PipelineArgsV1 build_mh1_pipeline_workspace_packet(
+Mh1PipelinePacket build_mh1_pipeline_workspace_packet(
     Mh1PipelineWorkspaceT<Scalar>& workspace)
 {
     auto& storage = workspace.packet_storage;
@@ -1103,7 +1111,7 @@ SymmetrixMh1PipelineArgsV1 build_mh1_pipeline_workspace_packet(
     storage.allocation_elements.fill(0);
     // The parameter arenas are host-authored model data; push them so the
     // packet's pointers address current values in the launch space.
-    for (const auto& spec : mh1_pipeline_field_specs) {
+    for (const auto& spec : mh1_pipeline_fields(workspace.topology.layers)) {
         const std::size_t index = static_cast<std::size_t>(spec.field);
         auto& arena = workspace.parameters[index];
         if (arena.empty())
@@ -1132,7 +1140,7 @@ std::size_t mh1_pipeline_workspace_view_count(
     // (the allocation is always present after `ensure`).
     const std::size_t graph = workspace.compact.capacity != 0 ? 18u : 0u;
     const std::size_t parameters =
-        static_cast<std::size_t>(Mh1PipelineDynamicField::count);
+        mh1_pipeline_fields(workspace.topology.layers).size();
     return payload + scratch + graph + parameters;
 }
 
@@ -1208,7 +1216,7 @@ void poison_mh1_pipeline_dynamic_buffers(
     poison_if_sized(payload.directed_forces);
     poison_if_sized(payload.node_embeddings);
     poison_if_sized(payload.node_energies);
-    for (std::size_t layer = 0; layer < mh1_pipeline_layer_count; ++layer) {
+    for (std::size_t layer = 0; layer < workspace.topology.layers; ++layer) {
         auto& state = payload.layers[layer];
         poison_if_sized(state.embeddings);
         poison_if_sized(state.messages);
@@ -1264,11 +1272,11 @@ void ensure_mh1_pipeline_forward_scratch(
     const std::size_t num_nodes, const std::size_t num_edges,
     const std::size_t harmonics_extent, const std::size_t attribute_count)
 {
-    if (topology.layers != mh1_pipeline_layer_count)
+    if (topology.layers == 0 || topology.layers > mh1_pipeline_layer_capacity)
         reject(std::string(reject_prefix) + " topology declares "
             + std::to_string(topology.layers) + " layers but the MH1 packet "
-            "contract has " + std::to_string(mh1_pipeline_layer_count));
-    validate_widths(widths);
+            "contract has " + std::to_string(mh1_pipeline_layer_capacity));
+    validate_widths(widths, topology.layers);
     if (num_nodes == 0)
         reject(std::string(reject_prefix)
             + " forward scratch needs a non-zero node count");
@@ -1305,11 +1313,11 @@ void ensure_mh1_pipeline_reverse_scratch(
     const std::size_t message_edge_harmonics,
     const std::size_t message_output)
 {
-    if (topology.layers != mh1_pipeline_layer_count)
+    if (topology.layers == 0 || topology.layers > mh1_pipeline_layer_capacity)
         reject(std::string(reject_prefix) + " topology declares "
             + std::to_string(topology.layers) + " layers but the MH1 packet "
-            "contract has " + std::to_string(mh1_pipeline_layer_count));
-    validate_widths(widths);
+            "contract has " + std::to_string(mh1_pipeline_layer_capacity));
+    validate_widths(widths, topology.layers);
     if (num_nodes == 0)
         reject(std::string(reject_prefix)
             + " reverse scratch needs a non-zero node count");
@@ -1365,10 +1373,10 @@ template Mh1PipelineSlotStateT<double> make_mh1_pipeline_slot_state<double>(
 
 template void ensure_mh1_pipeline_workspace<float>(
     Mh1PipelineWorkspaceT<float>&, const Mh1PipelineTopology&,
-    const Mh1PipelineWalkWidths&, std::size_t, std::size_t);
+    const Mh1PipelineWalkWidths&, std::size_t, std::size_t, std::size_t);
 template void ensure_mh1_pipeline_workspace<double>(
     Mh1PipelineWorkspaceT<double>&, const Mh1PipelineTopology&,
-    const Mh1PipelineWalkWidths&, std::size_t, std::size_t);
+    const Mh1PipelineWalkWidths&, std::size_t, std::size_t, std::size_t);
 
 template std::size_t select_mh1_pipeline_tile_rows<float>(
     const Mh1PipelineWorkspaceT<float>&, std::size_t, std::size_t,
@@ -1414,9 +1422,9 @@ template void fill_mh1_pipeline_h1_tables<double>(
     Mh1PipelineWorkspaceT<double>&, const std::vector<double>&, std::size_t,
     const std::vector<double>&);
 
-template SymmetrixMh1PipelineArgsV1 build_mh1_pipeline_workspace_packet<float>(
+template Mh1PipelinePacket build_mh1_pipeline_workspace_packet<float>(
     Mh1PipelineWorkspaceT<float>&);
-template SymmetrixMh1PipelineArgsV1 build_mh1_pipeline_workspace_packet<double>(
+template Mh1PipelinePacket build_mh1_pipeline_workspace_packet<double>(
     Mh1PipelineWorkspaceT<double>&);
 
 template std::size_t mh1_pipeline_workspace_view_count<float>(

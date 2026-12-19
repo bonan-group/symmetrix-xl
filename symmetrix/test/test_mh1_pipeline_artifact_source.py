@@ -224,6 +224,23 @@ def _radial_stage_source(data, stage):
 # --------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("stage", ["r1_forward", "r1_reverse"])
+def test_hip_radial_selects_the_source_base_before_adding_the_channel(case, stage):
+    payload = _radial_render_payload(case["data"], 1)
+    source = native._render_mh1_stage_source(
+        stage, "baseline", payload, "gfx1151", "float32"
+    )
+    accesses = ["neighbor_features)["]
+    if stage == "r1_reverse":
+        accesses.append("atomicAdd(source_adjoint +")
+    for access in accesses:
+        lines = [line for line in source.splitlines() if access in line]
+        assert lines
+        for line in lines:
+            assert "mh1_radial_source_base(" in line
+            assert ") + channel)" in line
+
+
 def test_radial_elides_an_identity_output_mask(case):
     """The qualified contract covers every output component, so no term loads
     the all-ones `conv_tp.output_mask` (the whole-module spline path elides

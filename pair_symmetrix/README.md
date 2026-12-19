@@ -58,9 +58,15 @@ Convert an old artifact by re-exporting the checkpoint with
 `symmetrix_extract_mace`; compact is the only radial format.
 
 `MACE_Nonlinear` models, including MACE-MH-1, run on
-`pair_style symmetrix/mace/kk` in `no_domain_decomposition` mode (single MPI
-rank). The whole-module monolith is the default execution owner for both
-families; staged execution is an explicit opt-in through
+`pair_style symmetrix/mace/kk` in `no_domain_decomposition` mode on one MPI rank.
+For CPU or CUDA domain decomposition, select `mpi_message_passing` with
+`newton on` and a full neighbor list. Each rank runs the node programs and
+readouts on its owned atoms. The first interaction uses species tables.
+Later interactions exchange projected source features before radial evaluation
+and return their adjoints to the owners before reversing the projection. The
+[MPI transport](#mh-1-and-polar-mpi-transport) is shared with Polar.
+The portable
+whole-module route is the default. Staged execution is an explicit opt-in through
 `execution_stage_pipeline staged`. The pair style derives the stage set
 natively from the model and the high-level target policy and resolves it stage
 by stage, in this order:
@@ -260,7 +266,7 @@ derives its stage target from the loaded device and surfaces any build or run
 failure, and no host, whole-module, or other-device fallback is taken.
 `MACE_Polar` is a separate model family with its own pair style
 (`symmetrix/mace/polar/kk` and `symmetrix/mace/polar/float32/kk`) and native
-whole-model evaluator; two-layer `MACE_Polar` models also admit
+whole-model evaluator; `MACE_Polar` models with one to three interactions also admit
 `execution_stage_pipeline staged` to mount the MH-1 backbone stage set while
 keeping the global polar chain native (see [MACE Polar](#mace-polar)).
 
@@ -308,10 +314,9 @@ instead of summing partial boxes.
 ### MACE Polar
 
 Use `symmetrix/mace/polar/kk` for FP64 or
-`symmetrix/mace/polar/float32/kk` for FP32. The current pair style is qualified
-only when exactly one MPI rank owns the complete system. It rejects domain
-decomposition, hybrid use, per-atom energy, and per-atom virial before model
-evaluation; distributed Polar LAMMPS is not implemented.
+`symmetrix/mace/polar/float32/kk` for FP32. By default, exactly one MPI rank owns the complete system.
+For domain decomposition, select `mpi_message_passing` explicitly.
+Hybrid use, per-atom energy, and per-atom virial remain unsupported.
 The type map must cover every LAMMPS type, the model must be `MACE_Polar`, and
 the complete-system atom count must fit the native flattened-index capacity.
 
@@ -324,22 +329,129 @@ pair_coeff * * /absolute/path/MACE-POLAR-1-M.json H O
 ```
 
 The family JSON is solver-neutral. `polar_electrostatics auto` selects exact
-real space for a fully non-periodic system and direct reciprocal space when any
-cell axis is periodic. PME/PPPM is deferred and an explicit `pme` request is
-rejected. Other optional settings are `head` and the graph-level values shown
+real space for a fully non-periodic system and direct reciprocal space for
+partial periodicity. Fully periodic inputs use direct reciprocal space until
+the 40 million atom-mode crossover on PME-capable builds. To force PME,
+build with `--particle-mesh on` and use, for example,
+
+```text
+pair_style symmetrix/mace/polar/kk execution_stage_pipeline staged &
+           polar_electrostatics pme polar_pme_mesh 56 60 64 polar_pme_order 5
+```
+
+PME runs inside the model's recursive updates and reverse pass. Do not add a
+LAMMPS KSPACE overlay. Explicit PME requires full periodicity and an FFT
+provider. The default mesh is 64 × 64 × 64. Each dimension must be at least
+the spline order (2–6, default 6). Only explicit PME accepts a mesh override.
+Automatic selection sizes the mesh from the cell and accepts an order override.
+The log reports the resolved solver and effective mesh when they change.
+Compare ranks with identical grids, spline orders and model precision.
+Direct reciprocal evaluation truncates the mode sum at the model cutoff.
+PME uses the frequencies represented on the grid, so refining the grid can
+leave a residual difference from the direct sum.
+
+Other optional settings are `head` and the graph-level values shown
 above. Select at most one prepared backbone artifact with
 `jit_host_artifact` or `jit_device_artifact`. With no artifact, the consumer
 uses the portable `pair_spline_v1` backbone; a matching artifact selects the
 generated/direct backbone. Supplying both, or repeating one, is an error.
 Artifact selection does not change `polar_electrostatics`. The pair style
-returns energy, forces, and global virial and does not expose the model dipole
-as a LAMMPS output.
+returns energy, forces, and global virial. Use `polar_dipole yes` to log the
+three model dipole components per evaluation for validation.
+
+#### Distributed Polar PME
+
+Use a fully periodic box and at least two ranks. Each rank needs at least one
+owned atom throughout the run. The mesh needs at least one x slab and one
+frequency pencil per rank. Leave whole-module JIT artifacts unset.
+For two CUDA devices on a single host, launch with
+`mpiexec -n 2 lmp -k on g 2 -pk kokkos neigh half newton on -in in.polar`.
+The package setting permits Newton communication. The Polar pair style
+requests a full receiver list for its own graph.
+
+```text
+newton on
+pair_style symmetrix/mace/polar/float32/kk mpi_message_passing &
+           execution_stage_pipeline staged polar_electrostatics pme &
+           polar_pme_mesh 64 64 64 polar_pme_order 6
+pair_coeff * * /absolute/path/MACE-POLAR-1-M.json H O
+```
+
+Each rank passes only owned rows to the Polar heads. The forward and reverse
+passes reduce charge, spin, and field contributions across the communicator.
+Particle stencils go to the x slab that owns the first spline point. Each
+rank stores its own planes plus `polar_pme_order - 1` overlap planes. Spread
+adds overlapping planes to their owners and gather copies them back. The
+FFT transposes between these slabs and local frequency pencils. Spectral
+operators and cell derivatives work on those pencils. The LAMMPS processor
+grid can split any axis independently of the FFT. LAMMPS sums the partial
+energies and virials and returns ghost forces through Newton communication.
+`auto` and direct reciprocal are single-rank choices.
+
+OpenMP and CUDA builds with a mesh provider admit Polar PME. HIP Polar PME
+remains unqualified and an explicit request fails with a backend error.
+To check the distributed transform separately on a mesh-enabled MPI build,
+run the following from the repository root with `build` set to the LAMMPS
+CMake build directory.
+
+```bash
+cmake --build "$build" --target symmetrix_polar_mesh_mpi_test
+mpiexec -n 2 "$build/symmetrix_polar_mesh_mpi_test"
+mpiexec -n 3 "$build/symmetrix_polar_mesh_mpi_test"
+mpiexec -n 4 "$build/symmetrix_polar_mesh_mpi_test"
+```
+
+For the coupled regression, set `SYMMETRIX_LAMMPS_EXECUTABLE` to the
+matching LAMMPS binary, `SYMMETRIX_LAMMPS_POLAR_PME=1`, and
+`SYMMETRIX_LAMMPS_POLAR_S_MODEL`, `SYMMETRIX_LAMMPS_POLAR_MODEL` and
+`SYMMETRIX_LAMMPS_POLAR_L_MODEL` to the S, M and L JSON exports, respectively.
+Select the matching `SYMMETRIX_BACKEND` and set
+`SYMMETRIX_LAMMPS_KOKKOS_GPUS=2` for two local GPUs. Run
+`python -m pytest -n 0 pair_symmetrix/test/test_pair_symmetrix_mace_polar_staged.py`.
+The migration cases move an atom across the partition and compare every
+force, the six virial components, energy and dipole over four NVE steps.
+The processor-grid cases use 2×1×1, 1×2×1, 1×1×2 and 2×2×1.
+
+#### MH-1 and Polar MPI transport
+
+Set `SYMMETRIX_MPI_TRANSPORT` consistently on all ranks. Look for
+`MH-1 halo transport` or `MACE Polar PME transport` in the rank-zero log
+to check the selected path and reason.
+
+| Value | Behavior |
+| --- | --- |
+| `auto` (default) | Prefer NCCL on distinct CUDA devices, then GPU-aware MPI, then host-staged MPI. |
+| `nccl` | Load `libnccl.so.2` at runtime. Each rank needs a distinct CUDA device. |
+| `gpu-aware-mpi` | Pass device buffers to MPI. The MPI extension query must confirm support when available. Otherwise the Kokkos GPU-aware setting applies. |
+| `host-staged-mpi` | Use MPI on host buffers. CPU uses its native buffers and accelerators stage the payload. |
+
+An unavailable explicit choice stops the run. NCCL sends mesh planes,
+transpose blocks, particle data and hidden rows on the Kokkos CUDA stream
+and reduces device-resident graph sums there. MPI still bootstraps NCCL
+and exchanges routing metadata. A new step reads one particle count per
+rank from the device and reuses the stencil through the recursive updates
+and their adjoints. Neighbor rebuilds refresh the hidden-row ownership map.
+
+The first `MH-1 graph receivers R features F ghosts G` line describes rank
+zero. `R` counts owned atoms, `F` includes one additional row per distinct
+remote atom, and `G` counts all LAMMPS ghost images. Local images use their
+owner's row. Each edge keeps its own image displacement for the force and
+virial. LAMMPS returns each remote atom's net force through one representative
+ghost during Newton reverse communication. Polar runs its charge and spin
+updates and computes the backbone seeds on the `R` owned rows.
+
+For diagnostic runs set `SYMMETRIX_POLAR_PROFILE=1`. Each rank writes
+`Polar phases_us` to standard error with exclusive wall times in microseconds.
+`hidden` covers backbone exchange, `routing` covers particle redistribution,
+`halo` covers mesh planes and `transpose` includes packing and unpacking.
+The timers fence at phase boundaries. Disable them for throughput measurements.
+For standalone MH-1, enable `compute symmetrix/timing` to time hidden exchanges.
 
 #### Staged MACE Polar backbone
 
 `execution_stage_pipeline whole-module` is the default and preserves the
-whole-model behavior above when omitted. Two-layer `MACE_Polar` models that
-carry `native_tree_stage` (such as `MACE-POLAR-1-M`) also admit explicit staged
+whole-model behavior above when omitted. Polar S, M, and L exports that
+carry `native_tree_stage` for each interaction also admit explicit staged
 backbone execution through `execution_stage_pipeline staged` in both FP64
 (`symmetrix/mace/polar/kk`) and FP32 (`symmetrix/mace/polar/float32/kk`):
 
@@ -351,7 +463,13 @@ pair_style symmetrix/mace/polar/float32/kk &
 pair_coeff * * /absolute/path/MACE-POLAR-1-M.json H O
 ```
 
-The pair style derives and resolves the 17-stage MH-1 backbone set
+On a single rank, add `use_tiled_execution yes` to the staged pair style to
+tile the node programs. Pin the tile size with `polar_tile_rows 128` or
+leave it at zero for automatic selection. This uses legacy layer zero and
+recomputes node intermediates during reverse. Retained features, the graph,
+the third layer's product adjoint and the Polar mesh remain full size.
+
+The pair style derives and resolves the 9-, 17-, or 25-stage MH-1 backbone set
 (`polar-mh1-backbone-bundle`, matching ASE
 `Symmetrix(..., execution_pipeline="staged")`) natively in the same precision
 and backend target as the pair style (`host` on CPU, `sm_<arch>` on CUDA with
@@ -365,18 +483,13 @@ transaction. It supports `stage_prepare_request <path>`, repeatable
 Unsupported combinations fail closed without falling back to whole-module
 execution:
 
-- Single-layer (`MACE-POLAR-1-S`) and three-layer (`MACE-POLAR-1-L`) models
-  refuse `execution_stage_pipeline staged` by name because the MH-1 v3 stage
-  packet has two layer slots; keep `execution_stage_pipeline whole-module` for
-  those topologies.
 - `execution_stage_pipeline staged` cannot be combined with
   `jit_host_artifact`, `jit_device_artifact`, or `jit_product_artifact`.
 - `stage_prepare_request`, `stage_package_root`, and `stage_compile_on_miss`
   require `execution_stage_pipeline staged`, and a `stage_prepare_request`
   document whose `target` or `precision` disagrees with the pair style is
   refused.
-- Multi-rank MPI domain decomposition remains unsupported for Polar, and a
-  cache/package miss under `stage_compile_on_miss no` or `package-only` aborts
+- A cache/package miss under `stage_compile_on_miss no` or `package-only` aborts
   `pair_coeff` without compiling or falling back.
 
 After the first staged evaluation the log reports
@@ -723,12 +836,13 @@ device count, for example `-k on g 4`, and normally launch one local MPI rank
 per GPU. When the scheduler masks one physical GPU into each rank, as in the
 qualified scheduler jobs, each rank sees one logical device and must use `g 1`.
 
-GPU-aware selection is owned by the linked LAMMPS Kokkos runtime, not by
-Symmetrix-XL. OpenMPI/HPC-X builds are queried through `MPIX_Query_cuda_support()`;
+For MH-0 the linked LAMMPS Kokkos runtime selects GPU-aware MPI.
+OpenMPI/HPC-X builds are queried through `MPIX_Query_cuda_support()` and
 the qualified logs contain no LAMMPS fallback warning. Other MPI providers may
 require an explicit `-pk kokkos gpu/aware off` if their device-buffer support is
 unknown or fails at runtime. Same-node success does not qualify cross-node
-GPUDirect transport, and Symmetrix-XL does not provide an NCCL communication path.
+GPUDirect transport. NCCL is available for
+[MH-1 and Polar](#mh-1-and-polar-mpi-transport) only.
 
 For `pair_style symmetrix/mace/float32/kk`, prepare with
 `--precision float32`. The command emits JSON by default. `--path-only`

@@ -15,6 +15,7 @@
 #include "mace_nonlinear_kokkos.hpp"
 #include "mace_polar_family_state.hpp"
 #include "mace_polar_schema.hpp"
+#include "phase_timer.hpp"
 
 namespace symmetrix::mace_polar {
 
@@ -192,7 +193,7 @@ class MacePolarKokkosT final : public MaceBackboneKokkosT<Precision> {
 #if defined(SYMMETRIX_PARTICLE_MESH_AVAILABLE) && SYMMETRIX_PARTICLE_MESH_AVAILABLE
         result.pme_fft_provider_available=
             polar_state_.particle_mesh_workspace!=nullptr;
-#if defined(KOKKOS_ENABLE_CUDA)
+#if defined(KOKKOS_ENABLE_CUDA) || (defined(KOKKOS_ENABLE_OPENMP) && !defined(KOKKOS_ENABLE_HIP))
         result.pme_backend_qualified=
             polar_state_.particle_mesh_workspace!=nullptr;
 #endif
@@ -201,6 +202,16 @@ class MacePolarKokkosT final : public MaceBackboneKokkosT<Precision> {
     }
 
 public:
+    void set_polar_partition(int owned, int global,
+        std::shared_ptr<symmetrix::particle_mesh::MeshCollective<Precision>> collective,
+        typename Backbone::HaloExchange exchange)
+    {
+        if (owned <= 0 || owned > global || !exchange)
+            throw std::invalid_argument("Invalid Polar ownership partition.");
+        polar_deltas().set_pme_collective(std::move(collective),global);
+        this->set_mh1_halo(owned,std::move(exchange));
+        polar_owned_=static_cast<std::size_t>(owned);
+    }
     double polar_cutoff() const { return this->r_cut; }
     std::string polar_streamed_edges_mode() const {
         return this->streamed_edges_mode();
@@ -304,6 +315,7 @@ public:
     }
 
 private:
+    std::size_t polar_owned_=0;
     explicit MacePolarKokkosT(const nlohmann::json& data);
     Kokkos::View<const double*> pack_polar_public_outputs_device(
         double volume,std::uint64_t graph_generation,
@@ -333,7 +345,7 @@ struct PublicPayloadPacker {
             const std::size_t node=payload/3;
             const int component=static_cast<int>(payload%3);
             outputs(1+payload)=forces(payload)
-                -double(polar_position(node,component));
+                - (node<polar_position.extent(0)?double(polar_position(node,component)):0.0);
             return;
         }
         const std::size_t component=payload-force_values;
@@ -610,7 +622,7 @@ MacePolarKokkosT<Precision>::pack_polar_public_outputs_device(
     Kokkos::parallel_reduce(
         "polar reduce public energy",
         Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace,
-            Kokkos::IndexType<std::size_t>>(execution_space,0,nodes),
+            Kokkos::IndexType<std::size_t>>(execution_space,0,polar_owned_?polar_owned_:nodes),
         symmetrix::mace_polar::detail::PublicEnergyReducer<
             decltype(this->node_energies)>{this->node_energies},
         Kokkos::subview(outputs,std::size_t(0)));
@@ -728,6 +740,7 @@ MacePolarKokkosT<Precision>::evaluate_prepared_device(
         this->set_retain_layer_features(true);
         const bool reverse=request.include_forces||request.include_stress;
         const auto evaluate_polar=[&]() {
+            symmetrix::profiling::PhaseTimer polar_timer("polar");
             typename symmetrix::mace_polar::PolarDeltaChainKokkosT<Precision>::Inputs
                 inputs;
             inputs.solver_request=request.solver_request;
@@ -738,17 +751,22 @@ MacePolarKokkosT<Precision>::evaluate_prepared_device(
                     "polar whole-model evaluation requires one retained backbone "
                     "feature view per interaction layer.");
             inputs.node_feature_views.reserve(retained.size());
+            const std::size_t owned=polar_owned_?polar_owned_:nodes;
+            if(owned>nodes)
+                throw std::invalid_argument("Polar owned rows exceed prepared nodes.");
+            const auto rows=std::make_pair(std::size_t{0},owned);
             for(const auto& layer:retained)
-                inputs.node_feature_views.emplace_back(layer);
+                inputs.node_feature_views.emplace_back(
+                    Kokkos::subview(layer,rows,Kokkos::ALL));
             inputs.node_types.assign(
-                request.node_types.begin(),request.node_types.end());
+                request.node_types.begin(),request.node_types.begin()+owned);
             inputs.positions.assign(
-                request.positions.begin(),request.positions.end());
+                request.positions.begin(),request.positions.begin()+3*owned);
             inputs.cell.assign(request.cell.begin(),request.cell.end());
             inputs.graph_pbc.assign(
                 request.graph_pbc.begin(),request.graph_pbc.end());
             inputs.node_graph_index.assign(
-                request.node_graph_index.begin(),request.node_graph_index.end());
+                request.node_graph_index.begin(),request.node_graph_index.begin()+owned);
             inputs.total_charge={request.total_charge};
             inputs.total_spin={request.total_spin};
             inputs.external_potential.assign(
@@ -773,17 +791,20 @@ MacePolarKokkosT<Precision>::evaluate_prepared_device(
             }
             return reverse;
         };
-        if(this->mh1_staged_walk_active()) {
-            // Keep the compact graph and factored tables live across the
-            // polar calculation so one walk consumes its own product seeds.
-            this->compute_prepared_positions_with_consumer(
-                request.graph_generation,request.positions,evaluate_polar);
-        } else {
-            this->compute_prepared_factorized_positions(
-                request.graph_generation,request.positions);
-            if(evaluate_polar())
+        {
+            symmetrix::profiling::PhaseTimer backbone_timer("backbone");
+            if(this->mh1_staged_walk_active()) {
+                // Keep the compact graph and factored tables live across the
+                // polar calculation so one walk consumes its own product seeds.
+                this->compute_prepared_positions_with_consumer(
+                    request.graph_generation,request.positions,evaluate_polar);
+            } else {
                 this->compute_prepared_factorized_positions(
                     request.graph_generation,request.positions);
+                if(evaluate_polar())
+                    this->compute_prepared_factorized_positions(
+                        request.graph_generation,request.positions);
+            }
         }
 
         const auto packed=this->pack_polar_public_outputs_device(

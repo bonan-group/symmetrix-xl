@@ -26,6 +26,7 @@ PairStyle(symmetrix/mace/polar/float32/kk/device,PairSymmetrixMACEPolarKokkosDev
 
 #include "jit_stage_set_native.hpp"
 #include "mace_polar_consumer.hpp"
+#include "mh1_halo_plan.hpp"
 #include "pair_symmetrix_mace_polar_admission.hpp"
 
 #include <array>
@@ -52,6 +53,9 @@ class PairSymmetrixMACEPolarKokkos : public Pair, public KokkosBase {
   void allocate();
 
  private:
+  Mh1HaloPlan<Precision> halo_plan_;
+  bool distributed_=false;
+  std::shared_ptr<symmetrix::particle_mesh::MeshCollective<Precision>> collective_;
   using Consumer=symmetrix::mace_polar::MacePolarConsumerT<Precision>;
 
   symmetrix::stagebundle::NativeStageSet prepare_staged_set(
@@ -64,6 +68,9 @@ class PairSymmetrixMACEPolarKokkos : public Pair, public KokkosBase {
   std::string jit_artifact_;
   std::vector<symmetrix::lammps::PolarJitProductArtifact> jit_product_artifacts_;
   bool jit_execution_reported_=false;
+  symmetrix::execution::long_range::LongRangeSolver last_solver_=
+    symmetrix::execution::long_range::LongRangeSolver::unresolved;
+  std::array<std::int64_t,3> last_mesh_{};
   bool staged_execution_reported_=false;
   std::string jit_target_="host";
   // The head and artifact of the last settings() call and of the one the

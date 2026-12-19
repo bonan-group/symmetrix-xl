@@ -8178,7 +8178,8 @@ std::string render_mh1_node_program_stage_source(
             + (reverse ? "reverse" : "forward")
             + " direction but its name says '"
             + (named_reverse ? "reverse" : "forward") + "'");
-    if (stage.find("h0_") != 0 && stage.find("h1_") != 0)
+    if (stage.find("h0_") != 0 && stage.find("h1_") != 0
+        && stage.find("h2_") != 0)
         reject(
             "MH1 node_program renderer renders the node-program slots "
             "h0_forward, h0_reverse, h1_forward, h1_reverse, got '" + stage

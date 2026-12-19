@@ -751,7 +751,8 @@ std::string render_mh1_conditioning_stage_source(
             "MH1 conditioning stage '" + stage + "' declares the "
             + (reverse ? "reverse" : "forward") + " direction but its name says '"
             + (named_reverse ? "reverse" : "forward") + "'");
-    if (stage.find("c0_") != 0 && stage.find("c1_") != 0)
+    if (stage.find("c0_") != 0 && stage.find("c1_") != 0
+        && stage.find("c2_") != 0)
         reject(
             "MH1 conditioning renderer renders the conditioning slots "
             "c0_forward, c0_reverse, c1_forward, c1_reverse, got '" + stage

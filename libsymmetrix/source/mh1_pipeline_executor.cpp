@@ -251,11 +251,13 @@ Mh1PipelineStageRequest parse_stage_request(const nlohmann::json& declared,
 
 } // namespace
 
-nlohmann::json mh1_pipeline_sequence_manifest()
+nlohmann::json mh1_pipeline_sequence_manifest(std::size_t layers)
 {
+    const auto sequence = mh1_pipeline_sequence_for(layers);
+    const auto artifacts = mh1_pipeline_artifact_stages(layers);
     nlohmann::json slots = nlohmann::json::array();
-    for (std::size_t index = 0; index < mh1_pipeline_stage_count; ++index) {
-        const auto& slot = mh1_pipeline_stage(index);
+    for (std::size_t index = 0; index < sequence.size(); ++index) {
+        const auto& slot = sequence[index];
         slots.push_back({
             {"index", index},
             {"stage", slot.name},
@@ -277,28 +279,28 @@ nlohmann::json mh1_pipeline_sequence_manifest()
             {"proof_only", slot.proof_only}});
     }
     nlohmann::json artifact_stages = nlohmann::json::array();
-    for (const auto* slot : mh1_pipeline_artifact_stages())
+    for (const auto* slot : artifacts)
         artifact_stages.push_back(slot->name);
     nlohmann::json interlude_stages = nlohmann::json::array();
     for (const auto* slot : mh1_pipeline_interlude_stages())
         interlude_stages.push_back(slot->name);
     nlohmann::json superseded_stages = nlohmann::json::array();
-    for (const auto* slot : mh1_pipeline_artifact_stages())
+    for (const auto* slot : artifacts)
         if (!mh1_slot_launches(*slot))
             superseded_stages.push_back(slot->name);
     nlohmann::json executed_stages = nlohmann::json::array();
-    for (const auto& slot : mh1_pipeline_sequence)
+    for (const auto& slot : sequence)
         if (!slot.artifact || slot.liveness == Mh1SlotLiveness::live)
             executed_stages.push_back(slot.name);
     return {
-        {"sequence_version", std::string(mh1_pipeline_sequence_version)},
-        {"stage_count", mh1_pipeline_stage_count},
-        {"artifact_stage_count", mh1_pipeline_artifact_stage_count},
+        {"sequence_version", std::string(mh1_pipeline_sequence_version_for(layers))},
+        {"stage_count", sequence.size()},
+        {"artifact_stage_count", artifacts.size()},
         {"interlude_stage_count", mh1_pipeline_interlude_stage_count},
-        {"live_stage_count", mh1_pipeline_live_stage_count},
-        {"superseded_stage_count", mh1_pipeline_superseded_stage_count},
+        {"live_stage_count", artifacts.size() - superseded_stages.size()},
+        {"superseded_stage_count", superseded_stages.size()},
         {"proof_stage_count", mh1_pipeline_proof_stage_count},
-        {"layer_count", mh1_pipeline_layer_count},
+        {"layer_count", layers},
         {"artifact_stages", artifact_stages},
         {"interlude_stages", interlude_stages},
         {"superseded_stages", superseded_stages},
@@ -315,15 +317,18 @@ Mh1PipelineAdmission admit_mh1_pipeline_bundle(const nlohmann::json& bundle,
     // Sequence version: exact equality, never adapted. A bundle prepared for a
     // different sequence keeps its stage artifacts valid as cache entries, but
     // it cannot execute against this executor's order.
+    const auto layers = packet_extents.at("layers").get<std::size_t>();
+    const auto native_version = mh1_pipeline_sequence_version_for(layers);
+    const auto artifact_stages = mh1_pipeline_artifact_stages(layers);
     const auto version = bundle.find("sequence_version");
     if (version == bundle.end() || !version->is_string())
         reject(std::string(reject_prefix)+" is missing the declared "
             "sequence_version literal");
     const std::string declared_version = version->get<std::string>();
-    if (declared_version != mh1_pipeline_sequence_version)
+    if (declared_version != native_version)
         reject(std::string(reject_prefix)+" sequence_version: "
             +in_quotes(declared_version)+" != "
-            +in_quotes(mh1_pipeline_sequence_version)
+            +in_quotes(native_version)
             +" (bundle != native sequence; versions are never adapted)");
 
     // Order: the declared stages must be exactly the sequence's artifact slots
@@ -332,11 +337,11 @@ Mh1PipelineAdmission admit_mh1_pipeline_bundle(const nlohmann::json& bundle,
     if (stages == bundle.end() || !stages->is_array())
         reject(std::string(reject_prefix)+" is missing the declared stages "
             "array");
-    if (stages->size() != mh1_pipeline_artifact_stage_count)
+    if (stages->size() != artifact_stages.size())
         reject(std::string(reject_prefix)+" declares "
             +std::to_string(stages->size())+" stages but sequence "
-            +std::string(mh1_pipeline_sequence_version)+" requires "
-            +std::to_string(mh1_pipeline_artifact_stage_count)
+            +std::string(native_version)+" requires "
+            +std::to_string(artifact_stages.size())
             +" artifact stages");
 
     Mh1PipelineAdmission admission;
@@ -348,7 +353,7 @@ Mh1PipelineAdmission admit_mh1_pipeline_bundle(const nlohmann::json& bundle,
     admission.topology = admit_mh1_pipeline_packet(
         packet_extents, *topology, model_topology);
     admission.stages.reserve(stages->size());
-    const auto& artifact_stages = mh1_pipeline_artifact_stages();
+
     for (std::size_t position = 0; position < stages->size(); ++position) {
         auto request = parse_stage_request((*stages)[position], position);
         const Mh1StageSlot& expected = *artifact_stages[position];
@@ -356,7 +361,7 @@ Mh1PipelineAdmission admit_mh1_pipeline_bundle(const nlohmann::json& bundle,
             reject(std::string(reject_prefix)+" stage order: position "
                 +std::to_string(position)+" declares "+in_quotes(request.stage)
                 +" but sequence "
-                +std::string(mh1_pipeline_sequence_version)+" requires "
+                +std::string(native_version)+" requires "
                 +in_quotes(expected.name));
         validate_mh1_pipeline_stage_identity(
             request.stage, request.kind, request.layer);
@@ -366,11 +371,11 @@ Mh1PipelineAdmission admit_mh1_pipeline_bundle(const nlohmann::json& bundle,
     // Per-stage identity against the packet extents. The layer-count
     // consistency check above already refused a packet built for a different
     // layer repetition, which the sequence's own repetition cannot host.
-    if (admission.topology.layers != mh1_pipeline_layer_count)
+    if (admission.topology.layers != layers)
         reject(std::string(reject_prefix)+" admits layers: "
             +std::to_string(admission.topology.layers)+" but sequence "
-            +std::string(mh1_pipeline_sequence_version)+" repeats "
-            +std::to_string(mh1_pipeline_layer_count)+" layers");
+            +std::string(native_version)+" repeats "
+            +std::to_string(layers)+" layers");
     for (std::size_t position = 0; position < admission.stages.size();
          ++position)
         validate_mh1_stage_packet_identity(*artifact_stages[position],
@@ -384,24 +389,31 @@ Mh1PipelineExecution execute_mh1_pipeline(
     const Mh1PipelineExecutionBindings& bindings,
     Mh1PipelineSlotState& state)
 {
-    if (admission.sequence_version != mh1_pipeline_sequence_version)
+    const auto layers = admission.topology.layers;
+    const auto native_version = mh1_pipeline_sequence_version_for(layers);
+    const auto sequence = mh1_pipeline_sequence_for(layers);
+    const auto artifacts = mh1_pipeline_artifact_stages(layers);
+    const auto live = static_cast<std::size_t>(
+        std::count_if(sequence.begin(), sequence.end(), mh1_slot_launches));
+    const auto superseded = artifacts.size() - live;
+    if (admission.sequence_version != native_version)
         reject(std::string(reject_prefix)+" sequence_version: "
             +in_quotes(admission.sequence_version)+" != "
-            +in_quotes(mh1_pipeline_sequence_version)
+            +in_quotes(native_version)
             +" (bundle != native sequence; versions are never adapted)");
-    if (admission.stages.size() != mh1_pipeline_artifact_stage_count)
+    if (admission.stages.size() != artifacts.size())
         reject(std::string(reject_prefix)+" admits "
             +std::to_string(admission.stages.size())+" stages but sequence "
-            +std::string(mh1_pipeline_sequence_version)+" requires "
-            +std::to_string(mh1_pipeline_artifact_stage_count));
+            +std::string(native_version)+" requires "
+            +std::to_string(artifacts.size()));
 
     Mh1PipelineExecution execution;
     execution.order.reserve(
-        mh1_pipeline_live_stage_count + mh1_pipeline_interlude_stage_count);
-    execution.superseded.reserve(mh1_pipeline_superseded_stage_count);
+        live + mh1_pipeline_interlude_stage_count);
+    execution.superseded.reserve(superseded);
     std::size_t artifact_index = 0;
-    for (std::size_t index = 0; index < mh1_pipeline_stage_count; ++index) {
-        const Mh1StageSlot& slot = mh1_pipeline_stage(index);
+    for (std::size_t index = 0; index < sequence.size(); ++index) {
+        const Mh1StageSlot& slot = sequence[index];
         if (slot.artifact) {
             // Every artifact slot, live or superseded, must have its admitted
             // request at this position: admission guarantees the 17-stage
@@ -415,7 +427,7 @@ Mh1PipelineExecution execute_mh1_pipeline(
                 reject(std::string(reject_prefix)+" stage order: position "
                     +std::to_string(artifact_index)+" admits "
                     +in_quotes(request.stage)+" but sequence "
-                    +std::string(mh1_pipeline_sequence_version)+" requires "
+                    +std::string(native_version)+" requires "
                     +in_quotes(slot.name));
             if (!mh1_slot_launches(slot)) {
                 // Superseded: present in the bundle, folded into a later
@@ -447,15 +459,15 @@ Mh1PipelineExecution execute_mh1_pipeline(
             bindings.on_slot(index, slot);
         execution.order.emplace_back(slot.name);
     }
-    if (execution.artifact_launches != mh1_pipeline_live_stage_count
-        || execution.superseded_skips != mh1_pipeline_superseded_stage_count)
+    if (execution.artifact_launches != live
+        || execution.superseded_skips != superseded)
         reject(std::string(reject_prefix)+" walk launched "
             +std::to_string(execution.artifact_launches)+" and skipped "
             +std::to_string(execution.superseded_skips)
             +" artifact slots but sequence "
-            +std::string(mh1_pipeline_sequence_version)+" declares "
-            +std::to_string(mh1_pipeline_live_stage_count)+" live and "
-            +std::to_string(mh1_pipeline_superseded_stage_count)
+            +std::string(native_version)+" declares "
+            +std::to_string(live)+" live and "
+            +std::to_string(superseded)
             +" superseded");
     return execution;
 }

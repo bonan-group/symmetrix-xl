@@ -96,14 +96,14 @@ template <typename Scalar>
 void require_device_mirrors(
     const Mh1PipelineReverseGraphT<Scalar>& graph,
     const Mh1PipelineReverseLayerTablesT<Scalar>* tables,
-    const Mh1PipelineReverseLinearT<Scalar>& fold)
+    const Mh1PipelineReverseLinearT<Scalar>& fold, std::size_t depth)
 {
     if constexpr (is_host_execution_space())
         return;
     else {
         if (graph.device == nullptr)
             reject("a device build needs the graph's execution-space mirror");
-        for (std::size_t layer = 0; layer < mh1_pipeline_layer_count; ++layer) {
+        for (std::size_t layer = 0; layer < depth; ++layer) {
             if (tables[layer].stage.device == nullptr
                 || tables[layer].stage.device_spline == nullptr
                 || tables[layer].stage.device_spline->coefficients == nullptr)
@@ -471,7 +471,8 @@ void execute_mh1_pipeline_reverse_layer_part(
         const auto tree_field = static_cast<std::size_t>(
             layer == 0
             ? Mh1PipelineDynamicField::layer_0_product_tree_weights
-            : Mh1PipelineDynamicField::layer_1_product_tree_weights);
+            : layer == 1 ? Mh1PipelineDynamicField::layer_1_product_tree_weights
+            : Mh1PipelineDynamicField::layer_2_product_tree_weights);
         auto& tile = workspace.tile_scratch[layer];
         const bool retain_pre_gate =
             workspace.field_is_resident(layer, "pre_gate");
@@ -567,7 +568,8 @@ void execute_mh1_pipeline_reverse_layer_part(
         const auto tree_field = static_cast<std::size_t>(
             layer == 0
             ? Mh1PipelineDynamicField::layer_0_product_tree_weights
-            : Mh1PipelineDynamicField::layer_1_product_tree_weights);
+            : layer == 1 ? Mh1PipelineDynamicField::layer_1_product_tree_weights
+            : Mh1PipelineDynamicField::layer_2_product_tree_weights);
         args.product_weights =
             workspace.parameters[tree_field].device_data();
         if (workspace.forward.node_species.empty())
@@ -688,7 +690,7 @@ void execute_mh1_pipeline_reverse_layer_part(
                     + std::to_string(nodes) + " nodes");
         }
         if (!factored_l0)
-            zero_range(reverse.source_adjoint.device_data(), nodes * widths.up);
+            zero_range(reverse.source_adjoint.device_data(), workspace.num_feature_nodes * widths.up);
 
         // The same execution-space selection the forward radial stage uses.
         const Scalar* spline_coefficients = table.stage.device_spline != nullptr
@@ -946,12 +948,12 @@ Mh1PipelineMessageZeroAdjointProof prove_mh1_pipeline_message_zero_adjoint(
     const Mh1PipelineReverseLayerTablesT<Scalar>& table,
     const execution::OperatorModule& message)
 {
-    if (layer >= mh1_pipeline_layer_count)
+    if (layer >= workspace.topology.layers)
         reject("layer " + std::to_string(layer)
             + " is outside the walk's layers");
     const Mh1PipelineReverseLayerTablesT<Scalar> mirrors[]{
         table, table};
-    require_device_mirrors(graph, mirrors, Mh1PipelineReverseLinearT<Scalar>{});
+    require_device_mirrors(graph, mirrors, Mh1PipelineReverseLinearT<Scalar>{},1);
     const auto& widths = workspace.widths.layers[layer];
     const auto& extents = table.extents;
     const std::size_t nodes = graph.num_nodes;
@@ -1106,10 +1108,11 @@ __global__ void reduce_node_forces_cuda_kernel(
 
 void reduce_node_forces_impl(const double* directed,
     const std::int32_t* sources, const std::int32_t* receiver_offsets,
-    double* atom_forces, const std::size_t nodes)
+    double* atom_forces, const std::size_t nodes,
+    const std::size_t feature_nodes)
 {
     if constexpr (is_host_execution_space()) {
-        for (std::size_t node = 0; node < nodes; ++node)
+        for (std::size_t node = 0; node < feature_nodes; ++node)
             for (std::size_t component = 0; component < 3; ++component)
                 atom_forces[3 * node + component] = 0.0;
         for (std::size_t receiver = 0; receiver < nodes; ++receiver) {
@@ -1136,7 +1139,7 @@ void reduce_node_forces_impl(const double* directed,
         if (nodes == 0)
             return;
         auto stream = Kokkos::DefaultExecutionSpace().cuda_stream();
-        cudaMemsetAsync(atom_forces, 0, 3 * nodes * sizeof(double), stream);
+        cudaMemsetAsync(atom_forces, 0, 3 * feature_nodes * sizeof(double), stream);
         constexpr int warps_per_block = 4;
         const unsigned int blocks = static_cast<unsigned int>(
             (nodes + warps_per_block - 1) / warps_per_block);
@@ -1144,7 +1147,7 @@ void reduce_node_forces_impl(const double* directed,
             stream>>>(directed, sources, receiver_offsets, atom_forces, nodes);
         return;
 #endif
-        Kokkos::parallel_for("mh1 reverse node forces zero", nodes,
+        Kokkos::parallel_for("mh1 reverse node forces zero", feature_nodes,
             KOKKOS_LAMBDA(const std::size_t node) {
                 for (std::size_t component = 0; component < 3; ++component)
                     atom_forces[3 * node + component] = 0.0;
@@ -1368,7 +1371,7 @@ Mh1PipelineReverseReport begin_mh1_pipeline_reverse(
     // (R-M4.61/R-M5.3), and this TU is compiled without fast-math.
     if (!(volume > 0.0) || !(volume < 1.0e300))
         reject("the stress reduction needs a positive finite volume");
-    for (std::size_t layer = 0; layer < mh1_pipeline_layer_count; ++layer) {
+    for (std::size_t layer = 0; layer < workspace.topology.layers; ++layer) {
         const auto& stage = tables[layer].stage;
         require_pointer(stage.spline.coefficients, "spline coefficients");
         require_pointer(stage.global_types, "global_types");
@@ -1382,7 +1385,7 @@ Mh1PipelineReverseReport begin_mh1_pipeline_reverse(
             reject("layer " + std::to_string(layer)
                 + " reverse extents are zero");
     }
-    require_device_mirrors(graph, tables, fold);
+    require_device_mirrors(graph, tables, fold, workspace.topology.layers);
     if (workspace.num_nodes != graph.num_nodes
         || workspace.num_edges != graph.num_edges)
         reject("workspace extents (" + std::to_string(workspace.num_nodes)
@@ -1451,7 +1454,7 @@ Mh1PipelineReverseReport begin_mh1_pipeline_reverse(
             "up and the pre_gate/interaction_output seam, the messages, and "
             "the node-program pack are its outputs)");
     if (tiled_workspace) {
-        if (workspace.tile_scratch.size() < mh1_pipeline_layer_count)
+        if (workspace.tile_scratch.size() < workspace.topology.layers)
             reject("the tiled reverse needs the tile scratch sets; size the "
                 "workspace in tiled mode first");
         const auto& tile_0 = workspace.tile_scratch[0];
@@ -1467,12 +1470,12 @@ Mh1PipelineReverseReport begin_mh1_pipeline_reverse(
             reject("the tiled reverse needs its seam buffers sized for the "
                 "active node_state_policy");
     }
-    if (workspace.widths.layers[1].layer_input != fold.input_dimension)
+    if (workspace.topology.layers > 1 && workspace.widths.layers[1].layer_input != fold.input_dimension)
         reject("the fold's input dimension "
             + std::to_string(fold.input_dimension)
             + " != layer 1's layer_input width "
             + std::to_string(workspace.widths.layers[1].layer_input));
-    if (workspace.widths.layers[1].up != fold.output_dimension)
+    if (workspace.topology.layers > 1 && workspace.widths.layers[1].up != fold.output_dimension)
         reject("the fold's output dimension "
             + std::to_string(fold.output_dimension)
             + " != layer 1's up width "
@@ -1483,7 +1486,7 @@ Mh1PipelineReverseReport begin_mh1_pipeline_reverse(
     }
     const int* global_types = tables[0].stage.global_types;
     const std::size_t global_type_count = tables[0].stage.global_type_count;
-    for (std::size_t layer = 1; layer < mh1_pipeline_layer_count; ++layer) {
+    for (std::size_t layer = 1; layer < workspace.topology.layers; ++layer) {
         const auto& stage = tables[layer].stage;
         bool same = stage.global_type_count == global_type_count;
         for (std::size_t type = 0; same && type < global_type_count; ++type)
@@ -1496,7 +1499,7 @@ Mh1PipelineReverseReport begin_mh1_pipeline_reverse(
 
     std::size_t message_edge_harmonics = 0;
     std::size_t message_output = 0;
-    for (std::size_t layer = 0; layer < mh1_pipeline_layer_count; ++layer) {
+    for (std::size_t layer = 0; layer < workspace.topology.layers; ++layer) {
         message_edge_harmonics = std::max(message_edge_harmonics,
             tables[layer].extents.message_edge_harmonics);
         message_output = std::max(message_output,
@@ -1580,8 +1583,7 @@ Mh1PipelineReverseReport begin_mh1_pipeline_reverse(
     zero_range(payload.directed_forces.device_data(), 3 * edges);
 
 
-    for (std::size_t index = 0; index < mh1_pipeline_stage_count; ++index) {
-        const Mh1StageSlot& slot = mh1_pipeline_stage(index);
+    for (const auto& slot : mh1_pipeline_sequence_for(workspace.topology.layers)) {
         if (!slot.reverse)
             continue;
         if (slot.artifact && !mh1_slot_launches(slot)) {
@@ -1597,7 +1599,7 @@ Mh1PipelineReverseReport begin_mh1_pipeline_reverse(
         }
     }
     if (report.artifact_slots + report.superseded_skips
-            != 2 * mh1_pipeline_per_layer_kind_count
+            != workspace.topology.layers * mh1_pipeline_per_layer_kind_count
         || report.proof_launches != mh1_pipeline_proof_stage_count)
         reject("sequence v3 reverse-slot accounting is inconsistent");
     begin_observation.stop();
@@ -1656,7 +1658,10 @@ void execute_mh1_pipeline_reverse_fold(
                 + std::to_string(expected_tiles) + " tiles for "
                 + std::to_string(nodes) + " nodes");
     }
-    if (tiled) {
+    // The second fold emits a product seed. Its inputs and outputs stay
+    // resident on the full graph under every tile policy. Only the first
+    // fold uses the tiled two-source join with the readout seed.
+    if (tiled && fold.layer == 1) {
         // Tiled arm (host and device): one artifact launch per tile. The h1
         // reverse artifact's fold twin runs the `linear_up` transpose and the
         // join inside the artifact (R15: the untiled fold arm below is
@@ -1715,15 +1720,15 @@ void execute_mh1_pipeline_reverse_fold(
         }
         if (use_blas) {
             fold_host_blas(fold,
-                workspace.forward.layers[1].linear_parameters.host_data(),
+                workspace.forward.layers[fold.layer].linear_parameters.host_data(),
                 scratch.source_adjoint.host_data(), correction_host, nodes);
         } else {
-            if (scratch.fold_requires_zero_fill)
+            if (fold.layer > 1 || scratch.fold_requires_zero_fill)
                 std::fill(correction_host, correction_host + nodes * input_width,
                     Scalar(0));
             for (std::size_t node = 0; node < nodes; ++node)
                 fold_node(fold,
-                    workspace.forward.layers[1].linear_parameters.host_data(),
+                    workspace.forward.layers[fold.layer].linear_parameters.host_data(),
                     scratch.source_adjoint.host_data(), correction_host, node,
                     nodes);
         }
@@ -1731,22 +1736,28 @@ void execute_mh1_pipeline_reverse_fold(
     } else {
         // The h1 reverse artifact's linear_up GEMM is this transpose, with
         // the same masked-transposed panel prefix and ascending wave order.
-        if (scratch.fold_requires_zero_fill)
+        if (fold.layer > 1 || scratch.fold_requires_zero_fill)
             zero_range(scratch.correction.device_data(), nodes * input_width);
         SymmetrixMh1NodeProgramReverseArgsV1 args{};
         args.struct_size = static_cast<std::uint32_t>(sizeof(args));
-        args.layer = 1;
+        args.layer = static_cast<std::uint32_t>(fold.layer);
         args.num_nodes = static_cast<std::int64_t>(nodes);
         args.up_adjoint = scratch.source_adjoint.device_data();
         args.up_input_adjoint = scratch.correction.device_data();
         args.prepared_reverse_weights = prepared_reverse_weights;
         // The reverse A-load masks live in the h1 linear parameter pack.
         args.linear_parameters =
-            workspace.forward.layers[1].linear_parameters.device_data();
+            workspace.forward.layers[fold.layer].linear_parameters.device_data();
         node_program.launch_mh1_fold(args, execution_stream());
     }
     ++report.fold_transposes;
     ++report.fold_launches;
+    // The second fold acts on the materialized product, not its contraction.
+    // Its correction must pass through product_linear and skip before use.
+    if (fold.layer > 1) {
+        fold_observation.stop();
+        return;
+    }
 
     const Scalar* readout_seed =
         payload.layers[0].node_program_adjoint.device_data();
@@ -1805,7 +1816,7 @@ void end_mh1_pipeline_reverse_part(
         reduce_node_forces_impl(compact.directed_forces.data(),
             compact.sources.data(),
             compact.receiver_offsets.data(),
-            payload.node_forces.device_data(), nodes);
+            payload.node_forces.device_data(), nodes, workspace.num_feature_nodes);
         observation.stop();
     }
     if (part == Mh1PipelineReverseEndPart::stress) {
@@ -1859,10 +1870,10 @@ void end_mh1_pipeline_reverse_part(
         reject("legacy layer-0 reverse ran a factored stage; the two routes "
             "were mixed");
     }
-    if (report.node_program_launches != mh1_pipeline_layer_count
+    if (report.node_program_launches != workspace.topology.layers
         || report.message_proof_launches != 0
-        || report.radial_launches != mh1_pipeline_layer_count
-        || report.fold_transposes != 1)
+        || report.radial_launches != workspace.topology.layers
+        || report.fold_transposes + 1 != workspace.topology.layers)
         reject("reverse composition launch accounting is inconsistent");
 }
 

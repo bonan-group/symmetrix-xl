@@ -6,6 +6,7 @@
 #include "jit_stage_bundle.hpp"
 #include "jit_stage_render_common.hpp"
 #include "mh1_pipeline_sequence.hpp"
+#include "mh1_pipeline_packet.hpp"
 
 #include <algorithm>
 #include <array>
@@ -628,13 +629,13 @@ json product_descriptor(
     }
     if (!input_ok)
         throw std::invalid_argument(name + " input irreps are outside the MH-1 support matrix");
-    // Admissible product-output patterns. An interior layer keeps the l=0/1
+    // Admissible product-output patterns. Interior MH-1 layers keep the l=0/1
     // node features; the final MH-1 layer collapses them to one even scalar;
-    // the polar keep-last policy retains the features through l=1 (optionally
-    // l=2) and lets the final readout map them to a scalar — the same policy
+    // the Polar policy retains every product through l=1 (optionally
+    // l=2) except for its single scalar layer — the same policy
     // the whole-module node program applies (`MaceMH1FinalOutputPolicy`).
     std::vector<std::vector<std::pair<long long, long long>>> admissible;
-    if (last && keep_last) {
+    if (keep_last && !(last && index == 0)) {
         admissible.push_back({{channels, 0}, {channels, 1}});
         admissible.push_back({{channels, 0}, {channels, 1}, {channels, 2}});
     } else if (last) {
@@ -1062,11 +1063,8 @@ Mh1Projection project_mh1_model(const json& model)
     const json& radial = require_object(contract, "radial", "MH1_UVU");
     const long long radial_dimension = integer_field(radial, "embedding_dimension",
         "MH1_UVU radial embedding dimension", 1);
-    if (static_cast<long long>(interactions.size())
-        != SYMMETRIX_MH1_PIPELINE_LAYER_COUNT_V1)
-        throw std::invalid_argument(
-            "MH1 stage bundles require exactly two layers; variable-layer models "
-            "retain whole-module execution");
+    if (interactions.empty() || interactions.size() > 3)
+        throw std::invalid_argument("MH1 stage bundles require one to three interactions");
     const json& raw_interactions = require_array(model, "interactions", "MH1 model");
     const json& products = require_array(model, "products", "MH1 model");
     const json& readouts = require_array(model, "readouts", "MH1 model");
@@ -1128,7 +1126,7 @@ Mh1Projection project_mh1_model(const json& model)
         const json product = product_descriptor(
             static_cast<long long>(index), products[index], last, keep_last);
         const json readout = readout_descriptor(
-            static_cast<long long>(index), readouts[index], last);
+            static_cast<long long>(index), readouts[index], last && count > 1);
 
         NodeLayer layer;
         layer.product = product;
@@ -1266,7 +1264,7 @@ Mh1Projection project_mh1_model(const json& model)
         *std::max_element(layer_edge.begin(), layer_edge.end());
     const long long tree_species = static_cast<long long>(model_indices.size());
     projection.packet_extents = {
-        {"identity", kPipelineAbiTag},
+        {"identity", mh1_pipeline::mh1_pipeline_identity_for(count)},
         {"layers", layer_count_v4},
         {"types", projection.embedding.at("dimensions").at("input")},
         {"channels", channels},
@@ -1313,7 +1311,7 @@ Mh1Projection project_mh1_model(const json& model)
             const bool has_mid =
                 readout.value("class", std::string())
                 == "NonLinearBiasReadoutBlock";
-            readout_parameters = 2 * readout_cn * hidden + species * hidden
+            readout_parameters = layer_count_v4 * readout_cn * hidden + species * hidden
                 + (has_mid ? hidden * hidden + hidden : 0) + hidden + 1;
         }
         const json& interaction = interactions[index];
@@ -1356,7 +1354,7 @@ Mh1Projection project_mh1_model(const json& model)
                          * layer.product.at("dimensions")
                                .at("channels").get<long long>();
                  const json& stage = model.at("native_tree_stage")
-                     .at("stages").at(index == 0 ? "M0" : "M1");
+                     .at("stages").at("M" + std::to_string(index));
                  const json& weights = stage.at("weights");
                  return tree_species
                      * stage.at("num_m").get<long long>()
@@ -1729,9 +1727,7 @@ json stage_model_identity(const json& model, const StageSpec& spec)
             throw std::invalid_argument(
                 "MH1 stage model identity requires '" + key + "'");
         const json& value = model.at(key);
-        if (!model_wide && value.is_array()
-            && static_cast<long long>(value.size())
-                == SYMMETRIX_MH1_PIPELINE_LAYER_COUNT_V1)
+        if (!model_wide && value.is_array())
             identity[key] = value.at(static_cast<std::size_t>(spec.layer));
         else
             identity[key] = value;
@@ -1853,6 +1849,9 @@ mh0::StageSetResolution resolve_mh1_stage_set(
         read_text_file(policy.abi_header_path, "MH1 stage ABI header"),
         policy.precision);
     const Mh1Projection projection = project_mh1_model(*model);
+    const auto depth = projection.layers.size();
+    const auto abi_version = depth == 2 ? kAbiVersion : 4LL;
+    const std::string identity(mh1_pipeline::mh1_pipeline_identity_for(depth));
     const json compile = compile_identity(policy);
     const json metadata = metadata_for_policy(policy);
 
@@ -1863,7 +1862,7 @@ mh0::StageSetResolution resolve_mh1_stage_set(
     resolution.precision = policy.precision;
     resolution.profile = policy.profile;
     resolution.sequence_version =
-        std::string(mh1_pipeline::mh1_pipeline_sequence_version);
+        std::string(mh1_pipeline::mh1_pipeline_sequence_version_for(depth));
     resolution.model_sha256 = policy.model_sha256;
     resolution.model_file_sha256 = policy.model_file_sha256;
     resolution.packet_extents = projection.packet_extents;
@@ -1880,7 +1879,7 @@ mh0::StageSetResolution resolve_mh1_stage_set(
     std::map<std::tuple<std::string, long long, std::string>, std::string>
         payload_digest_cache;
 
-    const auto& slots = mh1_pipeline::mh1_pipeline_artifact_stages();
+    const auto& slots = mh1_pipeline::mh1_pipeline_artifact_stages(depth);
     for (std::size_t index = 0; index < slots.size(); ++index) {
         const Mh1StageSlot& slot = *slots[index];
         StageSpec spec;
@@ -1917,13 +1916,13 @@ mh0::StageSetResolution resolve_mh1_stage_set(
             || spec.kind == "message") {
             const json& interaction =
                 projection.interactions.at(static_cast<std::size_t>(spec.layer));
-            payload = {{"identity", kPipelineAbiTag},
+            payload = {{"identity", identity},
                        {"layer", spec.layer},
                        {"interaction", interaction}};
         } else if (spec.kind == "node_program") {
             const NodeLayer& layer =
                 projection.layers.at(static_cast<std::size_t>(spec.layer));
-            payload = {{"identity", kPipelineAbiTag},
+            payload = {{"identity", identity},
                        {"layer", spec.layer},
                        {"node_program",
                         {{"linears", layer.linears},
@@ -1941,7 +1940,7 @@ mh0::StageSetResolution resolve_mh1_stage_set(
                         "MH1 native_tree_stage requires string 'plan_order'");
                 const json& stages = declaration.at("stages");
                 const json& tree = stages.at(
-                    spec.layer == 0 ? "M0" : "M1");
+                    "M" + std::to_string(spec.layer));
                 validate_native_tree_plan(
                     tree, declaration.at("plan_order").get<std::string>(),
                     spec.layer);
@@ -1980,9 +1979,9 @@ mh0::StageSetResolution resolve_mh1_stage_set(
                           "layer_" + std::to_string(layer_index) + ".readout",
                           readout_runtime_entries(layer.readout))}});
             }
-            payload = {{"identity", kPipelineAbiTag},
+            payload = {{"identity", identity},
                        {"layer_count",
-                        SYMMETRIX_MH1_PIPELINE_LAYER_COUNT_V1},
+                        depth},
                        // The composed readout's B table is indexed by the
                        // exported species row; the renderer sizes its packed
                        // layout from this count, exactly as the Python
@@ -2021,7 +2020,7 @@ mh0::StageSetResolution resolve_mh1_stage_set(
         const std::string& render_payload_digest = payload_cached->second;
         const json fingerprint_payload = {
             {"stage", spec.name}, {"variant", variant},
-            {"abi", kPipelineAbiTag}, {"abi_version", kAbiVersion},
+            {"abi", identity}, {"abi_version", abi_version},
             {"stage_code", spec.stage_code}, {"kind", spec.kind},
             {"layer", spec.layer}, {"direction", spec.direction},
             {"layout", std::string(kLayout)}, {"topology", topology},
@@ -2039,11 +2038,11 @@ mh0::StageSetResolution resolve_mh1_stage_set(
         symbols.stage_fingerprint = stage_fingerprint;
         symbols.target = policy.target;
         symbols.layout = std::string(kLayout);
-        symbols.abi = kPipelineAbiTag;
+        symbols.abi = identity;
         symbols.launch_id = spec.launch_id;
         symbols.layer = spec.layer;
         symbols.stage_code = spec.stage_code;
-        symbols.abi_version = kAbiVersion;
+        symbols.abi_version = abi_version;
         // The retained native whole-walk uses the legacy body. The factored
         // export remains available to the explicit focused launch helper.
         symbols.entry_points = {
@@ -2077,7 +2076,7 @@ mh0::StageSetResolution resolve_mh1_stage_set(
         stage.spec.variants = spec.variants;
         stage.spec.entry_points = symbols.entry_points;
         stage.spec.topology = topology;
-        stage.spec.abi = kPipelineAbiTag;
+        stage.spec.abi = identity;
         stage.spec.layout = std::string(kLayout);
         stage.spec.launch = json::object();
         stage.spec.access = spec.access;
@@ -2140,7 +2139,7 @@ mh0::StageSetResolution retarget_mh1_stage_set(
     mh0::StageSetResolution retargeted = resolution;
     retargeted.precision = policy.precision;
     retargeted.profile = policy.profile;
-    retargeted.sequence_version = policy.sequence_version;
+
     retargeted.body_reuse_count = 0;
     for (mh0::ResolvedStage& stage : retargeted.stages) {
         if (stage.render_body.empty())
@@ -2163,15 +2162,19 @@ mh0::StageSetResolution retarget_mh1_stage_set(
         symbols.stage_fingerprint = stage.stage_fingerprint;
         symbols.target = policy.target;
         symbols.layout = stage.layout;
-        symbols.abi = kPipelineAbiTag;
+        const auto depth =
+            resolution.packet_extents.at("layers").get<std::size_t>();
+        symbols.abi = stage.spec.abi.empty()
+            ? std::string(mh1_pipeline::mh1_pipeline_identity_for(depth))
+            : stage.spec.abi;
         symbols.launch_id = stage.launch_id;
         symbols.layer = static_cast<long long>(slot->layer);
         symbols.stage_code = static_cast<long long>(
             mh1_pipeline::mh1_stage_slot_code(*slot));
-        symbols.abi_version = kAbiVersion;
+        symbols.abi_version = depth == 2 ? kAbiVersion : 4LL;
         symbols.entry_points = stage.entry_points;
         symbols.topology = stage.topology;
-        symbols.sequence_version = policy.sequence_version;
+        symbols.sequence_version = resolution.sequence_version;
         symbols.compile_identity = compile;
         symbols.scalar_kind = policy.precision == "float64" ? 2u : 1u;
         symbols.scalar_size = policy.precision == "float64"
@@ -2209,7 +2212,8 @@ nlohmann::json resolution_json(const mh0::StageSetResolution& resolution)
             {"layer", static_cast<long long>(slot->layer)},
             {"stage_code",
              static_cast<long long>(mh1_pipeline::mh1_stage_slot_code(*slot))},
-            {"abi_version", kAbiVersion},
+            {"abi", stage.spec.abi},
+            {"abi_version", resolution.packet_extents.at("layers") == 2 ? kAbiVersion : 4LL},
             {"profile", stage.profile},
             {"entry_points", stage.entry_points},
             {"topology", stage.topology},

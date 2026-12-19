@@ -101,6 +101,19 @@ def test_every_staged_stage_sequence_takes_the_model_data(key):
     assert stage_sequence({"num_interactions": 2})
 
 
+@pytest.mark.parametrize("key", ["MACE_Nonlinear", "MACE_Polar"])
+@pytest.mark.parametrize("depth", [1, 2, 3])
+def test_mh1_stage_sequence_agrees_with_header(key, depth):
+    staged = family_registry.staged_of(_declared_entry(key))
+    sequence = family_registry.resolve_symbol(staged.stage_sequence)
+    header = {"num_interactions": depth}
+    layers = {"interactions": [{} for _ in range(depth)]}
+    assert len(sequence(header)) == 8 * depth + 1
+    assert sequence(header) == sequence(layers) == sequence(header | layers)
+    with pytest.raises(ValueError, match="num_interactions disagrees"):
+        sequence(layers | {"num_interactions": depth % 3 + 1})
+
+
 @pytest.mark.parametrize("key", STAGED_FAMILY_KEYS)
 def test_every_staged_option_validates_its_declared_default(key):
     staged = family_registry.staged_of(_declared_entry(key))

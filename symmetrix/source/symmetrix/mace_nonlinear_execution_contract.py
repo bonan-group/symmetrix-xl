@@ -1610,8 +1610,7 @@ def _node_program_descriptor(
             # The retained scalar-only, one-layer Polar-S backbone uses a
             # linear energy readout on its sole (and therefore final) layer.
             allow_linear_final=(
-                retain_last_product_irreps
-                and len(readouts) == 1
+                len(readouts) == 1
                 and len(product_descriptors[0]["blocks"]["output"]) == 1
             ),
         )

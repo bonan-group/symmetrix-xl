@@ -253,6 +253,9 @@ public:
     void launch_mh1_stage(
         const SymmetrixMh1ReadoutArgsV1& args,
         void* stream = nullptr) const;
+    void launch_mh1_stage(
+        const SymmetrixMh1ReadoutArgsV2& args,
+        void* stream = nullptr) const;
     std::size_t mh1_reverse_panel_count() const;
     // The layer-1 fold borrows the reverse linear_up GEMM phase wave set with
     // a minimal packet over the same model-resident masked-transposed panels.

@@ -822,6 +822,7 @@ if(SYMMETRIX_KOKKOS AND SYMMETRIX_PARTICLE_MESH_AVAILABLE)
     # Compiled only where the Task 6 capability resolved an FFT provider;
     # nothing stands in for it when the provider is absent.
     list(APPEND SYMMETRIX_SOURCE_FILES source/particle_mesh_storage.cpp)
+    list(APPEND SYMMETRIX_SOURCE_FILES source/particle_mesh_distributed.cpp)
     list(APPEND SYMMETRIX_SOURCE_FILES source/particle_mesh_transport.cpp)
     list(APPEND SYMMETRIX_SOURCE_FILES source/mace_polar_particle_mesh.cpp)
     list(APPEND SYMMETRIX_SOURCE_FILES source/fourier_d3_storage.cpp)
@@ -1030,8 +1031,9 @@ if(SYMMETRIX_KOKKOS)
                 Kokkos::kokkoskernels)
 endif()
 target_compile_definitions(symmetrix
-    PRIVATE
+    PUBLIC
         SYMMETRIX_PARTICLE_MESH_AVAILABLE=${SYMMETRIX_PARTICLE_MESH_AVAILABLE}
+    PRIVATE
         SYMMETRIX_PARTICLE_MESH_REASON="${SYMMETRIX_PARTICLE_MESH_REASON}")
 if(SYMMETRIX_PARTICLE_MESH_AVAILABLE)
     # KokkosFFT is header-only; the provider libraries arrive through its

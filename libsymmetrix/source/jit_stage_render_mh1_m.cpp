@@ -604,7 +604,8 @@ std::string render_mh1_message_stage_source(
             "MH1 message stage '" + stage + "' declares the "
             + (reverse ? "reverse" : "forward") + " direction but its name says '"
             + (named_reverse ? "reverse" : "forward") + "'");
-    if (stage.find("m0_") != 0 && stage.find("m1_") != 0)
+    if (stage.find("m0_") != 0 && stage.find("m1_") != 0
+        && stage.find("m2_") != 0)
         reject(
             "MH1 message renderer renders the message slots m0_forward, "
             "m0_reverse, m1_forward, m1_reverse, got '" + stage + "'");

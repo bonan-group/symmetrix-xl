@@ -1,3 +1,4 @@
+#include "phase_timer.hpp"
 // The chain's own staging helpers.  The learned blocks and the chain state
 // live in the default execution space (the family's evaluator is templated on
 // the model's precision, not on a tier), while the long-range operator group
@@ -5,6 +6,8 @@
 // through a mirror rather than assuming the host is the kernel space, so the
 // layer compiles and runs on every backend the framework builds.
 namespace symmetrix::mace_polar {
+
+using symmetrix::profiling::PhaseTimer;
 
 namespace {
 
@@ -849,7 +852,7 @@ void PolarDeltaChainKokkosT<Precision>::prepare(
         Kokkos::deep_copy(si_energy_select_device_, select);
     }
     graph_pair_sums_ = Kokkos::View<Precision**, Kokkos::LayoutRight>(
-        "polar chain graph pair sums", graphs, 2);
+        "polar chain graph pair sums", graphs, 4);
     channel_density_ = Kokkos::View<Precision**, Kokkos::LayoutRight>(
         "polar chain channel density", nodes, density_width_);
     graph_multipoles_ = Kokkos::View<Precision**, Kokkos::LayoutRight>(
@@ -1070,7 +1073,7 @@ void PolarDeltaChainKokkosT<Precision>::resolve_solver(
     execution::long_range::LongRangeSolverCapabilities capabilities;
 #if defined(SYMMETRIX_PARTICLE_MESH_AVAILABLE) && SYMMETRIX_PARTICLE_MESH_AVAILABLE
     capabilities.pme_fft_provider_available = particle_mesh_workspace_ != nullptr;
-#if defined(KOKKOS_ENABLE_CUDA)
+#if defined(KOKKOS_ENABLE_CUDA) || (defined(KOKKOS_ENABLE_OPENMP) && !defined(KOKKOS_ENABLE_HIP))
     capabilities.pme_backend_qualified = particle_mesh_workspace_ != nullptr;
 #endif
 #endif
@@ -1317,59 +1320,17 @@ void PolarDeltaChainKokkosT<Precision>::normalize_fukui(
 }
 
 template<typename Precision>
-void PolarDeltaChainKokkosT<Precision>::normalize_fukui_device(
-    const Kokkos::View<Precision**, Kokkos::LayoutRight>& raw,
-    const Kokkos::View<Precision**, Kokkos::LayoutRight>& normalized)
-{
-    if (graphs_ > std::numeric_limits<int>::max() / 2)
-        throw std::length_error(
-            "polar Fukui-normalization team count exceeds INT_MAX.");
-    Kokkos::deep_copy(Kokkos::DefaultExecutionSpace{},
-        graph_pair_sums_, Precision(0));
-    auto sums = graph_pair_sums_;
-    auto node_graph = cache_.node_graph_index;
-    const int nodes = nodes_;
-    using FukuiSumPolicy = Kokkos::TeamPolicy<Kokkos::DefaultExecutionSpace>;
-    using FukuiSumMember = typename FukuiSumPolicy::member_type;
-    Kokkos::parallel_for("polar chain fukui graph sums",
-        FukuiSumPolicy(graphs_ * 2, Kokkos::AUTO),
-        KOKKOS_LAMBDA(const FukuiSumMember& team) {
-            const int index = team.league_rank();
-            const int graph = index / 2;
-            const int channel = index % 2;
-            Precision value = Precision(0);
-            Kokkos::parallel_reduce(
-                Kokkos::TeamThreadRange(team, nodes),
-                [=](const int node, Precision& sum) {
-                    if (node_graph(node) == graph)
-                        sum += raw(node, channel);
-                }, value);
-            Kokkos::single(Kokkos::PerTeam(team), [=]() {
-                sums(graph, channel) = value;
-            });
-        });
-    Kokkos::parallel_for("polar chain normalize fukui",
-        Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(0, nodes_),
-        KOKKOS_LAMBDA(const int node) {
-            const int graph = node_graph(node);
-            for (int channel = 0; channel < 2; ++channel) {
-                const Precision norm = sums(graph, channel) == Precision(0)
-                    ? Precision(1) : sums(graph, channel);
-                normalized(node, channel) = raw(node, channel) / norm;
-            }
-        });
-}
-
-template<typename Precision>
 void PolarDeltaChainKokkosT<Precision>::equilibrate_device(
+    const Kokkos::View<Precision**, Kokkos::LayoutRight>& raw,
     const Kokkos::View<Precision**, Kokkos::LayoutRight>& sources,
     const Kokkos::View<Precision**, Kokkos::LayoutRight>& state)
 {
-    if (graphs_ > std::numeric_limits<int>::max() / 2)
+    PhaseTimer timer("equilibration");
+    if (graphs_ > std::numeric_limits<int>::max() / 4)
         throw std::length_error(
             "polar equilibration team count exceeds INT_MAX.");
-    Kokkos::deep_copy(Kokkos::DefaultExecutionSpace{},
-        graph_pair_sums_, Precision(0));
+    // The raw Fukui norms and uncorrected monopole sums are independent.
+    // Reduce all four columns together before applying either correction.
     auto sums = graph_pair_sums_;
     auto node_graph = cache_.node_graph_index;
     const int density_width = density_width_;
@@ -1377,11 +1338,11 @@ void PolarDeltaChainKokkosT<Precision>::equilibrate_device(
     using DensitySumPolicy =
         Kokkos::TeamPolicy<Kokkos::DefaultExecutionSpace>;
     using DensitySumMember = typename DensitySumPolicy::member_type;
-    Kokkos::parallel_for("polar chain l0 graph sums",
-        DensitySumPolicy(graphs_ * 2, Kokkos::AUTO),
+    Kokkos::parallel_for("polar chain fukui and l0 graph sums",
+        DensitySumPolicy(graphs_ * 4, Kokkos::AUTO),
         KOKKOS_LAMBDA(const DensitySumMember& team) {
             const int index = team.league_rank();
-            const int graph = index / 2;
+            const int graph = index / 4;
             const int channel = index % 2;
             const int column = channel == 0 ? 0 : density_width;
             Precision value = Precision(0);
@@ -1389,18 +1350,24 @@ void PolarDeltaChainKokkosT<Precision>::equilibrate_device(
                 Kokkos::TeamThreadRange(team, nodes),
                 [=](const int node, Precision& sum) {
                     if (node_graph(node) == graph)
-                        sum += state(node, column);
+                        sum += index % 4 < 2 ? state(node, column) : raw(node, channel);
                 }, value);
             Kokkos::single(Kokkos::PerTeam(team), [=]() {
-                sums(graph, channel) = value;
+                sums(graph, index % 4) = value;
             });
         });
     auto total_charge = total_charge_device_;
     auto total_spin = total_spin_device_;
+    sum_graph_columns(sums, 0, 4);
     Kokkos::parallel_for("polar chain equilibrate density",
         Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(0, nodes_),
         KOKKOS_LAMBDA(const int node) {
             const int graph = node_graph(node);
+            for (int channel = 0; channel < 2; ++channel) {
+                const Precision norm = sums(graph, 2 + channel);
+                sources(node, channel) = raw(node, channel)
+                    / (norm == Precision(0) ? Precision(1) : norm);
+            }
             const Precision charge = total_charge(graph);
             const Precision spin = total_spin(graph);
             state(node, 0) += sources(node, 0)
@@ -1716,6 +1683,7 @@ void PolarDeltaChainKokkosT<Precision>::adjoint_normalize_fukui_device(
     const Kokkos::View<Precision**, Kokkos::LayoutRight>& raw,
     const Kokkos::View<Precision**, Kokkos::LayoutRight>& seed)
 {
+    PhaseTimer timer("equilibration");
     auto sums = graph_reverse_sums_;
     auto node_graph = cache_.node_graph_index;
     const int nodes = nodes_;
@@ -1752,6 +1720,7 @@ void PolarDeltaChainKokkosT<Precision>::adjoint_normalize_fukui_device(
                 sums(graph, 2 * channel + quantity) = value;
             });
         });
+    sum_graph_columns(sums, 0, 4);
     Kokkos::parallel_for("polar chain fukui normalization adjoint",
         Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(0, nodes_),
         KOKKOS_LAMBDA(const int node) {
@@ -1776,6 +1745,7 @@ void PolarDeltaChainKokkosT<Precision>::adjoint_equilibrate_device(
     const Kokkos::View<Precision**, Kokkos::LayoutRight>& source_seed,
     const Kokkos::View<Precision**, Kokkos::LayoutRight>& target_seed)
 {
+    PhaseTimer timer("equilibration");
     auto sums = graph_reverse_sums_;
     auto node_graph = cache_.node_graph_index;
     auto total_charge = total_charge_device_;
@@ -1821,6 +1791,7 @@ void PolarDeltaChainKokkosT<Precision>::adjoint_equilibrate_device(
                 sums(graph, (quantity == 0 ? 4 : 6) + channel) = value;
             });
         });
+    sum_graph_columns(sums, 4, 4);
     Kokkos::parallel_for("polar chain equilibration target adjoint",
         Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(0, graphs_),
         KOKKOS_LAMBDA(const int graph) {
@@ -1995,6 +1966,7 @@ void PolarDeltaChainKokkosT<Precision>::adjoint_potential_features_device(
                         external_seed(graph, quantity) += value;
                     });
                 });
+            sum_graph_columns(external_graph, 0, 1);
             Kokkos::parallel_for("polar chain PME external position adjoint",
                 Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(0, nodes_),
                 KOKKOS_LAMBDA(const int node) {
@@ -2989,6 +2961,9 @@ PolarDeltaChainKokkosT<Precision>::forward(
         : inputs.pme_mesh;
     current_inputs_pme_spline_order_ = inputs.pme_spline_order;
     build_geometry_cache(inputs);
+#if defined(SYMMETRIX_PARTICLE_MESH_AVAILABLE) && SYMMETRIX_PARTICLE_MESH_AVAILABLE
+    if (collective_) particle_mesh_workspace_->begin_resident_geometry();
+#endif
     if (solver_decision_.resolved
             == execution::long_range::LongRangeSolver::realspace
         || solver_decision_.resolved
@@ -3006,13 +2981,17 @@ PolarDeltaChainKokkosT<Precision>::forward(
             static_cast<std::size_t>(graphs),sizeof(double),
             "reporting volume");
     }
-    if (node_graph_changed) {
+    if (collective_ && (graphs != 1 || solver_decision_.resolved
+            != execution::long_range::LongRangeSolver::pme))
+        throw std::invalid_argument("Distributed Polar requires one periodic PME graph.");
+    if (node_graph_changed || collective_) {
         auto counts_host =
             Kokkos::create_mirror_view(graph_node_counts_device_);
         for (int graph = 0; graph < graphs; ++graph)
             counts_host(graph) = 0;
         for (const int graph : node_graph_index_)
             ++counts_host(graph);
+        if (collective_) counts_host(0) = global_nodes_;
         Kokkos::deep_copy(graph_node_counts_device_, counts_host);
         record_input_h2d(
             static_cast<std::size_t>(graphs),sizeof(int),"graph node count");
@@ -3085,6 +3064,9 @@ PolarDeltaChainKokkosT<Precision>::forward(
                         : sum / static_cast<double>(count);
                 });
             });
+        if (collective_) {
+            collective_->sum_double_device(Kokkos::DefaultExecutionSpace{}, barycenter.data(), 3);
+        }
     } else {
         auto barycenter = barycenter_device_;
         auto positions_device = cache_.positions_workspace;
@@ -3232,10 +3214,9 @@ PolarDeltaChainKokkosT<Precision>::forward(
     }
     Kokkos::deep_copy(Kokkos::DefaultExecutionSpace{},
         fukui_raw_steps_[0], fukui_sources_);
-    normalize_fukui_device(fukui_raw_steps_[0], fukui_steps_[0]);
     Kokkos::deep_copy(Kokkos::DefaultExecutionSpace{},
         heads_density_device_, density_steps_[0]);
-    equilibrate_device(fukui_steps_[0], density_steps_[0]);
+    equilibrate_device(fukui_raw_steps_[0], fukui_steps_[0], density_steps_[0]);
 
     const int steps = this->steps();
     for (int step = 1; step <= steps; ++step) {
@@ -3278,8 +3259,7 @@ PolarDeltaChainKokkosT<Precision>::forward(
             });
         auto normalized_fukui_device =
             fukui_steps_[static_cast<std::size_t>(step)];
-        normalize_fukui_device(raw_fukui_device, normalized_fukui_device);
-        equilibrate_device(normalized_fukui_device, next_device);
+        equilibrate_device(raw_fukui_device, normalized_fukui_device, next_device);
     }
 
     // The post-loop local-electron readout: the last iteration's potential

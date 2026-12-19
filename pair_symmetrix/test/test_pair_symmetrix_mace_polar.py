@@ -113,6 +113,9 @@ int main() {
   }
 
   symmetrix::lammps::admit_polar_pair_style({1, 4, 4, false});
+  symmetrix::lammps::PolarAdmissionRequest distributed{2, 3, 4};
+  distributed.domain_decomposition_requested = true;
+  symmetrix::lammps::admit_polar_pair_style(distributed);
   factory();
   assert(model_factory_calls == 1);
 }
@@ -433,14 +436,12 @@ int main() {
     }, "cannot be combined with jit_host_artifact"));
   }
 
-  // Only two-layer MACE_Polar models are admitted for staged execution.
-  polar::admit_polar_staged_layer_count(2);
-  assert(rejected([&] {
-    polar::admit_polar_staged_layer_count(1);
-  }, "requires a two-layer MACE_Polar model (got 1 interaction layer)"));
-  assert(rejected([&] {
-    polar::admit_polar_staged_layer_count(3);
-  }, "requires a two-layer MACE_Polar model (got 3 interaction layers)"));
+  for (int depth : {1, 2, 3})
+    polar::admit_polar_staged_layer_count(depth);
+  for (int depth : {0, 4})
+    assert(rejected([&] {
+      polar::admit_polar_staged_layer_count(depth);
+    }, "requires one to three interaction layers"));
 }
 """
     )
@@ -642,7 +643,12 @@ def test_polar_pair_style_uses_full_kokkos_list_and_device_only_outputs():
     assert "k_tag" in source
     assert "map_kokkos" in source
     assert "neighbor->ago" in source
-    assert "node_indices(node)=d_ilist(node)" in source.replace(" ", "")
+    assert (
+        "atom_index=distributed?representative(node):d_ilist(node)"
+        in source.replace(" ", "")
+    )
+    assert "receiver=distributed?node:d_ilist(node)" in source.replace(" ", "")
+    assert "node_indices(node)=atom_index" in source.replace(" ", "")
     assert "force_output_d2h_bytes_" in header
     assert "using PairSymmetrixMACEPolarKokkosDeviceDouble" in header
     assert "using PairSymmetrixMACEPolarKokkosDeviceFloat" in header

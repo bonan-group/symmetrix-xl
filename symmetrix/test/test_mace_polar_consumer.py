@@ -10,7 +10,9 @@ import numpy as np
 import pytest
 
 from polar_mh1_artifact_utils import (
+    install_polar_mh1_contract_identity,
     prepare_polar_mh1_cuda_artifact,
+    prepare_polar_mh1_hip_artifact,
     prepare_polar_mh1_host_artifact,
 )
 from symmetrix.calculator import Symmetrix
@@ -58,6 +60,54 @@ def _artifact_target():
 
     execution_space = native_module._kokkos_default_execution_space()
     return {"Cuda": "cuda", "HIP": "hip"}.get(execution_space, "host")
+
+
+def _prepare_consumer_artifacts(calculator, model, dtype):
+    """The artifact-free reference does not publish LAMMPS plugins."""
+    from types import SimpleNamespace
+    from symmetrix import load_backend
+    from symmetrix.jit import native_source_content_sha256
+    from symmetrix.mace_jit_operator_artifact import (
+        _load_low_memory_operator_modules,
+        _mh1_product_artifact_requests,
+        _plan_low_memory_operator_modules,
+    )
+    from symmetrix.mace_nonlinear_execution_contract import (
+        project_execution_mh1_product_contract,
+    )
+
+    native = load_backend()
+    target = native._execution_device_execution_environment()
+    space = native._kokkos_default_execution_space()
+    backend, prepare_backbone = {
+        "OpenMP": ("host", prepare_polar_mh1_host_artifact),
+        "Serial": ("host", prepare_polar_mh1_host_artifact),
+        "Cuda": ("cuda", prepare_polar_mh1_cuda_artifact),
+        "HIP": ("hip", prepare_polar_mh1_hip_artifact),
+    }[space]
+    backbone = prepare_backbone(model, precision=dtype)
+    install_polar_mh1_contract_identity(calculator.evaluator, backbone)
+    products = [
+        project_execution_mh1_product_contract(
+            layer["product"], final=len(layer["product"]["blocks"]["output"]) == 1
+        )
+        for layer in backbone.contract["node_program"]["layers"]
+    ]
+    plan = _plan_low_memory_operator_modules(
+        calculator.evaluator,
+        model_data=json.loads(Path(model).read_text()),
+        precision=dtype,
+        backend=backend,
+        target=target,
+        jit_generation_version=native._required_jit_generation_version(),
+        source_content_sha256=native_source_content_sha256(native),
+        prefer_host_m0_plugin=backend == "host",
+        operator_requests=_mh1_product_artifact_requests(products),
+    )
+    modules, _ = _load_low_memory_operator_modules(calculator.evaluator, plan)
+    return SimpleNamespace(
+        jit_artifact_path=str(backbone.artifact_path), jit_operator_modules=modules
+    )
 
 
 def _load_consumer_artifacts(consumer, calculator):
@@ -390,7 +440,9 @@ def test_native_consumer_matches_python_adapter_for_efs_and_dipole(
     }
 
     consumer = _consumer(native_module, polar_consumer_model, dtype)
-    _load_consumer_artifacts(consumer, adapter)
+    _load_consumer_artifacts(
+        consumer, _prepare_consumer_artifacts(adapter, polar_consumer_model, dtype)
+    )
     consumer.streamed_edges = "direct"
     result = consumer.evaluate_system(
         atomic_numbers=np.asarray(atoms.numbers, dtype=np.int32),
@@ -515,7 +567,7 @@ def test_prepared_consumer_reuse_skips_topology_scan_and_counts_uploads(
     )
     atoms.calc = preparer
     atoms.get_potential_energy()
-    assert preparer.jit_artifact_path is not None
+    preparer = _prepare_consumer_artifacts(preparer, polar_consumer_model, "float64")
 
     consumer = _consumer(native_module, polar_consumer_model, "float64")
     _load_consumer_artifacts(consumer, preparer)
@@ -673,7 +725,7 @@ def test_native_consumer_has_no_calculator_import_dependency(
     )
     atoms.calc = preparer
     atoms.get_potential_energy()
-    assert preparer.jit_artifact_path is not None
+    preparer = _prepare_consumer_artifacts(preparer, polar_consumer_model, "float64")
     script = tmp_path / "native_consumer.py"
     script.write_text(
         """

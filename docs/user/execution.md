@@ -42,19 +42,22 @@ the qualified HIP gfx targets. `MACE` and
 bundle in the evaluator while its LES terms stay native, and `MACE_Nonlinear`
 uses the MH1 stage bundle. The staged target follows the loaded device, with
 CUDA `sm_120` the runtime-qualified reference. `MACE_Polar` mounts that same
-stage set (`polar-mh1-backbone-bundle`, two-layer contracts): a polar staged
-request runs on host, CUDA, and the qualified HIP gfx targets, and a HIP
-architecture outside the qualified set refuses by name, with no whole-module
-fallback. MACE-POLAR-1-M uses this two-layer route. If an older JSON export
-lacks the `native_tree_stage` block, re-export the original checkpoint before
-requesting staged execution. Use
-`execution_pipeline="whole-module"` for the single-layer S and three-layer L
-checkpoints. The staged calculator evaluates the Polar terms on the retained
+stage set (`polar-mh1-backbone-bundle`). MACE-POLAR-1-S, M and L use one,
+two and three interactions, respectively. Each product needs its own
+`native_tree_stage` block. Re-export the original checkpoint if an older
+JSON export lacks these blocks. A rejected staged request reports the
+reason and stops. The staged calculator evaluates the Polar terms on the retained
 backbone features and seeds the same walk's reverse pass for forces or stress.
 Energy-only calls finish after the forward pass. To prepare an admitted
 Polar backbone before evaluation, run
 `symmetrix prepare polar.json --stages --backend cuda --precision float32`
 with the matching CUDA backend installed. Use `host` for CPU and `hip` for HIP.
+For large single-device Polar systems, `use_tiled_execution=True` limits
+node-program scratch. Set `execution_staged={"tile_rows": 128}` to choose
+the tile size. Tiles use the legacy layer-zero kernels. The neighbor graph,
+retained node features, Polar update state and PME grids still span the
+whole cell. Polar-L also retains the third layer's product adjoint.
+
 A one-layer `MACEField`
 refuses by name too. Foundation families
 default to `dtype="float32"`; the two-layer standard `MACE` family also serves

@@ -31,7 +31,8 @@ with route-specific checkpoint and logical-state schemas; there is no global
 | `two_layer` | `MACE`, `num_interactions=2`, field coupling absent | `float32` or `float64` | `finalize` |
 | `single_layer` | `MACE`, `num_interactions=1`, `single_layer_readout=true`, field coupling absent | `float32` or `float64` | `finalize` |
 | `macefield` | `MACEField`, `has_field_coupling=true`, two interactions | `float32` | `finalize` |
-| `mh1` | `MACE_Nonlinear`, field coupling absent | `float32` or `float64` | `finished` |
+| `mh1` | Two-interaction `MACE_Nonlinear`, field coupling absent | `float32` or `float64` | `finished` |
+| `polar` | `MACE_Polar`, one to three interactions | `float32` or `float64` | `finalize` |
 
 Unsupported family/flag combinations fail when the `Pipeline` is constructed.
 A MACEField model must declare field coupling; a nonlinear model must not.
@@ -42,20 +43,46 @@ Polar's staged route mounts the MH-1 stage set unchanged and admits the
 targets the polar evaluator admits (host, CUDA, and HIP today); there is no
 separate staged-target flag on the declaration.
 
-For MACE-POLAR-1, use the staged calculator with a two-interaction M
-export carrying the product trees for both layers. Use
-`execution_pipeline="whole-module"` for S and L. The MH1 v3 packet and stage
-codes reserve exactly two layers. The readout combines a linear first head
-and a nonlinear second head. The reverse walk merges the upper product seed,
-folds once into the lower layer, then merges the lower product seed.
+The MACE-POLAR-1 staged calculator selects the backbone packet by depth.
+M keeps sequence v3. S and L use sequence v4 with one and three interactions
+respectively. S has one linear head and no interlayer fold. L has two linear
+heads and a nonlinear bias head. Each reverse fold must finish before the
+receiving layer merges its Polar seed. The calculator drives this native
+transaction directly.
+Polar node-program tiles share the retained feature and adjoint slabs.
+The third layer's transpose writes a full-graph product seed before the
+second layer's reverse begins.
 
-S needs one linear head and no interlayer fold. L needs two linear heads,
-a final nonlinear bias head and two folds. Each fold must finish before
-merging the receiving layer's polar seed or the reverse loses a force and
-stress contribution. Supporting either depth requires a versioned packet
-and sequence with matching renderers, product trees, workspace extents
-and seed checkpoints. Changing the admission count alone would leave the
-stage codes and adjoint storage inconsistent.
+`Pipeline.prepare(atoms)` returns a thread-confined `PolarPipelineSession`
+for Polar models. The backbone forward pass, recursive field updates and
+seeded reverse pass share one `finalize` checkpoint. The session owns its
+evaluator and retains the staged bundle across calls.
+
+```python
+from symmetrix.pipeline import Pipeline
+
+pipeline = Pipeline(
+    "polar.json", target="host", precision="float64",
+    polar_electrostatics="direct_reciprocal",
+)
+with pipeline.prepare(atoms) as session:
+    session.run_until("finalize")
+    first = session.finalize()
+    second = session.evaluate(next_atoms)
+```
+
+`finalize()` completes a pending transaction and returns an independent copy
+of the results, including energy, forces, stress and dipole. `reset()` allows
+the current input to run again. Pass a global `electric_field` to `prepare`
+or `evaluate`, or supply it alongside `total_charge`, `total_spin` and
+`fermi_level` in `atoms.info`. The calculator's `polar_electrostatics`,
+`polar_pme_mesh` and `polar_pme_order` options are available on `Pipeline`.
+Select the neighbor backend when preparing the session. For explicit
+`kokkos`, supply a positive skin and a fully periodic cell.
+
+Polar exposes no intermediate cursor state. Lockstep comparison, state
+arrays, source overrides and stage swaps require a cursor session. The
+cursor-specific instructions below apply to the other routes.
 
 A released MH1 evaluation export must select head `omat_pbe`, retain all 89
 elements and ZBL, and use 1024 radial spline points. Generalized test models and

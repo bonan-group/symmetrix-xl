@@ -117,6 +117,8 @@ def stage_code(kind: str, layer: int, direction: str) -> int:
         direction_code = MH1_STAGE_DIRECTION_CODES[direction]
     except KeyError:
         raise ValueError(f"unknown MH1 stage direction {direction!r}") from None
+    if int(layer) == 2:
+        return 0x100 | (kind_code * 4 + direction_code)
     if not 0 <= int(layer) < LAYER_COUNT:
         raise ValueError(
             f"MH1 stage layer {layer!r} is outside the declared layer count "
@@ -568,7 +570,7 @@ def _renderer_information() -> dict[str, Any]:
     return dict(_native()._mh1_stage_renderer_information())
 
 
-def artifact_stage_slots() -> list[dict[str, Any]]:
+def artifact_stage_slots(layers: int = LAYER_COUNT) -> list[dict[str, Any]]:
     """Sequence v3's artifact slots in order, as the native manifest reports.
 
     The bundle's required stage order — all 17 slots, superseded ones
@@ -578,7 +580,9 @@ def artifact_stage_slots() -> list[dict[str, Any]]:
     """
 
     return [
-        slot for slot in mh1_pipeline_sequence_manifest()["slots"] if slot["artifact"]
+        slot
+        for slot in mh1_pipeline_sequence_manifest(layers)["slots"]
+        if slot["artifact"]
     ]
 
 
@@ -598,18 +602,30 @@ def stage_order() -> tuple[str, ...]:
     return tuple(mh1_pipeline_artifact_stages())
 
 
+def mh1_interaction_count(model_data: Mapping[str, Any]) -> int:
+    """Resolve model depth, retaining v3 for a family-only prepare header."""
+    # Registry callers can request the sequence from the model header alone.
+    count = model_data.get("num_interactions")
+    if "interactions" in model_data:
+        layers = len(model_data["interactions"])
+        if count is not None and count != layers:
+            raise ValueError("num_interactions disagrees with the MH1 interaction list")
+        count = layers
+    if count is None and "num_interactions" not in model_data:
+        return LAYER_COUNT
+    if isinstance(count, bool) or not isinstance(count, int) or count not in (1, 2, 3):
+        raise ValueError("MH1 stage order requires one, two, or three interactions")
+    return count
+
+
 def mh1_stage_order(model_data: Mapping[str, Any]) -> tuple[str, ...]:
-    """The MH1 bundle's stage order under the staged surface's signature.
+    """Return the native artifact order for this interaction count."""
+    return tuple(mh1_pipeline_artifact_stages(mh1_interaction_count(model_data)))
 
-    The MH1 sequence is fixed native data -- sequence v3 declares the same
-    artifact slots for every model -- so the model definition does not narrow
-    it, unlike the foundation registry's single-layer order.  The argument is
-    accepted so both cursor families publish one ``stage_sequence``
-    signature a shared frontend can call with the model it resolved.
-    """
 
-    del model_data
-    return stage_order()
+def mh1_stage_defaults(layers: int) -> dict[str, str]:
+    """Native sequence defaults, including the third layer absent from v3."""
+    return {name: _DEFAULT_VARIANT for name in mh1_pipeline_artifact_stages(layers)}
 
 
 def mh1_stage_specs() -> ModuleType:
@@ -679,7 +695,9 @@ def _layer_topology(
     if packet_topology is None:
         return {}
     declared = packet_topology
-    if "identity" in declared and declared["identity"] != MH1_PIPELINE_ABI_TAG:
+    if "identity" in declared and declared["identity"] != mh1_pipeline_identity(
+        declared.get("layers", 2)
+    ):
         raise ValueError(
             f"declared topology identity {declared['identity']!r} does not "
             f"match the MH1 pipeline identity {MH1_PIPELINE_ABI_TAG!r}"
@@ -716,8 +734,8 @@ def stage_topology(
     projection from the model itself.
     """
 
-    slot = _slot(stage)
-    family = stage_family(stage)
+    slot = _slot(stage, (packet_topology or {}).get("layers", 2))
+    family = slot["kind"] if slot["kind"] in _CPP_RENDERER else None
     if family is None:
         raise ValueError(
             f"MH1 stage {stage!r} has kind {slot['kind']!r}, whose stage "
@@ -773,8 +791,8 @@ def model_stage_topology(stage: str, model_data: Any) -> dict[str, Any]:
     )
 
 
-def _slot(stage: str) -> dict[str, Any]:
-    for slot in artifact_stage_slots():
+def _slot(stage: str, layers: int = LAYER_COUNT) -> dict[str, Any]:
+    for slot in artifact_stage_slots(layers):
         if slot["stage"] == stage:
             return slot
     raise ValueError(
@@ -783,7 +801,7 @@ def _slot(stage: str) -> dict[str, Any]:
     )
 
 
-def get_stage_spec(stage: str) -> StageSpec:
+def get_stage_spec(stage: str, layers: int = LAYER_COUNT) -> StageSpec:
     """Return the registered specification for one MH1 artifact stage.
 
     A stage whose kind has no registered stage family has no spec: the
@@ -794,7 +812,7 @@ def get_stage_spec(stage: str) -> StageSpec:
     slot pending instead of reaching this point.
     """
 
-    slot = _slot(stage)
+    slot = _slot(stage, layers)
     kind = slot["kind"]
     if kind not in _CPP_RENDERER:
         raise ValueError(
@@ -824,8 +842,8 @@ def get_stage_spec(stage: str) -> StageSpec:
             else f"symmetrix_mh1_{stage}",
         ),
         topology=_TOPOLOGY[kind],
-        abi=MH1_PIPELINE_ABI_TAG,
-        abi_version=MH1_PIPELINE_ABI_VERSION,
+        abi=mh1_pipeline_identity(layers),
+        abi_version=MH1_PIPELINE_ABI_VERSION if layers == 2 else 4,
         layout=_CANONICAL_LAYOUT,
         generator_closure=_GENERATOR_CLOSURE,
         access=MappingProxyType(
@@ -905,7 +923,7 @@ def _stage_symbols(
         "layer": spec.layer,
         "direction": spec.direction,
         "stage_code": spec.stage_code,
-        "sequence": mh1_pipeline_sequence_version(),
+        "sequence": mh1_pipeline_sequence_version(topology.get("layers", LAYER_COUNT)),
         "variant": variant,
         "entry_points": list(spec.entry_points),
         "target": target,
@@ -913,8 +931,7 @@ def _stage_symbols(
     text = json.dumps(descriptor, separators=(",", ":"), sort_keys=True)
     if len(text) >= _DESCRIPTOR_LIMIT:
         raise ValueError(
-            f"MH1 stage descriptor is {len(text)} bytes; limit is "
-            f"{_DESCRIPTOR_LIMIT}"
+            f"MH1 stage descriptor is {len(text)} bytes; limit is {_DESCRIPTOR_LIMIT}"
         )
     topology_text = json.dumps(topology, separators=(",", ":"), sort_keys=True)
     linkage = (
@@ -992,7 +1009,7 @@ def _interaction_render_payload(model_data: Any, layer: int) -> dict[str, Any]:
         normalize_execution_mh1_v4_contract(contract)
     )
     return {
-        "identity": MH1_PIPELINE_ABI_TAG,
+        "identity": mh1_pipeline_identity(len(model_data["interactions"])),
         "layer": int(layer),
         "interaction": projected["interactions"][layer],
     }
@@ -1127,7 +1144,7 @@ def _node_program_render_payload(
         },
     }
     payload = {
-        "identity": MH1_PIPELINE_ABI_TAG,
+        "identity": mh1_pipeline_identity(len(model_data["interactions"])),
         "layer": int(layer),
         "node_program": {
             "linears": linears,
@@ -1162,8 +1179,8 @@ def _readout_render_payload(model_data: Any) -> dict[str, Any]:
     contract = normalize_execution_mh1_v4_contract(model_execution_contract(model_data))
     layers = contract["node_program"]["layers"]
     return {
-        "identity": MH1_PIPELINE_ABI_TAG,
-        "layer_count": LAYER_COUNT,
+        "identity": mh1_pipeline_identity(len(model_data["interactions"])),
+        "layer_count": len(layers),
         # M2.2's composed readout tables are indexed by the exported species
         # row (`B[species]`); the payload carries the exported species count
         # so the renderer can size its packed layout (the executor sizes the
@@ -1177,7 +1194,7 @@ def _readout_render_payload(model_data: Any) -> dict[str, Any]:
                 # from the descriptor dimensions and this species count.
                 "pack": layers[layer]["runtime_parameter_packs"]["readout"],
             }
-            for layer in range(LAYER_COUNT)
+            for layer in range(len(layers))
         ],
     }
 
@@ -1213,7 +1230,7 @@ def render_mh1_pipeline_stage(
         raise ValueError(
             f"MH1 stage target must be host, sm_<arch>, or gfx<arch>; got {target!r}"
         )
-    spec = get_stage_spec(stage)
+    spec = get_stage_spec(stage, len(model_data["interactions"]))
     if variant not in spec.variants:
         raise ValueError(
             f"MH1 stage {stage} does not support variant {variant!r}; "
@@ -1295,7 +1312,9 @@ def _stage_source_identity(
                     "abi_version": spec.abi_version,
                     "entry_points": list(spec.entry_points),
                     "topology": topology,
-                    "sequence_version": mh1_pipeline_sequence_version(),
+                    "sequence_version": mh1_pipeline_sequence_version(
+                        topology.get("layers", LAYER_COUNT)
+                    ),
                     "precision": precision,
                 }
             ),

@@ -467,56 +467,73 @@ PolarParticleMeshWorkspaceT<Precision>::forward_impl(
     neutral_.set_cell(cell_inverse, volume);
     neutral_.prepare_reciprocal_grid();
 
-    if (resident_positions != nullptr) {
-        const auto cartesian = *resident_positions;
-        const auto grid = positions_;
-        const double inverse_00 = cell_inverse[0];
-        const double inverse_01 = cell_inverse[1];
-        const double inverse_02 = cell_inverse[2];
-        const double inverse_10 = cell_inverse[3];
-        const double inverse_11 = cell_inverse[4];
-        const double inverse_12 = cell_inverse[5];
-        const double inverse_20 = cell_inverse[6];
-        const double inverse_21 = cell_inverse[7];
-        const double inverse_22 = cell_inverse[8];
-        const double extent_x = static_cast<double>(mesh[0]);
-        const double extent_y = static_cast<double>(mesh[1]);
-        const double extent_z = static_cast<double>(mesh[2]);
-        Kokkos::parallel_for("POLAR particle-mesh resident grid coordinates",
-            Kokkos::RangePolicy<execution_space>(
-                execution_space_, 0, coordinates),
-            KOKKOS_LAMBDA(const std::int64_t element) {
-                const std::int64_t node = element / 3;
-                const std::int64_t axis = element % 3;
-                const double x = cartesian(node, 0);
-                const double y = cartesian(node, 1);
-                const double z = cartesian(node, 2);
-                if (axis == 0)
-                    grid(element) = extent_x
-                        * (x * inverse_00 + y * inverse_10 + z * inverse_20);
-                else if (axis == 1)
-                    grid(element) = extent_y
-                        * (x * inverse_01 + y * inverse_11 + z * inverse_21);
-                else
-                    grid(element) = extent_z
-                        * (x * inverse_02 + y * inverse_12 + z * inverse_22);
-            });
-    } else {
-        auto host_positions = Kokkos::create_mirror_view(positions_);
-        for (std::int64_t node = 0; node < nodes; ++node) {
-            for (int axis = 0; axis < 3; ++axis) {
-                if (resident_sources == nullptr) {
+    // Ownership migration can shrink the active rows while positions_ retains
+    // its high-water capacity. The stencil accepts exactly three values per row.
+    const auto active_positions = Kokkos::subview(
+        positions_, std::make_pair(std::int64_t{0}, coordinates));
+    if (!stencil_valid_ || !resident_positions) {
+        if (resident_positions != nullptr) {
+            const auto cartesian = *resident_positions;
+            const auto grid = active_positions;
+            const double inverse_00 = cell_inverse[0];
+            const double inverse_01 = cell_inverse[1];
+            const double inverse_02 = cell_inverse[2];
+            const double inverse_10 = cell_inverse[3];
+            const double inverse_11 = cell_inverse[4];
+            const double inverse_12 = cell_inverse[5];
+            const double inverse_20 = cell_inverse[6];
+            const double inverse_21 = cell_inverse[7];
+            const double inverse_22 = cell_inverse[8];
+            const double extent_x = static_cast<double>(mesh[0]);
+            const double extent_y = static_cast<double>(mesh[1]);
+            const double extent_z = static_cast<double>(mesh[2]);
+            Kokkos::parallel_for("POLAR particle-mesh resident grid coordinates",
+                Kokkos::RangePolicy<execution_space>(
+                    execution_space_, 0, coordinates),
+                KOKKOS_LAMBDA(const std::int64_t element) {
+                    const std::int64_t node = element / 3;
+                    const std::int64_t axis = element % 3;
+                    const double x = cartesian(node, 0);
+                    const double y = cartesian(node, 1);
+                    const double z = cartesian(node, 2);
+                    if (axis == 0)
+                        grid(element) = extent_x
+                            * (x * inverse_00 + y * inverse_10 + z * inverse_20);
+                    else if (axis == 1)
+                        grid(element) = extent_y
+                            * (x * inverse_01 + y * inverse_11 + z * inverse_21);
+                    else
+                        grid(element) = extent_z
+                            * (x * inverse_02 + y * inverse_12 + z * inverse_22);
+                });
+        } else {
+            auto host_positions = Kokkos::create_mirror_view(active_positions);
+            for (std::int64_t node = 0; node < nodes; ++node) {
+                for (int axis = 0; axis < 3; ++axis) {
+                    if (resident_sources == nullptr) {
+                        host_positions(3 * node + axis) =
+                            positions[static_cast<std::size_t>(3 * node + axis)];
+                        continue;
+                    }
                     host_positions(3 * node + axis) =
-                        positions[static_cast<std::size_t>(3 * node + axis)];
-                    continue;
+                        particle_mesh::detail::host_grid_coordinate(positions, node,
+                            axis, cell_inverse,
+                            mesh[static_cast<std::size_t>(axis)]);
                 }
-                host_positions(3 * node + axis) =
-                    particle_mesh::detail::host_grid_coordinate(positions, node,
-                        axis, cell_inverse,
-                        mesh[static_cast<std::size_t>(axis)]);
             }
+            Kokkos::deep_copy(execution_space_, active_positions, host_positions);
         }
-        Kokkos::deep_copy(execution_space_, positions_, host_positions);
+        if (resident_sources != nullptr) {
+            neutral_.prepare_stencil_grid_coordinates_device(active_positions);
+            resident_stencil_path_ = resident_positions == nullptr
+                ? "device_host_grid_coordinates"
+                : "device_resident_grid_coordinates";
+        } else {
+            const auto stencil_path = neutral_.prepare_stencil(positions, active_positions);
+            static_cast<void>(stencil_path);
+        }
+
+        stencil_valid_ = chain_geometry_ && resident_positions;
     }
     if (resident_sources != nullptr) {
         const auto sources = *resident_sources;
@@ -547,16 +564,6 @@ PolarParticleMeshWorkspaceT<Precision>::forward_impl(
         }
         Kokkos::deep_copy(execution_space_, transform_weights_, host_weights);
     }
-    if (resident_sources != nullptr) {
-        neutral_.prepare_stencil_grid_coordinates_device(positions_);
-        resident_stencil_path_ = resident_positions == nullptr
-            ? "device_host_grid_coordinates"
-            : "device_resident_grid_coordinates";
-    } else {
-        const auto stencil_path = neutral_.prepare_stencil(positions, positions_);
-        static_cast<void>(stencil_path);
-    }
-
     const typename particle_mesh::ParticleMeshWorkspace<Precision>::weights_view
         weights(transform_weights_.data(), nodes, layout_.transform_lanes);
     try {
@@ -628,7 +635,7 @@ PolarParticleMeshWorkspaceT<Precision>::forward_impl(
                     const double source_gaussian = Kokkos::exp(
                         -0.5 * source_sigma_squared * squared);
                     double wave[3];
-                    particle_mesh::wave_vector(bin, grid.nx, grid.ny,
+                    particle_mesh::wave_vector(grid.global_bin(bin), grid.nx, grid.ny,
                         grid.spectrum_extent, grid.cell_inverse, wave);
                     const auto scalar =
                         spectrum.data()[source_offset * bins + bin];
@@ -682,7 +689,7 @@ PolarParticleMeshWorkspaceT<Precision>::forward_impl(
             const double source_gaussian =
                 Kokkos::exp(-0.5 * source_sigma_squared * squared);
             double wave[3];
-            particle_mesh::wave_vector(bin, grid.nx, grid.ny,
+            particle_mesh::wave_vector(grid.global_bin(bin), grid.nx, grid.ny,
                 grid.spectrum_extent, grid.cell_inverse, wave);
             for (std::int64_t channel = 0; channel < active_channels; ++channel) {
                 const std::int64_t source_offset = channel * source_components;
@@ -1308,7 +1315,7 @@ PolarParticleMeshWorkspaceT<Precision>::reverse_impl(
         particle_mesh::MeshLayout::right);
     const std::int64_t requested_snapshot_elements =
         particle_mesh::detail::checked_product(source_lanes,
-            requested_shape.spectrum_point_count(),
+            neutral_.local_bins(requested_shape),
             "POLAR particle-mesh reverse source spectrum snapshot");
     auto snapshot_candidate = replacement(source_spectrum_snapshot_,
         requested_snapshot_elements,
@@ -1496,7 +1503,7 @@ PolarParticleMeshWorkspaceT<Precision>::reverse_impl(
             double bin_derivatives[9] = {
                 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
             double wave[3];
-            particle_mesh::wave_vector(bin, grid.nx, grid.ny,
+            particle_mesh::wave_vector(grid.global_bin(bin), grid.nx, grid.ny,
                 grid.spectrum_extent, grid.cell_inverse, wave);
             const double squared = wave[0] * wave[0]
                 + wave[1] * wave[1] + wave[2] * wave[2];
@@ -1709,7 +1716,7 @@ PolarParticleMeshWorkspaceT<Precision>::reverse_impl(
             const double squared = norm * norm;
             if (squared > 0.0) {
                 double wave[3];
-                particle_mesh::wave_vector(bin, grid.nx, grid.ny,
+                particle_mesh::wave_vector(grid.global_bin(bin), grid.nx, grid.ny,
                     grid.spectrum_extent, grid.cell_inverse, wave);
                 const double permuted_wave[3] = {wave[1], wave[2], wave[0]};
                 const double kernel = feature_prefactor / squared;
@@ -1757,7 +1764,7 @@ PolarParticleMeshWorkspaceT<Precision>::reverse_impl(
                 -0.5 * source_sigma_squared * squared);
             double wave[3] = {0.0, 0.0, 0.0};
             if (squared > 0.0) {
-                particle_mesh::wave_vector(bin, grid.nx, grid.ny,
+                particle_mesh::wave_vector(grid.global_bin(bin), grid.nx, grid.ny,
                     grid.spectrum_extent, grid.cell_inverse, wave);
             }
             const double permuted_wave[3] = {wave[1], wave[2], wave[0]};
@@ -1888,7 +1895,7 @@ PolarParticleMeshWorkspaceT<Precision>::reverse_impl(
             const double squared = norm * norm;
             double wave[3] = {0.0, 0.0, 0.0};
             if (squared > 0.0) {
-                particle_mesh::wave_vector(bin, grid.nx, grid.ny,
+                particle_mesh::wave_vector(grid.global_bin(bin), grid.nx, grid.ny,
                     grid.spectrum_extent, grid.cell_inverse, wave);
             }
             const double permuted_wave[3] = {wave[1], wave[2], wave[0]};

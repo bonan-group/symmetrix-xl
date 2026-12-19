@@ -112,7 +112,7 @@ class RouteInfo:
 
     @property
     def cursor_family(self) -> str:
-        return "mh1" if self.route == "mh1" else "foundation"
+        return self.route if self.route in ("polar", "mh1") else "foundation"
 
     @property
     def is_single_layer(self) -> bool:
@@ -282,13 +282,16 @@ def resolve_route(model_data: Mapping[str, Any]) -> RouteInfo:
             "MACE_Nonlinear (MH-1) models do not declare field coupling; the "
             "family and field flags disagree"
         )
-    if entry.key == "MACE_Nonlinear":
+    if entry.key in ("MACE_Nonlinear", "MACE_Polar"):
+        polar = entry.key == "MACE_Polar"
         return RouteInfo(
             family_key=entry.key,
             model_type=model_type,
-            route="mh1",
-            stage_order=tuple(mh1_pipeline_artifact_stages()),
-            field_enabled=False,
+            route="polar" if polar else "mh1",
+            stage_order=tuple(
+                mh1_pipeline_artifact_stages(len(model_data["interactions"]))
+            ),
+            field_enabled=polar,
         )
     if model_type == "MACELES":
         raise ValueError(

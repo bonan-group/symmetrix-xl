@@ -2,6 +2,7 @@
 
 #include <Kokkos_Core.hpp>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <functional>
@@ -70,6 +71,38 @@ public:
     std::string selected_head;
     std::vector<std::string> available_heads;
     bool is_mh1_family() const { return mh1_family.compatible; }
+    // LAMMPS supplies owned rows first, followed by source-only ghosts.
+    // A non-owning facade lets the peer plan pack only boundary rows in
+    // canonical channel order, even for a band-major staged carrier.
+    struct HaloRows {
+        Precision* values;
+        std::size_t nodes, width;
+        bool level_major;
+        Kokkos::View<int*> prefix, within, band;
+        std::size_t receivers=0;
+
+        KOKKOS_INLINE_FUNCTION
+        Precision& operator()(std::size_t node, std::size_t c) const
+        {
+            return values[level_major && node<receivers
+                ? receivers*prefix(c)+node*band(c)+within(c)
+                : node*width+c];
+        }
+    };
+    using HaloExchange=std::function<void(bool reverse,HaloRows)>;
+    void exchange_mh1_sources(
+        symmetrix::mh1_pipeline::Mh1PipelineWorkspaceT<Precision>& workspace,
+        std::size_t layer,bool reverse);
+    int mh1_halo_width() const {
+        int width=0;
+        for(std::size_t layer=0;layer+1<mh1_layer_count();++layer)
+            width=std::max(width,mh1_layer_retained_feature_layout(layer).width);
+        return width;
+    }
+    void set_mh1_halo(int owned,HaloExchange exchange) {
+        mh1_owned_=owned;
+        mh1_exchange_=std::move(exchange);
+    }
     int mh1_node_channels() const { return mh1_family.node_channels; }
     std::size_t mh1_layer_count() const { return mh1_family.layer_count(); }
     const MaceMH1LayerDescriptor& mh1_layer_descriptor(
@@ -659,13 +692,21 @@ public:
     Kokkos::View<int*> atomic_numbers;
     Kokkos::View<double*> atomic_energies,node_energies,node_forces,atom_forces,
         stress_tensor;
-    void compute_node_energies_forces(int num_nodes,Kokkos::View<const int*> node_types,
+    void compute_node_energies_forces(int num_feature_nodes,Kokkos::View<const int*> node_types,
         Kokkos::View<const int*> num_neigh,Kokkos::View<const int*> neigh_indices,
         Kokkos::View<const int*> neigh_types,Kokkos::View<const double*> xyz,
         Kokkos::View<const double*> distances,
         std::uint64_t execution_graph_generation=0);
     enum class Mh1WalkMode { automatic, native, whole_module };
     void set_mh1_pipeline_walk(std::string mode);
+    void configure_mh1_walk_tiling(std::size_t rows,std::string policy) {
+        if(mh1_walk_plan_)
+            throw std::logic_error(
+                "MH1 tiling must be configured before graph preparation.");
+        mh1_walk_tiled_=true;
+        mh1_walk_tile_rows_=rows;
+        mh1_walk_tile_policy_=std::move(policy);
+    }
     std::string mh1_pipeline_walk() const;
     // Opt-in native stage timing. The construction default follows
     // `SYMMETRIX_MH1_STAGE_TIMING` (any value whose first character is neither
@@ -951,6 +992,12 @@ private:
     bool direct_node_tensor_reverse_enabled=true;
     std::string execution_mh1_host_node_backend_request="auto";
     MaceMH1FamilyDescriptor mh1_family;
+    int mh1_owned_=0;
+    struct SourceLayout {
+        Kokkos::View<int*> prefix, within, band;
+    };
+    std::array<SourceLayout,3> mh1_source_layout_;
+    HaloExchange mh1_exchange_;
     std::string mh1_fast_path_rejection;
     ExecutionMode streamed_edges=ExecutionMode::direct;
     Kokkos::DefaultExecutionSpace factorized_execution_space;
@@ -1340,6 +1387,10 @@ private:
     Kokkos::View<Precision**,Kokkos::LayoutRight> attrs_storage,radial_storage,
         edge_harmonics_storage,features_storage,radial_adjoints,
         radial_adjoints_storage,harmonic_adjoints,harmonic_adjoints_storage;
+    // In distributed whole-module execution layer zero can index its
+    // source projection by atom type, including on remote images.
+    Kokkos::View<Precision**,Kokkos::LayoutRight>
+        mh1_species_embedding_,mh1_species_up_;
     Kokkos::View<int*> targets_storage,product_elements_storage,offsets_storage;
     Kokkos::View<int*> execution_block_source_segments_storage,
         execution_source_edge_offsets_storage,execution_source_edges_storage,
@@ -1405,6 +1456,9 @@ private:
     nlohmann::json mh1_pipeline_packet_extents_;
     Mh1WalkMode mh1_walk_mode_ = Mh1WalkMode::whole_module;
     std::shared_ptr<Mh1PipelineWalkPlan> mh1_walk_plan_;
+    bool mh1_walk_tiled_=false;
+    std::size_t mh1_walk_tile_rows_=0;
+    std::string mh1_walk_tile_policy_;
     std::optional<Mh1ReducedModel> mh1_reduced_model_;
     nlohmann::json mh1_model_json_;
     std::string mh1_model_filename_;

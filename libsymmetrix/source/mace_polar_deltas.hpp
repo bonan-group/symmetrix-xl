@@ -741,6 +741,24 @@ public:
     {
         particle_mesh_workspace_ = std::move(workspace);
     }
+    void set_pme_collective(
+        std::shared_ptr<particle_mesh::MeshCollective<Precision>> collective,
+        int global_nodes)
+    {
+#if defined(SYMMETRIX_PARTICLE_MESH_AVAILABLE) && SYMMETRIX_PARTICLE_MESH_AVAILABLE
+        if (!particle_mesh_workspace_ || !collective || global_nodes <= 0)
+            throw std::invalid_argument(
+                "Distributed Polar requires an FFT provider and a nonempty system.");
+        particle_mesh_workspace_->neutral_workspace().set_collective(collective);
+        collective_ = std::move(collective);
+        global_nodes_ = global_nodes;
+#else
+        (void)collective;
+        (void)global_nodes;
+        throw std::invalid_argument(
+            "Distributed Polar requires a build with a PME FFT provider.");
+#endif
+    }
     PolarParticleMeshUsage particle_mesh_usage() const
     {
 #if defined(SYMMETRIX_PARTICLE_MESH_AVAILABLE) && SYMMETRIX_PARTICLE_MESH_AVAILABLE
@@ -1018,10 +1036,8 @@ public:
     }
     // nvcc requires members enclosing extended device lambdas to be public.
     // These are native composition helpers, not host materialization APIs.
-    void normalize_fukui_device(
-        const Kokkos::View<Precision**, Kokkos::LayoutRight>& raw,
-        const Kokkos::View<Precision**, Kokkos::LayoutRight>& normalized);
     void equilibrate_device(
+        const Kokkos::View<Precision**, Kokkos::LayoutRight>& raw,
         const Kokkos::View<Precision**, Kokkos::LayoutRight>& sources,
         const Kokkos::View<Precision**, Kokkos::LayoutRight>& state);
     void potential_features_device(
@@ -1220,6 +1236,18 @@ private:
     execution::long_range::LongRangeSolverDecision solver_decision_;
     std::shared_ptr<PolarParticleMeshWorkspaceT<Precision>>
         particle_mesh_workspace_;
+    std::shared_ptr<particle_mesh::MeshCollective<Precision>> collective_;
+    int global_nodes_ = 0;
+
+    // The reverse scratch holds two independent sets of four quantities.
+    // Reduce only the freshly produced columns, never the previous totals.
+    template<class View>
+    void sum_graph_columns(const View& values, int start, int count)
+    {
+        if (!collective_) return;
+        auto columns = Kokkos::subview(values, 0, std::make_pair(start, start + count));
+        collective_->sum_device(Kokkos::DefaultExecutionSpace{}, columns.data(), count);
+    }
     Kokkos::View<Precision**, Kokkos::LayoutRight>
         pme_forward_features_, pme_feature_seeds_, pme_source_adjoints_,
         pme_energy_features_, pme_energy_feature_seeds_,
