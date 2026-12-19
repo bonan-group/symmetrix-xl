@@ -32,10 +32,14 @@ def nve_step(cells, results, evaluate, dt=DT):
 
 def _fixed_evaluation(batch):
     """Cache admission only for an exclusively owned, immutable MH0 calculator."""
-    from symmetrix.batch import SOURCE_KEY
+    from symmetrix.batch import SOURCE_KEY, _admit_route
 
     calc = batch.calculator
-    if calc.staged_mechanism != "foundation-cursor" or batch.native_atoms is not None:
+    if (
+        batch.native_atoms is not None
+        or calc.alchemical is not None
+        or _admit_route(calc) != "staged"
+    ):
         raise ValueError("fixed groups require staged MH0 without native routing")
     fixed_key = None
 

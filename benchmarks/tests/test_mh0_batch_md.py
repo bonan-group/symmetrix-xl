@@ -82,13 +82,16 @@ def test_optional_bridge_packing_and_stress(driver):
         model(state)
 
 
-def test_fixed_group_readmits_structure_changes(driver):
+def test_fixed_group_readmits_structure_changes(driver, monkeypatch):
     from types import SimpleNamespace
 
+    from symmetrix import batch as batch_module
     from symmetrix.batch import SOURCE_KEY, Source
 
+    monkeypatch.setattr(batch_module, "_admit_route", lambda calc: "staged")
+
     class CountingBatch(Independent):
-        calculator = SimpleNamespace(staged_mechanism="foundation-cursor")
+        calculator = SimpleNamespace(alchemical=None)
         native_atoms = None
         admissions = 0
 
@@ -122,3 +125,28 @@ def test_fixed_group_readmits_structure_changes(driver):
     cells[0].info["total_charge"] = 1.0
     evaluate(cells)
     assert batch.admissions == 7
+
+
+@pytest.mark.parametrize(
+    ("route", "alchemical", "native_atoms"),
+    [
+        ("staged-field", None, None),
+        ("mh1", None, None),
+        ("whole-module", None, None),
+        ("staged", object(), None),
+        ("staged", None, 100),
+    ],
+)
+def test_fixed_group_rejects_other_routes(
+    driver, monkeypatch, route, alchemical, native_atoms
+):
+    from types import SimpleNamespace
+
+    from symmetrix import batch as batch_module
+
+    monkeypatch.setattr(batch_module, "_admit_route", lambda calc: route)
+    batch = SimpleNamespace(
+        calculator=SimpleNamespace(alchemical=alchemical), native_atoms=native_atoms
+    )
+    with pytest.raises(ValueError, match="fixed groups require staged MH0"):
+        driver._fixed_evaluation(batch)
