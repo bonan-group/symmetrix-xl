@@ -2700,9 +2700,9 @@ void MaceBackboneKokkosT<Precision>::load_mh1_pipeline_bundle(
         throw std::invalid_argument(
             "MH1 pipeline bundle loading requires an evaluator that admits the "
             "MH-1 stage schema; this one keeps its whole-module route.");
-    if(interactions.size()!=2)
+    if(interactions.empty()||interactions.size()>3)
         throw std::invalid_argument(
-            "MH1 pipeline bundle loading requires exactly two interaction "
+            "MH1 pipeline bundle loading requires one to three interaction "
             "layers; this evaluator has "+std::to_string(interactions.size())+".");
     if(!mh1_reduced_model_&&!mh1_reduction_refusal_.empty())
         throw std::invalid_argument(mh1_reduction_refusal_);
@@ -2750,8 +2750,10 @@ void MaceBackboneKokkosT<Precision>::load_mh1_pipeline_bundle(
 #else
         const std::string target="host";
 #endif
+        if(admission.topology.layers!=interactions.size())
+            throw std::invalid_argument("MH1 bundle depth does not match loaded model");
         const auto& artifact_stages=
-            symmetrix::mh1_pipeline::mh1_pipeline_artifact_stages();
+            symmetrix::mh1_pipeline::mh1_pipeline_artifact_stages(interactions.size());
         const auto& topology=admission.topology;
         // The per-stage declared topology is the emitted table the artifact
         // embeds. Native compares it against the admitted packet projection
@@ -3051,7 +3053,7 @@ MaceBackboneKokkosT<Precision>::mh1_pipeline_module_for_testing(
     if(!mh1_pipeline_ready_)
         throw std::logic_error("MH1 pipeline stage modules are not loaded.");
     const auto& slots=
-        symmetrix::mh1_pipeline::mh1_pipeline_artifact_stages();
+        symmetrix::mh1_pipeline::mh1_pipeline_artifact_stages(interactions.size());
     for(std::size_t index=0;index<slots.size();++index)
         if(stage==slots[index]->name) {
             if(index>=mh1_pipeline_modules_.size()
@@ -3072,9 +3074,11 @@ MaceBackboneKokkosT<Precision>::mh1_pipeline_admitted_module(
     namespace mh1=symmetrix::mh1_pipeline;
     if(!mh1_pipeline_ready_)
         throw std::logic_error("MH1 pipeline stage modules are not loaded.");
-    const std::size_t index=mh1::mh1_pipeline_artifact_slot_index(
-        kind,layer,reverse);
-    if(index>=mh1::mh1_pipeline_artifact_stage_count)
+    const auto slots=mh1::mh1_pipeline_artifact_stages(interactions.size());
+    std::size_t index=0;
+    while(index<slots.size()&&(slots[index]->kind!=kind||
+        slots[index]->layer!=layer||slots[index]->reverse!=reverse)) ++index;
+    if(index>=slots.size())
         throw std::logic_error(
             "MH1 sequence v3 has no "+std::string(
                 mh1::mh1_stage_kind_name(kind))+" artifact slot for layer "
@@ -3083,7 +3087,7 @@ MaceBackboneKokkosT<Precision>::mh1_pipeline_admitted_module(
         throw std::logic_error(
             "MH1 pipeline stage module is missing at artifact slot "
             +std::to_string(index)+" of sequence v3.");
-    const auto& slot=*mh1::mh1_pipeline_artifact_stages()[index];
+    const auto& slot=*slots[index];
     if(slot.kind!=kind||slot.layer!=layer||slot.reverse!=reverse)
         throw std::logic_error(
             "MH1 pipeline artifact slot "+std::to_string(index)+" is '"
@@ -3112,7 +3116,7 @@ void MaceBackboneKokkosT<Precision>::launch_mh1_pipeline_stage_for_testing(
             throw std::invalid_argument(
                 "MH1 stage test launch symbol '"+symbol+"' != '"+expected+"'.");
         const auto code=static_cast<std::uint32_t>(module.mh1_stage_code());
-        const auto kind=code/(2u*SYMMETRIX_MH1_PIPELINE_LAYER_COUNT_V1);
+        const auto kind=symmetrix::mh1_pipeline::mh1_stage_code_kind(code);
         const bool reverse=code%2u!=0u;
         const auto from_bytes=[] (auto& args,const std::string& bytes,
                                const char* name) {
@@ -3344,6 +3348,73 @@ MaceBackboneKokkosT<Precision>::execute_mh1_pipeline_forward(
         if(!mh1_pipeline_ready_)
             throw std::logic_error(
                 "MH1 pipeline stage modules are not loaded.");
+        if(workspace.topology.layers!=mh1::mh1_pipeline_layer_count) {
+            using namespace symmetrix::mh1_pipeline;
+            const std::size_t depth=workspace.topology.layers;
+            const std::size_t nodes=graph.num_nodes;
+            if(depth==3&&workspace.tile_mode==Mh1PipelineTileMode::tiled)
+                throw std::invalid_argument(
+                    "The three-layer MH1 product fold requires untiled execution.");
+            const auto generation=mh1_pipeline_bundle_generation_;
+            auto report=begin_mh1_pipeline_forward(
+                workspace,graph,embedding,tables,mh1_stage_timing_enabled_);
+            execute_mh1_pipeline_embedding(workspace,graph,embedding,report);
+            for(std::size_t i=0;i<depth;++i) {
+                const auto& r=mh1_pipeline_admitted_module(Mh1StageKind::radial,i,false);
+                const auto& h=mh1_pipeline_admitted_module(Mh1StageKind::node_program,i,false);
+                execute_mh1_pipeline_forward_layer_pack(workspace,i,generation,report);
+                if(i==2) {
+                    // H2 contains both earlier contractions and the first
+                    // skip. Unlike H1 its bias cannot be precomposed into
+                    // the up projection of a single source.
+                    const auto& layout=mh1_layer_retained_feature_layout(i-1);
+                    const auto prefix=layout.level_major_prefix;
+                    const auto within=layout.level_major_within;
+                    const auto band=layout.level_major_width;
+                    const auto product=retained_layer_products.at(i-1);
+                    const std::size_t width=workspace.widths.layers[i].layer_input;
+                    if(width!=product.extent(1)||nodes!=product.extent(0))
+                        throw std::logic_error("MH1 third layer product extent mismatch.");
+                    auto* output=workspace.slot->layers[i].embeddings.device_data();
+                    Kokkos::parallel_for("MH1 third layer input",
+                        Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace,
+                            Kokkos::IndexType<std::size_t>>(0,nodes*width),
+                        KOKKOS_LAMBDA(const std::size_t flat) {
+                            const auto c=flat%width;
+                            const auto node=flat/width;
+                            output[nodes*prefix(c)+node*band(c)+within(c)]=product(node,c);
+                        });
+                }
+                execute_mh1_pipeline_forward_layer_up(workspace,graph,i,tables[i],h,report);
+                if(i==0)
+                    execute_mh1_pipeline_forward_layer_route(
+                        workspace,graph,tables[i],r,h,nullptr,nullptr,report);
+                else
+                    execute_mh1_pipeline_forward_layer_probe(
+                        workspace,graph,i,generation,generation,h,report);
+                execute_mh1_pipeline_forward_layer_radial(
+                    workspace,graph,i,tables[i],r,report);
+                execute_mh1_pipeline_forward_layer_h(workspace,graph,i,h,report);
+                auto* contraction=workspace.slot->layers[i].node_program.device_data();
+                mh1_transfer(i,nodes,contraction,true,HaloStep::forward);
+                if(retain_layer_features||i+1<depth) {
+                    const auto* input=i==0
+                        ?workspace.slot->node_embeddings.device_data()
+                        :retained_layer_products.at(i-1).data();
+                    materialize_retained_layer_product(static_cast<int>(i),
+                        static_cast<int>(nodes),contraction,true,input,
+                        static_cast<int>(workspace.widths.layers[i].layer_input),i==0);
+                }
+            }
+            execute_mh1_pipeline_readout(workspace,graph,
+                mh1_pipeline_admitted_module(Mh1StageKind::readout,0,false),report);
+            execute_mh1_pipeline_energy_tail(workspace,graph,report);
+            const auto h_count=report.tile_count?report.tile_count*depth:depth;
+            if(report.node_program_launches!=h_count+report.up_validation_launches
+                ||report.up_interludes+1!=depth||report.readout_launches!=1)
+                throw std::logic_error("MH1 variable-depth launch count mismatch.");
+            return report;
+        }
         // Sequence v3's forward order is owned by the forward cursor: the
         // production entry builds the cursor from this evaluation's plan and
         // the admitted modules, then executes exactly the transitions a
@@ -3491,6 +3562,91 @@ MaceBackboneKokkosT<Precision>::execute_mh1_pipeline_reverse(
     namespace mh1=symmetrix::mh1_pipeline;
     if(!mh1_pipeline_ready_)
         throw std::logic_error("MH1 pipeline stage modules are not loaded.");
+    if(workspace.topology.layers!=mh1::mh1_pipeline_layer_count) {
+        using namespace symmetrix::mh1_pipeline;
+        const std::size_t depth=workspace.topology.layers;
+        const auto generation=mh1_pipeline_bundle_generation_;
+        const std::size_t nodes=graph.num_nodes;
+        auto report=begin_mh1_pipeline_reverse(
+            workspace,graph,tables,fold,volume,mh1_stage_timing_enabled_);
+        layer_product_seed_propagation_valid=false;
+        for(std::size_t i=0;i<depth;++i)
+            mh1_transfer(i,nodes,
+                workspace.slot->layers[i].node_program_adjoint.device_data(),
+                true,HaloStep::mask_readout);
+        for(std::size_t i=depth;i-- >0;) {
+            auto* carrier=mh1_pipeline_layer_output_adjoint(workspace,i).device_data();
+            // H2 is exchanged at its full product before the skip transpose.
+            // The remaining contraction seed there is local to the readout.
+            if(i==0)
+                mh1_transfer(i,nodes,carrier,true,HaloStep::reverse);
+            merge_mh1_pipeline_product_seed(workspace,i);
+            const auto& r=mh1_pipeline_admitted_module(Mh1StageKind::radial,i,true);
+            const auto& h=mh1_pipeline_admitted_module(Mh1StageKind::node_program,i,true);
+            execute_mh1_pipeline_reverse_h(
+                workspace,graph,i,generation,generation,tables[i],r,h,report);
+            execute_mh1_pipeline_reverse_radial(
+                workspace,graph,i,generation,generation,tables[i],r,h,report);
+            if(i==0) continue;
+            const auto* projection=i==1?&fold:fold.next;
+            if(!projection||projection->layer!=i
+                ||projection->input_dimension!=workspace.widths.layers[i].layer_input
+                ||projection->output_dimension!=workspace.widths.layers[i].up)
+                throw std::logic_error("MH1 fold descriptor does not match its layer.");
+            execute_mh1_pipeline_reverse_fold(
+                workspace,*projection,tables[i].prepared_reverse_weights,h,report);
+            if(i==2) {
+                // This fold differentiates the full product H2. Move the
+                // correction to the product seed, leaving the readout's
+                // contraction seed separate until the next reverse step.
+                auto* correction=workspace.reverse.correction.device_data();
+                const auto* previous=workspace.layer_scratch[i]
+                    .previous_adjoint.device_data();
+                const auto width=projection->input_dimension;
+                using Range=Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace,
+                    Kokkos::IndexType<std::size_t>>;
+                // Join the radial contribution with the local linear_res
+                // contribution before applying the full product transpose.
+                Kokkos::parallel_for("MH1 second fold join",Range(0,nodes*width),
+                    KOKKOS_LAMBDA(const std::size_t flat) {
+                        correction[flat]+=previous[flat];
+                    });
+                mh1_transfer(i-1,nodes,correction,true,HaloStep::reverse);
+                const auto& layout=mh1_layer_retained_feature_layout(i-1);
+                const auto prefix=layout.level_major_prefix;
+                const auto within=layout.level_major_within;
+                const auto band=layout.level_major_width;
+                const bool accumulate=layer_product_seed_propagation_valid;
+                auto& storage=layer_product_seed_propagation_storage;
+                if(storage.extent(0)!=nodes||storage.extent(1)!=width) {
+                    if(accumulate)
+                        throw std::logic_error("MH1 third layer skip shape mismatch.");
+                    storage=Kokkos::View<Precision**,Kokkos::LayoutRight>(
+                        "MH1 second fold seed",nodes,width);
+                }
+                auto propagated=storage;
+                auto* seed=workspace.reverse.previous_seed.device_data();
+                const auto* readout=workspace.slot->layers[i-1]
+                    .node_program_adjoint.device_data();
+                Kokkos::parallel_for("MH1 second fold",Range(0,nodes*width),
+                    KOKKOS_LAMBDA(const std::size_t flat) {
+                        const auto c=flat%width;
+                        const auto node=flat/width;
+                        const auto index=nodes*prefix(c)+node*band(c)+within(c);
+                        propagated(node,c)=correction[index]
+                            +(accumulate?propagated(node,c):Precision(0));
+                        seed[index]=readout[index];
+                    });
+                layer_product_seed_propagation_valid=true;
+            }
+        }
+        if(has_zbl)
+            execute_mh1_pipeline_zbl(workspace,graph,report);
+        end_mh1_pipeline_reverse_node_forces(workspace,graph,volume,report);
+        end_mh1_pipeline_reverse_stress(workspace,graph,volume,report);
+        end_mh1_pipeline_reverse_directed_forces(workspace,graph,volume,report);
+        return report;
+    }
     mh1::Mh1PipelineReverseModulesT<Precision> modules;
     for(std::size_t layer=0;layer<mh1::mh1_pipeline_layer_count;++layer) {
         modules.radial[layer]=&mh1_pipeline_admitted_module(
@@ -3789,9 +3945,11 @@ struct MaceBackboneKokkosT<Precision>::Mh1PipelineWalkPlan {
     std::vector<Precision> fold_path_weights;
     symmetrix::mh1_pipeline::Mh1PipelineReverseLinearT<Precision> fold;
 
-    // The packet contract's layer count (two), named once for the arrays.
     static constexpr std::size_t layer_count =
-        symmetrix::mh1_pipeline::mh1_pipeline_layer_count;
+        symmetrix::mh1_pipeline::mh1_pipeline_layer_capacity;
+    std::vector<std::int32_t> final_fold_instructions;
+    std::vector<Precision> final_fold_path_weights;
+    symmetrix::mh1_pipeline::Mh1PipelineReverseLinearT<Precision> final_fold;
 
     // True on a device backend: the plan keeps execution-space mirrors and
     // the composition views address them (M7-A Task 7A). A host build leaves
@@ -4008,14 +4166,12 @@ void MaceBackboneKokkosT<Precision>::prepare_mh1_pipeline_walk_plan(
         if(!plan.static_ready) {
             plan.topology=mh1_pipeline_topology_from_json(
                 mh1_pipeline_packet_extents_,"packet");
-            if(plan.topology.layers!=mh1_pipeline_layer_count
-                ||interactions.size()!=mh1_pipeline_layer_count
-                ||products.size()!=mh1_pipeline_layer_count
-                ||readouts.size()!=mh1_pipeline_layer_count)
+            if(plan.topology.layers!=interactions.size()
+                ||products.size()!=interactions.size()
+                ||readouts.size()!=interactions.size())
                 throw std::logic_error(
-                    "the MH1 bundle walk needs the two-layer contract on both "
-                    "the packet topology and the loaded model.");
-            for(std::size_t layer=0;layer<mh1_pipeline_layer_count;++layer) {
+                    "MH1 walk packet depth disagrees with the loaded model.");
+            for(std::size_t layer=0;layer<plan.topology.layers;++layer) {
                 const auto& interaction=interactions[layer];
                 auto& widths=plan.widths.layers[layer];
                 widths.layer_input=static_cast<std::size_t>(
@@ -4114,12 +4270,18 @@ void MaceBackboneKokkosT<Precision>::prepare_mh1_pipeline_walk_plan(
                 plan.embedding_output_mask.assign(
                     parameters.begin()+mask_offset,parameters.end());
             }
-            // The layer-1 `linear_up` transpose descriptor: thirteen columns
+            // Each `linear_up` transpose descriptor: thirteen columns
             // per path with ABSOLUTE offsets into the layer's pack plus the
             // l-major placement of both blocks. The linear is the pack's
             // first field, so its own segment offsets are the absolute ones.
-            {
-                const auto& linear=interactions[1].linear_up;
+            for(std::size_t layer=1;layer<plan.topology.layers;++layer) {
+                const auto& linear=interactions[layer].linear_up;
+                auto& instructions_pack=layer==1
+                    ?plan.fold_instructions:plan.final_fold_instructions;
+                auto& path_weights=layer==1
+                    ?plan.fold_path_weights:plan.final_fold_path_weights;
+                auto& fold=layer==1?plan.fold:plan.final_fold;
+                fold.layer=layer;
                 const auto instructions=linear.runtime_instruction_list();
                 const auto blocks=linear.runtime_output_block_list();
                 const auto& input_blocks=linear.runtime_input_block_list();
@@ -4134,11 +4296,11 @@ void MaceBackboneKokkosT<Precision>::prepare_mh1_pipeline_walk_plan(
                 const std::size_t bias_count=static_cast<std::size_t>(
                     linear.runtime_bias().extent(0));
                 const std::size_t mask_offset=weight_count+bias_count;
-                plan.fold_instructions.reserve(
+                instructions_pack.reserve(
                     symmetrix::mh1_pipeline::
                         mh1_pipeline_fold_instruction_columns
                     *instructions.size());
-                plan.fold_path_weights.reserve(instructions.size());
+                path_weights.reserve(instructions.size());
                 for(const auto& instruction:instructions) {
                     std::size_t packed_base=0;
                     std::size_t output_index=blocks.size();
@@ -4162,8 +4324,8 @@ void MaceBackboneKokkosT<Precision>::prepare_mh1_pipeline_walk_plan(
                         throw std::logic_error(
                             "the MH1 layer-1 linear_up path names no input "
                             "or output block.");
-                    plan.fold_instructions.insert(
-                        plan.fold_instructions.end(),
+                    instructions_pack.insert(
+                        instructions_pack.end(),
                         {instruction.input_offset,instruction.output_offset,
                          instruction.input_multiplicity,
                          instruction.output_multiplicity,instruction.width,
@@ -4176,20 +4338,20 @@ void MaceBackboneKokkosT<Precision>::prepare_mh1_pipeline_walk_plan(
                          output_slots[output_index][0],
                          output_slots[output_index][1],
                          output_slots[output_index][2]});
-                    plan.fold_path_weights.push_back(Precision(1));
+                    path_weights.push_back(Precision(1));
                 }
-                plan.fold.input_dimension=static_cast<std::size_t>(
+                fold.input_dimension=static_cast<std::size_t>(
                     linear.input_dimension());
-                plan.fold.output_dimension=static_cast<std::size_t>(
+                fold.output_dimension=static_cast<std::size_t>(
                     linear.output_dimension());
-                plan.fold.num_paths=instructions.size();
+                fold.num_paths=instructions.size();
             }
             // The parameter arenas: the runtime node packs, which are the
             // artifact pack bit for bit except the two host-fused weight
             // segments, restored from the model's own serialized weights.
             {
                 prepare_execution_mh1_node_runtime_parameters();
-                for(std::size_t layer=0;layer<mh1_pipeline_layer_count;
+                for(std::size_t layer=0;layer<plan.topology.layers;
                     ++layer) {
                     const auto& runtime=
                         execution_mh1_node_runtime[layer];
@@ -4445,7 +4607,7 @@ void MaceBackboneKokkosT<Precision>::prepare_mh1_pipeline_walk_plan(
                                 "the MH1 reverse panel arena has the wrong extent.");
                     }
                 }
-                for(std::size_t layer=0;layer<mh1_pipeline_layer_count;
+                for(std::size_t layer=0;layer<plan.topology.layers;
                     ++layer) {
                     const auto product=Kokkos::create_mirror_view_and_copy(
                         Kokkos::HostSpace(),
@@ -4481,10 +4643,10 @@ void MaceBackboneKokkosT<Precision>::prepare_mh1_pipeline_walk_plan(
                 plan.embedding_output_mask_device.upload(
                     plan.embedding_output_mask);
                 plan.atomic_energies_device.upload(plan.atomic_energies);
-                plan.output_mask_device[0].upload(plan.output_mask[0]);
-                plan.output_mask_device[1].upload(plan.output_mask[1]);
-                plan.reverse_panels_device[0].upload(plan.reverse_panels[0]);
-                plan.reverse_panels_device[1].upload(plan.reverse_panels[1]);
+                for(std::size_t i=0;i<plan.topology.layers;++i) {
+                    plan.output_mask_device[i].upload(plan.output_mask[i]);
+                    plan.reverse_panels_device[i].upload(plan.reverse_panels[i]);
+                }
                 plan.embedding_device.model_indices=
                     plan.embedding_model_indices_device.data();
                 plan.embedding_device.instructions=
@@ -4496,13 +4658,15 @@ void MaceBackboneKokkosT<Precision>::prepare_mh1_pipeline_walk_plan(
                 plan.embedding_device.output_mask=
                     plan.embedding_output_mask_device.data();
                 plan.fold.device=&plan.fold_device;
+                plan.final_fold.device=&plan.fold_device;
             }
         }
         // This graph's compacted pair-spline species vocabulary.
         plan.global_types[0].assign(
             mh1_spline_global_types_.begin(),mh1_spline_global_types_.end());
-        plan.global_types[1]=plan.global_types[0];
-        for(std::size_t layer=0;layer<mh1_pipeline_layer_count;++layer) {
+        for(std::size_t i=1;i<plan.topology.layers;++i)
+            plan.global_types[i]=plan.global_types[0];
+        for(std::size_t layer=0;layer<plan.topology.layers;++layer) {
             const auto& spline=interactions[layer].pair_spline;
             const int types=spline.edge_type_count();
             const int interval_count=spline.interval_count();
@@ -4530,7 +4694,7 @@ void MaceBackboneKokkosT<Precision>::prepare_mh1_pipeline_walk_plan(
             plan.spline_h[layer]=spline.spline_h();
             plan.spline_x0[layer]=spline.spline_x0();
         }
-        for(std::size_t layer=0;layer<mh1_pipeline_layer_count;++layer) {
+        for(std::size_t layer=0;layer<plan.topology.layers;++layer) {
             auto& table=plan.forward_tables[layer];
             table.spline.coefficients=plan.spline_coefficients[layer].data();
             table.spline.edge_types=plan.edge_types[layer];
@@ -4573,6 +4737,9 @@ void MaceBackboneKokkosT<Precision>::prepare_mh1_pipeline_walk_plan(
                 reverse_table.prepared_reverse_weights=
                     plan.reverse_panels[layer].data();
         }
+        if(plan.topology.layers==3) plan.fold.next=&plan.final_fold;
+        plan.final_fold.instructions=plan.final_fold_instructions.data();
+        plan.final_fold.path_weights=plan.final_fold_path_weights.data();
         plan.fold.instructions=plan.fold_instructions.empty()
             ?nullptr:plan.fold_instructions.data();
         plan.fold.path_weights=plan.fold_path_weights.empty()
@@ -4627,7 +4794,7 @@ void MaceBackboneKokkosT<Precision>::ensure_mh1_pipeline_walk_workspace(
         plan.widths,nodes,edges,num_lm,plan.embedding_model_indices.size());
     std::size_t message_edge_harmonics=0;
     std::size_t message_output=0;
-    for(std::size_t layer=0;layer<mh1_pipeline_layer_count;++layer) {
+    for(std::size_t layer=0;layer<plan.topology.layers;++layer) {
         message_edge_harmonics=std::max(message_edge_harmonics,
             plan.message_edge_harmonics[layer]);
         message_output=std::max(message_output,plan.message_output[layer]);
@@ -4636,7 +4803,7 @@ void MaceBackboneKokkosT<Precision>::ensure_mh1_pipeline_walk_workspace(
         plan.widths,nodes,edges,message_edge_harmonics,message_output);
     mh1_compact_graph_=&workspace.compact;
     if(plan.parameters_filled) return;
-    for(std::size_t layer=0;layer<mh1_pipeline_layer_count;++layer) {
+    for(std::size_t layer=0;layer<plan.topology.layers;++layer) {
         for(std::size_t field=0;field<7;++field) {
             const auto dynamic=mh1_pipeline_node_program_pack_fields[layer][field];
             fill_mh1_pipeline_parameter_arena(workspace,dynamic,
@@ -4648,14 +4815,17 @@ void MaceBackboneKokkosT<Precision>::ensure_mh1_pipeline_walk_workspace(
         };
         copy_field(layer==0
                 ?Mh1PipelineDynamicField::layer_0_folded_correlation_coefficients
-                :Mh1PipelineDynamicField::layer_1_folded_correlation_coefficients,
+                :layer==1?Mh1PipelineDynamicField::layer_1_folded_correlation_coefficients
+                :Mh1PipelineDynamicField::layer_2_folded_correlation_coefficients,
             plan.product_parameters[layer]);
         copy_field(layer==0
                 ?Mh1PipelineDynamicField::layer_0_product_tree_weights
-                :Mh1PipelineDynamicField::layer_1_product_tree_weights,
+                :layer==1?Mh1PipelineDynamicField::layer_1_product_tree_weights
+                :Mh1PipelineDynamicField::layer_2_product_tree_weights,
             plan.product_tree_weights[layer]);
         copy_field(layer==0?Mh1PipelineDynamicField::layer_0_readout
-                :Mh1PipelineDynamicField::layer_1_readout,
+                :layer==1?Mh1PipelineDynamicField::layer_1_readout
+                :Mh1PipelineDynamicField::layer_2_readout,
             plan.readout_parameters[layer]);
     }
     auto& tables=workspace.read_only_tables;
@@ -4687,7 +4857,10 @@ void MaceBackboneKokkosT<Precision>::ensure_mh1_pipeline_walk_workspace(
     fill_mh1_pipeline_h0_tables(workspace,h0_up,h0_up.size()/h0_rows,
         h0_skip,h0_skip.size()/h0_rows,h0_residual,
         h0_residual.size()/h0_rows,h0_model_indices);
-    const auto h1_bias=h0_table("H1_bias");
+    const auto h1_bias=plan.topology.layers==1
+        ?std::vector<Precision>{}:h0_table("H1_bias");
+    if(plan.topology.layers==3)
+        workspace.h2_zero_bias.resize(h0_rows*plan.widths.layers[2].up);
     const auto& shift_values=mh1_reduced_model_->arrays.at("atomic_energy_shift");
     const std::vector<double> atomic_energy_shift(
         shift_values.begin(),shift_values.end());
@@ -4708,7 +4881,7 @@ void MaceBackboneKokkosT<Precision>::prepare_mh1_factorized_l0(
     mh1_l0_prepared_key_=Mh1L0CacheKey{};
     // The tiled H stages replay the unfactored R0 output. A factored
     // projection discards that output before the seeded reverse.
-    if(mh1_walk_tiled_)
+    if(mh1_walk_tiled_||interactions.size()!=2)
         return;
     std::string injected_failure=std::move(
         mh1_l0_prepare_failure_override_);
@@ -7183,7 +7356,7 @@ void MaceBackboneKokkosT<Precision>::compute_prepared_factorized(
         if(mh1_route) {
             if(mh1_l0_route_=="factored") {
                 ++mh1_l0_factored_evaluations_;
-            } else if(!mh1_walk_tiled_) {
+            } else if(!mh1_walk_tiled_&&interactions.size()==2) {
                 if(mh1_l0_fallback_reason_.empty())
                     mh1_l0_fallback_reason_=prepared_fallback_reason;
                 if(mh1_l0_fallback_reason_.empty())
@@ -7257,7 +7430,7 @@ void MaceBackboneKokkosT<Precision>::compute_prepared_positions_with_consumer(
         if(prepared_factored) {
             mh1_l0_route_="factored";
             mh1_l0_fallback_reason_.clear();
-        } else if(mh1_walk_tiled_) {
+        } else if(mh1_walk_tiled_||interactions.size()!=2) {
             mh1_l0_route_="legacy";
             mh1_l0_fallback_reason_.clear();
         } else {
@@ -7289,7 +7462,7 @@ void MaceBackboneKokkosT<Precision>::compute_prepared_positions_with_consumer(
                 static_cast<std::size_t>(num_edges),after_forward);
             if(mh1_l0_route_=="factored") {
                 ++mh1_l0_factored_evaluations_;
-            } else if(!mh1_walk_tiled_) {
+            } else if(!mh1_walk_tiled_&&interactions.size()==2) {
                 if(mh1_l0_fallback_reason_.empty())
                     mh1_l0_fallback_reason_=prepared_fallback_reason;
                 ++mh1_l0_fallback_evaluations_;
@@ -8138,7 +8311,7 @@ void MaceBackboneKokkosT<Precision>::materialize_retained_layer_product(
     const Precision* contraction,const bool contraction_level_major,
     const Precision* input,const int input_width,const bool input_ir_mul)
 {
-    if(!retain_layer_features)
+    if(!retain_layer_features&&!(contraction_level_major&&interactions.size()==3))
         return;
     if(layer<0||layer>=static_cast<int>(interactions.size()))
         throw std::invalid_argument(
@@ -9260,11 +9433,7 @@ MaceBackboneKokkosT<Precision>::MaceBackboneKokkosT(
     sha256::Digest digest;
     digest.update(mh1_model_json_.dump());
     mh1_model_sha256_=digest.finish();
-    // The MH-1 walk's reduced model is a property of the backbone's shape, not
-    // of which family's rule set validated it: every schema this backbone
-    // admits runs the same two-layer, two-product walk, so no schema may drop
-    // the reduction the walk requires at load time.
-    if(data.at("interactions").size()==2&&data.at("products").size()==2) {
+    if(data.at("interactions").size()<=3) {
         try {
             mh1_reduced_model_=reduce_mh1_model(data);
         } catch(const std::invalid_argument& error) {

@@ -159,6 +159,8 @@ struct Mh1PipelineReverseLinearT {
     const Scalar* path_weights = nullptr;
     // Execution-space mirror; null on a host build (M7-A Task 7A).
     const Mh1PipelineReverseLinearDeviceT<Scalar>* device = nullptr;
+    std::size_t layer = 1;
+    const Mh1PipelineReverseLinearT* next = nullptr;
 };
 
 using Mh1PipelineReverseLinear = Mh1PipelineReverseLinearT<float>;
@@ -263,7 +265,7 @@ struct Mh1PipelineReverseReport {
     std::size_t recompute_launches = 0;
     // The dispatched h reverse phase geometry, recorded per layer alongside
     // the actual native walk launches for behavioral qualification.
-    std::array<std::size_t, mh1_pipeline_layer_count>
+    std::array<std::size_t, mh1_pipeline_layer_capacity>
         node_program_reverse_threads{};
     // Always zero: the message reverses are superseded, so no composition
     // launches their zero-adjoint proof (it is CI-only, via the cursor).

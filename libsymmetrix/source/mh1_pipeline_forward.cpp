@@ -466,7 +466,8 @@ void bind_mh1_product_tree_args(
 {
     const auto field = layer == 0
         ? Mh1PipelineDynamicField::layer_0_product_tree_weights
-        : Mh1PipelineDynamicField::layer_1_product_tree_weights;
+        : layer == 1 ? Mh1PipelineDynamicField::layer_1_product_tree_weights
+            : Mh1PipelineDynamicField::layer_2_product_tree_weights;
     const auto& weights = workspace.parameters[static_cast<std::size_t>(field)];
     args.product_weights = weights.device_data();
     const std::int64_t species = static_cast<std::int64_t>(
@@ -643,14 +644,14 @@ template <typename Scalar>
 void require_device_mirrors(
     const Mh1PipelineForwardGraphT<Scalar>& graph,
     const Mh1PipelineForwardEmbeddingProgramT<Scalar>& embedding,
-    const Mh1PipelineForwardLayerTablesT<Scalar>* tables)
+    const Mh1PipelineForwardLayerTablesT<Scalar>* tables, std::size_t depth)
 {
     if constexpr (is_host_execution_space())
         return;
     else {
         if (graph.device == nullptr)
             reject("a device build needs the graph's execution-space mirror");
-        for (std::size_t layer = 0; layer < mh1_pipeline_layer_count; ++layer) {
+        for (std::size_t layer = 0; layer < depth; ++layer) {
             const auto& table = tables[layer];
             if (table.device == nullptr || table.device_spline == nullptr)
                 reject("a device build needs layer " + std::to_string(layer)
@@ -862,7 +863,8 @@ void execute_mh1_pipeline_forward_layer_up(
 
     const Scalar* layer_input = layer == 0
         ? payload.node_embeddings.device_data()
-        : payload.layers[0].node_program.device_data();
+        : layer == 1 ? payload.layers[0].node_program.device_data()
+        : payload.layers[layer].embeddings.device_data();
     Scalar* up = stage.up.device_data();
     Scalar* densities = payload.layers[layer].densities.device_data();
     const Scalar* linear_parameters =
@@ -919,7 +921,9 @@ void execute_mh1_pipeline_forward_layer_up(
         StageObservation observation(report.timings.h1_up_interlude,
             report.stage_timing_enabled);
         node_program_module.launch_mh1_up_interlude(
-            layer_input, linear_parameters, workspace.h1_bias.device_data(),
+            layer_input, linear_parameters,
+            layer == 1 ? workspace.h1_bias.device_data()
+                       : workspace.h2_zero_bias.device_data(),
             workspace.forward.node_species.device_data(), up,
             static_cast<std::int32_t>(nodes), execution_stream());
         observation.stop();
@@ -963,7 +967,7 @@ void execute_mh1_pipeline_forward_layer_probe(
     const std::size_t nodes = graph.num_nodes;
     const std::size_t message_dim = widths.messages;
     const std::size_t up_dim = widths.up;
-    const Scalar* layer_input = payload.layers[0].node_program.device_data();
+    const Scalar* layer_input = payload.layers[layer - 1].node_program.device_data();
     // Sized only when the probe actually runs (once per bundle/artifact
     // generation) and released once it passes: the buffer is not part of a
     // steady-state evaluation's retained memory.
@@ -1011,7 +1015,7 @@ void execute_mh1_pipeline_forward_layer_probe(
         args.skip_block = stage.skip_block.device_data();
         args.contracted = stage.contracted.device_data();
         args.residual_output = stage.residual_output.device_data();
-        bind_mh1_product_tree_args(workspace, 1u, args);
+        bind_mh1_product_tree_args(workspace, layer, args);
         args.node_species = workspace.forward.node_species.device_data();
 
         node_program_module.launch_mh1_stage(args, execution_stream());
@@ -1100,7 +1104,7 @@ void execute_mh1_pipeline_forward_layer_radial(
     // "resolve to num_edges" sentinel. Layer 0 and the factored r0 route keep
     // the oracle's streamed 1024-edge blocks.
     const std::uint32_t radial_edge_block_size =
-        layer == 1 ? 0u
+        layer != 0 ? 0u
                    : static_cast<std::uint32_t>(
                          mh1_pipeline_forward_block_size);
     report.radial_edge_block_size[layer] = radial_edge_block_size;
@@ -1246,7 +1250,8 @@ void fill_mh1_pipeline_forward_tile_args(
         | (interaction_resident ? 2u : 0u);
     args.layer_input = layer == 0
         ? payload.node_embeddings.device_data()
-        : payload.layers[0].node_program.device_data();
+        : layer == 1 ? payload.layers[0].node_program.device_data()
+        : payload.layers[layer].embeddings.device_data();
     args.messages = state.messages.device_data();
     args.node_density = state.densities.device_data() + first;
     args.linear_parameters =
@@ -1330,7 +1335,8 @@ void execute_mh1_pipeline_forward_layer_h(
                                      : report.timings.h1_forward;
     const Scalar* layer_input = layer == 0
         ? payload.node_embeddings.device_data()
-        : payload.layers[0].node_program.device_data();
+        : layer == 1 ? payload.layers[0].node_program.device_data()
+        : payload.layers[layer].embeddings.device_data();
     Scalar* up = stage.up.device_data();
     Scalar* messages = state.messages.device_data();
     Scalar* densities = state.densities.device_data();
@@ -1418,6 +1424,9 @@ Mh1PipelineForwardReport begin_mh1_pipeline_forward(
     // is timed as the `begin` stage; a refusal records nothing because the
     // observation only records on its completed path.
     Mh1PipelineForwardReport report;
+    report.tile_launches.resize(workspace.topology.layers);
+    report.tile_node_rows.resize(workspace.topology.layers);
+    report.radial_edge_block_size.resize(workspace.topology.layers);
     report.stage_timing_enabled = stage_timing_enabled;
     StageObservation begin_observation(report.timings.begin,
         stage_timing_enabled);
@@ -1443,14 +1452,14 @@ Mh1PipelineForwardReport begin_mh1_pipeline_forward(
         require_pointer(embedding.weights, "embedding weights");
         require_pointer(embedding.output_mask, "embedding output_mask");
     }
-    for (std::size_t layer = 0; layer < mh1_pipeline_layer_count; ++layer) {
+    for (std::size_t layer = 0; layer < workspace.topology.layers; ++layer) {
         require_pointer(tables[layer].spline.coefficients,
             "spline coefficients");
         require_pointer(tables[layer].output_mask, "layer output_mask");
         require_count(tables[layer].global_type_count, "global_type_count");
         require_pointer(tables[layer].global_types, "global_types");
     }
-    require_device_mirrors(graph, embedding, tables);
+    require_device_mirrors(graph, embedding, tables, workspace.topology.layers);
     if (workspace.num_nodes != graph.num_nodes
         || workspace.num_edges != graph.num_edges)
         reject("workspace extents (" + std::to_string(workspace.num_nodes)
@@ -1512,8 +1521,7 @@ Mh1PipelineForwardReport begin_mh1_pipeline_forward(
             + ") but the graph has (" + std::to_string(graph.num_nodes)
             + ", " + std::to_string(graph.num_edges) + ")");
 
-    for (std::size_t index = 0; index < mh1_pipeline_stage_count; ++index) {
-        const Mh1StageSlot& slot = mh1_pipeline_stage(index);
+    for (const auto& slot : mh1_pipeline_sequence_for(workspace.topology.layers)) {
         if (slot.artifact && !mh1_slot_launches(slot)) {
             report.superseded.emplace_back(slot.name);
             continue;
@@ -1524,8 +1532,8 @@ Mh1PipelineForwardReport begin_mh1_pipeline_forward(
         else
             ++report.interlude_slots;
     }
-    if (report.artifact_slots != mh1_pipeline_live_stage_count
-        || report.superseded.size() != mh1_pipeline_superseded_stage_count
+    if (report.artifact_slots != 4 * workspace.topology.layers + 1
+        || report.superseded.size() != 4 * workspace.topology.layers
         || report.interlude_slots != mh1_pipeline_interlude_stage_count)
         reject("sequence v3 executed-order accounting is inconsistent");
     begin_observation.stop();
@@ -1624,16 +1632,17 @@ void execute_mh1_pipeline_readout(
     // ---- readout: one launch over both layers (the energy tail is the
     // separate `execute_mh1_pipeline_energy_tail` transition) -------------
     {
-        Scalar* layer_output[mh1_pipeline_layer_count]{};
-        const void* readout_parameters[mh1_pipeline_layer_count]{};
-        void* layer_adjoint[mh1_pipeline_layer_count]{};
-        for (std::size_t layer = 0; layer < mh1_pipeline_layer_count;
+        Scalar* layer_output[mh1_pipeline_layer_capacity]{};
+        const void* readout_parameters[mh1_pipeline_layer_capacity]{};
+        void* layer_adjoint[mh1_pipeline_layer_capacity]{};
+        for (std::size_t layer = 0; layer < workspace.topology.layers;
              ++layer) {
             layer_output[layer] = payload.layers[layer].node_program
                 .device_data();
             const auto field = static_cast<std::size_t>(layer == 0
                 ? Mh1PipelineDynamicField::layer_0_readout
-                : Mh1PipelineDynamicField::layer_1_readout);
+                : layer == 1 ? Mh1PipelineDynamicField::layer_1_readout
+                : Mh1PipelineDynamicField::layer_2_readout);
             readout_parameters[layer] = workspace.parameters[field]
                 .device_data();
             layer_adjoint[layer] = payload.layers[layer].node_program_adjoint
@@ -1661,24 +1670,29 @@ void execute_mh1_pipeline_readout(
         const int* species_rows =
             workspace.forward.node_species.device_data();
 
-        SymmetrixMh1ReadoutArgsV1 args{};
-        args.struct_size = static_cast<std::uint32_t>(sizeof(args));
-        args.num_nodes = static_cast<std::int64_t>(nodes);
-        args.layer_count = mh1_pipeline_layer_count;
-        // The composed `q`/`w2` carry the model scale, so the readout
-        // accumulates the unscaled contribution and seeds the composed
-        // adjoints directly; the energy tail adds the reduced per-species
-        // shift without scaling again.
-        args.energy_scale = 0.0;
-        args.node_species = species_rows;
-        for (std::size_t layer = 0; layer < mh1_pipeline_layer_count;
-             ++layer) {
-            args.layer_output[layer] = layer_output[layer];
-            args.readout_parameters[layer] = readout_parameters[layer];
-            args.layer_output_adjoint[layer] = layer_adjoint[layer];
-        }
-        args.node_energies = energies;
-        readout_module.launch_mh1_stage(args, execution_stream());
+        const auto launch = [&](auto args) {
+            args.struct_size = static_cast<std::uint32_t>(sizeof(args));
+            args.num_nodes = static_cast<std::int64_t>(nodes);
+            args.layer_count = workspace.topology.layers;
+            // The composed `q`/`w2` carry the model scale, so the readout
+            // accumulates the unscaled contribution and seeds the composed
+            // adjoints directly; the energy tail adds the reduced per-species
+            // shift without scaling again.
+            args.energy_scale = 0.0;
+            args.node_species = species_rows;
+            for (std::size_t layer = 0; layer < workspace.topology.layers;
+                 ++layer) {
+                args.layer_output[layer] = layer_output[layer];
+                args.readout_parameters[layer] = readout_parameters[layer];
+                args.layer_output_adjoint[layer] = layer_adjoint[layer];
+            }
+            args.node_energies = energies;
+            readout_module.launch_mh1_stage(args, execution_stream());
+        };
+        if (workspace.topology.layers == mh1_pipeline_layer_count)
+            launch(SymmetrixMh1ReadoutArgsV1{});
+        else
+            launch(SymmetrixMh1ReadoutArgsV2{});
         ++report.readout_launches;
         readout_observation.stop();
     }

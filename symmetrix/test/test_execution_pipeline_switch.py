@@ -501,13 +501,7 @@ def test_polar_staged_is_admitted_by_name_on_device_backends(polar_path, monkeyp
     The selection policy admits ``MACE_Polar`` through ``MACE_Nonlinear``'s
     cells, whose device cells are ``whole-module`` and admitted, so the
     device backends select the same ``polar-mh1-backbone-bundle`` the host
-    selects and the staged target follows the loaded device. What stays
-    unsupported is refused by name here too: the released single-layer
-    contract has no MH-1 node program to stage, so a device request that is
-    admitted by policy still stops at the contract's own arity gate.
-
-    Host admission itself is exercised end to end by the staged polar suite,
-    which needs a two-layer polar model.
+    selects and the staged target follows the loaded device.
     """
 
     from symmetrix import calculator as calculator_module
@@ -520,9 +514,16 @@ def test_polar_staged_is_admitted_by_name_on_device_backends(polar_path, monkeyp
         assert recipe.id == "polar-mh1-backbone-bundle"
         assert recipe.pipeline == "bundle"
 
-    # Admission, not a policy refusal: with the target the loaded device
-    # defines stubbed in, construction reaches the single-layer contract's own
-    # refusal instead of the removed "no explicit MH1 stage-bundle recipe".
+    # Stop at the compiler boundary so the policy test needs no device.
+    class BundleRequested(Exception):
+        pass
+
+    def capture_request(self, *, model_data, model_identity, target):
+        assert self.staged_recipe == "polar-mh1-backbone-bundle"
+        assert len(model_data["interactions"]) == 1
+        raise BundleRequested(target)
+
+    monkeypatch.setattr(Symmetrix, "_configure_mh1_pipeline_bundle", capture_request)
     for device, target in (("cuda", "sm_120"), ("hip", "gfx90a")):
         monkeypatch.setattr(
             calculator_module, "_policy_backend_key", lambda _, key=device: key
@@ -530,10 +531,7 @@ def test_polar_staged_is_admitted_by_name_on_device_backends(polar_path, monkeyp
         monkeypatch.setattr(
             Symmetrix, "_mh1_pipeline_bundle_target", lambda _, key=target: key
         )
-        with pytest.raises(
-            calculator_module._JitRequiredError,
-            match="two-layer v4 node program",
-        ):
+        with pytest.raises(BundleRequested, match=target):
             _calculator(
                 polar_path, execution_pipeline="staged", streamed_edges="direct"
             )
@@ -545,10 +543,10 @@ def test_polar_staged_refuses_a_malformed_gfx_target(polar_path, monkeypatch):
     The policy admits the device request, so the target is what decides next:
     it follows the loaded device, and a malformed architecture fails closed
     with the family and backend named rather than selecting another route. A
-    well-formed gfx architecture is the positive control -- the same request
-    passes the target gate and stops only at the released single-layer
-    contract's own arity refusal.
+    well-formed gfx architecture is the positive control.
     """
+
+    from types import SimpleNamespace
 
     from symmetrix import calculator as calculator_module
     from symmetrix import symmetrix as native
@@ -574,11 +572,10 @@ def test_polar_staged_refuses_a_malformed_gfx_target(polar_path, monkeypatch):
         _calculator(polar_path, execution_pipeline="staged", streamed_edges="direct")
 
     loaded_on("gfx90a")
-    with pytest.raises(
-        calculator_module._JitRequiredError,
-        match="two-layer v4 node program",
-    ):
-        _calculator(polar_path, execution_pipeline="staged", streamed_edges="direct")
+    assert (
+        Symmetrix._mh1_pipeline_bundle_target(SimpleNamespace(policy_resolution=None))
+        == "gfx90a"
+    )
 
 
 def test_retired_names_are_gone(model_paths):

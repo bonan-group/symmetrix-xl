@@ -2810,7 +2810,8 @@ std::string render_mh1_radial_stage_source(
             + (named_reverse ? "reverse" : "forward") + "'");
     const bool forward = !reverse;
     const bool factored_r0 = stage == "r0_forward" || stage == "r0_reverse";
-    if (stage.find("r0_") != 0 && stage.find("r1_") != 0)
+    if (stage.find("r0_") != 0 && stage.find("r1_") != 0
+        && stage.find("r2_") != 0)
         reject(
             "MH1 radial renderer renders the radial slots r0_forward, "
             "r0_reverse, r1_forward, r1_reverse, got '" + stage + "'");

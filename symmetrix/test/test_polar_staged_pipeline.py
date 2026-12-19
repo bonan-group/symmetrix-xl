@@ -2,13 +2,13 @@
 
 The polar family has no stage recipe of its own: its model projects through the
 shared MH-1 stage projection, so the bundle it mounts *is* the backbone's
-sequence-v3 stage set in the same identity space, and the family's own native
+depth-specific stage set in the same identity space, and the family's own native
 whole-model transaction consumes it. These gates run the prepared bundle and
 compare it against the same family's non-staged ``direct`` route, which loads
 the whole-module backbone subprogram: nothing here rebuilds the polar physics,
 and an energy-only agreement is not accepted.
 
-The architecture is the smallest one the MH-1 stage renderers support (two
+The compact fixture exercises the two-layer MH-1 stage set (two
 interactions, uniform edge channels, ``4x0e+4x1o`` node irreps, the polar
 family's ``NonLinearBiasReadoutBlock`` head). Wider backbones project too,
 because the packet carries each layer's own channel width; what still cannot
@@ -869,3 +869,52 @@ def test_staged_polar_tiled_seeded_reverse(staged_polar, dtype):
                 rtol=0,
                 err_msg=name,
             )
+
+
+@pytest.mark.extended
+@pytest.mark.parametrize(("variant", "depth"), [("S", 1), ("M", 2), ("L", 3)])
+@pytest.mark.parametrize("dtype", ["float64", "float32"])
+def test_released_polar_staged_matches_whole_module(variant, depth, dtype):
+    from model_downloads import test_model_cache_dir
+
+    _require_staged_admission()
+    path = test_model_cache_dir() / f"MACE-POLAR-1-{variant}.json"
+    if not path.is_file():
+        pytest.skip(f"the extracted Polar checkpoint is absent at {path}")
+    properties = ["energy", "forces", "stress", "dipole"]
+    whole = _calculate(path, staged=False, dtype=dtype, properties=properties)
+    staged = _calculate(path, staged=True, dtype=dtype, properties=properties)
+
+    assert staged._polar_pipeline_active
+    assert staged.evaluator.mh1_layer_count == depth
+    assert staged.evaluator.mh1_pipeline_bundle_ready
+    assert staged.evaluator.mh1_walk_evaluation_count > 0
+    diagnostics = staged.polar_electrostatics_diagnostics
+    assert diagnostics["backbone_fallback_count"] == 0
+    assert diagnostics["seeded_backbone_evaluation_count"] > 0
+    assert diagnostics["product_seed_cleared"]
+    for key in ("requested_solver", "resolved_solver", "n_k"):
+        assert diagnostics[key] == whole.polar_electrostatics_diagnostics[key]
+
+    # Use the same route reassociation bands as the 512/128 fixture.
+    tolerance = {
+        "energy": ENERGY_TOLERANCE,
+        "forces": FORCE_TOLERANCE,
+        "stress": STRESS_TOLERANCE,
+        "dipole": FORCE_TOLERANCE,
+    }
+    if dtype == "float32":
+        tolerance["energy"] = 512 * np.finfo(np.float32).eps
+        tolerance["forces"] = 32768 * np.finfo(np.float32).eps
+    for name in properties:
+        expected = np.asarray(whole.results[name], dtype=np.float64)
+        actual = np.asarray(staged.results[name], dtype=np.float64)
+        assert actual.shape == expected.shape
+        np.testing.assert_allclose(
+            actual,
+            expected,
+            rtol=0.0,
+            atol=tolerance[name] * max(1.0, np.abs(expected).max()),
+            equal_nan=False,
+            err_msg=name,
+        )
