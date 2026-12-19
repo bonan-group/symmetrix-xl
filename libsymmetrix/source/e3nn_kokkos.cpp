@@ -23,6 +23,21 @@ constexpr int linear_host_angular_output_sample_tile=8;
 // common 5,000-node benchmark remains a single GEMM.
 constexpr std::size_t linear_lane_gemm_sample_tile=8192;
 
+// KokkosBlas can dispatch an N,N product with a single column to GEMV,
+// which interprets that column as a contiguous vector. A rectangular
+// subview of the reusable scratch can retain a larger row stride after
+// processing another irrep or a larger rank. Each pack overwrites the full
+// active matrix, so give it a dense prefix of the same allocation.
+template<typename Precision>
+auto reverse_scratch_matrix(
+    const Kokkos::View<Precision**,Kokkos::LayoutRight>& storage,
+    const std::size_t rows,const std::size_t columns)
+{
+    using matrix=Kokkos::View<
+        Precision**,Kokkos::LayoutRight,Kokkos::MemoryUnmanaged>;
+    return matrix(storage.data(),rows,columns);
+}
+
 template<typename Precision>
 std::vector<Precision> tensor_values(const nlohmann::json& value) { return value.at("values").get<std::vector<Precision>>(); }
 int shape_product(const std::vector<int>& shape) { return std::accumulate(shape.begin(),shape.end(),1,std::multiplies<int>()); }
@@ -1722,14 +1737,10 @@ void E3LinearKokkosT<Precision>::reverse_impl(
                 std::max<std::size_t>(workspace_->packed_output.extent(0),
                     instruction.output_multiplicity),
                 std::max<std::size_t>(workspace_->packed_output.extent(1),columns));
-        auto packed_input=Kokkos::subview(
-            workspace_->packed_input,
-            std::make_pair(0,instruction.input_multiplicity),
-            std::make_pair(0,columns));
-        auto packed_output=Kokkos::subview(
-            workspace_->packed_output,
-            std::make_pair(0,instruction.output_multiplicity),
-            std::make_pair(0,columns));
+        auto packed_input=reverse_scratch_matrix(workspace_->packed_input,
+            instruction.input_multiplicity,columns);
+        auto packed_output=reverse_scratch_matrix(workspace_->packed_output,
+            instruction.output_multiplicity,columns);
         if constexpr(std::is_same_v<
             typename Kokkos::DefaultExecutionSpace::memory_space,
             Kokkos::HostSpace>) {
@@ -1936,14 +1947,10 @@ void E3LinearKokkosT<Precision>::reverse_lane(
                 samples-sample_begin,linear_lane_gemm_sample_tile);
             const std::size_t columns=active_samples
                 *static_cast<std::size_t>(instruction.width);
-            auto packed_input=Kokkos::subview(workspace_->packed_input,
-                std::make_pair(std::size_t(0),
-                    static_cast<std::size_t>(instruction.input_multiplicity)),
-                std::make_pair(std::size_t(0),columns));
-            auto packed_output=Kokkos::subview(workspace_->packed_output,
-                std::make_pair(std::size_t(0),
-                    static_cast<std::size_t>(instruction.output_multiplicity)),
-                std::make_pair(std::size_t(0),columns));
+            auto packed_input=reverse_scratch_matrix(workspace_->packed_input,
+                instruction.input_multiplicity,columns);
+            auto packed_output=reverse_scratch_matrix(workspace_->packed_output,
+                instruction.output_multiplicity,columns);
             Kokkos::parallel_for(
                 "e3 reverse linear lane pack",
                 Kokkos::MDRangePolicy<Kokkos::Rank<3>,
@@ -2013,9 +2020,8 @@ void E3LinearKokkosT<Precision>::reverse_to_packed(
                 std::max<std::size_t>(workspace_->packed_output.extent(0),
                     instruction.output_multiplicity),
                 std::max<std::size_t>(workspace_->packed_output.extent(1),columns));
-        auto packed_output=Kokkos::subview(workspace_->packed_output,
-            std::make_pair(0,instruction.output_multiplicity),
-            std::make_pair(0,columns));
+        auto packed_output=reverse_scratch_matrix(workspace_->packed_output,
+            instruction.output_multiplicity,columns);
         Kokkos::parallel_for("e3 reverse linear pack output",
             Kokkos::MDRangePolicy<Kokkos::Rank<3>>(
                 {0,0,0},{instruction.output_multiplicity,samples,instruction.width}),
@@ -2093,9 +2099,8 @@ void E3LinearKokkosT<Precision>::reverse_angular_major_to_packed(
                 std::max<std::size_t>(workspace_->packed_output.extent(0),
                     instruction.output_multiplicity),
                 std::max<std::size_t>(workspace_->packed_output.extent(1),columns));
-        auto packed_output=Kokkos::subview(workspace_->packed_output,
-            std::make_pair(0,instruction.output_multiplicity),
-            std::make_pair(0,columns));
+        auto packed_output=reverse_scratch_matrix(workspace_->packed_output,
+            instruction.output_multiplicity,columns);
         if constexpr(std::is_same_v<
             typename Kokkos::DefaultExecutionSpace::memory_space,
             Kokkos::HostSpace>) {
@@ -2224,9 +2229,8 @@ void E3LinearKokkosT<Precision>::reverse_from_packed(
                 std::max<std::size_t>(workspace_->packed_input.extent(0),
                     instruction.input_multiplicity),
                 std::max<std::size_t>(workspace_->packed_input.extent(1),columns));
-        auto packed_result=Kokkos::subview(workspace_->packed_input,
-            std::make_pair(0,instruction.input_multiplicity),
-            std::make_pair(0,columns));
+        auto packed_result=reverse_scratch_matrix(workspace_->packed_input,
+            instruction.input_multiplicity,columns);
         const_matrix source(packed_output_adjoint.data()
                 +static_cast<std::size_t>(samples)*instruction.output_offset,
             instruction.output_multiplicity,columns);
@@ -2277,12 +2281,10 @@ void E3LinearKokkosT<Precision>::reverse_ir_mul(
                 std::max<std::size_t>(workspace_->packed_output.extent(0),
                     instruction.output_multiplicity),
                 std::max<std::size_t>(workspace_->packed_output.extent(1),columns));
-        auto packed_input=Kokkos::subview(workspace_->packed_input,
-            std::make_pair(0,instruction.input_multiplicity),
-            std::make_pair(0,columns));
-        auto packed_output=Kokkos::subview(workspace_->packed_output,
-            std::make_pair(0,instruction.output_multiplicity),
-            std::make_pair(0,columns));
+        auto packed_input=reverse_scratch_matrix(workspace_->packed_input,
+            instruction.input_multiplicity,columns);
+        auto packed_output=reverse_scratch_matrix(workspace_->packed_output,
+            instruction.output_multiplicity,columns);
         Kokkos::parallel_for("e3 ir-mul reverse pack",
             Kokkos::MDRangePolicy<Kokkos::Rank<3>>({0,0,0},
                 {instruction.output_multiplicity,samples,instruction.width}),

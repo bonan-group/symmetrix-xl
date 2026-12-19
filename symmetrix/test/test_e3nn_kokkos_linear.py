@@ -307,6 +307,39 @@ def test_polar_specialization_selects_only_validated_shapes(
         assert module.specialization_fallback_count == 2
 
 
+@pytest.mark.parametrize(
+    ("class_name", "dtype", "tol"),
+    [
+        ("E3LinearKokkos", np.float64, 2e-12),
+        ("E3LinearKokkosFloat", np.float32, 3e-5),
+    ],
+)
+def test_polar_reverse_reuses_scratch_on_a_one_atom_rank(class_name, dtype, tol):
+    """After migration, GEMV must see densely packed one-column adjoints."""
+    if not hasattr(native_symmetrix, class_name):
+        pytest.skip(f"Symmetrix was built without {class_name}")
+    if not native_symmetrix._kokkos_is_initialized():
+        native_symmetrix._init_kokkos()
+    rng = np.random.default_rng(2713)
+    definition = _polar_linear_definition(
+        rng, "512x0e", "10x0e", ((512, 0),), ((10, 0),), "update_readout_final"
+    )
+    module = getattr(native_symmetrix, class_name)(json.dumps(definition))
+    weights = np.asarray(definition["weight"]["values"], dtype=dtype).reshape(512, 10)
+    methods = [module.reverse_batch]
+    if dtype == np.float32:
+        module.set_backend("packed_gemm")
+        methods.extend([module.reverse_lane_batch, module.reverse_ir_mul_batch])
+    for samples in (7, 1, 4, 1):
+        seed = rng.normal(size=(samples, 10)).astype(dtype)
+        expected = seed @ weights.T
+        for reverse in methods:
+            actual = np.asarray(reverse(seed.ravel().tolist(), samples))
+            np.testing.assert_allclose(
+                actual.reshape(samples, 512), expected, rtol=tol, atol=tol
+            )
+
+
 def test_rejected_polar_calls_do_not_increment_execution_counters():
     """Telemetry counts only dimension-valid executions."""
 
