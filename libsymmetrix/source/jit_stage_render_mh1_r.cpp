@@ -101,6 +101,7 @@ struct Mh1RadialLmajorSlot {
 };
 
 struct Mh1RadialProgram {
+    bool mask_halo_address = false;
     long long channels = 0;
     long long edge_harmonics = 0;
     long long source_harmonics = 0;
@@ -250,11 +251,15 @@ std::string mh1_radial_source_index(const Mh1RadialProgram& program,
     const auto width = program.source_harmonics * program.channels;
     if (slot.rows * slot.width == width)
         return local;
-    return "(" + node + " < " + nodes + " ? " + local
-        + " : static_cast<std::size_t>(" + node + ") * "
+    const auto halo = "static_cast<std::size_t>(" + node + ") * "
         + std::to_string(width) + " + "
-        + std::to_string(slot.prefix + slot.m * slot.width + slot.within)
-        + " + " + channel + ")";
+        + std::to_string(slot.prefix + slot.m * slot.width + slot.within);
+    if (program.mask_halo_address)
+        return "(mh1_radial_source_base(" + node + " >= " + nodes + ", "
+            + mh1_radial_lmajor_index(slot, node, nodes, "0") + ", "
+            + halo + ") + " + channel + ")";
+    return "(" + node + " < " + nodes + " ? " + local
+        + " : " + halo + " + " + channel + ")";
 }
 
 Mh1RadialProgram mh1_radial_program(const nlohmann::json& model)
@@ -2852,7 +2857,8 @@ std::string render_mh1_radial_stage_source(
     // fwd_blocks = 640 / 128 = 5 regressed r1_forward on the 5,000-atom graph
     // in both schedules (R1 closure: +124.5 us, 1,379.6 -> 1,504.1; one-block:
     // +111.2 us, 1,389.3 -> 1,500.6), so the base emission is retained.
-    const Mh1RadialProgram program = mh1_radial_program(model);
+    Mh1RadialProgram program = mh1_radial_program(model);
+    program.mask_halo_address = is_gfx_target(target) && !factored_r0;
     const std::vector<Mh1Band> bands = mh1_reverse_bands(program);
     const std::string qualifier =
         device ? "__device__ __attribute__((always_inline)) inline\n"
@@ -2931,6 +2937,17 @@ std::string render_mh1_radial_stage_source(
          << mh1_spline_helpers_source(qualifier) << "\n"
          << mh1_harmonic_gradients_source(qualifier, program.edge_harmonics)
          << "\n";
+
+    // Keeping the channel out of the address selection avoids hipRTC
+    // spilling the R1 reverse accumulators on gfx1151. Both bases are
+    // unsigned element offsets, so only the selected one is dereferenced.
+    if (program.mask_halo_address)
+        text << qualifier
+             << "std::size_t mh1_radial_source_base(bool remote, std::size_t owned, std::size_t halo)\n"
+                "{\n"
+                "    const auto mask = -static_cast<std::size_t>(remote);\n"
+                "    return owned ^ ((owned ^ halo) & mask);\n"
+                "}\n\n";
 
     if (forward) {
         if (device)
