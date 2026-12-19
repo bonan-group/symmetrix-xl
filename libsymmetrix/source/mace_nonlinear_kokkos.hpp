@@ -756,6 +756,23 @@ public:
         std::size_t memory_budget_bytes,
         bool include_forces,
         bool include_stress);
+    symmetrix::mh1_pipeline::Mh1TileV4Result compute_mh1_tile_v4_with_barrier(
+        std::span<const double> positions,
+        std::span<const int> node_types,
+        std::span<const double> cell,
+        std::span<const int> pbc,
+        std::int64_t tile_atoms,
+        double volume,
+        std::size_t memory_budget_bytes,
+        bool include_forces,
+        bool include_stress,
+        std::string_view plan_id,
+        std::size_t polar_feature_dim,
+        const std::function<
+            Kokkos::View<const Precision**, Kokkos::LayoutRight>(
+                const std::vector<
+                    Kokkos::View<const Precision**, Kokkos::LayoutRight>>&,
+                bool&)>& barrier_callback);
     Mh1TileV4RuntimeState& ensure_mh1_tile_v4_state();
     void validate_mh1_tile_v4_admission(
         double volume, std::span<const int> pbc, bool include_stress) const;

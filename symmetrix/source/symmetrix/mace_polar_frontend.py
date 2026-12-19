@@ -53,6 +53,7 @@ class MacePolarFrontendAdapter:
         "polar_reverse_count",
         "reverse_executed",
         "product_seed_cleared",
+        "plan",
     )
 
     @staticmethod
@@ -222,6 +223,59 @@ class MacePolarFrontendAdapter:
             polar_electrostatics=calculator.polar_electrostatics,
             pme_mesh=calculator.polar_pme_mesh,
             pme_spline_order=calculator.polar_pme_order,
+        )
+        calculator._polar_graph_inputs = graph_inputs
+        calculator.polar_electrostatics_diagnostics = {
+            key: native_result[key]
+            for key in cls._DIAGNOSTIC_KEYS
+            if key in native_result
+        }
+        results: dict[str, object] = {}
+        if "energy" in requested:
+            results["energy"] = float(native_result["energy"])
+            results["free_energy"] = float(native_result["free_energy"])
+        elif "free_energy" in requested:
+            results["free_energy"] = float(native_result["free_energy"])
+        if "forces" in requested:
+            results["forces"] = np.asarray(native_result["forces"], dtype=float)
+        if "stress" in requested:
+            results["stress"] = np.asarray(
+                native_result["stress"], dtype=float
+            ).reshape(6)
+        if "dipole" in requested:
+            results["dipole"] = np.asarray(
+                native_result["dipole"], dtype=float
+            ).reshape(3)
+        return results
+
+    @classmethod
+    def evaluate_tile_v4(cls, calculator, atoms, properties) -> dict[str, object]:
+        """Run barrier-partitioned rematerialized tile-v4 Polar streaming."""
+
+        positions, node_types, cell, pbc, _ = calculator._tile_v4_inputs(
+            atoms, properties
+        )
+        graph_inputs = cls.resolve_graph_inputs(calculator, atoms)
+        electric_field = np.asarray(
+            graph_inputs["electric_field"], dtype=np.float64
+        ).reshape(3)
+        requested = set(properties)
+        native_result = calculator.evaluator._evaluate_polar_tile_v4(
+            node_types=node_types,
+            positions=positions,
+            cell=cell,
+            graph_pbc=pbc,
+            total_charge=[float(graph_inputs["total_charge"])],
+            total_spin=[float(graph_inputs["total_spin"])],
+            external_potential=np.asarray([[0.0, *electric_field]], dtype=np.float64),
+            include_forces=bool({"forces", "stress"} & requested),
+            include_stress="stress" in requested,
+            include_dipole="dipole" in requested,
+            polar_electrostatics=calculator.polar_electrostatics,
+            pme_mesh=calculator.polar_pme_mesh,
+            pme_spline_order=calculator.polar_pme_order,
+            tile_atoms=calculator.execution_tile_atoms,
+            memory_budget_bytes=calculator.execution_memory_budget_bytes,
         )
         calculator._polar_graph_inputs = graph_inputs
         calculator.polar_electrostatics_diagnostics = {

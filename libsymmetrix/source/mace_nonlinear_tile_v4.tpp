@@ -1568,3 +1568,339 @@ MaceBackboneKokkosT<Precision>::compute_mh1_tile_v4_evaluation(
         result.stress.assign(out_s_host.data(), out_s_host.data() + 9);
     return result;
 }
+
+template <typename Precision>
+symmetrix::mh1_pipeline::Mh1TileV4Result
+MaceBackboneKokkosT<Precision>::compute_mh1_tile_v4_with_barrier(
+    const std::span<const double> positions,
+    const std::span<const int> node_types_in,
+    const std::span<const double> cell,
+    const std::span<const int> pbc,
+    const std::int64_t tile_atoms,
+    const double volume,
+    const std::size_t memory_budget_bytes,
+    const bool include_forces,
+    const bool include_stress,
+    const std::string_view plan_id,
+    const std::size_t polar_feature_dim,
+    const std::function<
+        Kokkos::View<const Precision**, Kokkos::LayoutRight>(
+            const std::vector<
+                Kokkos::View<const Precision**, Kokkos::LayoutRight>>&,
+            bool&)>& barrier_callback)
+{
+    using namespace symmetrix::spatial_tiles;
+    using namespace symmetrix_mh1_tile_v4_detail;
+
+    validate_mh1_tile_v4_admission(volume, pbc, include_stress);
+    const std::size_t num_atoms = node_types_in.size();
+    if (positions.size() != 3 * num_atoms)
+        throw std::invalid_argument(
+            "Polar tile-v4 positions length must equal 3 * len(node_types).");
+    if (cell.size() != 9)
+        throw std::invalid_argument("Polar tile-v4 requires a 3x3 cell.");
+    if (polar_feature_dim == 0)
+        throw std::invalid_argument(
+            "Polar tile-v4 requires a positive node feature dimension.");
+
+    symmetrix::mh1_pipeline::Mh1TileV4Result result;
+    if (num_atoms == 0) {
+        if (include_stress)
+            result.stress.assign(9, 0.0);
+        return result;
+    }
+
+    auto& state = ensure_mh1_tile_v4_state();
+    auto& exec = factorized_execution_space;
+    const int depth = static_cast<int>(interactions.size());
+    const std::size_t depth_sz = static_cast<std::size_t>(depth);
+
+    // 1. Prepare model-static walk plan & pair splines once for global species.
+    Kokkos::View<int*> global_types_view;
+    upload_pinned_to_subview(
+        exec, state.dev_global_types, state.pin_global_types,
+        global_types_view, node_types_in.data(), num_atoms, false,
+        "polar tile_v4 global_types", "polar tile_v4 pin global_types");
+    exec.fence("Polar tile-v4 global species upload");
+    if (!mh1_walk_plan_)
+        mh1_walk_plan_ = std::make_shared<Mh1PipelineWalkPlan>();
+    mh1_walk_plan_->topology_reused = false;
+    mh1_walk_plan_->derived_graph_valid = false;
+    prepare_mh1_pipeline_walk_plan(global_types_view, global_types_view);
+
+    // 2. Build O(N) spatial cell list & plan tile size B.
+    build_spatial_cell_list_into(
+        positions, node_types_in, cell, pbc, r_cut, model_num_elements,
+        state.cell_list);
+    const auto [per_node_bytes, per_edge_bytes] =
+        mh1_tile_v4_per_unit_workspace_bytes();
+    const std::int64_t resolved_tile_atoms = plan_spatial_tile_atoms(
+        state.cell_list, depth, per_node_bytes, per_edge_bytes,
+        tile_atoms, memory_budget_bytes, kDefaultAutoTileAtoms);
+    const bool strict_budget = memory_budget_bytes > 0;
+    maybe_reset_mh1_tile_v4_workspace(resolved_tile_atoms, memory_budget_bytes);
+
+    partition_spatial_morton_tiles_into(
+        state.cell_list, resolved_tile_atoms, state.partition);
+    const std::size_t num_tiles = state.partition.num_tiles();
+
+    // 3. Allocate minimal O(N) global buffers: energies, retained layer
+    //    features for the global Polar solver, and optional forces/stress.
+    ensure_dev_storage(
+        exec, state.global_node_energies_storage, num_atoms, false,
+        "polar tile_v4 global node energies");
+    auto global_node_energies = Kokkos::subview(
+        state.global_node_energies_storage,
+        Kokkos::make_pair(std::size_t(0), num_atoms));
+    Kokkos::deep_copy(exec, global_node_energies, 0.0);
+
+    if (state.polar_global_features.size() != depth_sz)
+        state.polar_global_features.assign(depth_sz, {});
+    std::vector<Kokkos::View<Precision**, Kokkos::LayoutRight>>
+        global_feature_views(depth_sz);
+    std::vector<Kokkos::View<const Precision**, Kokkos::LayoutRight>>
+        const_feature_views(depth_sz);
+    for (std::size_t l = 0; l < depth_sz; ++l) {
+        auto& storage = state.polar_global_features[l];
+        if (storage.extent(0) < num_atoms
+            || storage.extent(1) != polar_feature_dim) {
+            if (storage.extent(0) > 0)
+                exec.fence("Polar tile-v4 grow global feature storage");
+            storage = Kokkos::View<Precision**, Kokkos::LayoutRight>(
+                Kokkos::view_alloc(
+                    Kokkos::WithoutInitializing,
+                    "polar tile_v4 global layer features"),
+                num_atoms, polar_feature_dim);
+        }
+        global_feature_views[l] = Kokkos::subview(
+            storage, Kokkos::make_pair(std::size_t(0), num_atoms), Kokkos::ALL);
+        const_feature_views[l] = global_feature_views[l];
+    }
+
+    Kokkos::View<double*> global_atom_forces;
+    if (include_forces) {
+        ensure_dev_storage(
+            exec, state.global_atom_forces_storage, 3 * num_atoms, false,
+            "polar tile_v4 global atom forces");
+        global_atom_forces = Kokkos::subview(
+            state.global_atom_forces_storage,
+            Kokkos::make_pair(std::size_t(0), 3 * num_atoms));
+        Kokkos::deep_copy(exec, global_atom_forces, 0.0);
+    }
+
+    Kokkos::View<double*> global_stress;
+    if (include_stress) {
+        ensure_dev_storage(
+            exec, state.global_stress_storage, 9, false,
+            "polar tile_v4 global stress");
+        global_stress = Kokkos::subview(
+            state.global_stress_storage,
+            Kokkos::make_pair(std::size_t(0), std::size_t(9)));
+        Kokkos::deep_copy(exec, global_stress, 0.0);
+    }
+
+    std::size_t max_owned = 0;
+    std::size_t max_active = 0;
+    std::size_t max_features = 0;
+    std::size_t max_edges = 0;
+    std::size_t peak_workspace = 0;
+    std::size_t total_stage_launches = 0;
+
+    const auto build_tile_into = [&](const std::size_t t, const std::size_t slot,
+                                     const bool allow_par) {
+        const std::size_t b = state.partition.tile_offsets[t];
+        const std::size_t e = state.partition.tile_offsets[t + 1];
+        const std::span<const int> owned_slice(
+            state.partition.ordered_atoms.data() + b, e - b);
+        build_spatial_tile_graph(
+            state.cell_list, owned_slice, depth, state.tile_scratch[slot],
+            state.tile_buf[slot], /*record_shifts=*/false, allow_par);
+    };
+
+    // 4. Pass 1: Forward sweep over spatial tiles (scatter owned SR energies
+    //    and owned per-layer retained features into global O(N) arrays).
+    state.clear_pending_events();
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
+    if (num_tiles > 1) {
+        build_tile_into(0, 0, true);
+        for (std::size_t t = 0; t < num_tiles; ++t) {
+            const std::size_t cur_slot = t & 1u;
+            const std::size_t nxt_slot = (t + 1u) & 1u;
+            std::thread producer;
+            std::exception_ptr producer_err;
+            ThreadJoinGuard join_guard{producer};
+            if (t + 1 < num_tiles) {
+                producer = std::thread([&, t, nxt_slot]() {
+                    try {
+                        build_tile_into(t + 1, nxt_slot, true);
+                    } catch (...) {
+                        producer_err = std::current_exception();
+                    }
+                });
+            }
+            const auto& tile = state.tile_buf[cur_slot];
+            max_owned = std::max(max_owned, static_cast<std::size_t>(tile.num_owned));
+            max_active = std::max(max_active, static_cast<std::size_t>(tile.num_active));
+            max_features = std::max(max_features, static_cast<std::size_t>(tile.num_features));
+            max_edges = std::max(max_edges, static_cast<std::size_t>(tile.num_total_edges));
+            mh1_tile_v4_execute_tile(
+                tile, cur_slot, strict_budget,
+                /*run_reverse=*/false, /*scatter_energies=*/true,
+                /*scatter_polar_features=*/true, /*inject_polar_seed=*/false,
+                /*include_forces=*/false, /*include_stress=*/false, volume,
+                global_node_energies, global_atom_forces, global_stress,
+                &global_feature_views, nullptr, total_stage_launches,
+                peak_workspace);
+            if (producer.joinable())
+                producer.join();
+            if (producer_err)
+                std::rethrow_exception(producer_err);
+        }
+    } else
+#endif
+    {
+        for (std::size_t t = 0; t < num_tiles; ++t) {
+            build_tile_into(t, 0, true);
+            const auto& tile = state.tile_buf[0];
+            max_owned = std::max(max_owned, static_cast<std::size_t>(tile.num_owned));
+            max_active = std::max(max_active, static_cast<std::size_t>(tile.num_active));
+            max_features = std::max(max_features, static_cast<std::size_t>(tile.num_features));
+            max_edges = std::max(max_edges, static_cast<std::size_t>(tile.num_total_edges));
+            mh1_tile_v4_execute_tile(
+                tile, 0, strict_budget,
+                /*run_reverse=*/false, /*scatter_energies=*/true,
+                /*scatter_polar_features=*/true, /*inject_polar_seed=*/false,
+                /*include_forces=*/false, /*include_stress=*/false, volume,
+                global_node_energies, global_atom_forces, global_stress,
+                &global_feature_views, nullptr, total_stage_launches,
+                peak_workspace);
+        }
+    }
+    exec.fence("Polar tile-v4 forward sweep before global electrostatic barrier");
+    state.clear_pending_events();
+
+    // 5. Global Polar electrostatic / long-range barrier.
+    bool run_pass2 = false;
+    const Kokkos::View<const Precision**, Kokkos::LayoutRight> global_seed =
+        barrier_callback(const_feature_views, run_pass2);
+
+    // 6. Pass 2: Rematerialized reverse sweep over spatial tiles.
+    if (run_pass2) {
+        if (global_seed.extent(0) != num_atoms || global_seed.extent(1) == 0)
+            throw std::logic_error(
+                "Polar tile-v4 barrier returned an invalid global product seed.");
+        state.clear_pending_events();
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
+        if (num_tiles > 1) {
+            build_tile_into(0, 0, true);
+            for (std::size_t t = 0; t < num_tiles; ++t) {
+                const std::size_t cur_slot = t & 1u;
+                const std::size_t nxt_slot = (t + 1u) & 1u;
+                std::thread producer;
+                std::exception_ptr producer_err;
+                ThreadJoinGuard join_guard{producer};
+                if (t + 1 < num_tiles) {
+                    producer = std::thread([&, t, nxt_slot]() {
+                        try {
+                            build_tile_into(t + 1, nxt_slot, true);
+                        } catch (...) {
+                            producer_err = std::current_exception();
+                        }
+                    });
+                }
+                const auto& tile = state.tile_buf[cur_slot];
+                mh1_tile_v4_execute_tile(
+                    tile, cur_slot, strict_budget,
+                    /*run_reverse=*/true, /*scatter_energies=*/false,
+                    /*scatter_polar_features=*/false,
+                    /*inject_polar_seed=*/true, include_forces, include_stress,
+                    volume, global_node_energies, global_atom_forces,
+                    global_stress, nullptr, &global_seed, total_stage_launches,
+                    peak_workspace);
+                if (producer.joinable())
+                    producer.join();
+                if (producer_err)
+                    std::rethrow_exception(producer_err);
+            }
+        } else
+#endif
+        {
+            for (std::size_t t = 0; t < num_tiles; ++t) {
+                // Single-tile case already has tile_buf[0] resident from Pass 1.
+                if (num_tiles > 1)
+                    build_tile_into(t, 0, true);
+                const auto& tile = state.tile_buf[0];
+                mh1_tile_v4_execute_tile(
+                    tile, 0, strict_budget,
+                    /*run_reverse=*/true, /*scatter_energies=*/false,
+                    /*scatter_polar_features=*/false,
+                    /*inject_polar_seed=*/true, include_forces, include_stress,
+                    volume, global_node_energies, global_atom_forces,
+                    global_stress, nullptr, &global_seed, total_stage_launches,
+                    peak_workspace);
+            }
+        }
+    }
+
+    // 7. Single-fence pinned D2H readback.
+    ensure_pinned_storage(
+        state.pin_out_energies, num_atoms, false, "polar tile_v4 pin out energies");
+    auto out_e_host = Kokkos::subview(
+        state.pin_out_energies, Kokkos::make_pair(std::size_t(0), num_atoms));
+    Kokkos::deep_copy(exec, out_e_host, global_node_energies);
+
+    Kokkos::View<double*, Kokkos::SharedHostPinnedSpace> out_f_host;
+    if (include_forces) {
+        ensure_pinned_storage(
+            state.pin_out_forces, 3 * num_atoms, false,
+            "polar tile_v4 pin out forces");
+        out_f_host = Kokkos::subview(
+            state.pin_out_forces,
+            Kokkos::make_pair(std::size_t(0), 3 * num_atoms));
+        Kokkos::deep_copy(exec, out_f_host, global_atom_forces);
+    }
+    Kokkos::View<double*, Kokkos::SharedHostPinnedSpace> out_s_host;
+    if (include_stress) {
+        ensure_pinned_storage(
+            state.pin_out_stress, 9, false, "polar tile_v4 pin out stress");
+        out_s_host = Kokkos::subview(
+            state.pin_out_stress,
+            Kokkos::make_pair(std::size_t(0), std::size_t(9)));
+        Kokkos::deep_copy(exec, out_s_host, global_stress);
+    }
+    exec.fence("Polar tile-v4 evaluation complete");
+    state.clear_pending_events();
+
+    mh1_last_walk_ = true;
+    ++mh1_walk_evaluations_;
+    mh1_walk_stage_launches_ += total_stage_launches;
+    mh1_l0_route_ = "legacy";
+    mh1_l0_fallback_reason_.clear();
+    mh1_tile_v4_last_plan_id_ = std::string(plan_id);
+    mh1_tile_v4_last_system_atoms_ = num_atoms;
+    mh1_tile_v4_last_tile_atoms_ = resolved_tile_atoms;
+    mh1_tile_v4_last_tile_count_ = num_tiles;
+    mh1_tile_v4_last_max_tile_owned_ = max_owned;
+    mh1_tile_v4_last_max_tile_active_nodes_ = max_active;
+    mh1_tile_v4_last_max_tile_feature_nodes_ = max_features;
+    mh1_tile_v4_last_max_tile_edges_ = max_edges;
+    mh1_tile_v4_last_workspace_peak_bytes_ = peak_workspace;
+    const std::size_t feature_barrier_bytes = checked_mul(
+        checked_mul(depth_sz, num_atoms),
+        checked_mul(polar_feature_dim, sizeof(Precision)));
+    mh1_tile_v4_last_persistent_bytes_ = checked_add(
+        checked_add(
+            state.cell_list.persistent_bytes(),
+            state.tile_scratch[0].bytes()),
+        checked_add(
+            checked_mul(4u * num_atoms + 9u, sizeof(double)),
+            feature_barrier_bytes));
+
+    result.node_energies.assign(out_e_host.data(), out_e_host.data() + num_atoms);
+    if (include_forces)
+        result.atom_forces.assign(
+            out_f_host.data(), out_f_host.data() + 3 * num_atoms);
+    if (include_stress)
+        result.stress.assign(out_s_host.data(), out_s_host.data() + 9);
+    return result;
+}

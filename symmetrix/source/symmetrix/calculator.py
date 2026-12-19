@@ -2892,10 +2892,7 @@ class Symmetrix(Calculator):
                         f"{family} models only."
                     )
                 if family == "MACE_Polar":
-                    raise PolicyAdmissionError(
-                        "tile_mode='tile-v4' for MACE_Polar is not yet "
-                        "enabled on this revision."
-                    )
+                    self.execution_mh1_l0_route = "legacy"
             if self.execution_deterministic:
                 # The MH-1 stage set has no deterministic variants, and the
                 # ordered finalize/stress fold is an MH-0 staged selection.
@@ -8821,6 +8818,17 @@ class Symmetrix(Calculator):
         ):
             self.results = self._calculate_staged_tile_v4_mh1(
                 self.atoms, evaluation_properties
+            )
+            self._publish_correction_results(requested_properties)
+            return
+        if (
+            self._native_model_type == "MACE_Polar"
+            and self.execution_pipeline == _EXECUTION_PIPELINE_STAGED
+            and self.execution_tile_mode == "tile-v4"
+            and family_frontend_adapter is not None
+        ):
+            self.results = family_frontend_adapter.evaluate_tile_v4(
+                self, self.atoms, evaluation_properties
             )
             self._publish_correction_results(requested_properties)
             return
