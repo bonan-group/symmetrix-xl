@@ -105,6 +105,7 @@ std::string derive_factored_compact_types(
     // host guard without a per-evaluation readback.
     const std::int64_t scan =
         capacity < graph_capacity ? capacity : graph_capacity;
+    const auto feature_nodes = static_cast<std::int64_t>(workspace.num_feature_nodes);
     auto global_nodes = compact.global_node_types;
     auto global_edges = compact.global_neigh_types;
     auto sources = compact.sources;
@@ -169,7 +170,7 @@ std::string derive_factored_compact_types(
                 return;
             }
             const std::int32_t source = sources(edge);
-            if (source < 0 || static_cast<std::int64_t>(source) >= nodes) {
+            if (source < 0 || static_cast<std::int64_t>(source) >= feature_nodes) {
                 Kokkos::atomic_min(&diagnostic(1),
                     compact_type_pack(edge, compact_type_code_source));
                 neigh_out(edge) = value;
@@ -888,7 +889,7 @@ void execute_mh1_pipeline_forward_layer_up(
         const std::int32_t* node_types = selected_node_types(graph);
         const int table_rows = static_cast<int>(workspace.h0_table_rows);
         int* species = workspace.forward.node_species.device_data();
-        Kokkos::parallel_for("mh1 forward h0 species", nodes,
+        Kokkos::parallel_for("mh1 forward h0 species", workspace.num_feature_nodes,
             KOKKOS_LAMBDA(const std::size_t node) {
                 const int local = node_types[node];
                 species[node] = local >= 0 && local < table_rows ? local : -1;
@@ -896,7 +897,7 @@ void execute_mh1_pipeline_forward_layer_up(
         if constexpr (is_host_execution_space()) {
             // Graph species are exported local rows; model_indices maps such
             // a row to its model element, not the other way around.
-            for (std::size_t node = 0; node < nodes; ++node) {
+            for (std::size_t node = 0; node < workspace.num_feature_nodes; ++node) {
                 const int local = node_types[node];
                 if (local < 0 || local >= table_rows)
                     reject("layer 0 node " + std::to_string(node)
@@ -905,7 +906,7 @@ void execute_mh1_pipeline_forward_layer_up(
             }
         }
         const Scalar* h0_up = workspace.h0_up.device_data();
-        Kokkos::parallel_for("mh1 forward h0 up gather", nodes * up_dim,
+        Kokkos::parallel_for("mh1 forward h0 up gather", workspace.num_feature_nodes * up_dim,
             KOKKOS_LAMBDA(const std::size_t flat) {
                 const std::size_t node = flat / up_dim;
                 const std::size_t slot = flat % up_dim;

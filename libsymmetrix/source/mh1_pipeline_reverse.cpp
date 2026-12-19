@@ -690,7 +690,7 @@ void execute_mh1_pipeline_reverse_layer_part(
                     + std::to_string(nodes) + " nodes");
         }
         if (!factored_l0)
-            zero_range(reverse.source_adjoint.device_data(), nodes * widths.up);
+            zero_range(reverse.source_adjoint.device_data(), workspace.num_feature_nodes * widths.up);
 
         // The same execution-space selection the forward radial stage uses.
         const Scalar* spline_coefficients = table.stage.device_spline != nullptr
@@ -1108,10 +1108,11 @@ __global__ void reduce_node_forces_cuda_kernel(
 
 void reduce_node_forces_impl(const double* directed,
     const std::int32_t* sources, const std::int32_t* receiver_offsets,
-    double* atom_forces, const std::size_t nodes)
+    double* atom_forces, const std::size_t nodes,
+    const std::size_t feature_nodes)
 {
     if constexpr (is_host_execution_space()) {
-        for (std::size_t node = 0; node < nodes; ++node)
+        for (std::size_t node = 0; node < feature_nodes; ++node)
             for (std::size_t component = 0; component < 3; ++component)
                 atom_forces[3 * node + component] = 0.0;
         for (std::size_t receiver = 0; receiver < nodes; ++receiver) {
@@ -1138,7 +1139,7 @@ void reduce_node_forces_impl(const double* directed,
         if (nodes == 0)
             return;
         auto stream = Kokkos::DefaultExecutionSpace().cuda_stream();
-        cudaMemsetAsync(atom_forces, 0, 3 * nodes * sizeof(double), stream);
+        cudaMemsetAsync(atom_forces, 0, 3 * feature_nodes * sizeof(double), stream);
         constexpr int warps_per_block = 4;
         const unsigned int blocks = static_cast<unsigned int>(
             (nodes + warps_per_block - 1) / warps_per_block);
@@ -1146,7 +1147,7 @@ void reduce_node_forces_impl(const double* directed,
             stream>>>(directed, sources, receiver_offsets, atom_forces, nodes);
         return;
 #endif
-        Kokkos::parallel_for("mh1 reverse node forces zero", nodes,
+        Kokkos::parallel_for("mh1 reverse node forces zero", feature_nodes,
             KOKKOS_LAMBDA(const std::size_t node) {
                 for (std::size_t component = 0; component < 3; ++component)
                     atom_forces[3 * node + component] = 0.0;
@@ -1815,7 +1816,7 @@ void end_mh1_pipeline_reverse_part(
         reduce_node_forces_impl(compact.directed_forces.data(),
             compact.sources.data(),
             compact.receiver_offsets.data(),
-            payload.node_forces.device_data(), nodes);
+            payload.node_forces.device_data(), nodes, workspace.num_feature_nodes);
         observation.stop();
     }
     if (part == Mh1PipelineReverseEndPart::stress) {

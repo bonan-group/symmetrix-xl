@@ -1310,7 +1310,7 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::coeff_mh1(int narg, char **
   comm_forward = comm_reverse = 0;
   mh1_halo_.invalidate();
   mh1_collective_.reset();
-  if (mode == "mpi_message_passing" && comm->nprocs > 1 && mace_nonlinear->mh1_halo_width()) {
+  if (mode == "mpi_message_passing" && comm->nprocs > 1) {
 #ifndef MPI_STUBS
     try {
       auto transport = std::make_shared<PolarMeshMPI<Precision>>(
@@ -3464,7 +3464,22 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::compute_mh1(int eflag, int 
   if (distributed && (owned != atom->nlocal || !owned))
     error->one(FLERR, "MACE_Nonlinear mpi_message_passing requires a nonempty "
       "full list of owned atoms on every rank");
-  const int num_nodes = distributed ? owned + atom->nghost : owned;
+  int num_nodes = owned;
+  if (distributed) {
+    const bool first_graph = !mh1_halo_.source_index().data();
+    try {
+      if (!mh1_collective_) throw std::logic_error("Missing MH-1 halo transport");
+      num_nodes = mh1_halo_.prepare(comm, world, *mh1_collective_, owned, atom->nghost,
+                                    neighbor->ago == 0);
+    } catch (const std::exception& exception) {
+      error->one(FLERR, "MH-1 halo preparation failed: {}", exception.what());
+    }
+    if (first_graph && comm->me == 0)
+      utils::logmesg(lmp, "MH-1 graph receivers {} features {} ghosts {}\n",
+                     owned, num_nodes, atom->nghost);
+  }
+  const auto source_index = mh1_halo_.source_index();
+  const auto representative = mh1_halo_.representative();
   // A prefiltered graph can change size even between LAMMPS rebuilds.
   // Only a complete skin candidate list can reuse its receiver offsets.
   const bool rebuild_topology =
@@ -3491,7 +3506,7 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::compute_mh1(int eflag, int 
       Kokkos::TeamPolicy<>(num_nodes, Kokkos::AUTO),
       KOKKOS_LAMBDA (Kokkos::TeamPolicy<>::member_type team_member) {
         const int ii = team_member.league_rank();
-        const int i = distributed ? ii : d_ilist(ii);
+        const int i = distributed ? representative(ii) : d_ilist(ii);
         node_indices(ii) = i;
         node_types(ii) = mace_types(type(i)-1);
         if (ii >= owned) return;
@@ -3558,7 +3573,7 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::compute_mh1(int eflag, int 
         if (retain_candidates || r_squared < r_cut_squared) {
           const double distance = std::sqrt(r_squared);
           if (rebuild_topology) {
-            const int j_local = distributed ? j : AtomKokkos::map_kokkos<DeviceType>(
+            const int j_local = distributed ? source_index(j) : AtomKokkos::map_kokkos<DeviceType>(
               tag(j),map_style,k_map_array,k_map_hash);
             neigh_indices(ij) = j_local;
             neigh_types(ij) = mace_types(type(j)-1);
@@ -3573,13 +3588,12 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::compute_mh1(int eflag, int 
   });
 
   if (distributed) {
-    if (neighbor->ago == 0) mh1_halo_.invalidate();
     mace_nonlinear->set_mh1_halo(owned, [this](bool reverse, auto rows) {
       if (!mh1_collective_) throw std::logic_error("Missing MH-1 halo transport");
       const bool timed = execution_timing_enabled != 0.0;
       if (timed) Kokkos::fence("MH1 before halo exchange");
       const double start = timed ? platform::walltime() : 0.0;
-      mh1_halo_.exchange(comm, world, *mh1_collective_, atom->nlocal, atom->nghost, reverse, rows);
+      mh1_halo_.exchange(*mh1_collective_, reverse, rows);
       if (reverse) ++execution_mpi_hidden_state_reverse_calls;
       else ++execution_mpi_hidden_state_forward_calls;
       if (timed) {
@@ -3646,7 +3660,7 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::compute_mh1(int eflag, int 
         Kokkos::TeamThreadRange(team_member, num_neigh(ii)),
         [&] (const int jj, double& f_x, double& f_y, double& f_z) {
           const int ij = first_neigh(ii) + jj;
-          const int j = neigh_indices(ij);
+          const int j = distributed ? node_indices(neigh_indices(ij)) : neigh_indices(ij);
           f_x += mace_node_forces(3*ij);
           f_y += mace_node_forces(3*ij+1);
           f_z += mace_node_forces(3*ij+2);

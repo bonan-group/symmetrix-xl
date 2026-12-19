@@ -25,7 +25,6 @@ class Mh1HaloPlan {
 
   struct Peers {
     Blocks rows, scalars;
-    Packet packet;
     int count = 0;
 
     void assign_offsets()
@@ -50,16 +49,13 @@ class Mh1HaloPlan {
         scalars.counts[rank] = rows.counts[rank]*width;
         scalars.offsets[rank] = rows.offsets[rank]*width;
       }
-      const auto size = count*width;
-      if (!packet.data() || packet.extent(0) < size)
-        packet = Packet(Kokkos::view_alloc(Kokkos::WithoutInitializing,"MH1 halo packet"),
-                        std::max<std::size_t>(size,1));
-      return size;
+      return count*width;
     }
   };
 
   Peers request_, supply_;
-  Indices ghost_slot_, supply_row_;
+  Indices source_index_, representative_, supply_row_;
+  Packet supply_packet_;
   int owned_ = -1;
 
   static Indices upload(const std::vector<int>& ids)
@@ -93,12 +89,19 @@ class Mh1HaloPlan {
     }
     std::sort(remote.begin(),remote.end());
     remote.erase(std::unique(remote.begin(),remote.end()),remote.end());
-    std::vector<int> slots(ghosts);
-    for (int i = 0; i < ghosts; ++i) {
-      const Owner key(keys[owned+i][0],keys[owned+i][1]);
-      // Negative slots encode periodic copies of local rows.
-      slots[i] = key.first == comm->me ? -1-key.second :
-        static_cast<int>(std::lower_bound(remote.begin(),remote.end(),key)-remote.begin());
+    // Each image keeps its own edge displacement, but all images of one
+    // atom share a projected feature row. Publish their net force to one
+    // LAMMPS representative for Newton reverse communication.
+    std::vector<int> source(keys.size()), representative(owned+remote.size());
+    for (int i = 0; i < owned; ++i) source[i] = representative[i] = i;
+    for (int i = owned; i < owned+ghosts; ++i) {
+      const Owner key(keys[i][0],keys[i][1]);
+      if (key.first == comm->me) source[i] = key.second;
+      else {
+        source[i] = owned+static_cast<int>(
+          std::lower_bound(remote.begin(),remote.end(),key)-remote.begin());
+        representative[source[i]] = i;
+      }
     }
     request_.rows.counts.assign(comm->nprocs,0);
     std::vector<int> requested;
@@ -119,7 +122,8 @@ class Mh1HaloPlan {
     for (int index : supplied)
       if (index < 0 || index >= owned)
         throw std::runtime_error("MH-1 halo received an invalid owner row");
-    ghost_slot_ = upload(slots);
+    source_index_ = upload(source);
+    representative_ = upload(representative);
     supply_row_ = upload(supplied);
     owned_ = owned;
   }
@@ -128,23 +132,39 @@ class Mh1HaloPlan {
  public:
   void invalidate() { owned_ = -1; }
 
-  template<class Rows>
-  void exchange(Comm* comm, MPI_Comm world, Transport& transport, int owned, int ghosts,
-                bool reverse, const Rows& rows)
+  Indices source_index() const { return source_index_; }
+  Indices representative() const { return representative_; }
+
+  int prepare(Comm* comm, MPI_Comm world, Transport& transport, int owned, int ghosts,
+              bool rebuild_topology)
   {
 #ifdef MPI_STUBS
-    throw std::logic_error("MH-1 halo exchange requires MPI");
+    throw std::logic_error("MH-1 halo preparation requires MPI");
 #else
-    if (owned_ < 0) rebuild(comm,world,transport,owned,ghosts);
-    if (owned_ != owned || ghost_slot_.extent(0) != ghosts || rows.nodes != owned+ghosts)
+    if (owned <= 0 || ghosts < 0 || ghosts > std::numeric_limits<int>::max()-owned)
+      throw std::overflow_error("MH-1 halo exceeds local index capacity");
+    if (owned_ < 0 || rebuild_topology) rebuild(comm,world,transport,owned,ghosts);
+    if (owned_ != owned || source_index_.extent_int(0) != owned+ghosts)
       throw std::logic_error("MH-1 halo topology changed without a neighbor rebuild");
+    return owned+request_.count;
+#endif
+  }
+
+  template<class Rows>
+  void exchange(Transport& transport, bool reverse, const Rows& rows)
+  {
+    if (owned_ < 0 || rows.nodes != representative_.extent(0))
+      throw std::logic_error("MH-1 halo rows do not match the prepared graph");
     const auto width = rows.width;
     const auto sent = supply_.prepare(width);
-    const auto received = request_.prepare(width);
-    const auto supply = supply_.packet;
-    const auto request = request_.packet;
+    request_.prepare(width);
+    if (!supply_packet_.data() || supply_packet_.extent(0) < sent)
+      supply_packet_ = Packet(Kokkos::view_alloc(Kokkos::WithoutInitializing,"MH1 halo packet"),
+                              std::max<std::size_t>(sent,1));
+    const auto supply = supply_packet_;
     const auto owners = supply_row_;
-    const auto slots = ghost_slot_;
+    // Ghost rows are contiguous in peer order in both directions.
+    auto* request = rows.values+owned_*width;
     const Kokkos::DefaultExecutionSpace exec;
     using Range = Kokkos::RangePolicy<Kokkos::IndexType<std::size_t>>;
     if (!reverse) {
@@ -152,33 +172,14 @@ class Mh1HaloPlan {
         KOKKOS_LAMBDA(std::size_t i) {
           supply(i) = rows(owners(i/width),i%width);
         });
-      transport.exchange(exec,supply.data(),supply_.scalars,request.data(),request_.scalars);
-      Kokkos::parallel_for("MH1 scatter ghosts",Range(exec,0,ghosts*width),
-        KOKKOS_LAMBDA(std::size_t i) {
-          const int slot = slots(i/width);
-          const auto c = i%width;
-          rows(owned+i/width,c) = slot < 0 ? rows(-1-slot,c) : request(slot*width+c);
-        });
+      transport.exchange(exec,supply.data(),supply_.scalars,request,request_.scalars);
     } else {
-      // Transpose the forward map, summing all images before sending.
-      Kokkos::deep_copy(exec,Kokkos::subview(request,std::make_pair(std::size_t{0},received)),
-                        Precision(0));
-      Kokkos::parallel_for("MH1 sum ghost adjoints",Range(exec,0,ghosts*width),
-        KOKKOS_LAMBDA(std::size_t i) {
-          const int slot = slots(i/width);
-          const auto c = i%width;
-          auto& value = rows(owned+i/width,c);
-          auto& target = slot < 0 ? rows(-1-slot,c) : request(slot*width+c);
-          Kokkos::atomic_add(&target,value);
-          value = Precision(0);
-        });
-      transport.exchange(exec,request.data(),request_.scalars,supply.data(),supply_.scalars);
+      transport.exchange(exec,request,request_.scalars,supply.data(),supply_.scalars);
       Kokkos::parallel_for("MH1 return owner adjoints",Range(exec,0,sent),
         KOKKOS_LAMBDA(std::size_t i) {
           Kokkos::atomic_add(&rows(owners(i/width),i%width),supply(i));
         });
     }
-#endif
   }
 };
 

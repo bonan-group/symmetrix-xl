@@ -631,6 +631,10 @@ struct Mh1PipelineWorkspaceT {
     // buffers were allocated for. Growth only moves the capacities.
     std::size_t num_nodes = 0;
     std::size_t num_edges = 0;
+    // Receivers occupy [0,num_nodes). Only radial sources and atom
+    // forces also address the suffix of remote feature rows.
+    std::size_t num_feature_nodes = 0;
+    std::size_t capacity_feature_nodes = 0;
     std::size_t capacity_nodes = 0;
     std::size_t capacity_edges = 0;
     // The buffer set this workspace sizes. The release default is the
@@ -942,7 +946,7 @@ void ensure_mh1_pipeline_workspace(
     Mh1PipelineWorkspaceT<Scalar>& workspace,
     const Mh1PipelineTopology& topology,
     const Mh1PipelineWalkWidths& widths, std::size_t num_nodes,
-    std::size_t num_edges);
+    std::size_t num_edges, std::size_t num_feature_nodes = 0);
 
 // The fixed per-walk tile grid (Task 1). Candidates `{1024, 768, 512, 384,
 // 256}` descending; `reserve = max(512 MiB, total/20)`; `available` is the

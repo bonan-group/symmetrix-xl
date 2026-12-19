@@ -316,7 +316,6 @@ public:
 
 private:
     std::size_t polar_owned_=0;
-    Kokkos::View<Precision**,Kokkos::LayoutRight> halo_seed_;
     explicit MacePolarKokkosT(const nlohmann::json& data);
     Kokkos::View<const double*> pack_polar_public_outputs_device(
         double volume,std::uint64_t graph_generation,
@@ -787,13 +786,6 @@ MacePolarKokkosT<Precision>::evaluate_prepared_device(
                 (void)reverse_result;
                 Kokkos::View<const Precision**,Kokkos::LayoutRight> flat_seed=
                     chain.node_feature_seed();
-                if(owned<nodes) {
-                    if(halo_seed_.extent(0)!=nodes||halo_seed_.extent(1)!=flat_seed.extent(1))
-                        Kokkos::realloc(halo_seed_,nodes,flat_seed.extent(1));
-                    Kokkos::deep_copy(halo_seed_,Precision(0));
-                    Kokkos::deep_copy(Kokkos::subview(halo_seed_,rows,Kokkos::ALL),flat_seed);
-                    flat_seed=halo_seed_;
-                }
                 this->set_layer_product_seed_flat(flat_seed);
                 ++whole_model_reverse_count_;
             }

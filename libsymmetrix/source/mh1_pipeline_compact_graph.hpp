@@ -213,6 +213,11 @@ struct Mh1PipelineCompactTopologyT {
     const std::int32_t* global_types = nullptr;
     std::size_t global_type_count = 0;
     double cutoff = 0.0;
+    std::size_t num_feature_nodes = 0;
+
+    std::size_t source_count() const {
+        return num_feature_nodes ? num_feature_nodes : num_nodes;
+    }
 };
 
 // The geometry input of one producer run; only the fields of `mode` are read.

@@ -79,19 +79,20 @@ public:
         std::size_t nodes, width;
         bool level_major;
         Kokkos::View<int*> prefix, within, band;
+        std::size_t receivers=0;
 
         KOKKOS_INLINE_FUNCTION
         Precision& operator()(std::size_t node, std::size_t c) const
         {
-            return values[level_major ? nodes*prefix(c)+node*band(c)+within(c)
-                                      : node*width+c];
+            return values[level_major && node<receivers
+                ? receivers*prefix(c)+node*band(c)+within(c)
+                : node*width+c];
         }
     };
     using HaloExchange=std::function<void(bool reverse,HaloRows)>;
-    // NVCC takes the address of the method enclosing each extended lambda.
-    enum class HaloStep { forward, mask_readout, reverse };
-    void mh1_transfer(std::size_t layer,std::size_t nodes,Precision* values,
-        bool level_major,HaloStep step);
+    void exchange_mh1_sources(
+        symmetrix::mh1_pipeline::Mh1PipelineWorkspaceT<Precision>& workspace,
+        std::size_t layer,bool reverse);
     int mh1_halo_width() const {
         int width=0;
         for(std::size_t layer=0;layer+1<mh1_layer_count();++layer)
@@ -691,7 +692,7 @@ public:
     Kokkos::View<int*> atomic_numbers;
     Kokkos::View<double*> atomic_energies,node_energies,node_forces,atom_forces,
         stress_tensor;
-    void compute_node_energies_forces(int num_nodes,Kokkos::View<const int*> node_types,
+    void compute_node_energies_forces(int num_feature_nodes,Kokkos::View<const int*> node_types,
         Kokkos::View<const int*> num_neigh,Kokkos::View<const int*> neigh_indices,
         Kokkos::View<const int*> neigh_types,Kokkos::View<const double*> xyz,
         Kokkos::View<const double*> distances,
@@ -992,6 +993,10 @@ private:
     std::string execution_mh1_host_node_backend_request="auto";
     MaceMH1FamilyDescriptor mh1_family;
     int mh1_owned_=0;
+    struct SourceLayout {
+        Kokkos::View<int*> prefix, within, band;
+    };
+    std::array<SourceLayout,3> mh1_source_layout_;
     HaloExchange mh1_exchange_;
     std::string mh1_fast_path_rejection;
     ExecutionMode streamed_edges=ExecutionMode::direct;
@@ -1382,6 +1387,10 @@ private:
     Kokkos::View<Precision**,Kokkos::LayoutRight> attrs_storage,radial_storage,
         edge_harmonics_storage,features_storage,radial_adjoints,
         radial_adjoints_storage,harmonic_adjoints,harmonic_adjoints_storage;
+    // In distributed whole-module execution layer zero can index its
+    // source projection by atom type, including on remote images.
+    Kokkos::View<Precision**,Kokkos::LayoutRight>
+        mh1_species_embedding_,mh1_species_up_;
     Kokkos::View<int*> targets_storage,product_elements_storage,offsets_storage;
     Kokkos::View<int*> execution_block_source_segments_storage,
         execution_source_edge_offsets_storage,execution_source_edges_storage,

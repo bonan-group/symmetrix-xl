@@ -558,7 +558,22 @@ void PairSymmetrixMACEPolarKokkos<DeviceType,Precision>::compute(
     if(atom->nghost>std::numeric_limits<int>::max()-owned_nodes)
       error->one(FLERR,"Polar halo exceeds local index capacity");
   }
-  const int nodes=owned_nodes+(distributed?atom->nghost:0);
+  int nodes=owned_nodes;
+  if(distributed) {
+    const bool first_graph=!halo_plan_.source_index().data();
+    try {
+      if(!collective_)throw std::logic_error("Missing MH-1 halo transport");
+      nodes=halo_plan_.prepare(comm,world,*collective_,owned_nodes,atom->nghost,
+                               neighbor->ago==0);
+    } catch(const std::exception& exception) {
+      error->one(FLERR,"Polar MH-1 halo preparation failed: {}",exception.what());
+    }
+    if(first_graph&&comm->me==0)
+      utils::logmesg(lmp,"MH-1 graph receivers {} features {} ghosts {}\n",
+                     owned_nodes,nodes,atom->nghost);
+  }
+  const auto source_index=halo_plan_.source_index();
+  const auto representative=halo_plan_.representative();
   if(nodes<0||static_cast<std::size_t>(nodes)
       >static_cast<std::size_t>(std::numeric_limits<int>::max()/3))
     error->all(FLERR,"MACE Polar atom count exceeds native index capacity");
@@ -585,7 +600,7 @@ void PairSymmetrixMACEPolarKokkos<DeviceType,Precision>::compute(
     Kokkos::realloc(atomic_numbers_,nodes);
   if(node_indices_.extent(0)!=static_cast<std::size_t>(nodes))
     Kokkos::realloc(node_indices_,nodes);
-  if(atom_to_node_.extent(0)!=static_cast<std::size_t>(nodes))
+  if(!distributed&&atom_to_node_.extent(0)!=static_cast<std::size_t>(nodes))
     Kokkos::realloc(atom_to_node_,nodes);
   if(num_neigh_.extent(0)!=static_cast<std::size_t>(nodes))
     Kokkos::realloc(num_neigh_,nodes);
@@ -616,12 +631,12 @@ void PairSymmetrixMACEPolarKokkos<DeviceType,Precision>::compute(
   const auto node_indices=node_indices_;
   const auto atom_to_node=atom_to_node_;
   const auto positions=positions_;
-  Kokkos::deep_copy(atom_to_node,-1);
+  if(!distributed)Kokkos::deep_copy(atom_to_node,-1);
   Kokkos::parallel_for("MACE Polar LAMMPS compact inputs",nodes,
     KOKKOS_LAMBDA(const int node) {
-      const int atom_index=distributed?node:d_ilist(node);
+      const int atom_index=distributed?representative(node):d_ilist(node);
       node_indices(node)=atom_index;
-      atom_to_node(atom_index)=node;
+      if(!distributed)atom_to_node(atom_index)=node;
       for(int component=0;component<3;++component)
         positions(std::size_t{3}*static_cast<std::size_t>(node)
           +static_cast<std::size_t>(component))=x(atom_index,component);
@@ -681,21 +696,21 @@ void PairSymmetrixMACEPolarKokkos<DeviceType,Precision>::compute(
         int edge=offsets(node);
         for(int jj=0;jj<d_numneigh(receiver);++jj,++edge) {
           const int neighbor=d_neighbors(receiver,jj)&NEIGHMASK;
-          const int owned=distributed?neighbor:AtomKokkos::map_kokkos<DeviceType>(
+          const int owned=distributed?source_index(neighbor):AtomKokkos::map_kokkos<DeviceType>(
             tag(neighbor),map_style,k_map_array,k_map_hash);
           if(owned<0||owned>=nodes) {
             Kokkos::atomic_exchange(&invalid(),1);
             sources(edge)=0;
             source_types(edge)=0;
           } else {
-            const int source=atom_to_node(owned);
+            const int source=distributed?owned:atom_to_node(owned);
             if(source<0||source>=nodes) {
               Kokkos::atomic_exchange(&invalid(),1);
               sources(edge)=0;
               source_types(edge)=0;
             } else {
               sources(edge)=source;
-              source_types(edge)=mapping(type(owned)-1);
+              source_types(edge)=mapping(type(neighbor)-1);
             }
           }
           // Retain the raw displacement for every neighbor-list candidate so
@@ -720,11 +735,10 @@ void PairSymmetrixMACEPolarKokkos<DeviceType,Precision>::compute(
   symmetrix::mace_polar::ConsumerResult result;
   try {
     if(distributed) {
-      if(neighbor->ago==0)halo_plan_.invalidate();
       consumer_->set_partition(owned_nodes,static_cast<int>(atom->natoms),collective_,
         [this](bool reverse,auto rows) {
           symmetrix::mace_polar::PhaseTimer timer("hidden");
-          halo_plan_.exchange(comm,world,*collective_,atom->nlocal,atom->nghost,reverse,rows);
+          halo_plan_.exchange(*collective_,reverse,rows);
         });
     }
     result=consumer_->evaluate_prepared_views(

@@ -697,10 +697,9 @@ bool E3TensorProductKokkosT<Precision>::try_reverse_from_nodes(
                 !=static_cast<std::size_t>(input_1_dimension_)
             ||target_node_output_adjoint.extent(1)
                 !=static_cast<std::size_t>(output_dimension_)
-            ||source_node_input_adjoint.extent(0)
-                !=source_node_values.extent(0)
-            ||source_node_input_adjoint.extent(1)
-                !=source_node_values.extent(1)
+            ||(source_node_input_adjoint.data()&&(
+                source_node_input_adjoint.extent(0)!=source_node_values.extent(0)
+                ||source_node_input_adjoint.extent(1)!=source_node_values.extent(1)))
             ||edge_input_2.extent(1)
                 !=static_cast<std::size_t>(input_2_dimension_)
             ||edge_weights.extent(0)!=samples
@@ -778,6 +777,7 @@ bool E3TensorProductKokkosT<Precision>::try_reverse_from_nodes(
                         edge_weights_adjoint(
                             sample,weight_offset+channel)=weight_value;
                     }
+                    if(!source_node_input_adjoint.data()) return;
                     for(int component=0;component<angular_dimension;++component) {
                         const Precision value=input_values[component];
                         if(value!=Precision(0))

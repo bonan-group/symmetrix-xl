@@ -257,8 +257,12 @@ template <typename Scalar>
 void ensure_mh1_pipeline_workspace(Mh1PipelineWorkspaceT<Scalar>& workspace,
     const Mh1PipelineTopology& topology,
     const Mh1PipelineWalkWidths& widths, const std::size_t num_nodes,
-    const std::size_t num_edges)
+    const std::size_t num_edges, std::size_t num_feature_nodes)
 {
+    if (!num_feature_nodes)
+        num_feature_nodes = num_nodes;
+    if (num_feature_nodes < num_nodes)
+        reject("MH1 radial sources must include every owned receiver");
     if (topology.layers == 0 || topology.layers > mh1_pipeline_layer_capacity)
         reject(std::string(reject_prefix) + " topology declares "
             + std::to_string(topology.layers) + " layers but the MH1 packet "
@@ -270,6 +274,7 @@ void ensure_mh1_pipeline_workspace(Mh1PipelineWorkspaceT<Scalar>& workspace,
     const bool sized = same_topology(workspace.topology, topology)
         && same_widths(workspace.widths, widths)
         && workspace.capacity_nodes >= num_nodes
+        && workspace.capacity_feature_nodes >= num_feature_nodes
         && workspace.capacity_edges >= num_edges
         && workspace.sized_tile_mode == workspace.tile_mode
         && workspace.sized_node_state_policy == workspace.node_state_policy
@@ -277,11 +282,12 @@ void ensure_mh1_pipeline_workspace(Mh1PipelineWorkspaceT<Scalar>& workspace,
     workspace.topology = topology;
     workspace.widths = widths;
     workspace.num_nodes = num_nodes;
+    workspace.num_feature_nodes = num_feature_nodes;
     workspace.num_edges = num_edges;
     // The compact graph is the evaluation's active-edge workspace. It is
     // exact-sized (same graph extents reuse it in place; a growing graph
     // reallocates once) and always covers the current candidate list.
-    workspace.compact.ensure(num_nodes, num_edges,
+    workspace.compact.ensure(num_feature_nodes, num_edges,
         (topology.l_max + 1) * (topology.l_max + 1), topology.types);
     // The explicit factored layer-0 scratch grows with the graph exactly like
     // the rest of the workspace and is a no-op unless the route was bound.
@@ -291,6 +297,8 @@ void ensure_mh1_pipeline_workspace(Mh1PipelineWorkspaceT<Scalar>& workspace,
         workspace.slot->num_edges = num_edges;
         return;
     }
+    workspace.capacity_feature_nodes = std::max(
+        workspace.capacity_feature_nodes, num_feature_nodes);
     workspace.capacity_nodes = std::max(workspace.capacity_nodes, num_nodes);
     workspace.capacity_edges = std::max(workspace.capacity_edges, num_edges);
 
@@ -358,7 +366,7 @@ void ensure_mh1_pipeline_workspace(Mh1PipelineWorkspaceT<Scalar>& workspace,
             release_tile(tile.interaction_adjoint);
             release_tile(tile.contracted_adjoint);
             release_tile(tile.up_input_adjoint);
-            scratch.up.reserve(layer_extent(entry.up));
+            scratch.up.reserve(checked_extent({num_feature_nodes, entry.up}, "radial sources"));
             scratch.pre_gate.reserve(layer_extent(entry.pre_gate));
             scratch.interaction_output.reserve(
                 layer_extent(entry.interaction_output));
@@ -489,7 +497,7 @@ void ensure_mh1_pipeline_workspace(Mh1PipelineWorkspaceT<Scalar>& workspace,
         layer_extent(widths.layers[0].layer_input));
     workspace.slot->node_energies.reserve(num_nodes);
     workspace.slot->node_forces.reserve(
-        checked_extent({3u, num_nodes}, "node forces"));
+        checked_extent({3u, num_feature_nodes}, "node forces"));
     // Edge-extent buffers that a stage binding addresses unconditionally keep
     // at least one element: a zero-edge graph still hands the reverse's r
     // stage a non-null directed-forces pointer (the message/r bindings reject
@@ -1365,10 +1373,10 @@ template Mh1PipelineSlotStateT<double> make_mh1_pipeline_slot_state<double>(
 
 template void ensure_mh1_pipeline_workspace<float>(
     Mh1PipelineWorkspaceT<float>&, const Mh1PipelineTopology&,
-    const Mh1PipelineWalkWidths&, std::size_t, std::size_t);
+    const Mh1PipelineWalkWidths&, std::size_t, std::size_t, std::size_t);
 template void ensure_mh1_pipeline_workspace<double>(
     Mh1PipelineWorkspaceT<double>&, const Mh1PipelineTopology&,
-    const Mh1PipelineWalkWidths&, std::size_t, std::size_t);
+    const Mh1PipelineWalkWidths&, std::size_t, std::size_t, std::size_t);
 
 template std::size_t select_mh1_pipeline_tile_rows<float>(
     const Mh1PipelineWorkspaceT<float>&, std::size_t, std::size_t,
