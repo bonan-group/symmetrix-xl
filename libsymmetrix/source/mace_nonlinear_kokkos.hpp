@@ -72,8 +72,21 @@ public:
     std::vector<std::string> available_heads;
     bool is_mh1_family() const { return mh1_family.compatible; }
     // LAMMPS supplies owned rows first, followed by source-only ghosts.
-    // A fixed width lets its communication buffers cover every transition.
-    using HaloRows=Kokkos::View<Precision***,Kokkos::LayoutRight>;
+    // A non-owning facade lets the peer plan pack only boundary rows in
+    // canonical channel order, even for a band-major staged carrier.
+    struct HaloRows {
+        Precision* values;
+        std::size_t nodes, width;
+        bool level_major;
+        Kokkos::View<int*> prefix, within, band;
+
+        KOKKOS_INLINE_FUNCTION
+        Precision& operator()(std::size_t node, std::size_t c) const
+        {
+            return values[level_major ? nodes*prefix(c)+node*band(c)+within(c)
+                                      : node*width+c];
+        }
+    };
     using HaloExchange=std::function<void(bool reverse,HaloRows)>;
     // NVCC takes the address of the method enclosing each extended lambda.
     enum class HaloStep { forward, mask_readout, reverse };
@@ -980,7 +993,6 @@ private:
     MaceMH1FamilyDescriptor mh1_family;
     int mh1_owned_=0;
     HaloExchange mh1_exchange_;
-    HaloRows mh1_halo_rows_;
     std::string mh1_fast_path_rejection;
     ExecutionMode streamed_edges=ExecutionMode::direct;
     Kokkos::DefaultExecutionSpace factorized_execution_space;

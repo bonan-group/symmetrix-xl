@@ -11,6 +11,7 @@ PAIR_SOURCES = (
     "pair_symmetrix_mace_polar_kokkos.cpp",
     "pair_symmetrix_mace_polar_admission.hpp",
     "polar_mesh_mpi.hpp",
+    "mh1_halo_plan.hpp",
 )
 RETIRED_PAIR_SOURCES = (
     "pair_symmetrix_mace.h",

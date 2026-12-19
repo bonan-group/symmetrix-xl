@@ -26,6 +26,7 @@
 #include "error.h"
 #include "force.h"
 #include "kokkos.h"
+#include "polar_mesh_mpi.hpp"
 #include "kokkos_base.h"
 #include "memory.h"
 #include "memory_kokkos.h"
@@ -1306,9 +1307,25 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::coeff_mh1(int narg, char **
   }
   Kokkos::deep_copy(mace_types, h_mace_types);
 
-  comm_forward = mode == "mpi_message_passing" && comm->nprocs > 1
-    ? mace_nonlinear->mh1_halo_width() : 0;
-  comm_reverse = comm_forward;
+  comm_forward = comm_reverse = 0;
+  mh1_halo_.invalidate();
+  mh1_collective_.reset();
+  if (mode == "mpi_message_passing" && comm->nprocs > 1 && mace_nonlinear->mh1_halo_width()) {
+#ifndef MPI_STUBS
+    try {
+      auto transport = std::make_shared<PolarMeshMPI<Precision>>(
+        world, lmp->kokkos && lmp->kokkos->gpu_aware_flag);
+      if (comm->me == 0)
+        utils::logmesg(lmp, "MH-1 halo transport {} ({})\n",
+                       transport->transport_name(), transport->transport_reason());
+      mh1_collective_ = std::move(transport);
+    } catch (const std::exception &exception) {
+      error->one(FLERR, "MH-1 MPI transport initialization failed: {}", exception.what());
+    }
+#else
+    error->all(FLERR, "MH-1 mpi_message_passing requires an MPI build");
+#endif
+  }
 
   for (int i=1; i<atom->ntypes+1; i++)
     for (int j=i; j<atom->ntypes+1; j++)
@@ -1774,8 +1791,8 @@ int PairSymmetrixMACEKokkos<DeviceType, Precision>::checked_comm_value_count(
     std::size_t num_atoms,
     const char *operation)
 {
-  const auto num_LM = static_cast<std::size_t>(mh1_model ? 1 : mace->num_LM);
-  const auto num_channels = static_cast<std::size_t>(mh1_model ? comm_forward : mace->num_channels);
+  const auto num_LM = static_cast<std::size_t>(mace->num_LM);
+  const auto num_channels = static_cast<std::size_t>(mace->num_channels);
   const auto int_max = static_cast<std::size_t>(std::numeric_limits<int>::max());
   if (num_LM == 0 || num_channels == 0 || num_LM > int_max/num_channels) {
     error->one(FLERR,
@@ -1849,8 +1866,8 @@ int PairSymmetrixMACEKokkos<DeviceType, Precision>::pack_forward_comm(int n, int
   Kokkos::deep_copy(device_indices, host_indices);
 
   const auto H1 = this->H1;
-  const int channels = mh1_model ? comm_forward : mace->num_channels;
-  const int row = mh1_model ? channels : mace->num_LM*channels;
+  const int channels = mace->num_channels;
+  const int row = mace->num_LM*channels;
   Kokkos::parallel_for(
     "PairSymmetrixMACEKokkos::pack_forward_comm_host_staged",
     Kokkos::RangePolicy<Kokkos::IndexType<int>>(0, value_count),
@@ -1877,8 +1894,8 @@ int PairSymmetrixMACEKokkos<DeviceType, Precision>::pack_forward_comm_kokkos(
   const auto value_count = checked_comm_value_count(
     static_cast<std::size_t>(n), "forward-pack");
   // The checked packet length permits 32-bit indices with channels fastest.
-  const int channels = mh1_model ? comm_forward : mace->num_channels;
-  const int row = mh1_model ? channels : mace->num_LM*channels;
+  const int channels = mace->num_channels;
+  const int row = mace->num_LM*channels;
   Kokkos::parallel_for(
     "PairSymmetrixMACEKokkos::pack_forward_comm_kokkos",
     Kokkos::RangePolicy<Kokkos::IndexType<int>>(0, value_count),
@@ -1908,8 +1925,8 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::unpack_forward_comm(int n, 
   Kokkos::deep_copy(device_packet, host_packet);
 
   auto H1 = this->H1;
-  const int channels = mh1_model ? comm_forward : mace->num_channels;
-  const int row = mh1_model ? channels : mace->num_LM*channels;
+  const int channels = mace->num_channels;
+  const int row = mace->num_LM*channels;
   Kokkos::parallel_for(
     "PairSymmetrixMACEKokkos::unpack_forward_comm_host_staged",
     Kokkos::RangePolicy<Kokkos::IndexType<int>>(0, static_cast<int>(num_values)),
@@ -1985,8 +2002,8 @@ int PairSymmetrixMACEKokkos<DeviceType, Precision>::pack_reverse_comm(int n, int
   const auto device_packet = Kokkos::subview(
       legacy_comm_packet, std::pair<std::size_t,std::size_t>{0, num_values});
   const auto H1_adj = this->H1_adj;
-  const int channels = mh1_model ? comm_forward : mace->num_channels;
-  const int row = mh1_model ? channels : mace->num_LM*channels;
+  const int channels = mace->num_channels;
+  const int row = mace->num_LM*channels;
   Kokkos::parallel_for(
     "PairSymmetrixMACEKokkos::pack_reverse_comm_host_staged",
     Kokkos::RangePolicy<Kokkos::IndexType<int>>(0, static_cast<int>(num_values)),
@@ -2087,8 +2104,8 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::unpack_reverse_comm(int n, 
   Kokkos::deep_copy(device_packet, host_packet);
 
   auto H1_adj = this->H1_adj;
-  const int channels = mh1_model ? comm_forward : mace->num_channels;
-  const int row = mh1_model ? channels : mace->num_LM*channels;
+  const int channels = mace->num_channels;
+  const int row = mace->num_LM*channels;
   // Each atom appears once in this swap, so each destination has one writer.
   Kokkos::parallel_for(
     "PairSymmetrixMACEKokkos::unpack_reverse_comm_host_staged",
@@ -2130,8 +2147,8 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::unpack_reverse_comm_kokkos(
       static_cast<std::size_t>(n) * stride * sizeof(double);
     return;
   }
-  const int channels = mh1_model ? comm_forward : mace->num_channels;
-  const int row = mh1_model ? channels : mace->num_LM*channels;
+  const int channels = mace->num_channels;
+  const int row = mace->num_LM*channels;
   // Each atom appears once in this swap, so each destination has one writer.
   Kokkos::parallel_for(
     "PairSymmetrixMACEKokkos::unpack_reverse_comm_kokkos",
@@ -3556,23 +3573,22 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::compute_mh1(int eflag, int 
   });
 
   if (distributed) {
+    if (neighbor->ago == 0) mh1_halo_.invalidate();
     mace_nonlinear->set_mh1_halo(owned, [this](bool reverse, auto rows) {
-      Kokkos::fence("MH1 before halo exchange");
-      const double start = platform::walltime();
-      if (reverse) {
-        H1_adj = rows;
-        comm->reverse_comm(this);
-        ++execution_mpi_hidden_state_reverse_calls;
-      } else {
-        H1 = rows;
-        comm->forward_comm(this);
-        ++execution_mpi_hidden_state_forward_calls;
+      if (!mh1_collective_) throw std::logic_error("Missing MH-1 halo transport");
+      const bool timed = execution_timing_enabled != 0.0;
+      if (timed) Kokkos::fence("MH1 before halo exchange");
+      const double start = timed ? platform::walltime() : 0.0;
+      mh1_halo_.exchange(comm, world, *mh1_collective_, atom->nlocal, atom->nghost, reverse, rows);
+      if (reverse) ++execution_mpi_hidden_state_reverse_calls;
+      else ++execution_mpi_hidden_state_forward_calls;
+      if (timed) {
+        Kokkos::fence("MH1 after halo exchange");
+        const double elapsed = platform::walltime() - start;
+        execution_mpi_hidden_state_seconds += elapsed;
+        if (reverse) execution_mpi_hidden_state_reverse_seconds += elapsed;
+        else execution_mpi_hidden_state_forward_seconds += elapsed;
       }
-      Kokkos::fence("MH1 after halo exchange");
-      const double elapsed = platform::walltime() - start;
-      execution_mpi_hidden_state_seconds += elapsed;
-      if (reverse) execution_mpi_hidden_state_reverse_seconds += elapsed;
-      else execution_mpi_hidden_state_forward_seconds += elapsed;
     });
   }
   try {

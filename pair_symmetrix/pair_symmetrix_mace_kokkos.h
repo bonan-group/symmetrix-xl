@@ -44,6 +44,7 @@ PairStyle(symmetrix/mace/float32/kk/host,PairSymmetrixMACEKokkosHostFloat);
 #include "jit_stage_set_native.hpp"
 
 #include "mace_nonlinear_kokkos.hpp"
+#include "mh1_halo_plan.hpp"
 #include "d3_kokkos.hpp"
 
 namespace LAMMPS_NS {
@@ -182,6 +183,8 @@ class PairSymmetrixMACEKokkos : public Pair, public KokkosBase {
   // Read-only installed stage package roots, probed before the user cache.
   std::vector<std::string> stage_package_roots;
   bool mh1_model = false;
+  Mh1HaloPlan<Precision> mh1_halo_;
+  std::shared_ptr<symmetrix::particle_mesh::MeshCollective<Precision>> mh1_collective_;
   double execution_geometry_only_update_count = 0.0;
   double execution_h1_allocation_count = 0.0;
   double execution_mpi_staged_packet_d2h_bytes = 0.0;

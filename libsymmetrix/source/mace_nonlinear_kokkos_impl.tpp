@@ -3275,9 +3275,8 @@ std::size_t MaceBackboneKokkosT<Precision>::mh1_pipeline_fold_phase_count_for_te
     return mh1_pipeline_module_for_testing(stage).mh1_fold_phase_count();
 }
 
-// The staged carrier is band-major. Pack its canonical columns in the
-// same atom-major order as a portable layer, then transpose that map on
-// receipt. Ghost receivers have no edges and contribute no readout seeds.
+// Ghost receivers have no edges and contribute no readout seeds.
+// The exchange consumes ghost adjoints and adds them back to owners.
 template<typename Precision>
 void MaceBackboneKokkosT<Precision>::mh1_transfer(
     const std::size_t layer,const std::size_t nodes,Precision* values,
@@ -3291,46 +3290,17 @@ void MaceBackboneKokkosT<Precision>::mh1_transfer(
     if(!mask&&layer+1==mh1_layer_count()) return;
     const auto& layout=mh1_layer_retained_feature_layout(layer);
     const auto width=static_cast<std::size_t>(layout.width);
-    const auto prefix=layout.level_major_prefix;
-    const auto within=layout.level_major_within;
-    const auto band=layout.level_major_width;
-    using Range=Kokkos::RangePolicy<Kokkos::IndexType<std::size_t>>;
-    if(mask) {
+    const HaloRows rows{values,nodes,width,level_major,layout.level_major_prefix,
+                        layout.level_major_within,layout.level_major_width};
+    if(step==HaloStep::mask_readout) {
+        using Range=Kokkos::RangePolicy<Kokkos::IndexType<std::size_t>>;
         Kokkos::parallel_for("MH1 mask ghost readout",Range(owned*width,nodes*width),
             KOKKOS_LAMBDA(const std::size_t i) {
-                const auto c=i%width;
-                const auto index=level_major
-                    ?nodes*prefix(c)+(i/width)*band(c)+within(c):i;
-                values[index]=Precision(0);
+                rows(i/width,i%width)=Precision(0);
             });
         return;
     }
-    const auto stride=static_cast<std::size_t>(mh1_halo_width());
-    if(mh1_halo_rows_.extent(0)<nodes)
-        mh1_halo_rows_=HaloRows("MH1 halo rows",nodes,1,stride);
-    auto rows=mh1_halo_rows_;
-    const bool reverse=step==HaloStep::reverse;
-    Kokkos::parallel_for("MH1 pack halo",Range(0,nodes*stride),
-        KOKKOS_LAMBDA(const std::size_t i) {
-            const auto c=i%stride;
-            const auto node=i/stride;
-            Precision value=0;
-            if(c<width&&(reverse||node<owned)) {
-                const auto index=level_major
-                    ?nodes*prefix(c)+node*band(c)+within(c):node*width+c;
-                value=values[index];
-            }
-            rows(node,0,c)=value;
-        });
-    mh1_exchange_(reverse,rows);
-    Kokkos::parallel_for("MH1 unpack halo",Range(0,nodes*width),
-        KOKKOS_LAMBDA(const std::size_t i) {
-            const auto c=i%width;
-            const auto node=i/width;
-            const auto index=level_major
-                ?nodes*prefix(c)+node*band(c)+within(c):i;
-            values[index]=reverse&&node>=owned?Precision(0):rows(node,0,c);
-        });
+    mh1_exchange_(step==HaloStep::reverse,rows);
 }
 
 template<typename Precision>

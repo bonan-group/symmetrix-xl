@@ -91,6 +91,8 @@ ln -sfn -- "$script_dir/pair_symmetrix_mace_kokkos.cpp" \
     "$lammps_dir/src/KOKKOS/pair_symmetrix_mace_kokkos.cpp"
 ln -sfn -- "$script_dir/polar_mesh_mpi.hpp" \
     "$lammps_dir/src/KOKKOS/polar_mesh_mpi.hpp"
+ln -sfn -- "$script_dir/mh1_halo_plan.hpp" \
+    "$lammps_dir/src/KOKKOS/mh1_halo_plan.hpp"
 ln -sfn -- "$script_dir/pair_symmetrix_mace_polar_admission.hpp" \
     "$lammps_dir/src/KOKKOS/pair_symmetrix_mace_polar_admission.hpp"
 ln -sfn -- "$script_dir/pair_symmetrix_mace_polar_kokkos.h" \

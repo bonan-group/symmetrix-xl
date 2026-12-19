@@ -974,6 +974,15 @@ run 4
         )
         assert code == 0, log[-4000:]
         assert ("Activated MH1 stage set" in log) == (route == "staged")
+        transports = re.findall(r"MH-1 halo transport (\S+) \(", log)
+        if ranks > 1 and depth > 1:
+            assert len(transports) == 1
+            assert transports[0] in {"host-staged-mpi", "gpu-aware-mpi", "nccl"}
+            requested = os.environ.get("SYMMETRIX_MPI_TRANSPORT", "auto")
+            if requested != "auto":
+                assert transports[0] == requested
+        else:
+            assert not transports
         rows = np.asarray(_thermo_rows(log, columns=8))
         assert rows.shape == (5, 8)
         if route == "staged":

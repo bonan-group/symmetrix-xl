@@ -26,6 +26,7 @@ PairStyle(symmetrix/mace/polar/float32/kk/device,PairSymmetrixMACEPolarKokkosDev
 
 #include "jit_stage_set_native.hpp"
 #include "mace_polar_consumer.hpp"
+#include "mh1_halo_plan.hpp"
 #include "pair_symmetrix_mace_polar_admission.hpp"
 
 #include <array>
@@ -41,16 +42,6 @@ class PairSymmetrixMACEPolarKokkos : public Pair, public KokkosBase {
   explicit PairSymmetrixMACEPolarKokkos(class LAMMPS *);
   ~PairSymmetrixMACEPolarKokkos() override;
 
-  int pack_forward_comm(int,int*,double*,int,int*) override;
-  int pack_forward_comm_kokkos(int,DAT::tdual_int_1d,DAT::tdual_double_1d&,int,int*) override;
-  void unpack_forward_comm(int,int,double*) override;
-  void unpack_forward_comm_kokkos(int,int,DAT::tdual_double_1d&) override;
-  int pack_reverse_comm(int,int,double*) override;
-  int pack_reverse_comm_kokkos(int,int,DAT::tdual_double_1d&) override;
-  void unpack_reverse_comm(int,int*,double*) override;
-  void unpack_reverse_comm_kokkos(int,DAT::tdual_int_1d,DAT::tdual_double_1d&) override;
-  // NVCC requires public access to the enclosing extended-lambda method.
-  int halo_packet(int n,int first,const int *list,double *buf,bool pack,bool host);
   void compute(int,int) override;
   void settings(int,char **) override;
   void coeff(int,char **) override;
@@ -62,11 +53,9 @@ class PairSymmetrixMACEPolarKokkos : public Pair, public KokkosBase {
   void allocate();
 
  private:
-  using HaloRows=Kokkos::View<Precision***,Kokkos::LayoutRight>;
-  HaloRows halo_rows_;
+  Mh1HaloPlan<Precision> halo_plan_;
   bool distributed_=false;
   std::shared_ptr<symmetrix::particle_mesh::MeshCollective<Precision>> collective_;
-  void exchange_mh1_halo(bool reverse,HaloRows rows);
   using Consumer=symmetrix::mace_polar::MacePolarConsumerT<Precision>;
 
   symmetrix::stagebundle::NativeStageSet prepare_staged_set(
