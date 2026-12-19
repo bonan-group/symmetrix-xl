@@ -307,7 +307,7 @@ def mh1_packet_extents(contract: Mapping[str, Any]) -> dict[str, Any]:
             hidden = int(linear0["dimensions"]["output"])
             has_mid = "linear_mid" in readout
             readout_parameters = (
-                2 * readout_cn * hidden
+                depth * readout_cn * hidden
                 + int(extents["types"]) * hidden
                 + (hidden * hidden + hidden if has_mid else 0)
                 + hidden
@@ -464,7 +464,7 @@ def _folded_coefficient_count(product: Mapping[str, Any], name: str) -> int:
         # weights_max carries shape [elements, parameters, channels].
         element_count = weights_max["shape"][0]
         width = 2 * output_block[1] + 1
-        terms: set[tuple[int, tuple[int, ...]]] = set()
+        terms: set[tuple[int, int, tuple[int, ...]]] = set()
         for degree in range(1, correlation + 1):
             u = u_tensors[degree - 1]
             shape = u.get("shape") if isinstance(u, Mapping) else None
@@ -493,7 +493,7 @@ def _folded_coefficient_count(product: Mapping[str, Any], name: str) -> int:
                         for axis in range(degree - 1, -1, -1):
                             angular_indices[axis] = remainder % angular
                             remainder //= angular
-                        terms.add((degree, tuple(sorted(angular_indices))))
+                        terms.add((component, degree, tuple(sorted(angular_indices))))
         total += len(terms) * element_count * channels
     return total
 
@@ -599,7 +599,7 @@ def mh1_model_extents(model_data: Mapping[str, Any]) -> dict[str, Any]:
             # the native reducer refuses a plain class that carries one.
             has_mid = readout.get("class") == "NonLinearBiasReadoutBlock"
             readout_parameters = (
-                2 * readout_cn * hidden
+                depth * readout_cn * hidden
                 + int(extents["types"]) * hidden
                 + (hidden * hidden + hidden if has_mid else 0)
                 + hidden

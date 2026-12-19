@@ -629,13 +629,13 @@ json product_descriptor(
     }
     if (!input_ok)
         throw std::invalid_argument(name + " input irreps are outside the MH-1 support matrix");
-    // Admissible product-output patterns. An interior layer keeps the l=0/1
+    // Admissible product-output patterns. Interior MH-1 layers keep the l=0/1
     // node features; the final MH-1 layer collapses them to one even scalar;
-    // the polar keep-last policy retains the features through l=1 (optionally
-    // l=2) and lets the final readout map them to a scalar — the same policy
+    // the Polar policy retains every product through l=1 (optionally
+    // l=2) except for its single scalar layer — the same policy
     // the whole-module node program applies (`MaceMH1FinalOutputPolicy`).
     std::vector<std::vector<std::pair<long long, long long>>> admissible;
-    if (last && keep_last) {
+    if (keep_last && !(last && index == 0)) {
         admissible.push_back({{channels, 0}, {channels, 1}});
         admissible.push_back({{channels, 0}, {channels, 1}, {channels, 2}});
     } else if (last) {
@@ -1354,7 +1354,7 @@ Mh1Projection project_mh1_model(const json& model)
                          * layer.product.at("dimensions")
                                .at("channels").get<long long>();
                  const json& stage = model.at("native_tree_stage")
-                     .at("stages").at(index == 0 ? "M0" : "M1");
+                     .at("stages").at("M" + std::to_string(index));
                  const json& weights = stage.at("weights");
                  return tree_species
                      * stage.at("num_m").get<long long>()
@@ -1940,7 +1940,7 @@ mh0::StageSetResolution resolve_mh1_stage_set(
                         "MH1 native_tree_stage requires string 'plan_order'");
                 const json& stages = declaration.at("stages");
                 const json& tree = stages.at(
-                    spec.layer == 0 ? "M0" : "M1");
+                    "M" + std::to_string(spec.layer));
                 validate_native_tree_plan(
                     tree, declaration.at("plan_order").get<std::string>(),
                     spec.layer);

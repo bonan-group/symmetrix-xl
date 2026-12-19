@@ -4351,6 +4351,13 @@ void MaceBackboneKokkosT<Precision>::prepare_mh1_pipeline_walk_plan(
             // segments, restored from the model's own serialized weights.
             {
                 prepare_execution_mh1_node_runtime_parameters();
+                nlohmann::json model_json_local;
+                const nlohmann::json* model_json=&mh1_model_json_;
+                if(model_json->is_null()) {
+                    model_json_local=mh1_read_model_json(mh1_model_filename_);
+                    model_json=&model_json_local;
+                }
+                const auto& declaration=model_json->at("native_tree_stage");
                 for(std::size_t layer=0;layer<plan.topology.layers;
                     ++layer) {
                     const auto& runtime=
@@ -4433,14 +4440,8 @@ void MaceBackboneKokkosT<Precision>::prepare_mh1_pipeline_walk_plan(
                         "h"+std::to_string(layer)+".density_scale");
                     assign_field(6,std::vector<Precision>{interaction.alpha,
                         static_cast<Precision>(density_scale.at(0))});
-                    nlohmann::json model_json_local;
-                    const nlohmann::json* model_json=&mh1_model_json_;
-                    if(model_json->is_null()) {
-                        model_json_local=mh1_read_model_json(mh1_model_filename_);
-                        model_json=&model_json_local;
-                    }
-                    const auto& declaration=model_json->at("native_tree_stage");
-                    const auto& tree=declaration.at("stages").at(layer==0?"M0":"M1");
+                    const auto& tree=declaration.at("stages").at(
+                        "M"+std::to_string(layer));
                     const auto& weights=tree.at("weights");
                     auto& tree_weights=plan.product_tree_weights[layer];
                     tree_weights.clear();
