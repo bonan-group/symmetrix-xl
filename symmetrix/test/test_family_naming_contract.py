@@ -95,11 +95,13 @@ NATIVE_UNPREFIXED = frozenset(
         "jit_artifact_prepare.hpp",
         "jit_codegen_core.cpp",
         "jit_codegen_core.hpp",
+        "jit_cuda_schedule_tuner.hpp",
         "jit_device_plugin_launch_grid.hpp",
         "jit_host_policy.cpp",
         "jit_host_policy.hpp",
         "jit_process.cpp",
         "jit_process.hpp",
+        "jit_schedule_cache.hpp",
         "jit_stage_cache.cpp",
         "jit_stage_cache.hpp",
         "residency_launch_grid.hpp",
@@ -188,6 +190,8 @@ NATIVE_UNPREFIXED = frozenset(
         "plan_candidate_space.hpp",
         "radial_function_set_kokkos.cpp",
         "radial_function_set_kokkos.hpp",
+        # Immutable table retention and eviction are shared by MH0 and MH1.
+        "radial_table_cache.hpp",
         "sha256.hpp",
         # Batched simulation driver shared across model families.
         "simulation.cpp",
