@@ -3352,9 +3352,6 @@ MaceBackboneKokkosT<Precision>::execute_mh1_pipeline_forward(
             using namespace symmetrix::mh1_pipeline;
             const std::size_t depth=workspace.topology.layers;
             const std::size_t nodes=graph.num_nodes;
-            if(depth==3&&workspace.tile_mode==Mh1PipelineTileMode::tiled)
-                throw std::invalid_argument(
-                    "The three-layer MH1 product fold requires untiled execution.");
             const auto generation=mh1_pipeline_bundle_generation_;
             auto report=begin_mh1_pipeline_forward(
                 workspace,graph,embedding,tables,mh1_stage_timing_enabled_);

@@ -1657,7 +1657,10 @@ void execute_mh1_pipeline_reverse_fold(
                 + std::to_string(expected_tiles) + " tiles for "
                 + std::to_string(nodes) + " nodes");
     }
-    if (tiled) {
+    // The second fold emits a product seed. Its inputs and outputs stay
+    // resident on the full graph under every tile policy. Only the first
+    // fold uses the tiled two-source join with the readout seed.
+    if (tiled && fold.layer == 1) {
         // Tiled arm (host and device): one artifact launch per tile. The h1
         // reverse artifact's fold twin runs the `linear_up` transpose and the
         // join inside the artifact (R15: the untiled fold arm below is
