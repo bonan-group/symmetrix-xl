@@ -434,6 +434,8 @@ def test_polar_tile_v4_energy_only_then_full_and_state_change(polar_model):
     # Energy-only pass (no Pass 2 rematerialization needed)
     ref.calculate(atoms, properties=["energy"])
     t4.calculate(atoms, properties=["energy"])
+    assert t4.polar_electrostatics_diagnostics["reverse_executed"] is False
+    assert t4.polar_electrostatics_diagnostics["seeded_backbone_evaluation_count"] == 0
     _assert_close(
         t4.results["energy"],
         ref.results["energy"],
@@ -594,3 +596,118 @@ def test_mh1_tile_v4_fail_closed_runtime_guards(tmp_path_factory):
     # evaluate_batch refuses tile-v4
     with pytest.raises((ValueError, RuntimeError, NotImplementedError)):
         calc.evaluate_batch([atoms, atoms], properties=["energy", "forces"])
+
+
+def test_mh1_and_polar_tile_v4_zero_edge_isolated_atoms(tmp_path_factory):
+    """Single atom and widely separated atoms (M=0 edges) match untiled staged."""
+    _require_staged_backend("MACE_Nonlinear")
+    _require_staged_backend("MACE_Polar")
+    mh1_path = _resolve_mh1_model(2, tmp_path_factory)
+    polar_path = _resolve_polar_model("M", tmp_path_factory)
+    z0, z1 = _model_two_species(mh1_path)
+
+    zero_edge_cases = [
+        Atoms(numbers=[z0], positions=[[0.0, 0.0, 0.0]], pbc=False),
+        Atoms(
+            numbers=[z0, z1],
+            positions=[[0.0, 0.0, 0.0], [20.0, 0.0, 0.0]],
+            pbc=False,
+        ),
+    ]
+    for atoms in zero_edge_cases:
+        ref_mh1 = symmetrix.Symmetrix(
+            str(mh1_path), dtype="float64", execution_pipeline="staged"
+        )
+        t4_mh1 = symmetrix.Symmetrix(
+            str(mh1_path),
+            dtype="float64",
+            execution_pipeline="staged",
+            execution_staged={"tile_mode": "tile-v4", "tile_atoms": 1},
+        )
+        ref_mh1.calculate(atoms, properties=["energy", "forces"])
+        t4_mh1.calculate(atoms, properties=["energy", "forces"])
+        _assert_close(
+            t4_mh1.results["energy"],
+            ref_mh1.results["energy"],
+            tol=1e-10,
+            label="mh1 m0 E",
+        )
+        _assert_close(
+            t4_mh1.results["forces"],
+            ref_mh1.results["forces"],
+            tol=1e-10,
+            label="mh1 m0 F",
+        )
+
+        ref_pol = symmetrix.Symmetrix(
+            str(polar_path),
+            dtype="float64",
+            execution_pipeline="staged",
+            polar_electrostatics="realspace",
+        )
+        t4_pol = symmetrix.Symmetrix(
+            str(polar_path),
+            dtype="float64",
+            execution_pipeline="staged",
+            polar_electrostatics="realspace",
+            execution_staged={"tile_mode": "tile-v4", "tile_atoms": 1},
+        )
+        ref_pol.calculate(atoms, properties=["energy", "forces", "stress", "dipole"])
+        t4_pol.calculate(atoms, properties=["energy", "forces", "stress", "dipole"])
+        for key in ("energy", "forces", "stress", "dipole"):
+            _assert_close(
+                t4_pol.results[key],
+                ref_pol.results[key],
+                tol=1e-10,
+                label=f"polar m0 {key}",
+            )
+
+
+def test_polar_tile_v4_selective_property_combinations(tmp_path_factory):
+    """Dipole-only skips Pass 2; isolated stress-only returns zero without reverse."""
+    _require_staged_backend("MACE_Polar")
+    polar_path = _resolve_polar_model("M", tmp_path_factory)
+    species = _model_two_species(polar_path)
+    periodic = _make_skewed_periodic(species)
+    isolated = _make_isolated_cluster(species)
+
+    ref_p = symmetrix.Symmetrix(
+        str(polar_path),
+        dtype="float64",
+        execution_pipeline="staged",
+        polar_electrostatics="direct_reciprocal",
+    )
+    t4_p = symmetrix.Symmetrix(
+        str(polar_path),
+        dtype="float64",
+        execution_pipeline="staged",
+        polar_electrostatics="direct_reciprocal",
+        execution_staged={"tile_mode": "tile-v4", "tile_atoms": 4},
+    )
+    ref_p.calculate(periodic, properties=["energy", "dipole"])
+    t4_p.calculate(periodic, properties=["energy", "dipole"])
+    assert t4_p.polar_electrostatics_diagnostics["reverse_executed"] is False
+    _assert_close(
+        t4_p.results["energy"],
+        ref_p.results["energy"],
+        tol=1e-10,
+        label="dipole-only E",
+    )
+    _assert_close(
+        t4_p.results["dipole"],
+        ref_p.results["dipole"],
+        tol=1e-10,
+        label="dipole-only D",
+    )
+
+    # Isolated stress-only skips Pass 2 and returns exact zero stress
+    t4_iso = symmetrix.Symmetrix(
+        str(polar_path),
+        dtype="float64",
+        execution_pipeline="staged",
+        polar_electrostatics="realspace",
+        execution_staged={"tile_mode": "tile-v4", "tile_atoms": 3},
+    )
+    t4_iso.calculate(isolated, properties=["energy", "stress"])
+    assert t4_iso.polar_electrostatics_diagnostics["reverse_executed"] is False
+    assert np.all(t4_iso.results["stress"] == 0.0)

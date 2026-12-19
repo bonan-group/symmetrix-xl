@@ -481,23 +481,47 @@ struct MaceBackboneKokkosT<Precision>::Mh1TileV4RuntimeState {
         symmetrix_mh1_tile_v4_detail::record_event(exec, slot_events[slot]);
         slot_event_pending[slot] = true;
     }
+    void wait_all_slots() noexcept
+    {
+        for (std::size_t slot = 0; slot < 2; ++slot) {
+            if (slot_event_pending[slot] && slot_events[slot] != nullptr) {
+                try {
+                    symmetrix_mh1_tile_v4_detail::sync_event(slot_events[slot]);
+                } catch (...) {
+                }
+            }
+            slot_event_pending[slot] = false;
+        }
+    }
     void clear_pending_events() noexcept
     {
         slot_event_pending = {false, false};
     }
     ~Mh1TileV4RuntimeState() noexcept
     {
+        wait_all_slots();
         for (auto& ev : slot_events)
             symmetrix_mh1_tile_v4_detail::destroy_event(ev);
     }
 #else
     void wait_slot(std::size_t) noexcept {}
     void mark_slot(const Kokkos::DefaultExecutionSpace&, std::size_t) noexcept {}
+    void wait_all_slots() noexcept {}
     void clear_pending_events() noexcept {}
 #endif
 
     void reset_device_tile_buffers()
     {
+        wait_all_slots();
+        for (std::size_t slot = 0; slot < 2; ++slot) {
+            pin_feature_types[slot] = {};
+            pin_num_neigh[slot] = {};
+            pin_neigh_indices[slot] = {};
+            pin_neigh_types[slot] = {};
+            pin_xyz[slot] = {};
+            pin_radii[slot] = {};
+            pin_local_to_global[slot] = {};
+        }
         dev_feature_types = {};
         dev_num_neigh = {};
         dev_neigh_indices = {};
@@ -648,6 +672,7 @@ bool MaceBackboneKokkosT<Precision>::maybe_reset_mh1_tile_v4_workspace(
     if (!mh1_tile_v4_workspace_owned_ || tile_shrank || budget_tightened) {
         factorized_execution_space.fence("MH1 tile-v4 workspace reset");
         if (mh1_walk_plan_) {
+            mh1_compact_graph_ = nullptr;
             mh1_walk_plan_->workspace =
                 std::make_shared<
                     symmetrix::mh1_pipeline::Mh1PipelineWorkspaceT<Precision>>();
@@ -1032,6 +1057,15 @@ void MaceBackboneKokkosT<Precision>::mh1_tile_v4_execute_tile(
         bool prev;
         ~RetainGuard() { flag = prev; }
     } retain_guard{retain_layer_features, saved_retain};
+
+    // Defensive guard: ensure no stale batch atom offsets slice tile products.
+    const auto saved_atom_offsets = retained_product_atom_offsets_;
+    retained_product_atom_offsets_ = {};
+    struct AtomOffsetsGuard {
+        std::span<const std::int64_t>& offsets;
+        std::span<const std::int64_t> prev;
+        ~AtomOffsetsGuard() noexcept { offsets = prev; }
+    } offsets_guard{retained_product_atom_offsets_, saved_atom_offsets};
 
     // 6. Execute staged MH1 forward across all T layers on the tile.
     auto forward_report = begin_mh1_pipeline_forward(
@@ -1445,7 +1479,11 @@ MaceBackboneKokkosT<Precision>::compute_mh1_tile_v4_evaluation(
     std::size_t peak_workspace = 0;
     std::size_t total_stage_launches = 0;
 
-    state.clear_pending_events();
+    state.wait_all_slots();
+    struct PendingEventsGuard {
+        Mh1TileV4RuntimeState& s;
+        ~PendingEventsGuard() noexcept { s.wait_all_slots(); }
+    } pending_events_guard{state};
     const auto build_tile_into = [&](const std::size_t t, const std::size_t slot,
                                      const bool allow_par) {
         const std::size_t b = state.partition.tile_offsets[t];
@@ -1719,7 +1757,11 @@ MaceBackboneKokkosT<Precision>::compute_mh1_tile_v4_with_barrier(
 
     // 4. Pass 1: Forward sweep over spatial tiles (scatter owned SR energies
     //    and owned per-layer retained features into global O(N) arrays).
-    state.clear_pending_events();
+    state.wait_all_slots();
+    struct PendingEventsGuard {
+        Mh1TileV4RuntimeState& s;
+        ~PendingEventsGuard() noexcept { s.wait_all_slots(); }
+    } pending_events_guard{state};
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
     if (num_tiles > 1) {
         build_tile_into(0, 0, true);
@@ -1789,7 +1831,7 @@ MaceBackboneKokkosT<Precision>::compute_mh1_tile_v4_with_barrier(
         if (global_seed.extent(0) != num_atoms || global_seed.extent(1) == 0)
             throw std::logic_error(
                 "Polar tile-v4 barrier returned an invalid global product seed.");
-        state.clear_pending_events();
+        state.wait_all_slots();
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
         if (num_tiles > 1) {
             build_tile_into(0, 0, true);

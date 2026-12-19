@@ -53,6 +53,171 @@ std::size_t grow_capacity(
     return std::max(needed, grown);
 }
 
+template <typename ExecutionSpace, typename L2gView, typename SrcView, typename DstView>
+void scatter_tile_v4_node_energies(
+    const ExecutionSpace& execution_space,
+    const int n_own,
+    const L2gView& l2g,
+    const SrcView& src_e,
+    const DstView& dst_e)
+{
+    if (n_own <= 0)
+        return;
+    Kokkos::parallel_for(
+        "tile-v4 scatter tile energies",
+        Kokkos::RangePolicy<ExecutionSpace>(execution_space, 0, n_own),
+        KOKKOS_LAMBDA(const int local) {
+            dst_e(l2g(local)) = src_e(local);
+        });
+}
+
+template <
+    typename ExecutionSpace,
+    typename M0View,
+    typename M1View,
+    typename TypesView,
+    typename WeightsH1View,
+    typename WeightsM1View,
+    typename StagedH2View>
+void reconstruct_tile_v4_les_h2(
+    const ExecutionSpace& execution_space,
+    const int n_own,
+    const int ch,
+    const M0View& m0,
+    const M1View& m1,
+    const TypesView& types,
+    const WeightsH1View& weights_h1,
+    const WeightsM1View& weights_m1,
+    const StagedH2View& staged_h2)
+{
+    if (n_own <= 0 || ch <= 0)
+        return;
+    const std::size_t ch_sz = static_cast<std::size_t>(ch);
+    Kokkos::parallel_for(
+        "tile-v4 reconstruct tile LES H2",
+        Kokkos::RangePolicy<ExecutionSpace, Kokkos::IndexType<std::size_t>>(
+            execution_space, std::size_t(0),
+            static_cast<std::size_t>(n_own) * ch_sz),
+        KOKKOS_LAMBDA(const std::size_t flat) {
+            const int row = static_cast<int>(flat / ch_sz);
+            const int channel = static_cast<int>(flat % ch_sz);
+            const int type = types(row);
+            const int base = row * ch;
+            double value = 0.0;
+            for (int input = 0; input < ch; ++input) {
+                value += static_cast<double>(
+                        weights_h1(type, input * ch + channel))
+                    * static_cast<double>(m0(base + input));
+                value += static_cast<double>(
+                        weights_m1(input * ch + channel))
+                    * static_cast<double>(m1(base + input));
+            }
+            staged_h2(row, channel) = value;
+        });
+}
+
+template <
+    typename ExecutionSpace,
+    typename M0AdjView,
+    typename M1AdjView,
+    typename WeightsH1View,
+    typename WeightsM1View,
+    typename ChargeAdjView,
+    typename G2View,
+    typename W1View,
+    typename TypesView,
+    typename L2gView>
+void inject_tile_v4_les_charge_adjoints(
+    const ExecutionSpace& execution_space,
+    const int n_own,
+    const int ch,
+    const M0AdjView& m0_adj,
+    const M1AdjView& m1_adj,
+    const WeightsH1View& weights_h1,
+    const WeightsM1View& weights_m1,
+    const ChargeAdjView& charge_adj,
+    const G2View& g2,
+    const W1View& w1,
+    const TypesView& types,
+    const L2gView& l2g,
+    const double out_scale)
+{
+    if (n_own <= 0 || ch <= 0)
+        return;
+    using scalar_t = typename M0AdjView::non_const_value_type;
+    const std::size_t ch_sz = static_cast<std::size_t>(ch);
+    Kokkos::parallel_for(
+        "tile-v4 LES inject tile charge adjoints",
+        Kokkos::RangePolicy<ExecutionSpace, Kokkos::IndexType<std::size_t>>(
+            execution_space, std::size_t(0),
+            static_cast<std::size_t>(n_own) * ch_sz),
+        KOKKOS_LAMBDA(const std::size_t flat) {
+            const int row = static_cast<int>(flat / ch_sz);
+            const int channel = static_cast<int>(flat % ch_sz);
+            const int type = types(row);
+            const double seed = out_scale * charge_adj(l2g(row));
+            const int index = row * ch + channel;
+            scalar_t m0_val = m0_adj(index);
+            scalar_t m1_val = m1_adj(index);
+            m0_val += static_cast<scalar_t>(
+                seed * static_cast<double>(w1(channel)));
+            for (int input = 0; input < ch; ++input) {
+                const double h2_seed = seed * g2(row, input);
+                m0_val += static_cast<scalar_t>(
+                    h2_seed * static_cast<double>(
+                        weights_h1(type, channel * ch + input)));
+                m1_val += static_cast<scalar_t>(
+                    h2_seed * static_cast<double>(
+                        weights_m1(channel * ch + input)));
+            }
+            m0_adj(index) = m0_val;
+            m1_adj(index) = m1_val;
+        });
+}
+
+template <
+    typename ExecutionSpace,
+    typename DstEView,
+    typename LrEView,
+    typename DstFView,
+    typename LrFView,
+    typename DstSView,
+    typename LrSView>
+void apply_tile_v4_les_barrier_outputs(
+    const ExecutionSpace& execution_space,
+    const std::size_t num_atoms,
+    const double volume,
+    const DstEView& dst_e,
+    const LrEView& lr_e,
+    const DstFView& dst_f,
+    const LrFView& lr_f,
+    const DstSView& dst_s,
+    const LrSView& lr_s)
+{
+    Kokkos::parallel_for(
+        "tile-v4 LES compose atomic energies",
+        Kokkos::RangePolicy<ExecutionSpace, Kokkos::IndexType<std::size_t>>(
+            execution_space, 0, num_atoms),
+        KOKKOS_LAMBDA(const std::size_t atom) {
+            dst_e(atom) += lr_e(atom);
+        });
+    Kokkos::parallel_for(
+        "tile-v4 LES seed explicit forces",
+        Kokkos::RangePolicy<ExecutionSpace, Kokkos::IndexType<std::size_t>>(
+            execution_space, 0, 3 * num_atoms),
+        KOKKOS_LAMBDA(const std::size_t idx) {
+            dst_f(idx) = lr_f(idx);
+        });
+    if (volume > 0.0) {
+        Kokkos::parallel_for(
+            "tile-v4 LES seed explicit stress",
+            Kokkos::RangePolicy<ExecutionSpace>(execution_space, 0, 9),
+            KOKKOS_LAMBDA(const int c) {
+                dst_s(c) = lr_s(c) / volume;
+            });
+    }
+}
+
 template <typename T>
 void ensure_dev_storage(
     const Kokkos::DefaultExecutionSpace& execution_space,
@@ -450,7 +615,7 @@ void MACEKokkos<Precision>::set_tile_v4_options(
             "tile-v4 tile_atoms must be non-negative (0 selects automatic planning).");
     if (!enabled && (tile_atoms != 0 || memory_budget_bytes != 0))
         throw std::invalid_argument(
-            "tile-v4 tile_atoms and memory_budget_bytes require tile_mode='tile_v4'.");
+            "tile-v4 tile_atoms and memory_budget_bytes require tile_mode='tile-v4'.");
     tile_v4_plan_active = enabled;
     tile_v4_tile_atoms_request = tile_atoms;
     tile_v4_memory_budget_bytes = memory_budget_bytes;
@@ -1641,20 +1806,11 @@ MACEKokkos<Precision>::compute_tile_v4_foundation_pipeline_evaluation(
                 false, n_act, active_edges, empty_offsets);
         }
 
-        // Scatter owned tile site energies into global_node_energies.
-        // Local value copies avoid NVCC nested-lambda capture of outer [&].
-        {
-            const auto l2g = tile_local_to_global;
-            const auto src_e = node_energies;
-            const auto dst_e = global_node_energies;
-            Kokkos::parallel_for(
-                "tile-v4 scatter tile energies",
-                Kokkos::RangePolicy<execution_space_type>(
-                    execution_space, 0, n_own),
-                KOKKOS_LAMBDA(const int local) {
-                    dst_e(l2g(local)) = src_e(local);
-                });
-        }
+        // Scatter owned tile site energies into global_node_energies via
+        // NVCC-safe free helper (no KOKKOS_LAMBDA inside a host lambda).
+        scatter_tile_v4_node_energies(
+            execution_space, n_own, tile_local_to_global,
+            node_energies, global_node_energies);
 
         fold_tile_v4_tile_outputs(
             n_own,
@@ -2097,36 +2253,15 @@ MACELESKokkos<Precision>::compute_tile_v4_les_evaluation(
     };
 
     auto reconstruct_tile_h2 = [&](const int n_own) {
-        const int ch = channels;
-        const std::size_t ch_sz = channels_sz;
-        const auto m0 = this->foundation_pipeline_m0;
-        const auto m1 = this->foundation_pipeline_m1;
-        const auto types = this->execution_prepared_node_types;
-        const auto weights_h1 = this->h1_affine_v4()
-            ? this->H2_weights_for_M0 : this->H2_weights_for_H1;
-        const auto weights_m1 = this->H2_weights_for_M1;
-        auto staged_h2 = les_.staged_h2;
-        Kokkos::parallel_for(
-            "tile-v4 reconstruct tile LES H2",
-            Kokkos::RangePolicy<execution_space_type, Kokkos::IndexType<std::size_t>>(
-                execution_space, std::size_t(0),
-                static_cast<std::size_t>(n_own) * ch_sz),
-            KOKKOS_LAMBDA(const std::size_t flat) {
-                const int row = static_cast<int>(flat / ch_sz);
-                const int channel = static_cast<int>(flat % ch_sz);
-                const int type = types(row);
-                const int base = row * ch;
-                double value = 0.0;
-                for (int input = 0; input < ch; ++input) {
-                    value += static_cast<double>(
-                            weights_h1(type, input * ch + channel))
-                        * static_cast<double>(m0(base + input));
-                    value += static_cast<double>(
-                            weights_m1(input * ch + channel))
-                        * static_cast<double>(m1(base + input));
-                }
-                staged_h2(row, channel) = value;
-            });
+        reconstruct_tile_v4_les_h2(
+            execution_space, n_own, channels,
+            this->foundation_pipeline_m0,
+            this->foundation_pipeline_m1,
+            this->execution_prepared_node_types,
+            this->h1_affine_v4()
+                ? this->H2_weights_for_M0 : this->H2_weights_for_H1,
+            this->H2_weights_for_M1,
+            les_.staged_h2);
     };
 
     auto measure_tile_workspace = [&]() -> std::size_t {
@@ -2143,46 +2278,19 @@ MACELESKokkos<Precision>::compute_tile_v4_les_evaluation(
     auto inject_charge_adjoints = [&](const int n_own) {
         if (!les_.charge_adjoint_accumulation_enabled)
             return;
-        const int ch = channels;
-        const std::size_t ch_sz = channels_sz;
-        auto m0_adj = this->foundation_pipeline_m0_scalar_adj;
-        auto m1_adj = this->foundation_pipeline_m1_adj;
-        const auto weights_h1 = this->h1_affine_v4()
-            ? this->H2_weights_for_M0 : this->H2_weights_for_H1;
-        const auto weights_m1 = this->H2_weights_for_M1;
-        const auto charge_adj = les_.charge_adjoints;
-        const auto g2 = les_.charge_readout_2_gradient;
-        const auto w1 = les_.readout_1_weights;
-        const auto types = this->execution_prepared_node_types;
-        const auto l2g = tile_local_to_global;
-        const double out_scale = les_.parameters->output_scale;
-        Kokkos::parallel_for(
-            "tile-v4 LES inject tile charge adjoints",
-            Kokkos::RangePolicy<execution_space_type, Kokkos::IndexType<std::size_t>>(
-                execution_space, std::size_t(0),
-                static_cast<std::size_t>(n_own) * ch_sz),
-            KOKKOS_LAMBDA(const std::size_t flat) {
-                const int row = static_cast<int>(flat / ch_sz);
-                const int channel = static_cast<int>(flat % ch_sz);
-                const int type = types(row);
-                const double seed = out_scale * charge_adj(l2g(row));
-                const int index = row * ch + channel;
-                Precision m0_val = m0_adj(index);
-                Precision m1_val = m1_adj(index);
-                m0_val += static_cast<Precision>(
-                    seed * static_cast<double>(w1(channel)));
-                for (int input = 0; input < ch; ++input) {
-                    const double h2_seed = seed * g2(row, input);
-                    m0_val += static_cast<Precision>(
-                        h2_seed * static_cast<double>(
-                            weights_h1(type, channel * ch + input)));
-                    m1_val += static_cast<Precision>(
-                        h2_seed * static_cast<double>(
-                            weights_m1(channel * ch + input)));
-                }
-                m0_adj(index) = m0_val;
-                m1_adj(index) = m1_val;
-            });
+        inject_tile_v4_les_charge_adjoints(
+            execution_space, n_own, channels,
+            this->foundation_pipeline_m0_scalar_adj,
+            this->foundation_pipeline_m1_adj,
+            this->h1_affine_v4()
+                ? this->H2_weights_for_M0 : this->H2_weights_for_H1,
+            this->H2_weights_for_M1,
+            les_.charge_adjoints,
+            les_.charge_readout_2_gradient,
+            les_.readout_1_weights,
+            this->execution_prepared_node_types,
+            tile_local_to_global,
+            les_.parameters->output_scale);
     };
 
     auto run_global_electrostatic_barrier = [&]() {
@@ -2198,35 +2306,11 @@ MACELESKokkos<Precision>::compute_tile_v4_les_evaluation(
         les_.strain_derivative = lr_result.strain_derivative;
         Kokkos::deep_copy(execution_space, les_.energy_host, les_.energy_device);
 
-        const auto dst_e = global_node_energies;
-        const auto lr_e = les_.atomic_energies;
-        Kokkos::parallel_for(
-            "tile-v4 LES compose atomic energies",
-            Kokkos::RangePolicy<execution_space_type, Kokkos::IndexType<std::size_t>>(
-                execution_space, 0, num_atoms),
-            KOKKOS_LAMBDA(const std::size_t atom) {
-                dst_e(atom) += lr_e(atom);
-            });
-        const auto dst_f = global_atom_forces;
-        const auto lr_f = les_.explicit_forces;
-        Kokkos::parallel_for(
-            "tile-v4 LES seed explicit forces",
-            Kokkos::RangePolicy<execution_space_type, Kokkos::IndexType<std::size_t>>(
-                execution_space, 0, 3 * num_atoms),
-            KOKKOS_LAMBDA(const std::size_t idx) {
-                dst_f(idx) = lr_f(idx);
-            });
-        const double vol = volume;
-        if (vol > 0.0) {
-            const auto dst_s = global_stress;
-            const auto lr_s = les_.strain_derivative;
-            Kokkos::parallel_for(
-                "tile-v4 LES seed explicit stress",
-                Kokkos::RangePolicy<execution_space_type>(execution_space, 0, 9),
-                KOKKOS_LAMBDA(const int c) {
-                    dst_s(c) = lr_s(c) / vol;
-                });
-        }
+        apply_tile_v4_les_barrier_outputs(
+            execution_space, num_atoms, volume,
+            global_node_energies, les_.atomic_energies,
+            global_atom_forces, les_.explicit_forces,
+            global_stress, les_.strain_derivative);
     };
 
     if (single_tile_eligible) {

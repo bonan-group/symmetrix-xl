@@ -1051,7 +1051,7 @@ MacePolarKokkosT<Precision>::evaluate_tile_v4(
         const std::size_t polar_fallback_before=
             chain.e3linear_diagnostics().fallback_count;
         const std::size_t polar_reverse_before=chain.resident_reverse_count();
-        const bool reverse=request.include_forces||request.include_stress;
+        const bool reverse=request.include_forces||need_backbone_stress;
         const std::size_t feature_dim=
             static_cast<std::size_t>(chain.contract().node_feature_dimension);
         std::vector<int> node_graph_index(nodes,0);

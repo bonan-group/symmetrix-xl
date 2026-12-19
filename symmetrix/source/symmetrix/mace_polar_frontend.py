@@ -268,7 +268,7 @@ class MacePolarFrontendAdapter:
             total_charge=[float(graph_inputs["total_charge"])],
             total_spin=[float(graph_inputs["total_spin"])],
             external_potential=np.asarray([[0.0, *electric_field]], dtype=np.float64),
-            include_forces=bool({"forces", "stress"} & requested),
+            include_forces="forces" in requested,
             include_stress="stress" in requested,
             include_dipole="dipole" in requested,
             polar_electrostatics=calculator.polar_electrostatics,
@@ -283,6 +283,7 @@ class MacePolarFrontendAdapter:
             for key in cls._DIAGNOSTIC_KEYS
             if key in native_result
         }
+        calculator._refresh_diagnostics()
         results: dict[str, object] = {}
         if "energy" in requested:
             results["energy"] = float(native_result["energy"])

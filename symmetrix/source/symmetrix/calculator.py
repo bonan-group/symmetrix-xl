@@ -8384,6 +8384,13 @@ class Symmetrix(Calculator):
     def _calculate_staged_tile_v4_mh1(self, atoms, properties):
         """Evaluate staged MH1 (1L/2L/3L) via tile-v4 spatial-tile streaming."""
 
+        if getattr(self.evaluator, "factorized_observer_enabled", False) or getattr(
+            self.evaluator, "execution_parameter_gradients_enabled", False
+        ):
+            raise ValueError(
+                "MH1 tile-v4 does not support factorized observers or "
+                "parameter gradients."
+            )
         positions, node_types, cell, pbc, eval_volume = self._tile_v4_inputs(
             atoms, properties
         )
@@ -8817,7 +8824,7 @@ class Symmetrix(Calculator):
             and self.execution_tile_mode == "tile-v4"
         ):
             self.results = self._calculate_staged_tile_v4_mh1(
-                self.atoms, evaluation_properties
+                self.atoms, requested_properties
             )
             self._publish_correction_results(requested_properties)
             return
@@ -8827,8 +8834,15 @@ class Symmetrix(Calculator):
             and self.execution_tile_mode == "tile-v4"
             and family_frontend_adapter is not None
         ):
+            if getattr(self.evaluator, "factorized_observer_enabled", False) or getattr(
+                self.evaluator, "execution_parameter_gradients_enabled", False
+            ):
+                raise ValueError(
+                    "Polar tile-v4 does not support factorized observers or "
+                    "parameter gradients."
+                )
             self.results = family_frontend_adapter.evaluate_tile_v4(
-                self, self.atoms, evaluation_properties
+                self, self.atoms, requested_properties
             )
             self._publish_correction_results(requested_properties)
             return
