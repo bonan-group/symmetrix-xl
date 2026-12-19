@@ -7710,7 +7710,9 @@ void MaceBackboneKokkosT<Precision>::compute_prepared_positions_with_consumer(
             const double clamp=distance>=cutoff?cutoff/distance:1.0;
             for(int component=0;component<3;++component)
                 xyz(3*edge+component)=clamp*vector[component];
-            distances(edge)=clamp*distance;
+            // Multiplication by the scale can round below the strict spline
+            // cutoff and re-enable an edge from the neighbor-list skin.
+            distances(edge)=distance>=cutoff?cutoff:distance;
         });
 
     compute_node_energies_forces(

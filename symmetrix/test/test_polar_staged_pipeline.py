@@ -826,6 +826,40 @@ def test_the_seam_resolves_the_stage_set_the_family_mounts(staged_polar):
     assert produced == expected
 
 
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+def test_whole_module_excludes_rounded_skin_distance(staged_polar, dtype):
+    """A retained candidate must stay inactive even after direction rescaling."""
+    path, _, _ = staged_polar
+    atoms = _atoms()
+    atoms.cell = [12.0] * 3
+    atoms.positions = [[0.0, 0.0, 0.0], [1.5, 0.2, 0.1], [4.27, 0.0, 0.0]]
+    # The fixture cuts off at 4 Å. Rescaling the inactive edge's length
+    # with (4 / 4.27) * 4.27 gives the double immediately below 4.
+    properties = ["energy", "forces", "stress", "dipole"]
+    reference, retained = (
+        _calculate(
+            path,
+            staged=False,
+            dtype=dtype,
+            properties=properties,
+            atoms=atoms.copy(),
+            neighbor_skin=skin,
+        )
+        for skin in (0.0, 0.5)
+    )
+    tolerance = 128 * np.finfo(dtype).eps
+    for key in properties:
+        expected = np.asarray(reference.results[key])
+        np.testing.assert_allclose(
+            retained.results[key],
+            expected,
+            rtol=0,
+            atol=tolerance * max(1.0, np.abs(expected).max()),
+            equal_nan=False,
+            err_msg=key,
+        )
+
+
 @pytest.fixture(scope="module", params=[1, 2, 3])
 def compact_polar_backbone(request, tmp_path_factory):
     _require_staged_admission()
