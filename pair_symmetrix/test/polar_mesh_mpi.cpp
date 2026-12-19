@@ -15,11 +15,60 @@
 namespace {
 
 template <typename Float>
+void check_transport(LAMMPS_NS::PolarMeshMPI<Float>& comm)
+{
+    using Blocks = symmetrix::particle_mesh::MeshBlocks;
+    const int rank = comm.rank();
+    const int size = comm.size();
+    if (rank == 0)
+        std::cout << "MACE Polar PME transport " << comm.transport_name()
+                  << " (" << comm.transport_reason() << ")\n";
+
+    // Include self and a rotating sparse peer with unequal message lengths.
+    Blocks send, recv;
+    send.counts.resize(size);
+    recv.counts.resize(size);
+    send.counts[rank] = 1;
+    send.counts[(rank + 1) % size] = rank + 2;
+    comm.exchange_counts(send.counts.data(), recv.counts.data());
+    const auto layout = [](Blocks& blocks) {
+        int n = 0;
+        for (const int count : blocks.counts) {
+            blocks.offsets.push_back(n);
+            n += count;
+        }
+        return n;
+    };
+    Kokkos::DefaultExecutionSpace exec;
+    Kokkos::View<Float*> send_buffer("send", layout(send));
+    Kokkos::View<Float*> recv_buffer("recv", layout(recv));
+    Kokkos::deep_copy(exec, send_buffer, static_cast<Float>(rank));
+    comm.exchange(exec, send_buffer.data(), send, recv_buffer.data(), recv);
+    const auto host = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), recv_buffer);
+    for (int peer = 0; peer < size; ++peer)
+        for (int i = 0; i < recv.counts[peer]; ++i)
+            if (host(recv.offsets[peer] + i) != static_cast<Float>(peer))
+                throw std::runtime_error("sparse exchange");
+
+    Kokkos::View<double*> graph("graph", 3);
+    Kokkos::deep_copy(exec, graph, static_cast<double>(rank));
+    comm.sum_double_device(exec, graph.data(), 3);
+    comm.sum_device(exec, send_buffer.data(), 1);
+    const auto sums = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), graph);
+    const auto scalar = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), send_buffer);
+    const double expected = 0.5 * size * (size - 1);
+    if (sums(0) != expected || sums(1) != expected || sums(2) != expected ||
+        scalar(0) != expected)
+        throw std::runtime_error("device allreduce");
+}
+
+template <typename Float>
 void compare_mesh()
 {
     using Workspace = symmetrix::mace_polar::PolarParticleMeshWorkspaceT<Float>;
     auto comm = std::make_shared<LAMMPS_NS::PolarMeshMPI<Float>>(MPI_COMM_WORLD);
     if (comm->size() < 2) throw std::runtime_error("Requires multiple MPI ranks");
+    check_transport(*comm);
     Workspace serial({}, 1, 1, 2, 2), distributed({}, 1, 1, 2, 2);
     distributed.neutral_workspace().set_collective(comm);
     const std::array<double, 9> cell{10., 0., 0., 1.5, 9., 0., -0.3, 1.2, 11.};
