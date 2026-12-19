@@ -6470,7 +6470,7 @@ class Symmetrix(Calculator):
                     + ", ".join(missing)
                 )
             stage_requests = []
-            for stage in mh1_pipeline_artifact_stages():
+            for stage in mh1_pipeline_artifact_stages(packet_extents["layers"]):
                 record = dict(prepared["stages"][stage])
                 record.setdefault(
                     "artifact_sha256",
@@ -6547,7 +6547,9 @@ class Symmetrix(Calculator):
         from .mh1_pipeline_topology import mh1_pipeline_artifact_stages
 
         self._mh1_pipeline_prepared = _pipeline_artifacts.admitted_mh1_artifacts(
-            mh1_pipeline_artifact_stages(), prepared["stages"], cache_root=None
+            mh1_pipeline_artifact_stages(packet_extents["layers"]),
+            prepared["stages"],
+            cache_root=None,
         )
         self._mh1_pipeline_packet_extents = packet_extents
         self._retire_mh1_session()

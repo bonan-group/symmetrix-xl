@@ -52,7 +52,7 @@ from .mh1_pipeline_stages import (
     model_stage_topology,
     render_mh1_pipeline_stage,
 )
-from .mh1_pipeline_topology import mh1_pipeline_sequence_version
+from .mh1_pipeline_topology import mh1_pipeline_identity, mh1_pipeline_sequence_version
 from .pipeline_target import derive_target, target_environment
 from .pipeline_targets import is_cuda_stage_target, is_gfx_stage_target
 
@@ -545,15 +545,23 @@ def _mh1_stage_set_policy(
             evaluator, _canonical_fingerprint({"model_file": model_data})
         )
     )
+    depth = len(model_data["interactions"])
+    sequence = mh1_pipeline_sequence_version(depth)
+    identity = mh1_pipeline_identity(depth)
     policy = {
         "target": target,
         "precision": precision,
         "variants": dict(variants),
         "abi_header_path": str(Path(__file__).with_name("mh1_pipeline_abi.h")),
-        "abi": dict(STAGE_ABI),
-        "build_base": {**dict(STAGE_BUILD), "precision": precision},
+        "abi": {**STAGE_ABI, "tag": identity, "version": 2 if depth == 2 else 4},
+        "build_base": {
+            **STAGE_BUILD,
+            "precision": precision,
+            "pipeline": identity,
+            "sequence": sequence,
+        },
         "jit_generation_version": native._required_jit_generation_version(),
-        "sequence_version": mh1_pipeline_sequence_version(),
+        "sequence_version": sequence,
         "source_content_sha256": native_digest,
         "native_source_content_sha256": _native_bridge_sha256(evaluator, native_digest),
         "generator_closure_sha256": generator_closure_sha256(),

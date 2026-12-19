@@ -5,6 +5,7 @@
 #include "jit_host_policy.hpp"
 #include "jit_mh1_stage_projector.hpp"
 #include "mh1_pipeline_sequence.hpp"
+#include "mh1_pipeline_packet.hpp"
 
 #include <fstream>
 #include <iterator>
@@ -68,7 +69,8 @@ std::string sequence_version_for(
     const std::string& pipeline, const nlohmann::json& model)
 {
     if (pipeline == "mh1")
-        return std::string(mh1_pipeline::mh1_pipeline_sequence_version);
+        return std::string(mh1_pipeline::mh1_pipeline_sequence_version_for(
+            model.at("interactions").size()));
     return model.value("num_interactions", 2LL) == 1
         ? std::string("angular-slabs-single-layer-v1")
         : std::string("angular-slabs-v1");
@@ -155,6 +157,13 @@ NativeStageSet prepare_native_stage_set(const NativeStageSetRequest& request)
     policy.abi = build_abi(request.pipeline);
     policy.build_base = build_base(
         request.pipeline, request.precision, sequence_version, request.profile);
+    if (request.pipeline == "mh1") {
+        const std::string identity(mh1_pipeline::mh1_pipeline_identity_for(
+            model.at("interactions").size()));
+        policy.abi["tag"] = identity;
+        if (model.at("interactions").size() != 2) policy.abi["version"] = 4;
+        policy.build_base["pipeline"] = identity;
+    }
     policy.generation = request.generation.value_or(
         static_cast<long long>(codegen::jit_generation_version));
     policy.sequence_version = sequence_version;

@@ -540,7 +540,7 @@ def _prepare_mh1_module(
     return [MH1_CONTRACT_KEY], [Path(result.artifact_path)]
 
 
-def _mh1_pending_slots(prepared_stages: set[str]) -> list[dict[str, Any]]:
+def _mh1_pending_slots(prepared_stages: set[str], layers: int) -> list[dict[str, Any]]:
     """Sequence v3 slots without a prepared artifact, in sequence order.
 
     The ``e`` slot is a native interlude by design and is reported as
@@ -552,7 +552,7 @@ def _mh1_pending_slots(prepared_stages: set[str]) -> list[dict[str, Any]]:
     from .mh1_pipeline_topology import mh1_pipeline_sequence_manifest
 
     pending: list[dict[str, Any]] = []
-    for slot in mh1_pipeline_sequence_manifest()["slots"]:
+    for slot in mh1_pipeline_sequence_manifest(layers)["slots"]:
         if slot["stage"] in prepared_stages:
             continue
         pending.append(
@@ -622,7 +622,12 @@ def _prepare_mh1_stages(
     stages = [stage for stage in stage_order(model_data) if stage in prepared]
     artifacts = [Path(prepared[stage]["path"]) for stage in stages]
     variants = {stage: prepared[stage]["variant"] for stage in stages}
-    return stages, artifacts, variants, _mh1_pending_slots(set(stages))
+    return (
+        stages,
+        artifacts,
+        variants,
+        _mh1_pending_slots(set(stages), len(model_data["interactions"])),
+    )
 
 
 def _plan_prepare(
@@ -688,7 +693,9 @@ def _plan_prepare(
             from .mh1_pipeline_stages import mh1_stage_order
 
             planned_stages = list(mh1_stage_order(model_data))
-            pending_slots = _mh1_pending_slots(set(planned_stages))
+            pending_slots = _mh1_pending_slots(
+                set(planned_stages), len(model_data["interactions"])
+            )
         stage_variants = {stage: stage_variants[stage] for stage in planned_stages}
     else:
         execution_path = "whole-module"

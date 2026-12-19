@@ -507,7 +507,8 @@ int main(int argc, char** argv)
         : fs::absolute(parsed.abi_header);
     const std::string sequence_version =
         parsed.pipeline == "mh1"
-        ? std::string(symmetrix::mh1_pipeline::mh1_pipeline_sequence_version)
+        ? std::string(symmetrix::mh1_pipeline::mh1_pipeline_sequence_version_for(
+            model.at("interactions").size()))
         : model.value("num_interactions", 2LL) == 1
         ? std::string("angular-slabs-single-layer-v1")
         : std::string("angular-slabs-v1");

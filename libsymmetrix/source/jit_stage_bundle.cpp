@@ -142,7 +142,7 @@ std::string stage_symbols_text(const StageSymbolRequest& request)
     symbols += linkage + "unsigned int symmetrix_operator_abi_version_v1 = "
         + std::string(request.pipeline == "mh0"
                           ? "SYMMETRIX_FOUNDATION_PIPELINE_ABI_V1"
-                          : "SYMMETRIX_MH1_PIPELINE_ABI_VERSION_V1")
+                          : request.abi_version == 4 ? "SYMMETRIX_MH1_PIPELINE_ABI_VERSION_V2" : "SYMMETRIX_MH1_PIPELINE_ABI_VERSION_V1")
         + ";\n";
     symbols += linkage + "unsigned int symmetrix_operator_scalar_kind_v1 = "
         + std::to_string(request.scalar_kind) + ";\n";
@@ -169,7 +169,7 @@ std::string stage_symbols_text(const StageSymbolRequest& request)
     return symbols;
 }
 
-std::vector<std::string> artifact_stages(const std::string& pipeline)
+std::vector<std::string> artifact_stages(const std::string& pipeline, std::size_t layers)
 {
     if (pipeline == "mh0")
         return {"r0_forward", "m0_forward", "r1_forward", "m1_forward",
@@ -177,7 +177,7 @@ std::vector<std::string> artifact_stages(const std::string& pipeline)
                 "r0_reverse"};
     if (pipeline == "mh1") {
         std::vector<std::string> stages;
-        for (const auto* slot : mh1_pipeline::mh1_pipeline_artifact_stages())
+        for (const auto* slot : mh1_pipeline::mh1_pipeline_artifact_stages(layers))
             stages.push_back(slot->name);
         return stages;
     }
@@ -1211,7 +1211,8 @@ StageSetPrepareResult prepare_stage_set(
                        "stale_lock_age must be positive");
         require_writable_cache_root(options, resolution.target);
 
-        const auto order = artifact_stages(resolution.pipeline);
+        const auto order = artifact_stages(resolution.pipeline,
+            resolution.pipeline == "mh1" ? resolution.packet_extents.value("layers", 2) : 2);
         const std::set<std::string> artifact_membership(
             order.begin(), order.end());
         const DependencyGraph graph =

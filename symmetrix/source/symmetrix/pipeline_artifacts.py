@@ -287,7 +287,9 @@ def resolve_route(model_data: Mapping[str, Any]) -> RouteInfo:
             family_key=entry.key,
             model_type=model_type,
             route="mh1",
-            stage_order=tuple(mh1_pipeline_artifact_stages()),
+            stage_order=tuple(
+                mh1_pipeline_artifact_stages(len(model_data["interactions"]))
+            ),
             field_enabled=False,
         )
     if model_type == "MACELES":
