@@ -21,6 +21,7 @@ from __future__ import annotations
 import threading
 import warnings
 import weakref
+from copy import deepcopy
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -50,6 +51,7 @@ __all__ = [
     "NeighborGraphStaleError",
     "Pipeline",
     "PipelineSession",
+    "PolarPipelineSession",
     "StaleStateViewError",
 ]
 
@@ -126,6 +128,9 @@ class Pipeline:
         mh1_l0_route: str = "auto",
         walk_preparation: Any = None,
         l0_store: Any = None,
+        polar_electrostatics: str | None = None,
+        polar_pme_mesh: tuple[int, int, int] | None = None,
+        polar_pme_order: int | None = None,
     ) -> None:
         if (
             isinstance(neighbor_skin, bool)
@@ -148,6 +153,25 @@ class Pipeline:
             model, model_data=model_data
         )
         self._route = artifacts.resolve_route(self._model_data)
+        self._polar_options = {
+            name: value
+            for name, value in (
+                ("polar_electrostatics", polar_electrostatics),
+                ("polar_pme_mesh", polar_pme_mesh),
+                ("polar_pme_order", polar_pme_order),
+            )
+            if value is not None
+        }
+        if self._route.route == "polar":
+            if walk_preparation is not None or l0_store is not None:
+                raise ValueError("Polar transactions own their native walk preparation")
+            if (
+                model_data is not None
+                and self._model_data != artifacts.load_model(model)[1]
+            ):
+                raise ValueError("Polar model_data must match the model file")
+        elif self._polar_options:
+            raise ValueError("Polar electrostatics options require a MACE_Polar model")
         if (
             self._route.cursor_family == "mh1"
             and len(self._model_data["interactions"]) != 2
@@ -157,7 +181,7 @@ class Pipeline:
                 "Use Symmetrix(execution_pipeline='staged') for the native "
                 "one- or three-interaction transaction."
             )
-        if mh0_state_policy is not None and self._route.cursor_family == "mh1":
+        if mh0_state_policy is not None and self._route.cursor_family != "foundation":
             raise ValueError(
                 "mh0_state_policy applies to the MH-0 foundation routes; the "
                 f"{self._route.route!r} route has no MH-0 state policy"
@@ -202,7 +226,7 @@ class Pipeline:
         if not isinstance(use_tiled_execution, bool):
             raise ValueError("use_tiled_execution must be a bool.")
         if use_tiled_execution:
-            if self._route.cursor_family != "mh1":
+            if self._route.cursor_family == "foundation":
                 raise ValueError(
                     "Pipeline use_tiled_execution=True requires an MH1 cursor"
                 )
@@ -227,6 +251,10 @@ class Pipeline:
                 "pass it through the calculator's execution_staged mapping "
                 "to set it"
             )
+        if self._route.route == "polar":
+            if request.get("l0_route", "auto") != "auto":
+                raise ValueError("Polar transactions own the layer-0 route")
+            self._polar_staged = {key: resolved[key] for key in request}
         self.staged_options = resolved
         # An unrequested knob keeps this Pipeline's own unset default rather
         # than the option table's, so a family-neutral default never overrides
@@ -285,6 +313,8 @@ class Pipeline:
                     "pipeline configuration is frozen after its first session; "
                     "create a new Pipeline to change a stage override"
                 )
+            if self.route == "polar":
+                raise ValueError("Polar transactions do not support stage overrides")
             artifacts.validate_stage(self._route, name)
             if (source is None) == (source_text is None):
                 raise ValueError(
@@ -318,7 +348,7 @@ class Pipeline:
         volume: float | None = None,
         neighbor_backend: str = "host",
         alchemical: artifacts.AlchemicalGraph | None = None,
-    ) -> PipelineSession:
+    ) -> PipelineSession | PolarPipelineSession:
         """Compile, admit, prepare, and return one independent session.
 
         A caller that already owns an admitted evaluator and bundle - the staged
@@ -333,6 +363,30 @@ class Pipeline:
             if self._closed:
                 raise RuntimeError("this Pipeline is closed")
             _validate_alchemical_request(self._route, self._model_data, alchemical)
+            if self.route == "polar":
+                if any(
+                    value is not None
+                    for value in (handle, prepared, packet_extents, volume)
+                ):
+                    raise ValueError(
+                        "Polar transactions own their evaluator, artifacts and volume"
+                    )
+                artifacts.validate_target_precision(
+                    self._route, self.target, self.precision
+                )
+                cache = artifacts.validate_cache_root(
+                    self.cache_root, has_overrides=False
+                )
+                field = (
+                    None
+                    if electric_field is None
+                    else artifacts.validate_field(self._route, electric_field)
+                )
+                session = PolarPipelineSession(
+                    self, graph, field, neighbor_backend, cache
+                )
+                self._frozen = True
+                return session
             if handle is None and (prepared is not None or packet_extents is not None):
                 raise ValueError(
                     "prepare accepts prepared artifacts and packet extents only "
@@ -823,7 +877,203 @@ class _CandidateVectors:
         return np.asarray(xyz.reshape(-1), dtype=dtype)
 
 
-class PipelineSession:
+class _SessionLifecycle:
+    def __enter__(self) -> Self:
+        self._check_thread()
+        self._check_closed()
+        return self
+
+    def __exit__(self, exc_type, exc, traceback) -> None:
+        self.close()
+
+    def _check_thread(self) -> None:
+        if threading.get_ident() != self._owner_thread:
+            raise RuntimeError(
+                "PipelineSession is confined to the thread that prepared it; "
+                "prepare a new session on this thread instead"
+            )
+
+    def _check_closed(self) -> None:
+        if self._closed:
+            raise RuntimeError("PipelineSession is closed")
+
+    def _operation(self):
+        self._check_thread()
+        self._check_closed()
+        if not self._lock.acquire(blocking=False):
+            raise RuntimeError("concurrent PipelineSession operations are unsupported")
+        return _Operation(self)
+
+
+class PolarPipelineSession(_SessionLifecycle):
+    """An independent Polar evaluator with one coupled forward/reverse checkpoint."""
+
+    family = "polar"
+    checkpoints = ("finalize",)
+
+    def __init__(
+        self,
+        pipeline: Pipeline,
+        atoms: Any,
+        field: np.ndarray | None,
+        neighbor_backend: str,
+        cache_root: Path | None,
+    ):
+        from .calculator import Symmetrix
+
+        self._owner_thread = threading.get_ident()
+        self._lock = threading.Lock()
+        self._closed = False
+        self._route = pipeline._route
+        self._target = pipeline.target
+        self._atoms = atoms.copy()
+        self._field = field
+        self._final_result = None
+        self._backend = neighbor_backend
+        if neighbor_backend not in NEIGHBOR_BACKENDS:
+            raise ValueError(f"unsupported Polar neighbor_backend {neighbor_backend!r}")
+        with artifacts._private_jit_cache(cache_root):
+            calculator = Symmetrix(
+                str(pipeline.model),
+                dtype=pipeline.precision,
+                execution_pipeline="staged",
+                execution_staged=pipeline._polar_staged,
+                use_tiled_execution=pipeline.mh1_tile_mode == "tiled",
+                neighbor_skin=pipeline.neighbor_skin,
+                **pipeline._polar_options,
+            )
+        if not (
+            calculator._polar_pipeline_active
+            and calculator.staged_target == self._target
+            and calculator.evaluator.mh1_pipeline_bundle_ready
+            and calculator.evaluator.mh1_pipeline_module_count
+            == len(self._route.stage_order)
+        ):
+            calculator.close()
+            raise RuntimeError(
+                "Polar session requires the complete native staged backbone"
+            )
+        self._calculator = calculator
+        self._calculator._pipeline_neighbor_backend = neighbor_backend
+        self._prepared = replace(
+            calculator._mh1_pipeline_prepared, cache_root=cache_root
+        )
+
+    @property
+    def stages(self) -> tuple[str, ...]:
+        return self._route.stage_order
+
+    @property
+    def bundle(self) -> artifacts.PreparedArtifacts:
+        return self._prepared
+
+    @property
+    def position(self) -> str:
+        return "finalize" if self.finished else "initial"
+
+    @property
+    def finished(self) -> bool:
+        with self._operation():
+            return self._final_result is not None
+
+    def target_backend(self) -> str:
+        return self._target
+
+    def _run(self) -> None:
+        self._final_result = None
+        calculator = self._calculator
+        calculator.electric_field = self._field
+        calculator.calculate(
+            self._atoms, properties=["energy", "forces", "stress", "dipole"]
+        )
+        if not calculator.evaluator.mh1_last_evaluation_ran_walk:
+            raise RuntimeError("Polar evaluation did not execute the staged backbone")
+        self._final_result = deepcopy(calculator.results)
+
+    def evaluate(
+        self,
+        atoms: Any,
+        *,
+        electric_field: Any = None,
+        neighbor_backend: str | None = None,
+        alchemical: artifacts.AlchemicalGraph | None = None,
+    ) -> dict[str, Any]:
+        """Replace the input and run the full transaction on the retained evaluator."""
+        with self._operation():
+            if alchemical is not None:
+                artifacts.validate_alchemical_graph(self._route, alchemical)
+            if neighbor_backend is not None and neighbor_backend != self._backend:
+                raise ValueError(
+                    "Prepare a new Polar session to change neighbor_backend"
+                )
+            field = (
+                None
+                if electric_field is None
+                else artifacts.validate_field(self._route, electric_field)
+            )
+            self._atoms = atoms.copy()
+            self._field = field
+            self._run()
+            return deepcopy(self._final_result)
+
+    def step(self) -> CheckpointReport:
+        with self._operation():
+            if self._final_result is not None:
+                raise StopIteration
+            self._run()
+            return CheckpointReport("finalize")
+
+    def run_until(self, name: str) -> CheckpointReport:
+        with self._operation():
+            if name != "finalize":
+                raise ValueError("Polar exposes only the finalize checkpoint")
+            if self._final_result is not None:
+                raise ValueError(
+                    "Polar session already reached finalize. Call reset first."
+                )
+            self._run()
+            return CheckpointReport("finalize")
+
+    def finalize(self) -> dict[str, Any]:
+        """Return a private result copy, completing the prepared evaluation if needed."""
+        with self._operation():
+            if self._final_result is None:
+                self._run()
+            return deepcopy(self._final_result)
+
+    def reset(self) -> None:
+        with self._operation():
+            self._final_result = None
+
+    def state_summary(self) -> dict[str, Any]:
+        with self._operation():
+            return {
+                "family": self.family,
+                "backend": self._target,
+                "finished": self._final_result is not None,
+                "stage_count": len(self.stages),
+                "solver": deepcopy(self._calculator.polar_electrostatics_diagnostics),
+            }
+
+    def state_array(self, name: str) -> Any:
+        with self._operation():
+            raise ValueError("Polar transactions expose final results only")
+
+    def swap_stage(self, name: str, **kwargs) -> None:
+        with self._operation():
+            raise ValueError("Polar transactions do not support stage swaps")
+
+    def close(self) -> None:
+        self._check_thread()
+        if self._closed:
+            return
+        self._calculator.close()
+        self._calculator = None
+        self._final_result = None
+        self._closed = True
+
+
+class PipelineSession(_SessionLifecycle):
     """One thread-confined evaluator/cursor at ``initial``.
 
     Native work releases the GIL around each transition.  No Python callback is
@@ -945,14 +1195,6 @@ class PipelineSession:
             )
 
     # -- lifecycle -----------------------------------------------------
-    def __enter__(self) -> Self:
-        self._check_thread()
-        self._check_closed()
-        return self
-
-    def __exit__(self, exc_type, exc, traceback) -> None:
-        self.close()
-
     def close(self) -> None:
         self._check_thread()
         if self._closed:
@@ -963,24 +1205,6 @@ class PipelineSession:
         self._handle.mh1_layer_tables = None
         if self._owns_handle:
             _release_handle(self._handle)
-
-    def _check_thread(self) -> None:
-        if threading.get_ident() != self._owner_thread:
-            raise RuntimeError(
-                "PipelineSession is confined to the thread that prepared it; "
-                "prepare a new session on this thread instead"
-            )
-
-    def _check_closed(self) -> None:
-        if self._closed:
-            raise RuntimeError("PipelineSession is closed")
-
-    def _operation(self):
-        self._check_thread()
-        self._check_closed()
-        if not self._lock.acquire(blocking=False):
-            raise RuntimeError("concurrent PipelineSession operations are unsupported")
-        return _Operation(self)
 
     def update_geometry(self, positions, cell=None, *, volume=None) -> None:
         """Advance the retained MH-1 graph to a new in-skin geometry.
@@ -2000,7 +2224,7 @@ class PipelineSession:
 class _Operation:
     """Context manager holding the session's nonblocking operation lock."""
 
-    def __init__(self, session: PipelineSession) -> None:
+    def __init__(self, session: _SessionLifecycle) -> None:
         self.session = session
 
     def __enter__(self):

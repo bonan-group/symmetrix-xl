@@ -1786,6 +1786,7 @@ class Symmetrix(Calculator):
         self.neighbor_cache_geometry_update_count = 0
         self.neighbor_cache_host_geometry_materialization_count = 0
         self.neighbor_graph_backend = "unresolved"
+        self._pipeline_neighbor_backend = None
         self._execution_native_geometry_identity = None
         self._execution_native_cell_identity = None
         self._execution_graph_identity = None
@@ -5781,7 +5782,9 @@ class Symmetrix(Calculator):
             device_builder = getattr(
                 self.evaluator, "_prepare_periodic_factorized_graph", None
             )
-            neighbor_backend = _neighbor_backend_request()
+            neighbor_backend = (
+                self._pipeline_neighbor_backend or _neighbor_backend_request()
+            )
             # The native periodic builder prepares only the direct-profile
             # source schedule. A stateful profile (the factorized observer or
             # execution parameter gradients) reads the stateful schedule, which
@@ -6742,8 +6745,15 @@ class Symmetrix(Calculator):
                 f"Model does not support atomic numbers {unsupported}. "
                 f"Supported atomic numbers are {mace_atomic_numbers}."
             )
-        neighbor_backend = _neighbor_backend_request()
-        if self.neighbor_skin > 0.0 or native_geometry:
+        neighbor_backend = (
+            self._pipeline_neighbor_backend or _neighbor_backend_request()
+        )
+        # Polar always binds a prepared graph, even at the exact cutoff.
+        if (
+            self.neighbor_skin > 0.0
+            or native_geometry
+            or self._native_model_type == "MACE_Polar"
+        ):
             if neighbor_backend == "kokkos" and self.neighbor_skin <= 0.0:
                 raise RuntimeError(
                     "SYMMETRIX_NEIGHBOR_BACKEND=kokkos requires a positive "

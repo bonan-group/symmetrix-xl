@@ -839,6 +839,69 @@ def compact_polar_backbone(request, tmp_path_factory):
 
 
 @pytest.mark.parametrize("dtype", ("float64", "float32"))
+def test_polar_pipeline_transaction(compact_polar_backbone, dtype):
+    from symmetrix.pipeline import Pipeline, PolarPipelineSession
+    from symmetrix.pipeline_artifacts import _loaded_pipeline_target
+
+    path, depth = compact_polar_backbone
+    properties = ["energy", "forces", "stress", "dipole"]
+    reference = _calculate(path, staged=False, dtype=dtype, properties=properties)
+    pipeline = Pipeline(
+        path,
+        target=_loaded_pipeline_target(),
+        precision=dtype,
+        polar_electrostatics="direct_reciprocal",
+    )
+    assert pipeline.route == "polar"
+    with pytest.raises(ValueError, match="stage overrides"):
+        pipeline.override_stage("h0_forward", source_text="unused")
+    atoms = _atoms()
+    atoms.info.update(total_charge=1.0, total_spin=3.0)
+    field = np.array([0.1, -0.04, 0.02])
+    tolerance = {
+        "energy": ENERGY_TOLERANCE,
+        "forces": FORCE_TOLERANCE,
+        "stress": STRESS_TOLERANCE,
+        "dipole": FORCE_TOLERANCE,
+    }
+    if dtype == "float32":
+        tolerance["energy"] = 512 * np.finfo(np.float32).eps
+        tolerance["forces"] = 32768 * np.finfo(np.float32).eps
+    with pipeline.prepare(atoms, electric_field=field) as session:
+        assert isinstance(session, PolarPipelineSession)
+        assert session.position == "initial"
+        assert session.checkpoints == ("finalize",)
+        assert len(session.stages) == 8 * depth + 1
+        with pytest.raises(ValueError, match="finalize"):
+            session.run_until("h0_forward")
+        assert session.step().checkpoint == "finalize"
+        assert session.finished
+        first = session.finalize()
+        assert session.state_summary()["solver"]["backbone_fallback_count"] == 0
+        first["forces"][:] = np.nan
+        assert np.isfinite(session.finalize()["forces"]).all()
+        session.reset()
+        assert not session.finished
+        session.run_until("finalize")
+        for result in (
+            session.finalize(),
+            session.evaluate(atoms, electric_field=field),
+        ):
+            for key in properties:
+                expected = np.asarray(reference.results[key], dtype=np.float64)
+                np.testing.assert_allclose(
+                    result[key],
+                    expected,
+                    atol=tolerance[key] * max(1.0, np.abs(expected).max()),
+                    rtol=0,
+                    equal_nan=False,
+                    err_msg=key,
+                )
+    with pytest.raises(RuntimeError, match="closed"):
+        session.finalize()
+
+
+@pytest.mark.parametrize("dtype", ("float64", "float32"))
 def test_staged_polar_tiled_seeded_reverse(compact_polar_backbone, dtype):
     path, depth = compact_polar_backbone
     properties = ["energy", "forces", "stress", "dipole"]
