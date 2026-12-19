@@ -1249,22 +1249,22 @@ void MaceBackboneKokkosT<Precision>::prepare_mh1_pair_spline_for_graph(
         Kokkos::HostSpace(),node_types);
     const auto neigh_types_host=Kokkos::create_mirror_view_and_copy(
         Kokkos::HostSpace(),neigh_types);
-    std::vector<int> global_types;
-    global_types.reserve(
-        node_types_host.extent(0)+neigh_types_host.extent(0));
-    const auto append_type=[&](const int type) {
-        if(type<0||type>=static_cast<int>(atomic_numbers_host.size()))
+    // The model vocabulary is small even when a rebuild changes millions
+    // of edges. Scan into a presence table and emit the same sorted IDs.
+    std::vector<unsigned char> present(atomic_numbers_host.size(),0);
+    const auto mark_type=[&](const int type) {
+        if(type<0||static_cast<std::size_t>(type)>=present.size())
             throw std::out_of_range(
                 "MH-1 pair-spline graph type is out of range.");
-        global_types.push_back(type);
+        present[type]=1;
     };
     for(std::size_t index=0;index<node_types_host.extent(0);++index)
-        append_type(node_types_host(index));
+        mark_type(node_types_host(index));
     for(std::size_t index=0;index<neigh_types_host.extent(0);++index)
-        append_type(neigh_types_host(index));
-    std::sort(global_types.begin(),global_types.end());
-    global_types.erase(
-        std::unique(global_types.begin(),global_types.end()),global_types.end());
+        mark_type(neigh_types_host(index));
+    std::vector<int> global_types;
+    for(std::size_t type=0;type<present.size();++type)
+        if(present[type]) global_types.push_back(static_cast<int>(type));
     if(global_types.empty()) {
         Kokkos::fence("Replace MH-1 active pair-spline type views");
         mh1_spline_global_types_.clear();
@@ -3934,6 +3934,7 @@ struct MaceBackboneKokkosT<Precision>::Mh1PipelineWalkPlan {
     double shift = 0.0;
 
     bool static_ready = false;
+    bool spline_tables_ready = false;
     bool parameters_filled = false;
     // Set by the evaluator only after exact device topology comparison.
     bool topology_reused = false;
@@ -4619,6 +4620,13 @@ void MaceBackboneKokkosT<Precision>::prepare_mh1_pipeline_walk_plan(
                 plan.final_fold.device=&plan.fold_device;
             }
         }
+        // A neighbor rebuild can change every edge without changing
+        // the model's active species. The walk owns its coefficient copies
+        // and table pointers for the lifetime of this model and bundle.
+        // Republish only when the ordered species vocabulary changes.
+        if(plan.spline_tables_ready&&plan.global_types[0]==mh1_spline_global_types_)
+            return;
+        plan.spline_tables_ready=false;
         // This graph's compacted pair-spline species vocabulary.
         plan.global_types[0].assign(
             mh1_spline_global_types_.begin(),mh1_spline_global_types_.end());
@@ -4702,6 +4710,7 @@ void MaceBackboneKokkosT<Precision>::prepare_mh1_pipeline_walk_plan(
             ?nullptr:plan.fold_instructions.data();
         plan.fold.path_weights=plan.fold_path_weights.empty()
             ?nullptr:plan.fold_path_weights.data();
+        plan.spline_tables_ready=true;
     }
 }
 
