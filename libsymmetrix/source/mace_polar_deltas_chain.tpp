@@ -1,4 +1,4 @@
-#include "polar_phase_timer.hpp"
+#include "phase_timer.hpp"
 // The chain's own staging helpers.  The learned blocks and the chain state
 // live in the default execution space (the family's evaluator is templated on
 // the model's precision, not on a tier), while the long-range operator group
@@ -6,6 +6,8 @@
 // through a mirror rather than assuming the host is the kernel space, so the
 // layer compiles and runs on every backend the framework builds.
 namespace symmetrix::mace_polar {
+
+using symmetrix::profiling::PhaseTimer;
 
 namespace {
 

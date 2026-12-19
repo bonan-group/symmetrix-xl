@@ -16,7 +16,7 @@
 #include "jit_bundle_lookup.hpp"
 #include "jit_stage_bundle.hpp"
 #include "kokkos.h"
-#include "polar_phase_timer.hpp"
+#include "phase_timer.hpp"
 #include "memory.h"
 #include "memory_kokkos.h"
 #include "model_metadata.hpp"
@@ -737,7 +737,7 @@ void PairSymmetrixMACEPolarKokkos<DeviceType,Precision>::compute(
     if(distributed) {
       consumer_->set_partition(owned_nodes,static_cast<int>(atom->natoms),collective_,
         [this](bool reverse,auto rows) {
-          symmetrix::mace_polar::PhaseTimer timer("hidden");
+          symmetrix::profiling::PhaseTimer timer("hidden");
           halo_plan_.exchange(*collective_,reverse,rows);
         });
     }
@@ -752,7 +752,7 @@ void PairSymmetrixMACEPolarKokkos<DeviceType,Precision>::compute(
     if(distributed)error->one(FLERR,"MACE Polar evaluation failed: {}",exception.what());
     error->all(FLERR,"MACE Polar evaluation failed: {}",exception.what());
   }
-  symmetrix::mace_polar::PhaseTimer::report(comm->me,update->ntimestep);
+  symmetrix::profiling::PhaseTimer::report(comm->me,update->ntimestep);
   const auto &evaluation=result.diagnostics.evaluation;
   if(!prepared_graph_valid_||evaluation.resolved_solver!=last_solver_
       ||evaluation.particle_mesh_shape!=last_mesh_) {

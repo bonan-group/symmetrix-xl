@@ -16,7 +16,7 @@
 #include <utility>
 
 #include "particle_mesh_collective.hpp"
-#include "polar_phase_timer.hpp"
+#include "phase_timer.hpp"
 #include "particle_mesh_geometry.hpp"
 #include "particle_mesh_stencil.hpp"
 #include "particle_mesh_storage.hpp"
@@ -518,7 +518,7 @@ void ParticleMeshWorkspace<Float>::spread(
             "Particle-mesh spread groups must be empty or hold one entry per particle.");
     }
 
-    mace_polar::PhaseTimer timer("spread");
+    profiling::PhaseTimer timer("spread");
     const bool local = collective_ != nullptr;
     auto lane_weights = weights;
     if (local) {
@@ -657,7 +657,7 @@ void ParticleMeshWorkspace<Float>::gather(
             "Particle-mesh gather groups must be empty or hold one entry per particle.");
     }
 
-    mace_polar::PhaseTimer timer("gather");
+    profiling::PhaseTimer timer("gather");
     const bool filter_groups = groups.extent(0) != 0;
     const bool local = collective_ != nullptr;
     auto lane_weights = weights;

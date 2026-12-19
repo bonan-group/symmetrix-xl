@@ -9,7 +9,7 @@
 #include <map>
 #include <string>
 
-namespace symmetrix::mace_polar {
+namespace symmetrix::profiling {
 
 // Opt-in serial phase timing. Nested intervals are exclusive so a layer
 // exchange is attributed to communication even inside the backbone walk.
@@ -71,4 +71,4 @@ public:
     }
 };
 
-}  // namespace symmetrix::mace_polar
+}  // namespace symmetrix::profiling

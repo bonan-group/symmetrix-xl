@@ -1,6 +1,6 @@
 // Distributed real FFT with slab-local spline assignment and owned x pencils.
 #include "particle_mesh_collective.hpp"
-#include "polar_phase_timer.hpp"
+#include "phase_timer.hpp"
 #include "tools_kokkos.hpp"
 
 #include <KokkosFFT.hpp>
@@ -19,7 +19,7 @@ namespace {
 using Index = std::int64_t;
 using Execution = Kokkos::DefaultExecutionSpace;
 using Range = Kokkos::RangePolicy<Execution, Kokkos::IndexType<Index>>;
-using mace_polar::PhaseTimer;
+using profiling::PhaseTimer;
 
 MeshBlocks remote_blocks(int ranks, int me, Index extent, Index scalars)
 {
