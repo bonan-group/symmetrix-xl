@@ -745,12 +745,19 @@ public:
         std::shared_ptr<particle_mesh::MeshCollective<Precision>> collective,
         int global_nodes)
     {
+#if defined(SYMMETRIX_PARTICLE_MESH_AVAILABLE) && SYMMETRIX_PARTICLE_MESH_AVAILABLE
         if (!particle_mesh_workspace_ || !collective || global_nodes <= 0)
             throw std::invalid_argument(
                 "Distributed Polar requires an FFT provider and a nonempty system.");
         particle_mesh_workspace_->neutral_workspace().set_collective(collective);
         collective_ = std::move(collective);
         global_nodes_ = global_nodes;
+#else
+        (void)collective;
+        (void)global_nodes;
+        throw std::invalid_argument(
+            "Distributed Polar requires a build with a PME FFT provider.");
+#endif
     }
     PolarParticleMeshUsage particle_mesh_usage() const
     {
