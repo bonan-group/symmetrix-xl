@@ -98,7 +98,10 @@ void compare_mesh()
         if (comm->rank() == 0) std::cout << name << ' ' << max_error << '\n';
         if (max_error > (sizeof(Float) == 4 ? 2.e-5 : 1.e-11)) throw std::runtime_error(name);
     };
-    for (const auto mesh : {std::array<std::int64_t, 3>{11, 13, 15}, {14, 12, 16}}) {
+    // The last shape exercises full and partial x tiles, multiple slab
+    // copy chunks, and an uneven split of both dimensions on two ranks.
+    for (const auto mesh : {std::array<std::int64_t, 3>{11, 13, 15}, {14, 12, 16},
+             {67, 65, 64}}) {
         const auto reference = serial.forward_channels(
             positions, sources, cell, {1, 1, 1}, 1.0, widths, mesh, 6, false, false);
         auto local = distributed.forward_channels(

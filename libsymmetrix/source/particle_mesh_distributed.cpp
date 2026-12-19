@@ -1,6 +1,7 @@
 // Distributed real FFT with slab-local spline assignment and owned x pencils.
 #include "particle_mesh_collective.hpp"
 #include "polar_phase_timer.hpp"
+#include "tools_kokkos.hpp"
 
 #include <KokkosFFT.hpp>
 #ifdef SYMMETRIX_CUFFT_RUNTIME_LOAD
@@ -9,6 +10,7 @@
 
 #include <limits>
 #include <stdexcept>
+#include <type_traits>
 #include <utility>
 
 namespace symmetrix::particle_mesh {
@@ -19,13 +21,16 @@ using Execution = Kokkos::DefaultExecutionSpace;
 using Range = Kokkos::RangePolicy<Execution, Kokkos::IndexType<Index>>;
 using mace_polar::PhaseTimer;
 
-MeshBlocks blocks(int ranks, Index extent, Index scalars)
+MeshBlocks remote_blocks(int ranks, int me, Index extent, Index scalars)
 {
     MeshBlocks result;
+    Index offset = 0;
     for (int rank = 0; rank < ranks; ++rank) {
         const MeshPartition part(rank, extent, ranks);
-        result.counts.push_back(static_cast<int>(part.length * scalars));
-        result.offsets.push_back(static_cast<int>(part.first * scalars));
+        const Index count = rank == me ? 0 : part.length * scalars;
+        result.counts.push_back(static_cast<int>(count));
+        result.offsets.push_back(static_cast<int>(offset));
+        offset += count;
     }
     return result;
 }
@@ -54,7 +59,8 @@ class SlabPlan final : public DistributedFft<Float> {
     Slab slab_;
     Pencil pencil_;
     Spectrum transformed_;
-    Buffer packed_slab_, packed_pencil_, overlap_;
+    Kokkos::View<Complex*> packed_slab_, packed_pencil_;
+    Buffer overlap_;
     Kokkos::View<int*> incoming_plane_;
     KokkosFFT::Plan<Execution, Real, Slab, 2> yz_forward_;
     KokkosFFT::Plan<Execution, Slab, Real, 2> yz_inverse_;
@@ -75,14 +81,16 @@ public:
           batch_(mesh_.batch()), frequencies_(ny_ * mesh_.spectrum_extent()),
           x_(comm_->rank(), nx_, comm_->size()),
           p_(comm_->rank(), frequencies_, comm_->size()),
-          slab_blocks_(blocks(comm_->size(), frequencies_, 2 * x_.length * batch_)),
-          pencil_blocks_(blocks(comm_->size(), nx_, 2 * p_.length * batch_)),
+          slab_blocks_(remote_blocks(comm_->size(), comm_->rank(), frequencies_,
+              2 * x_.length * batch_)),
+          pencil_blocks_(remote_blocks(comm_->size(), comm_->rank(), nx_,
+              2 * p_.length * batch_)),
           real_(storage.real_field().data(), x_.length * batch_, ny_, nz_),
           slab_("mesh_yz_slab", x_.length * batch_, ny_, mesh_.spectrum_extent()),
           pencil_("mesh_x_pencil", p_.length * batch_, nx_),
           transformed_(storage.spectrum().data(), p_.length * batch_, nx_),
-          packed_slab_("mesh_slab_exchange", 2 * slab_.size()),
-          packed_pencil_("mesh_pencil_exchange", 2 * pencil_.size()),
+          packed_slab_("mesh_slab_exchange", x_.length * batch_ * (frequencies_ - p_.length)),
+          packed_pencil_("mesh_pencil_exchange", (nx_ - x_.length) * batch_ * p_.length),
           yz_forward_(exec_, real_, slab_, Direction::forward, KokkosFFT::axis_type<2>{1, 2}),
           yz_inverse_(exec_, slab_, real_, Direction::backward, KokkosFFT::axis_type<2>{1, 2}),
           x_forward_(exec_, pencil_, transformed_, Direction::forward, KokkosFFT::axis_type<1>{1}),
@@ -133,8 +141,8 @@ public:
             {
                 PhaseTimer transpose("transpose");
                 permute_slab<true>();
-                comm_->exchange(exec_, packed_slab_.data(), slab_blocks_,
-                    packed_pencil_.data(), pencil_blocks_);
+                comm_->exchange(exec_, scalars(packed_slab_), slab_blocks_,
+                    scalars(packed_pencil_), pencil_blocks_);
                 permute_pencil<false>();
             }
             KokkosFFT::execute(x_forward_, pencil_, transformed_, unscaled);
@@ -143,8 +151,8 @@ public:
             {
                 PhaseTimer transpose("transpose");
                 permute_pencil<true>();
-                comm_->exchange(exec_, packed_pencil_.data(), pencil_blocks_,
-                    packed_slab_.data(), slab_blocks_);
+                comm_->exchange(exec_, scalars(packed_pencil_), pencil_blocks_,
+                    scalars(packed_slab_), slab_blocks_);
                 permute_slab<false>();
             }
             KokkosFFT::execute(yz_inverse_, slab_, real_, unscaled);
@@ -173,45 +181,103 @@ public:
             comm_->exchange(exec_, overlap.data(), halo_receive_, ghost, halo_send_);
     }
 
+    // MeshCollective counts real scalars, including the real/imaginary pair
+    // of each complex element. Keep aligned complex transfers in the kernels.
+    static Float* scalars(const Kokkos::View<Complex*>& v)
+    {
+        static_assert(sizeof(Complex) == 2 * sizeof(Float));
+        return reinterpret_cast<Float*>(v.data());
+    }
+
+    using Team = Kokkos::TeamPolicy<Execution>;
+    using Member = typename Team::member_type;
+    static constexpr int threads =
+        std::is_same_v<Execution::memory_space, Kokkos::HostSpace> ? 1 : 256;
+
     template <bool Pack>
     void permute_slab()
     {
-        const auto slab = slab_;
-        const auto packed = packed_slab_;
-        const Index rows = x_.length * batch_, frequencies = frequencies_;
-        Kokkos::parallel_for("Particle-mesh pack yz frequencies", Range(exec_, 0, slab.size()),
-            KOKKOS_LAMBDA(Index i) {
-                const Index j = 2 * ((i % frequencies) * rows + i / frequencies);
-                if (Pack) {
-                    packed(j) = slab.data()[i].real();
-                    packed(j + 1) = slab.data()[i].imag();
-                } else {
-                    slab.data()[i] = Complex(packed(j), packed(j + 1));
-                }
-            });
+        // A packet is [x, lane, frequency]. The slab already has this order,
+        // so only the remote frequency intervals need a contiguous row copy.
+        constexpr int chunk = 1024;
+        const Index rows = x_.length * batch_, stride = frequencies_;
+        for (int peer = 0; peer < comm_->size(); ++peer) {
+            if (peer == comm_->rank()) continue;
+            const MeshPartition part(peer, frequencies_, comm_->size());
+            const auto slab = slab_.data() + part.first;
+            const auto packet = packed_slab_.data() + slab_blocks_.offsets[peer] / 2;
+            const Index width = part.length;
+            const int chunks = static_cast<int>((width + chunk - 1) / chunk);
+            Kokkos::parallel_for("Particle-mesh copy slab columns",
+                Team(exec_, rows * chunks, threads),
+                KOKKOS_LAMBDA(const Member& team) {
+                    const int block = team.league_rank();
+                    const Index row = block / chunks;
+                    const Index start = (block % chunks) * Index(chunk);
+                    for (int j = team.team_rank(); j < chunk; j += threads) {
+                        const Index col = start + j;
+                        if (col >= width) break;
+                        if (Pack)
+                            packet[row * width + col] = slab[row * stride + col];
+                        else
+                            slab[row * stride + col] = packet[row * width + col];
+                    }
+                });
+        }
     }
 
     template <bool Pack>
     void permute_pencil()
     {
-        const auto pencil = pencil_;
-        const auto packed = packed_pencil_;
-        const Index nx = nx_, batch = batch_, local = p_.length, ranks = comm_->size();
-        Kokkos::parallel_for("Particle-mesh assemble x pencils", Range(exec_, 0, pencil.size()),
-            KOKKOS_LAMBDA(Index i) {
-                const Index x = i % nx, lane = i / (nx * local), p = i / nx % local;
-                // Each source contributes [local frequencies, source x, lane].
-                const Index owner = x * ranks / nx;
-                const Index first = MeshPartition::start(owner, nx, ranks);
-                const Index length = MeshPartition::start(owner + 1, nx, ranks) - first;
-                const Index j = 2 * ((first * local + p * length + x - first) * batch + lane);
-                if (Pack) {
-                    packed(j) = pencil.data()[i].real();
-                    packed(j + 1) = pencil.data()[i].imag();
-                } else {
-                    pencil.data()[i] = Complex(packed(j), packed(j + 1));
-                }
-            });
+        // One team transposes an x-by-frequency tile at fixed lane. Each
+        // warp reads and writes contiguous complex values, with a padded
+        // pitch to avoid shared-memory bank conflicts on the transposed read.
+        constexpr int tile = 32, pitch = tile + 1;
+        using Scratch = Kokkos::View<Complex*, Member::scratch_memory_space,
+            Kokkos::MemoryUnmanaged>;
+        const auto bytes = admitted_team_scratch_bytes<Execution>(
+            "Particle-mesh pencil transpose", {Scratch::shmem_size(tile * pitch)});
+        const Index nx = nx_, lanes = batch_, freq = p_.length;
+        const int p_tiles = static_cast<int>((freq + tile - 1) / tile);
+        for (int peer = 0; peer < comm_->size(); ++peer) {
+            const MeshPartition part(peer, nx, comm_->size());
+            const Index xs = part.length;
+            const int x_tiles = static_cast<int>((xs + tile - 1) / tile);
+            // The self block goes directly between the two FFT views. It
+            // occupies no packet storage and never enters the collective.
+            const bool self = peer == comm_->rank();
+            const Index stride = self ? frequencies_ : freq;
+            const auto slab = self ? slab_.data() + p_.first
+                                   : packed_pencil_.data() + pencil_blocks_.offsets[peer] / 2;
+            const auto pencil = pencil_.data() + part.first;
+            auto policy = Team(exec_, lanes * x_tiles * p_tiles, threads);
+            policy.set_scratch_size(0, Kokkos::PerTeam(bytes));
+            Kokkos::parallel_for("Particle-mesh transpose pencil tile", policy,
+                KOKKOS_LAMBDA(const Member& team) {
+                    const int block = team.league_rank();
+                    const Index p0 = (block % p_tiles) * Index(tile);
+                    const Index x0 = (block / p_tiles % x_tiles) * Index(tile);
+                    const Index lane = block / p_tiles / x_tiles;
+                    Scratch tmp(team.team_scratch(0), tile * pitch);
+                    const Index height = Pack ? freq : xs, width = Pack ? xs : freq;
+                    const Index row = Pack ? p0 : x0, col = Pack ? x0 : p0;
+                    const Index ld_in = Pack ? nx : lanes * stride;
+                    const Index ld_out = Pack ? lanes * stride : nx;
+                    const auto in = Pack ? pencil + lane * freq * nx : slab + lane * stride;
+                    const auto out = Pack ? slab + lane * stride : pencil + lane * freq * nx;
+                    for (int j = team.team_rank(); j < tile * tile; j += threads) {
+                        const int r = j / tile, c = j % tile;
+                        if (row + r < height && col + c < width)
+                            tmp(r * pitch + c) = in[(row + r) * ld_in + col + c];
+                    }
+                    team.team_barrier();
+                    for (int j = team.team_rank(); j < tile * tile; j += threads) {
+                        const int r = j / tile, c = j % tile;
+                        if (col + r < width && row + c < height)
+                            out[(col + r) * ld_out + row + c] = tmp(c * pitch + r);
+                    }
+                });
+        }
     }
 
     static MeshBlocks scaled(const MeshBlocks& particles, Index width)
