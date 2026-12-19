@@ -63,6 +63,7 @@ model, dtype, species_json, positions_json, box_json, pbc_flag, field_json, char
 from ase import Atoms
 from symmetrix.calculator import Symmetrix
 
+solver = sys.argv[10]
 pbc = bool(int(pbc_flag))
 box = json.loads(box_json)
 atoms = Atoms(
@@ -76,7 +77,9 @@ calc = Symmetrix(
     dtype=dtype,
     streamed_edges="direct",
     execution_pipeline="staged",
-    polar_electrostatics="direct_reciprocal" if pbc else "realspace",
+    polar_electrostatics=solver,
+    polar_pme_mesh=(56, 60, 64),
+    polar_pme_order=5,
     total_charge=float(charge),
     total_spin=float(spin),
     electric_field=json.loads(field_json),
@@ -89,6 +92,7 @@ assert calc._polar_pipeline_active is True
 assert calc.evaluator.mh1_pipeline_bundle_ready is True
 assert calc.evaluator.mh1_pipeline_walk == "native"
 assert diagnostics["backbone_fallback_count"] == 0
+assert diagnostics["resolved_solver"] == ("direct_reciprocal" if solver == "auto" else solver)
 payload = {
     "energy": float(calc.results["energy"]),
     "forces": calc.results["forces"].tolist(),
@@ -166,6 +170,7 @@ def _build_deck(
     neigh_every: int = 1,
     neigh_check: str = "yes",
     extra_commands: str = "",
+    solver: str | None = None,
 ) -> str:
     elements = list(dict.fromkeys(species))
     style = (
@@ -191,7 +196,7 @@ def _build_deck(
     options_text = " ".join(_quote_lammps(tok) for tok in style_options)
     coeff_text = " ".join(_quote_lammps(tok) for tok in ("*", "*", model, *elements))
     boundary = "p p p" if periodic else "f f f"
-    electrostatics = "direct_reciprocal" if periodic else "realspace"
+    electrostatics = solver or ("direct_reciprocal" if periodic else "realspace")
     integrator = "fix 1 all nve/kk\n" if steps > 0 else ""
     step_block = ""
     if steps > 0:
@@ -432,11 +437,16 @@ def test_polar_lammps_staged_matches_whole_module_over_md(
 
 
 @pytest.mark.parametrize("dtype", ("float32", "float64"), ids=("fp32", "fp64"))
-def test_polar_lammps_staged_matches_ase_staged(tmp_path, polar_staged_cache, dtype):
+@pytest.mark.parametrize("solver", ["direct_reciprocal", "auto", "pme"])
+def test_polar_lammps_staged_matches_ase_staged(
+    tmp_path, polar_staged_cache, dtype, solver
+):
     """LAMMPS staged Polar agrees with ASE Symmetrix(..., execution_pipeline='staged')."""
 
     executable, model = _require_polar_lammps_fixture()
     device = _is_device_backend()
+    if solver == "pme" and os.getenv("SYMMETRIX_LAMMPS_POLAR_PME") != "1":
+        skip_or_fail("set SYMMETRIX_LAMMPS_POLAR_PME=1 for a particle-mesh build")
     electric_field = [0.05, -0.02, 0.03]
     total_charge = 0.0
     total_spin = 1.0
@@ -457,6 +467,7 @@ def test_polar_lammps_staged_matches_ase_staged(tmp_path, polar_staged_cache, dt
             json.dumps(electric_field),
             str(total_charge),
             str(total_spin),
+            solver,
         ],
         text=True,
         capture_output=True,
@@ -479,7 +490,15 @@ def test_polar_lammps_staged_matches_ase_staged(tmp_path, polar_staged_cache, dt
         positions=PERIODIC_WATER_POSITIONS,
         box=PERIODIC_BOX,
         periodic=True,
+        solver=solver,
         style_options=[
+            "polar_dipole",
+            "yes",
+            *(
+                ["polar_pme_mesh", "56", "60", "64", "polar_pme_order", "5"]
+                if solver == "pme"
+                else []
+            ),
             "total_charge",
             str(total_charge),
             "total_spin",
@@ -500,9 +519,17 @@ def test_polar_lammps_staged_matches_ase_staged(tmp_path, polar_staged_cache, dt
     assert "Activated MACE Polar staged MH1 backbone" in output
     assert "backbone fallbacks 0" in output
 
+    if solver == "pme":
+        assert "MACE Polar solver pme (explicit_pme) mesh 56 60 64 order 5" in output
+    else:
+        assert "MACE Polar solver direct_reciprocal" in output
+    dipole = next(
+        line for line in output.splitlines() if line.startswith("MACE Polar dipole ")
+    )
     lmp_energy, lmp_forces, lmp_stress = _parse_snapshot(output, "POLAR_STAGED_INIT_")
     tol = 1.0e-10 if dtype == "float64" else 1.0e-4
     for actual, expected, name in (
+        (np.array(dipole.split()[3:], dtype=float), ase_ref["dipole"], "dipole"),
         (lmp_energy, ase_ref["energy"], "energy"),
         (lmp_forces, np.asarray(ase_ref["forces"]), "forces"),
         (lmp_stress, np.asarray(ase_ref["stress"]), "stress"),
@@ -658,6 +685,21 @@ def test_polar_lammps_staged_named_refusals(tmp_path):
 
     # 2. Invalid keywords and illegal combinations.
     bad_cases = [
+        (
+            "mesh-without-pme",
+            ["polar_pme_mesh", "8", "8", "8"],
+            "polar_pme_mesh requires",
+        ),
+        (
+            "bad-order",
+            ["polar_electrostatics", "pme", "polar_pme_order", "7"],
+            "polar_pme_order must",
+        ),
+        (
+            "short-axis",
+            ["polar_electrostatics", "pme", "polar_pme_mesh", "8", "5", "8"],
+            "each polar_pme_mesh extent",
+        ),
         (
             "bad-pipeline",
             ["execution_stage_pipeline", "bogus"],
@@ -827,8 +869,8 @@ def test_polar_lammps_staged_refuses_single_layer_polar_s(tmp_path):
         executable, deck, tmp_path / "polar-s-staged", cache=cache, device=device
     )
     assert rc != 0, out[-2000:]
-    assert (
-        "requires a two-layer MACE_Polar model (got 1 interaction layer)" in out
-    ), out[-2000:]
+    assert "requires a two-layer MACE_Polar model (got 1 interaction layer)" in out, (
+        out[-2000:]
+    )
     assert list(cache.rglob("*.so")) == []
     assert list(cache.rglob("*.cubin")) == []

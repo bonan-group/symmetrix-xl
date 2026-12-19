@@ -64,6 +64,9 @@ class PairSymmetrixMACEPolarKokkos : public Pair, public KokkosBase {
   std::string jit_artifact_;
   std::vector<symmetrix::lammps::PolarJitProductArtifact> jit_product_artifacts_;
   bool jit_execution_reported_=false;
+  symmetrix::execution::long_range::LongRangeSolver last_solver_=
+    symmetrix::execution::long_range::LongRangeSolver::unresolved;
+  std::array<std::int64_t,3> last_mesh_{};
   bool staged_execution_reported_=false;
   std::string jit_target_="host";
   // The head and artifact of the last settings() call and of the one the

@@ -245,6 +245,20 @@ void PairSymmetrixMACEPolarKokkos<DeviceType,Precision>::settings(
       } catch(const std::exception&) {
         error->all(FLERR,"pair_style symmetrix/mace/polar/kk electric_field must be numeric");
       }
+    } else if(token=="polar_pme_mesh") {
+      if(i+3>=narg||graph_settings_.mesh_set)
+        error->all(FLERR,"polar_pme_mesh requires three integers and may appear only once");
+      for(auto &extent:graph_settings_.pme_mesh)
+        extent=utils::inumeric(FLERR,arg[++i],false,lmp);
+      graph_settings_.mesh_set=true;
+    } else if(token=="polar_pme_order") {
+      if(i+1>=narg||graph_settings_.order_set)
+        error->all(FLERR,"polar_pme_order requires one integer and may appear only once");
+      graph_settings_.pme_order=utils::inumeric(FLERR,arg[++i],false,lmp);
+      graph_settings_.order_set=true;
+    } else if(token=="polar_dipole") {
+      if(i+1>=narg)error->all(FLERR,"polar_dipole requires yes or no");
+      graph_settings_.report_dipole=utils::logical(FLERR,arg[++i],false,lmp);
     } else if(token=="polar_electrostatics") {
       if(i+1>=narg)error->all(FLERR,"pair_style symmetrix/mace/polar/kk polar_electrostatics requires a value");
       graph_settings_.electrostatics=arg[++i];
@@ -646,10 +660,26 @@ void PairSymmetrixMACEPolarKokkos<DeviceType,Precision>::compute(
       atomic_numbers_,positions_,cell_,pbc_,num_neigh_,sources_,source_types_,
       reference_xyz_,rebuild_topology,graph_settings_.total_charge,
       graph_settings_.total_spin,graph_settings_.fermi_level,
-      graph_settings_.electric_field,solver,need_forces,need_stress,false,
-      forces_,stress_,dipole_);
+      graph_settings_.electric_field,solver,need_forces,need_stress,
+      graph_settings_.report_dipole,forces_,stress_,dipole_,
+      graph_settings_.pme_mesh,graph_settings_.pme_order);
   } catch(const std::exception& exception) {
     error->all(FLERR,"MACE Polar evaluation failed: {}",exception.what());
+  }
+  const auto &evaluation=result.diagnostics.evaluation;
+  if(!prepared_graph_valid_||evaluation.resolved_solver!=last_solver_
+      ||evaluation.particle_mesh_shape!=last_mesh_) {
+    last_solver_=evaluation.resolved_solver;
+    last_mesh_=evaluation.particle_mesh_shape;
+    utils::logmesg(lmp,"MACE Polar solver {} ({}) mesh {} {} {} order {}\n",
+      symmetrix::execution::long_range::to_string(last_solver_),
+      evaluation.solver_reason,last_mesh_[0],last_mesh_[1],last_mesh_[2],
+      evaluation.particle_mesh_volume?graph_settings_.pme_order:0);
+  }
+  if(graph_settings_.report_dipole) {
+    const auto host=Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(),dipole_);
+    utils::logmesg(lmp,"MACE Polar dipole {:.17g} {:.17g} {:.17g}\n",
+      host(0),host(1),host(2));
   }
   if(consumer_->mh1_staged_walk_active()&&!staged_execution_reported_) {
     const auto l0=consumer_->mh1_l0_diagnostics();

@@ -1070,7 +1070,7 @@ void PolarDeltaChainKokkosT<Precision>::resolve_solver(
     execution::long_range::LongRangeSolverCapabilities capabilities;
 #if defined(SYMMETRIX_PARTICLE_MESH_AVAILABLE) && SYMMETRIX_PARTICLE_MESH_AVAILABLE
     capabilities.pme_fft_provider_available = particle_mesh_workspace_ != nullptr;
-#if defined(KOKKOS_ENABLE_CUDA)
+#if defined(KOKKOS_ENABLE_CUDA) || (defined(KOKKOS_ENABLE_OPENMP) && !defined(KOKKOS_ENABLE_HIP))
     capabilities.pme_backend_qualified = particle_mesh_workspace_ != nullptr;
 #endif
 #endif

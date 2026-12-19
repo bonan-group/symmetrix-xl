@@ -186,8 +186,7 @@ inline LongRangeSolverDecision resolve_long_range_solver(
         if (!capabilities.pme_backend_qualified) {
             decision.reason = "pme_backend_not_qualified";
             decision.error =
-                "polar_electrostatics='pme' is currently qualified only on "
-                "CUDA backends.";
+                "polar_electrostatics='pme' backend has not been qualified.";
             return decision;
         }
         decision.resolved = LongRangeSolver::pme;

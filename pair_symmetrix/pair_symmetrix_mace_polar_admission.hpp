@@ -124,6 +124,11 @@ struct PolarGraphSettings {
   double fermi_level = 0.0;
   std::array<double, 3> electric_field{0.0, 0.0, 0.0};
   std::string electrostatics = "auto";
+  std::array<std::int64_t, 3> pme_mesh{64, 64, 64};
+  std::int64_t pme_order = 6;
+  bool mesh_set = false;
+  bool order_set = false;
+  bool report_dipole = false;
 };
 
 // One generated product (M0 or M1) module of the prepared backbone: the
@@ -271,6 +276,16 @@ inline void validate_polar_graph_settings(const PolarGraphSettings &settings)
       !std::isfinite(settings.electric_field[1]) ||
       !std::isfinite(settings.electric_field[2]))
     throw std::invalid_argument("MACE Polar graph settings must be finite");
+  if (settings.mesh_set && settings.electrostatics != "pme")
+    throw std::invalid_argument("polar_pme_mesh requires polar_electrostatics pme");
+  if (settings.order_set && settings.electrostatics != "pme" &&
+      settings.electrostatics != "auto")
+    throw std::invalid_argument("polar_pme_order requires polar_electrostatics pme or auto");
+  if (settings.pme_order < 2 || settings.pme_order > 6)
+    throw std::invalid_argument("polar_pme_order must be between 2 and 6");
+  for (const auto extent : settings.pme_mesh)
+    if (extent < settings.pme_order)
+      throw std::invalid_argument("each polar_pme_mesh extent must be at least polar_pme_order");
   if (settings.electrostatics != "auto" && settings.electrostatics != "realspace" &&
       settings.electrostatics != "periodic" &&
       settings.electrostatics != "direct_reciprocal" &&

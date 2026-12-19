@@ -1030,8 +1030,9 @@ if(SYMMETRIX_KOKKOS)
                 Kokkos::kokkoskernels)
 endif()
 target_compile_definitions(symmetrix
-    PRIVATE
+    PUBLIC
         SYMMETRIX_PARTICLE_MESH_AVAILABLE=${SYMMETRIX_PARTICLE_MESH_AVAILABLE}
+    PRIVATE
         SYMMETRIX_PARTICLE_MESH_REASON="${SYMMETRIX_PARTICLE_MESH_REASON}")
 if(SYMMETRIX_PARTICLE_MESH_AVAILABLE)
     # KokkosFFT is header-only; the provider libraries arrive through its

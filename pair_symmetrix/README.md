@@ -324,16 +324,30 @@ pair_coeff * * /absolute/path/MACE-POLAR-1-M.json H O
 ```
 
 The family JSON is solver-neutral. `polar_electrostatics auto` selects exact
-real space for a fully non-periodic system and direct reciprocal space when any
-cell axis is periodic. PME/PPPM is deferred and an explicit `pme` request is
-rejected. Other optional settings are `head` and the graph-level values shown
+real space for a fully non-periodic system and direct reciprocal space for
+partial periodicity. Fully periodic inputs use direct reciprocal space until
+the 40 million atom-mode crossover on PME-capable builds. To force PME,
+build with `--particle-mesh on` and use, for example,
+
+```text
+pair_style symmetrix/mace/polar/kk execution_stage_pipeline staged &
+           polar_electrostatics pme polar_pme_mesh 56 60 64 polar_pme_order 5
+```
+
+PME runs inside the model's recursive updates and reverse pass. Do not add a
+LAMMPS KSPACE overlay. Explicit PME requires full periodicity and an FFT
+provider. The default mesh is 64 × 64 × 64. Each dimension must be at least
+the spline order (2–6, default 6). Only explicit PME accepts a mesh override.
+Automatic selection sizes the mesh from the cell and accepts an order override.
+The log reports the resolved solver and effective mesh when they change.
+Other optional settings are `head` and the graph-level values shown
 above. Select at most one prepared backbone artifact with
 `jit_host_artifact` or `jit_device_artifact`. With no artifact, the consumer
 uses the portable `pair_spline_v1` backbone; a matching artifact selects the
 generated/direct backbone. Supplying both, or repeating one, is an error.
 Artifact selection does not change `polar_electrostatics`. The pair style
-returns energy, forces, and global virial and does not expose the model dipole
-as a LAMMPS output.
+returns energy, forces, and global virial. Use `polar_dipole yes` to log the
+three model dipole components per evaluation for validation.
 
 #### Staged MACE Polar backbone
 
