@@ -2162,12 +2162,16 @@ mh0::StageSetResolution retarget_mh1_stage_set(
         symbols.stage_fingerprint = stage.stage_fingerprint;
         symbols.target = policy.target;
         symbols.layout = stage.layout;
-        symbols.abi = stage.spec.abi;
+        const auto depth =
+            resolution.packet_extents.at("layers").get<std::size_t>();
+        symbols.abi = stage.spec.abi.empty()
+            ? std::string(mh1_pipeline::mh1_pipeline_identity_for(depth))
+            : stage.spec.abi;
         symbols.launch_id = stage.launch_id;
         symbols.layer = static_cast<long long>(slot->layer);
         symbols.stage_code = static_cast<long long>(
             mh1_pipeline::mh1_stage_slot_code(*slot));
-        symbols.abi_version = resolution.packet_extents.at("layers") == 2 ? kAbiVersion : 4LL;
+        symbols.abi_version = depth == 2 ? kAbiVersion : 4LL;
         symbols.entry_points = stage.entry_points;
         symbols.topology = stage.topology;
         symbols.sequence_version = resolution.sequence_version;
@@ -2208,6 +2212,7 @@ nlohmann::json resolution_json(const mh0::StageSetResolution& resolution)
             {"layer", static_cast<long long>(slot->layer)},
             {"stage_code",
              static_cast<long long>(mh1_pipeline::mh1_stage_slot_code(*slot))},
+            {"abi", stage.spec.abi},
             {"abi_version", resolution.packet_extents.at("layers") == 2 ? kAbiVersion : 4LL},
             {"profile", stage.profile},
             {"entry_points", stage.entry_points},

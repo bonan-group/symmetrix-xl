@@ -123,6 +123,10 @@ def _lmp_executable() -> str | None:
     return None
 
 
+def _is_hip_backend() -> bool:
+    return os.environ.get("SYMMETRIX_BACKEND", "").startswith(("hip", "rocm"))
+
+
 def _is_device_backend() -> bool:
     return os.environ.get("SYMMETRIX_BACKEND", "").startswith(("cuda", "hip", "rocm"))
 
@@ -417,16 +421,20 @@ def test_polar_lammps_staged_matches_whole_module_over_md(
 
     if device and dtype == "float32" and periodic:
         # On CUDA FP32 with Polar-M, periodic neighbor graphs must prepare the
-        # factored MH-1 L0 tables rather than falling back to legacy L0.
+        # factored MH-1 L0 tables rather than falling back to legacy L0; HIP
+        # intentionally uses legacy L0.
         match = re.search(
             r"l0_route=(\w+), factored_r0_launches=(\d+), "
             r"factored_r0_reverse_launches=(\d+)",
             out_staged,
         )
         assert match is not None, out_staged[-2000:]
-        assert match.group(1) == "factored", out_staged[-2000:]
-        assert int(match.group(2)) > 0, out_staged[-2000:]
-        assert int(match.group(3)) > 0, out_staged[-2000:]
+        if _is_hip_backend():
+            assert match.group(1) == "legacy", out_staged[-2000:]
+        else:
+            assert match.group(1) == "factored", out_staged[-2000:]
+            assert int(match.group(2)) > 0, out_staged[-2000:]
+            assert int(match.group(3)) > 0, out_staged[-2000:]
 
     init_whole = _parse_snapshot(out_whole, "POLAR_STAGED_INIT_")
     init_staged = _parse_snapshot(out_staged, "POLAR_STAGED_INIT_")
