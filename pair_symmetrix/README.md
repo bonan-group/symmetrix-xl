@@ -382,6 +382,28 @@ the rank count does not divide those allocations. LAMMPS sums the partial
 energies and virials and returns ghost forces through Newton communication.
 `auto` and direct reciprocal are single-rank choices.
 
+OpenMP and CUDA builds with a mesh provider admit Polar PME. HIP Polar PME
+remains unqualified and an explicit request fails with a backend error.
+To check the distributed transform separately on a mesh-enabled MPI build,
+run the following from the repository root with `build` set to the LAMMPS
+CMake build directory.
+
+```bash
+cmake --build "$build" --target symmetrix_polar_mesh_mpi_test
+mpiexec -n 2 "$build/symmetrix_polar_mesh_mpi_test"
+mpiexec -n 3 "$build/symmetrix_polar_mesh_mpi_test"
+```
+
+For the coupled regression, set `SYMMETRIX_LAMMPS_EXECUTABLE` to the
+matching LAMMPS binary, `SYMMETRIX_LAMMPS_POLAR_PME=1`, and
+`SYMMETRIX_LAMMPS_POLAR_S_MODEL`, `SYMMETRIX_LAMMPS_POLAR_MODEL` and
+`SYMMETRIX_LAMMPS_POLAR_L_MODEL` to the S, M and L JSON exports, respectively.
+Select the matching `SYMMETRIX_BACKEND` and set
+`SYMMETRIX_LAMMPS_KOKKOS_GPUS=2` for two local GPUs. Run
+`python -m pytest -n 0 pair_symmetrix/test/test_pair_symmetrix_mace_polar_staged.py`.
+The migration cases move an atom across the partition and compare every
+force, the six virial components, energy and dipole over four NVE steps.
+
 #### Staged MACE Polar backbone
 
 `execution_stage_pipeline whole-module` is the default and preserves the
