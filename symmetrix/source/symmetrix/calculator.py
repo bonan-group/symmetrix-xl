@@ -5783,7 +5783,8 @@ class Symmetrix(Calculator):
                 self.evaluator, "_prepare_periodic_factorized_graph", None
             )
             neighbor_backend = (
-                self._pipeline_neighbor_backend or _neighbor_backend_request()
+                getattr(self, "_pipeline_neighbor_backend", None)
+                or _neighbor_backend_request()
             )
             # The native periodic builder prepares only the direct-profile
             # source schedule. A stateful profile (the factorized observer or
@@ -6746,13 +6747,14 @@ class Symmetrix(Calculator):
                 f"Supported atomic numbers are {mace_atomic_numbers}."
             )
         neighbor_backend = (
-            self._pipeline_neighbor_backend or _neighbor_backend_request()
+            getattr(self, "_pipeline_neighbor_backend", None)
+            or _neighbor_backend_request()
         )
         # Polar always binds a prepared graph, even at the exact cutoff.
         if (
             self.neighbor_skin > 0.0
             or native_geometry
-            or self._native_model_type == "MACE_Polar"
+            or getattr(self, "_native_model_type", "MACE") == "MACE_Polar"
         ):
             if neighbor_backend == "kokkos" and self.neighbor_skin <= 0.0:
                 raise RuntimeError(

@@ -643,7 +643,11 @@ def test_polar_pair_style_uses_full_kokkos_list_and_device_only_outputs():
     assert "k_tag" in source
     assert "map_kokkos" in source
     assert "neighbor->ago" in source
-    assert "atom_index=distributed?node:d_ilist(node)" in source.replace(" ", "")
+    assert (
+        "atom_index=distributed?representative(node):d_ilist(node)"
+        in source.replace(" ", "")
+    )
+    assert "receiver=distributed?node:d_ilist(node)" in source.replace(" ", "")
     assert "node_indices(node)=atom_index" in source.replace(" ", "")
     assert "force_output_d2h_bytes_" in header
     assert "using PairSymmetrixMACEPolarKokkosDeviceDouble" in header
