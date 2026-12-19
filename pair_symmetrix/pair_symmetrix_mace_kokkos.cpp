@@ -118,7 +118,7 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::compute(int eflag, int vfla
   const double pair_start = time_pair ? platform::walltime() : 0.0;
   execution_pair_evaluation_count += 1.0;
   if (mh1_model) {
-    compute_mh1_no_domain_decomposition(eflag, vflag);
+    compute_mh1(eflag, vflag);
   } else if (mode == "no_domain_decomposition") {
     compute_no_domain_decomposition(eflag, vflag);
   } else if (mode == "mpi_message_passing") {
@@ -1203,11 +1203,6 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::coeff_mh1(int narg, char **
       FLERR,
       "MACE_Nonlinear models require the pair_style symmetrix/mace/kk variant "
       "whose Kokkos device matches the Symmetrix execution space");
-  if (mode != "no_domain_decomposition")
-    error->all(
-      FLERR,
-      "pair_style symmetrix/mace/kk MACE_Nonlinear models currently require "
-      "no_domain_decomposition");
   if (dispersion_d3)
     error->all(
       FLERR,
@@ -1223,7 +1218,7 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::coeff_mh1(int narg, char **
 
   utils::logmesg(lmp, "Loading MACE_Nonlinear model from \'{}\' ... ", arg[2]);
   try {
-    mace_nonlinear = std::make_unique<MaceNonlinearKokkosT<float>>(
+    mace_nonlinear = std::make_unique<MaceNonlinearKokkosT<Precision>>(
       arg[2], prediction_head);
   } catch (const std::exception &exception) {
     error->all(
@@ -1311,10 +1306,9 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::coeff_mh1(int narg, char **
   }
   Kokkos::deep_copy(mace_types, h_mace_types);
 
-  // The MH1 branch serves no_domain_decomposition only: no hidden-state
-  // communication buffers are exchanged.
-  comm_forward = 0;
-  comm_reverse = 0;
+  comm_forward = mode == "mpi_message_passing" && comm->nprocs > 1
+    ? mace_nonlinear->mh1_halo_width() : 0;
+  comm_reverse = comm_forward;
 
   for (int i=1; i<atom->ntypes+1; i++)
     for (int j=i; j<atom->ntypes+1; j++)
@@ -1463,7 +1457,8 @@ PairSymmetrixMACEKokkos<DeviceType, Precision>::prepare_staged_set(
     {"compute_capability_code", capability}};
 #endif
 #endif
-  request.precision = "float32";
+  request.precision = mh1_model && std::is_same_v<Precision, double>
+    ? "float64" : "float32";
   request.profile = "generic_abi3";
   request.edge_tile = 64;
   request.deterministic = execution_deterministic;
@@ -1779,8 +1774,8 @@ int PairSymmetrixMACEKokkos<DeviceType, Precision>::checked_comm_value_count(
     std::size_t num_atoms,
     const char *operation)
 {
-  const auto num_LM = static_cast<std::size_t>(mace->num_LM);
-  const auto num_channels = static_cast<std::size_t>(mace->num_channels);
+  const auto num_LM = static_cast<std::size_t>(mh1_model ? 1 : mace->num_LM);
+  const auto num_channels = static_cast<std::size_t>(mh1_model ? comm_forward : mace->num_channels);
   const auto int_max = static_cast<std::size_t>(std::numeric_limits<int>::max());
   if (num_LM == 0 || num_channels == 0 || num_LM > int_max/num_channels) {
     error->one(FLERR,
@@ -1854,8 +1849,8 @@ int PairSymmetrixMACEKokkos<DeviceType, Precision>::pack_forward_comm(int n, int
   Kokkos::deep_copy(device_indices, host_indices);
 
   const auto H1 = this->H1;
-  const int channels = mace->num_channels;
-  const int row = mace->num_LM*channels;
+  const int channels = mh1_model ? comm_forward : mace->num_channels;
+  const int row = mh1_model ? channels : mace->num_LM*channels;
   Kokkos::parallel_for(
     "PairSymmetrixMACEKokkos::pack_forward_comm_host_staged",
     Kokkos::RangePolicy<Kokkos::IndexType<int>>(0, value_count),
@@ -1882,8 +1877,8 @@ int PairSymmetrixMACEKokkos<DeviceType, Precision>::pack_forward_comm_kokkos(
   const auto value_count = checked_comm_value_count(
     static_cast<std::size_t>(n), "forward-pack");
   // The checked packet length permits 32-bit indices with channels fastest.
-  const int channels = mace->num_channels;
-  const int row = mace->num_LM*channels;
+  const int channels = mh1_model ? comm_forward : mace->num_channels;
+  const int row = mh1_model ? channels : mace->num_LM*channels;
   Kokkos::parallel_for(
     "PairSymmetrixMACEKokkos::pack_forward_comm_kokkos",
     Kokkos::RangePolicy<Kokkos::IndexType<int>>(0, value_count),
@@ -1913,8 +1908,8 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::unpack_forward_comm(int n, 
   Kokkos::deep_copy(device_packet, host_packet);
 
   auto H1 = this->H1;
-  const int channels = mace->num_channels;
-  const int row = mace->num_LM*channels;
+  const int channels = mh1_model ? comm_forward : mace->num_channels;
+  const int row = mh1_model ? channels : mace->num_LM*channels;
   Kokkos::parallel_for(
     "PairSymmetrixMACEKokkos::unpack_forward_comm_host_staged",
     Kokkos::RangePolicy<Kokkos::IndexType<int>>(0, static_cast<int>(num_values)),
@@ -1990,8 +1985,8 @@ int PairSymmetrixMACEKokkos<DeviceType, Precision>::pack_reverse_comm(int n, int
   const auto device_packet = Kokkos::subview(
       legacy_comm_packet, std::pair<std::size_t,std::size_t>{0, num_values});
   const auto H1_adj = this->H1_adj;
-  const int channels = mace->num_channels;
-  const int row = mace->num_LM*channels;
+  const int channels = mh1_model ? comm_forward : mace->num_channels;
+  const int row = mh1_model ? channels : mace->num_LM*channels;
   Kokkos::parallel_for(
     "PairSymmetrixMACEKokkos::pack_reverse_comm_host_staged",
     Kokkos::RangePolicy<Kokkos::IndexType<int>>(0, static_cast<int>(num_values)),
@@ -2092,8 +2087,8 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::unpack_reverse_comm(int n, 
   Kokkos::deep_copy(device_packet, host_packet);
 
   auto H1_adj = this->H1_adj;
-  const int channels = mace->num_channels;
-  const int row = mace->num_LM*channels;
+  const int channels = mh1_model ? comm_forward : mace->num_channels;
+  const int row = mh1_model ? channels : mace->num_LM*channels;
   // Each atom appears once in this swap, so each destination has one writer.
   Kokkos::parallel_for(
     "PairSymmetrixMACEKokkos::unpack_reverse_comm_host_staged",
@@ -2135,8 +2130,8 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::unpack_reverse_comm_kokkos(
       static_cast<std::size_t>(n) * stride * sizeof(double);
     return;
   }
-  const int channels = mace->num_channels;
-  const int row = mace->num_LM*channels;
+  const int channels = mh1_model ? comm_forward : mace->num_channels;
+  const int row = mh1_model ? channels : mace->num_LM*channels;
   // Each atom appears once in this swap, so each destination has one writer.
   Kokkos::parallel_for(
     "PairSymmetrixMACEKokkos::unpack_reverse_comm_kokkos",
@@ -3403,15 +3398,13 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::compute_mpi_message_passing
 /* ---------------------------------------------------------------------- */
 
 /* ----------------------------------------------------------------------
-   MH1 (MACE_Nonlinear) compute: no-domain-decomposition graph through the
-   nonlinear Kokkos evaluator. Mirrors the non-prepared branch of
-   compute_no_domain_decomposition: the model-faithful graph keeps only
-   edges strictly inside r_cut, per-node energies sum in double, and the
-   directed node forces reduce onto source and receiver.
+   The distributed graph uses LAMMPS atom indices directly. Only owned
+   atoms receive messages. Ghost atoms supply hidden rows and participate
+   in the reverse force scatter via Newton communication.
 ------------------------------------------------------------------------- */
 
 template<class DeviceType, typename Precision>
-void PairSymmetrixMACEKokkos<DeviceType, Precision>::compute_mh1_no_domain_decomposition(int eflag, int vflag)
+void PairSymmetrixMACEKokkos<DeviceType, Precision>::compute_mh1(int eflag, int vflag)
 {
   ev_init(eflag, vflag, 0);
 
@@ -3449,9 +3442,19 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::compute_mh1_no_domain_decom
   auto k_map_array = atomKK->k_map_array;
   auto k_map_hash = atomKK->k_map_hash;
 
-  const int num_nodes = k_list->inum;
+  const bool distributed = mode == "mpi_message_passing" && comm->nprocs > 1;
+  const int owned = k_list->inum;
+  if (distributed && (owned != atom->nlocal || !owned))
+    error->one(FLERR, "MACE_Nonlinear mpi_message_passing requires a nonempty "
+      "full list of owned atoms on every rank");
+  const int num_nodes = distributed ? owned + atom->nghost : owned;
+  // A prefiltered graph can change size even between LAMMPS rebuilds.
+  // Only a complete skin candidate list can reuse its receiver offsets.
   const bool rebuild_topology =
-    neighbor->ago == 0 || execution_num_nodes != num_nodes || rebuild_for_route;
+    !retain_candidates || neighbor->ago == 0 ||
+    execution_num_nodes != num_nodes || rebuild_for_route;
+  if (rebuild_topology) ++execution_graph_rebuild_count;
+  else ++execution_geometry_refresh_count;
   if (node_indices.size() < num_nodes) Kokkos::realloc(node_indices, num_nodes);
   if (node_types.size() < num_nodes) Kokkos::realloc(node_types, num_nodes);
   if (num_neigh.size() < num_nodes) Kokkos::realloc(num_neigh, num_nodes);
@@ -3461,19 +3464,20 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::compute_mh1_no_domain_decom
   auto mace_types = this->mace_types;
   int num_edges = execution_num_edges;
   if (rebuild_topology) {
-    if (map_style == Atom::MAP_HASH) {
+    if (!distributed && map_style == Atom::MAP_HASH) {
       atomKK->k_map_hash.template sync<DeviceType>();
       k_map_hash = atomKK->k_map_hash;
-    } else
+    } else if (!distributed)
       k_map_array.template sync<DeviceType>();
     Kokkos::deep_copy(num_neigh, 0);
     Kokkos::parallel_for("PairSymmetrixMACEKokkos::mh1_set_node_based_views",
       Kokkos::TeamPolicy<>(num_nodes, Kokkos::AUTO),
       KOKKOS_LAMBDA (Kokkos::TeamPolicy<>::member_type team_member) {
         const int ii = team_member.league_rank();
-        const int i = d_ilist(ii);
+        const int i = distributed ? ii : d_ilist(ii);
         node_indices(ii) = i;
         node_types(ii) = mace_types(type(i)-1);
+        if (ii >= owned) return;
         const double x_i = x(i,0);
         const double y_i = x(i,1);
         const double z_i = x(i,2);
@@ -3521,9 +3525,9 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::compute_mh1_no_domain_decom
   auto xyz = Kokkos::subview(this->xyz, Kokkos::make_pair(std::size_t(0),xyz_extent));
   auto r = Kokkos::subview(this->r, Kokkos::make_pair(0,num_edges));
   Kokkos::parallel_for("PairSymmetrixMACEKokkos::mh1_set_edge_topology_geometry",
-    num_nodes,
+    owned,
     KOKKOS_LAMBDA (const int ii) {
-      const int i = d_ilist(ii);
+      const int i = distributed ? ii : d_ilist(ii);
       const double x_i = x(i,0);
       const double y_i = x(i,1);
       const double z_i = x(i,2);
@@ -3537,7 +3541,7 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::compute_mh1_no_domain_decom
         if (retain_candidates || r_squared < r_cut_squared) {
           const double distance = std::sqrt(r_squared);
           if (rebuild_topology) {
-            const int j_local = AtomKokkos::map_kokkos<DeviceType>(
+            const int j_local = distributed ? j : AtomKokkos::map_kokkos<DeviceType>(
               tag(j),map_style,k_map_array,k_map_hash);
             neigh_indices(ij) = j_local;
             neigh_types(ij) = mace_types(type(j)-1);
@@ -3551,11 +3555,31 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::compute_mh1_no_domain_decom
       }
   });
 
+  if (distributed) {
+    mace_nonlinear->set_mh1_halo(owned, [this](bool reverse, auto rows) {
+      Kokkos::fence("MH1 before halo exchange");
+      const double start = platform::walltime();
+      if (reverse) {
+        H1_adj = rows;
+        comm->reverse_comm(this);
+        ++execution_mpi_hidden_state_reverse_calls;
+      } else {
+        H1 = rows;
+        comm->forward_comm(this);
+        ++execution_mpi_hidden_state_forward_calls;
+      }
+      Kokkos::fence("MH1 after halo exchange");
+      const double elapsed = platform::walltime() - start;
+      execution_mpi_hidden_state_seconds += elapsed;
+      if (reverse) execution_mpi_hidden_state_reverse_seconds += elapsed;
+      else execution_mpi_hidden_state_forward_seconds += elapsed;
+    });
+  }
   try {
     mace_nonlinear->compute_node_energies_forces(
       num_nodes, node_types, num_neigh, neigh_indices, neigh_types, xyz, r);
   } catch (const std::exception &exception) {
-    error->all(
+    error->one(
       FLERR, "MACE_Nonlinear evaluation failed: {}", exception.what());
   }
 
@@ -3563,7 +3587,7 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::compute_mh1_no_domain_decom
     auto node_energies = mace_nonlinear->node_energies;
     double energy;
     Kokkos::parallel_reduce("PairSymmetrixMACEKokkos::mh1_energy_reduction",
-      num_nodes,
+      owned,
       KOKKOS_LAMBDA (const int i, double& energy) {
         energy += node_energies(i);
       }, energy);
@@ -3573,7 +3597,7 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::compute_mh1_no_domain_decom
   if (eflag_atom) {
     auto d_eatom = k_eatom.template view<DeviceType>();
     auto node_energies = mace_nonlinear->node_energies;
-    Kokkos::parallel_for("PairSymmetrixMACEKokkos::mh1_extract_atomic_energies", num_nodes, KOKKOS_LAMBDA (const int ii) {
+    Kokkos::parallel_for("PairSymmetrixMACEKokkos::mh1_extract_atomic_energies", owned, KOKKOS_LAMBDA (const int ii) {
         d_eatom(node_indices(ii)) += node_energies(ii);
     });
     k_eatom.modify<DeviceType>();
@@ -3597,7 +3621,7 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::compute_mh1_no_domain_decom
   } else {
   auto mace_node_forces = mace_nonlinear->node_forces;
   Kokkos::parallel_for("PairSymmetrixMACEKokkos::mh1_force_reduction",
-    Kokkos::TeamPolicy<>(num_nodes, Kokkos::AUTO),
+    Kokkos::TeamPolicy<>(owned, Kokkos::AUTO),
     KOKKOS_LAMBDA (Kokkos::TeamPolicy<>::member_type team_member) {
       const int ii = team_member.league_rank();
       const int i = node_indices(ii);
@@ -3639,7 +3663,7 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::compute_mh1_no_domain_decom
     Kokkos::View<double*,Kokkos::LayoutRight> v("mh1_v", 6);
     Kokkos::deep_copy(v, 0.0);
     Kokkos::parallel_for("PairSymmetrixMACEKokkos::mh1_virial_reduction",
-      Kokkos::TeamPolicy<>(num_nodes, Kokkos::AUTO),
+      Kokkos::TeamPolicy<>(owned, Kokkos::AUTO),
       KOKKOS_LAMBDA (Kokkos::TeamPolicy<>::member_type team_member) {
         const int ii = team_member.league_rank();
         double v_0, v_1, v_2, v_3, v_4, v_5;

@@ -85,8 +85,7 @@ class PairSymmetrixMACEKokkos : public Pair, public KokkosBase {
   // Build the D3 evaluator, or rebuild it when a re-issued pair_style line
   // changed its parameters. Called at setup and per evaluation.
   void ensure_dispersion_evaluator();
-  // MACE_Nonlinear (MH1) branch: staged loading and the
-  // no-domain-decomposition compute the MH1 evaluator serves.
+  // MACE_Nonlinear (MH1) branch.
   void coeff_mh1(int, char **);
   // Staged execution (MH0 and MH1): native model resolution plus the ordered
   // per-stage lookup (requested roots -> installed package roots -> user cache
@@ -96,7 +95,7 @@ class PairSymmetrixMACEKokkos : public Pair, public KokkosBase {
   void load_foundation_stage_set(
     symmetrix::stagebundle::NativeStageSet &staged);
   void load_mh1_stage_set(symmetrix::stagebundle::NativeStageSet &staged);
-  void compute_mh1_no_domain_decomposition(int, int);
+  void compute_mh1(int, int);
 
  protected:
   std::string mode;
@@ -193,7 +192,7 @@ class PairSymmetrixMACEKokkos : public Pair, public KokkosBase {
   Kokkos::View<int*> mace_types;
   Kokkos::View<double*> electric_field;
   Kokkos::View<Precision***,Kokkos::LayoutRight> H1, H1_adj;
-  std::unique_ptr<MaceNonlinearKokkosT<float>> mace_nonlinear;
+  std::unique_ptr<MaceNonlinearKokkosT<Precision>> mace_nonlinear;
   // Two-body DFT-D3 dispersion: an additive correction evaluated after the
   // model. Standard D3 only; FourierD3 has no pair-style route.
   bool dispersion_d3 = false;

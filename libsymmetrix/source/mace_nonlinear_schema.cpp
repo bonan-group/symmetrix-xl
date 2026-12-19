@@ -531,10 +531,11 @@ MaceMH1FamilyDescriptor analyze_mh1_family_architecture(
         result.node_channels, result.l_max, result.l_max+1);
     const std::vector<std::tuple<int, int, int>> scalar_hidden = {
         {result.node_channels, 0, 1}};
-    // Polar-S retains its single scalar product and reads its energy through
-    // a linear block. This is a family-owned generated topology; ordinary
-    // MH-1 models keep their existing layer-zero and final-readout rules.
-    const bool scalar_polar = keep_last && interaction_count == 1
+    // Both the one-interaction nonlinear export and Polar-S use one
+    // scalar product followed by a linear head. Only Polar may request
+    // retained final irreps, even when these two representations coincide.
+    const bool single_scalar = interaction_count == 1
+        && (schema == MaceBackboneSchema::mh1 || keep_last)
         && data.at("readouts").at(0).at("class").get<std::string>()
             == "LinearReadoutBlock"
         && blocks_equal(
@@ -542,7 +543,7 @@ MaceMH1FamilyDescriptor analyze_mh1_family_architecture(
                 .at("irreps_out").get<std::string>()), scalar_hidden);
     std::vector<std::tuple<int, int, int>> node_hidden = {
         {result.node_channels, 0, 1}, {result.node_channels, 1, -1}};
-    if (keep_last && !scalar_polar) {
+    if (keep_last && !single_scalar) {
         node_hidden.clear();
         const auto& retained = result.layers.front().product_output_blocks;
         if (retained.size() < 2 || retained.size() > 3)
@@ -595,9 +596,7 @@ MaceMH1FamilyDescriptor analyze_mh1_family_architecture(
                 expected_edges))
             return reject_layer(layer, "edge representation");
 
-        // Outside Polar-S, preserve the original one-interaction support
-        // matrix: layer zero carries node-hidden even when it is also final.
-        const auto& expected_hidden = scalar_polar
+        const auto& expected_hidden = single_scalar
             || (layer != 0 && layer == last && !keep_last)
             ? scalar_hidden : node_hidden;
         if (!blocks_equal(
@@ -627,7 +626,7 @@ MaceMH1FamilyDescriptor analyze_mh1_family_architecture(
     for (std::size_t layer = 0;
          layer < data.at("products").size(); ++layer) {
         const std::vector<std::tuple<int, int, int>> product_output =
-            scalar_polar || (layer == last && !keep_last)
+            single_scalar || (layer == last && !keep_last)
                 ? scalar_hidden : node_hidden;
         const auto& product = data.at("products").at(layer);
         const auto& contractions =
@@ -678,12 +677,12 @@ MaceMH1FamilyDescriptor analyze_mh1_family_architecture(
         // produced; the plain nonlinear form and the bias variant (a second
         // hidden layer between its two linears) are both admitted, and the
         // node program's generated readout serves either.
-        if (!(scalar_polar && readout_class == "LinearReadoutBlock")
+        if (!(single_scalar && readout_class == "LinearReadoutBlock")
             && readout_class != "NonLinearReadoutBlock"
             && readout_class != "NonLinearBiasReadoutBlock")
             return reject_layer(layer, "readout class");
         const std::vector<std::tuple<int, int, int>> product_output =
-            keep_last && !scalar_polar ? node_hidden : scalar_hidden;
+            keep_last && !single_scalar ? node_hidden : scalar_hidden;
         if (!has_scalar_only_energy_readout(readout, product_output))
             return reject_layer(layer, "readout connectivity");
     }

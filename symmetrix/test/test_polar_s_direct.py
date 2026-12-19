@@ -71,7 +71,7 @@ def test_scalar_polar_contract_generates_one_layer_with_linear_readout(
 
 
 def test_scalar_polar_native_admission_preserves_family_identity(scalar_polar_model):
-    """The Polar-S exception must not admit ordinary scalar-final MH-1 models."""
+    """The shared scalar backbone does not grant Polar RTC identity to MH-1."""
 
     _, data = scalar_polar_model
     native = symmetrix.load_backend()
@@ -79,9 +79,7 @@ def test_scalar_polar_native_admission_preserves_family_identity(scalar_polar_mo
     assert descriptor["compatible"], descriptor["rejection_reason"]
     ordinary = dict(data, model_type="MACE_Nonlinear")
     ordinary.pop("polar")
-    assert not native._analyze_mh1_family_architecture(json.dumps(ordinary))[
-        "compatible"
-    ]
+    assert native._analyze_mh1_family_architecture(json.dumps(ordinary))["compatible"]
     from symmetrix.mace_nonlinear_execution_contract import (
         make_execution_mh1_v4_contract,
     )

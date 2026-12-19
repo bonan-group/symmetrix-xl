@@ -26,7 +26,7 @@ TEST_DIRECTORY = Path(__file__).resolve().parent
 SYMMETRIX_TEST_DIRECTORY = TEST_DIRECTORY.parents[1] / "symmetrix" / "test"
 
 
-def _kokkos_cmdargs():
+def _kokkos_cmdargs(gpus="1"):
     args = ["-k", "on", "t", "1"]
     if os.environ.get("SYMMETRIX_BACKEND", "").startswith(("cuda", "hip", "rocm")):
         # A Kokkos GPU launch defaults to a full neighbor list with Newton
@@ -35,7 +35,7 @@ def _kokkos_cmdargs():
         # policy with half neighbor lists.
         args += [
             "g",
-            "1",
+            gpus,
             "-pk",
             "kokkos",
             "neigh",
@@ -64,7 +64,7 @@ def _private(path):
     return path
 
 
-def _run_lmp(tmp_path, name, body, *, cache, extra_env=None, launcher=None):
+def _run_lmp(tmp_path, name, body, *, cache, extra_env=None, launcher=None, gpus="1"):
     executable = _lmp_executable()
     if executable is None:
         pytest.skip("no LAMMPS executable is available")
@@ -87,7 +87,7 @@ def _run_lmp(tmp_path, name, body, *, cache, extra_env=None, launcher=None):
     command = [
         *(launcher or []),
         executable,
-        *_kokkos_cmdargs(),
+        *_kokkos_cmdargs(gpus),
         "-in",
         str(script),
         "-log",
@@ -915,6 +915,91 @@ def test_mh1_skin_candidate_activates_without_neighbor_rebuild(mh1_staged):
                 atol=1e-5,
                 err_msg=f"{label} atom {atom}",
             )
+
+
+@pytest.mark.parametrize("precision", ["float32", "float64"])
+@pytest.mark.parametrize(
+    ("pipeline", "depth"),
+    [("whole-module", 1), ("whole-module", 2), ("whole-module", 3), ("staged", 2)],
+)
+def test_mh1_mpi_rebuild_and_migration(tmp_path, precision, pipeline, depth):
+    """Exercise the owner-to-ghost map and its transpose across a rank crossing."""
+    launcher = shutil.which("mpirun") or shutil.which("mpiexec")
+    if launcher is None or _lmp_executable() is None:
+        pytest.skip("MH-1 MPI needs an MPI launcher and a LAMMPS executable")
+    if str(SYMMETRIX_TEST_DIRECTORY) not in sys.path:
+        sys.path.insert(0, str(SYMMETRIX_TEST_DIRECTORY))
+    from test_mh1 import _make_generalized_mh1, _mh1_partial_node_tile_atoms
+
+    _, data = _make_generalized_mh1((8, 4, 8, 2, [7, 9]), num_interactions=depth)
+    model = tmp_path / "mh1.json"
+    model.write_text(json.dumps(data))
+    atoms = _mh1_partial_node_tile_atoms(48)
+    atoms.positions += [4.2, 4.0, 3.0]
+    atoms.positions[0] = [5.99, 2.8, 3.0]
+    atoms.write(tmp_path / "atoms.data", format="lammps-data", masses=True)
+    cache = tmp_path / "jit"
+
+    def run(ranks):
+        mode = "mpi_message_passing" if ranks == 2 else "no_domain_decomposition"
+        options = f"{mode} execution_stage_pipeline {pipeline}"
+        if pipeline == "staged":
+            options += " stage_compile_on_miss yes"
+        if precision == "float32":
+            options = "float32 " + options
+        body = _pair_line(tmp_path, "atoms.data", model, options, species="H Si")
+        body = body.replace("read_data", f"processors {ranks} 1 1\nread_data")
+        body += f"""
+neighbor 0.6 bin
+neigh_modify every 2 delay 0 check no
+group crossing id 1
+velocity crossing set 20.0 0 0 units box
+fix integrate all nve
+timestep 0.0005
+compute vir all pressure NULL virial
+thermo 1
+thermo_style custom step pe c_vir[1] c_vir[2] c_vir[3] c_vir[4] c_vir[5] c_vir[6]
+thermo_modify format float %.17g
+dump frames all custom 1 atoms-{ranks}-*.dump id proc fx fy fz
+dump_modify frames sort id format float %.17g
+run 4
+"""
+        code, log = _run_lmp(
+            tmp_path,
+            f"rank-{ranks}",
+            body,
+            cache=cache,
+            launcher=[launcher, "-n", str(ranks)],
+            gpus=os.environ.get("SYMMETRIX_LAMMPS_KOKKOS_GPUS", "1")
+            if ranks > 1
+            else "1",
+        )
+        assert code == 0, log[-4000:]
+        assert ("Activated MH1 stage set" in log) == (pipeline == "staged")
+        rows = np.asarray(_thermo_rows(log, columns=8))
+        assert rows.shape == (5, 8)
+        if pipeline == "staged":
+            counters = _route_counters(log)
+            assert counters["rebuilds"] == 3
+            assert counters["geometry_refreshes"] == 2
+        frames = np.stack(
+            [
+                np.loadtxt(tmp_path / f"atoms-{ranks}-{step}.dump", skiprows=9)
+                for step in range(5)
+            ]
+        )
+        assert frames.shape == (5, len(atoms), 5)
+        if ranks == 2:
+            assert frames[0, 0, 1] != frames[-1, 0, 1]
+        # Convert the six configurational pressure entries in bar to eV.
+        rows[:, 2:] *= atoms.get_volume() / 1.6021765e6
+        return rows[:, 1:], frames[:, :, 2:]
+
+    reference, reference_forces = run(1)
+    distributed, forces = run(2)
+    tolerance = 2e-5 if precision == "float32" else 2e-10
+    np.testing.assert_allclose(distributed, reference, rtol=tolerance, atol=tolerance)
+    np.testing.assert_allclose(forces, reference_forces, rtol=tolerance, atol=tolerance)
 
 
 def test_mh1_staged_single_rank_mpi_smoke(mh1_staged):
