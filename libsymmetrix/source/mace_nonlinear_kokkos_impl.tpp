@@ -4605,7 +4605,24 @@ void MaceBackboneKokkosT<Precision>::ensure_mh1_pipeline_walk_workspace(
         throw std::logic_error("the MH1 walk workspace has no prepared plan");
     auto& plan=*mh1_walk_plan_;
     auto& workspace=*plan.workspace;
+    if(mh1_walk_tiled_&&!workspace.node_state_policy_frozen) {
+        workspace.tile_mode=Mh1PipelineTileMode::tiled;
+        workspace.tile_rows=mh1_walk_tile_rows_;
+        set_mh1_pipeline_node_state_policy(workspace,mh1_walk_tile_policy_);
+#ifdef KOKKOS_ENABLE_CUDA
+        if(!workspace.tile_rows) {
+            ExecutionMH1CudaDeviceGuard guard(
+                execution_mh1_device_ordinal(factorized_execution_space));
+            if(cudaMemGetInfo(&workspace.device_free_bytes,
+                    &workspace.device_total_bytes)!=cudaSuccess)
+                throw std::runtime_error(
+                    "MH1 tiled walk could not query CUDA memory.");
+        }
+#endif
+    }
     ensure_mh1_pipeline_workspace(workspace,plan.topology,plan.widths,nodes,edges);
+    if(mh1_walk_tiled_)
+        begin_mh1_pipeline_walk(workspace,nodes);
     ensure_mh1_pipeline_forward_scratch(workspace.forward,plan.topology,
         plan.widths,nodes,edges,num_lm,plan.embedding_model_indices.size());
     std::size_t message_edge_harmonics=0;
@@ -4689,6 +4706,10 @@ void MaceBackboneKokkosT<Precision>::prepare_mh1_factorized_l0(
     mh1_l0_selection_.reset();
     mh1_l0_prepare_reason_.clear();
     mh1_l0_prepared_key_=Mh1L0CacheKey{};
+    // The tiled H stages replay the unfactored R0 output. A factored
+    // projection discards that output before the seeded reverse.
+    if(mh1_walk_tiled_)
+        return;
     std::string injected_failure=std::move(
         mh1_l0_prepare_failure_override_);
     mh1_l0_prepare_failure_override_.clear();
@@ -4901,6 +4922,10 @@ nlohmann::json MaceBackboneKokkosT<Precision>::mh1_l0_diagnostics() const
     if(mh1_walk_plan_) {
         const auto& plan=*mh1_walk_plan_;
         result["workspace_bytes"]=plan.workspace->bytes();
+        result["tile_rows"]=plan.forward_report.tile_rows;
+        result["tile_count"]=plan.forward_report.tile_count;
+        result["tile_launches"]=plan.forward_report.tile_launches;
+        result["radial_tile_launches"]=plan.reverse_report.radial_tile_launches;
         result["factored_r0_launches"]=
             plan.forward_report.factored_r0_launches;
         result["factored_h0_launches"]=
@@ -7158,7 +7183,7 @@ void MaceBackboneKokkosT<Precision>::compute_prepared_factorized(
         if(mh1_route) {
             if(mh1_l0_route_=="factored") {
                 ++mh1_l0_factored_evaluations_;
-            } else {
+            } else if(!mh1_walk_tiled_) {
                 if(mh1_l0_fallback_reason_.empty())
                     mh1_l0_fallback_reason_=prepared_fallback_reason;
                 if(mh1_l0_fallback_reason_.empty())
@@ -7232,6 +7257,9 @@ void MaceBackboneKokkosT<Precision>::compute_prepared_positions_with_consumer(
         if(prepared_factored) {
             mh1_l0_route_="factored";
             mh1_l0_fallback_reason_.clear();
+        } else if(mh1_walk_tiled_) {
+            mh1_l0_route_="legacy";
+            mh1_l0_fallback_reason_.clear();
         } else {
             mh1_l0_route_="legacy";
             const std::string workspace_reason=mh1_walk_plan_
@@ -7261,7 +7289,7 @@ void MaceBackboneKokkosT<Precision>::compute_prepared_positions_with_consumer(
                 static_cast<std::size_t>(num_edges),after_forward);
             if(mh1_l0_route_=="factored") {
                 ++mh1_l0_factored_evaluations_;
-            } else {
+            } else if(!mh1_walk_tiled_) {
                 if(mh1_l0_fallback_reason_.empty())
                     mh1_l0_fallback_reason_=prepared_fallback_reason;
                 ++mh1_l0_fallback_evaluations_;

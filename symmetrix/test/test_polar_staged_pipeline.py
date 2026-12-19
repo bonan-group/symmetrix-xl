@@ -175,7 +175,7 @@ def staged_variable_width_polar(tmp_path_factory):
             os.environ["SYMMETRIX_JIT_CACHE"] = previous
 
 
-def _calculate(path, *, staged, dtype, properties, atoms=None):
+def _calculate(path, *, staged, dtype, properties, atoms=None, **options):
     calculator = symmetrix.Symmetrix(
         str(path),
         dtype=dtype,
@@ -185,6 +185,7 @@ def _calculate(path, *, staged, dtype, properties, atoms=None):
         total_charge=1.0,
         total_spin=3.0,
         electric_field=[0.1, -0.04, 0.02],
+        **options,
     )
     atoms = _atoms() if atoms is None else atoms
     atoms.calc = calculator
@@ -821,3 +822,50 @@ def test_the_seam_resolves_the_stage_set_the_family_mounts(staged_polar):
         compile_policy="package-only",
     )
     assert produced == expected
+
+
+@pytest.mark.parametrize("dtype", ("float64", "float32"))
+def test_staged_polar_tiled_seeded_reverse(staged_polar, dtype):
+    path, _, _ = staged_polar
+    properties = ["energy", "forces", "stress", "dipole"]
+    whole = _calculate(path, staged=False, dtype=dtype, properties=properties)
+    tiled = _calculate(
+        path,
+        staged=True,
+        dtype=dtype,
+        properties=properties,
+        use_tiled_execution=True,
+        execution_staged={"tile_rows": 2, "node_state_policy": "recompute-v1"},
+    )
+    # Three receivers span one full tile and a one-row tail. The reverse
+    # has to consume both tiles after the graph-wide charge updates.
+    for evaluation in range(2):
+        if evaluation:
+            tiled.calculate(_atoms(), properties=properties)
+        report = tiled.evaluator.mh1_l0_diagnostics
+        assert report["tile_rows"] == 2
+        assert report["tile_count"] == 2
+        assert report["tile_launches"] == [2, 2]
+        assert report["radial_tile_launches"] == 4
+        assert report["route"] == report["reverse_l0_route"] == "legacy"
+        assert report["fallback_evaluations"] == 0
+        assert tiled.polar_electrostatics_diagnostics["backbone_fallback_count"] == 0
+        for name in properties:
+            tolerance = {
+                "energy": ENERGY_TOLERANCE,
+                "forces": FORCE_TOLERANCE,
+                "stress": STRESS_TOLERANCE,
+                "dipole": FORCE_TOLERANCE,
+            }[name]
+            if dtype == "float32" and name in ("energy", "forces"):
+                tolerance = (1024 if name == "energy" else 32768) * np.finfo(
+                    np.float32
+                ).eps
+            expected = np.asarray(whole.results[name], dtype=np.float64)
+            np.testing.assert_allclose(
+                tiled.results[name],
+                expected,
+                atol=tolerance * max(1.0, np.abs(expected).max()),
+                rtol=0,
+                err_msg=name,
+            )

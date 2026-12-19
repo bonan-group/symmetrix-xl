@@ -681,6 +681,14 @@ public:
         std::uint64_t execution_graph_generation=0);
     enum class Mh1WalkMode { automatic, native, whole_module };
     void set_mh1_pipeline_walk(std::string mode);
+    void configure_mh1_walk_tiling(std::size_t rows,std::string policy) {
+        if(mh1_walk_plan_)
+            throw std::logic_error(
+                "MH1 tiling must be configured before graph preparation.");
+        mh1_walk_tiled_=true;
+        mh1_walk_tile_rows_=rows;
+        mh1_walk_tile_policy_=std::move(policy);
+    }
     std::string mh1_pipeline_walk() const;
     // Opt-in native stage timing. The construction default follows
     // `SYMMETRIX_MH1_STAGE_TIMING` (any value whose first character is neither
@@ -1426,6 +1434,9 @@ private:
     nlohmann::json mh1_pipeline_packet_extents_;
     Mh1WalkMode mh1_walk_mode_ = Mh1WalkMode::whole_module;
     std::shared_ptr<Mh1PipelineWalkPlan> mh1_walk_plan_;
+    bool mh1_walk_tiled_=false;
+    std::size_t mh1_walk_tile_rows_=0;
+    std::string mh1_walk_tile_policy_;
     std::optional<Mh1ReducedModel> mh1_reduced_model_;
     nlohmann::json mh1_model_json_;
     std::string mh1_model_filename_;

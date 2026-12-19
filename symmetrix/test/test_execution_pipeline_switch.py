@@ -344,9 +344,14 @@ def test_mh1_tiled_request_refuses_conflicts(model_paths, options, reason):
         )
 
 
-def test_polar_staged_refuses_tiling(polar_path):
-    with pytest.raises(PolicyAdmissionError, match="MACE_Polar backbone transaction"):
-        _calculator(polar_path, execution_pipeline="staged", use_tiled_execution=True)
+def test_polar_staged_refuses_conflicting_tile_mode(polar_path):
+    with pytest.raises(ValueError, match="conflicts with tile_mode"):
+        _calculator(
+            polar_path,
+            execution_pipeline="staged",
+            use_tiled_execution=True,
+            execution_staged={"tile_mode": "untiled"},
+        )
 
 
 def test_staged_automatic_capacity_selects_capacity_retained(model_paths):

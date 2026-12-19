@@ -1114,7 +1114,9 @@ class Symmetrix(Calculator):
         is available as :attr:`execution_plan` after graph preparation.
     use_tiled_execution : bool, default=False
         Permit capacity planning to select bounded tiled workspace execution.
-        For staged MACE_Nonlinear this requests the native node tile grid.
+        For staged MACE_Nonlinear and MACE_Polar this requests the native
+        node tile grid. Polar retains the full graph for its global updates
+        and uses the unfactored staged first layer for tiled reverse.
         Pin its row count with execution_staged={"tile_rows": ...}.
         For staged standard MACE this selects the tiled foundation walk.
         Whole-module planning may still choose an untiled plan.
@@ -2209,7 +2211,7 @@ class Symmetrix(Calculator):
         mh1_tiled_request = (
             self.use_tiled_execution
             and self.execution_pipeline == _EXECUTION_PIPELINE_STAGED
-            and self._native_model_type == "MACE_Nonlinear"
+            and self._native_model_type in ("MACE_Nonlinear", "MACE_Polar")
         )
         if mh1_tiled_request:
             if self.mh1_pipeline_walk != _MH1_WALK_NATIVE:
@@ -2710,11 +2712,10 @@ class Symmetrix(Calculator):
         backend = _policy_backend_key(True)
 
         if family in ("MACE_Nonlinear", "MACE_Polar"):
-            if self.use_tiled_execution and family == "MACE_Polar":
-                raise PolicyAdmissionError(
-                    "use_tiled_execution=True is unavailable for the staged "
-                    "MACE_Polar backbone transaction"
-                )
+            if family == "MACE_Polar" and self.execution_mh1_tile_mode == "tiled":
+                if self.mh1_pipeline_walk != _MH1_WALK_NATIVE:
+                    raise ValueError("Tiled Polar requires the native MH1 walk")
+                self.execution_mh1_l0_route = "legacy"
             if self.execution_deterministic:
                 # The MH-1 stage set has no deterministic variants, and the
                 # ordered finalize/stress fold is an MH-0 staged selection.
@@ -6558,6 +6559,10 @@ class Symmetrix(Calculator):
             # selection is still explicit, and a missing bundle has already
             # failed above.
             self.evaluator.set_mh1_pipeline_walk(_MH1_WALK_NATIVE)
+            if self.execution_mh1_tile_mode == "tiled":
+                self.evaluator._configure_mh1_walk_tiling(
+                    self.execution_mh1_tile_rows, self.execution_mh1_node_state_policy
+                )
             if self.evaluator.mh1_pipeline_walk != _MH1_WALK_NATIVE:
                 raise RuntimeError(
                     "the evaluator did not retain the native stage walk the "
