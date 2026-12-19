@@ -1540,6 +1540,8 @@ void Mh1PipelineCursorT<Scalar>::execute_layer_h(const std::size_t layer)
     mark_consumed(layer == 0 ? "h0_forward" : "h1_forward");
     execute_mh1_pipeline_forward_layer_h(
         workspace_, plan_.graph, layer, node_program_module(layer), report_);
+    if (hidden_exchange_)
+        hidden_exchange_(layer);
     record_launch(layer == 0 ? slot_h0_forward : slot_h1_forward,
         node_program_module(layer));
 }

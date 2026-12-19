@@ -3271,6 +3271,64 @@ std::size_t MaceBackboneKokkosT<Precision>::mh1_pipeline_fold_phase_count_for_te
     return mh1_pipeline_module_for_testing(stage).mh1_fold_phase_count();
 }
 
+// The staged carrier is band-major. Pack its canonical columns in the
+// same atom-major order as a portable layer, then transpose that map on
+// receipt. Ghost receivers have no edges and contribute no readout seeds.
+template<typename Precision>
+void MaceBackboneKokkosT<Precision>::mh1_transfer(
+    const std::size_t layer,const std::size_t nodes,Precision* values,
+    const bool level_major,const HaloStep step)
+{
+    if(!mh1_exchange_) return;
+    const auto owned=static_cast<std::size_t>(mh1_owned_);
+    if(owned>nodes)
+        throw std::invalid_argument("MH-1 halo owned rows exceed the graph.");
+    const bool mask=step==HaloStep::mask_readout;
+    if(!mask&&layer+1==mh1_layer_count()) return;
+    const auto& layout=mh1_layer_retained_feature_layout(layer);
+    const auto width=static_cast<std::size_t>(layout.width);
+    const auto prefix=layout.level_major_prefix;
+    const auto within=layout.level_major_within;
+    const auto band=layout.level_major_width;
+    using Range=Kokkos::RangePolicy<Kokkos::IndexType<std::size_t>>;
+    if(mask) {
+        Kokkos::parallel_for("MH1 mask ghost readout",Range(owned*width,nodes*width),
+            KOKKOS_LAMBDA(const std::size_t i) {
+                const auto c=i%width;
+                const auto index=level_major
+                    ?nodes*prefix(c)+(i/width)*band(c)+within(c):i;
+                values[index]=Precision(0);
+            });
+        return;
+    }
+    const auto stride=static_cast<std::size_t>(mh1_halo_width());
+    if(mh1_halo_rows_.extent(0)<nodes)
+        mh1_halo_rows_=HaloRows("MH1 halo rows",nodes,1,stride);
+    auto rows=mh1_halo_rows_;
+    const bool reverse=step==HaloStep::reverse;
+    Kokkos::parallel_for("MH1 pack halo",Range(0,nodes*stride),
+        KOKKOS_LAMBDA(const std::size_t i) {
+            const auto c=i%stride;
+            const auto node=i/stride;
+            Precision value=0;
+            if(c<width&&(reverse||node<owned)) {
+                const auto index=level_major
+                    ?nodes*prefix(c)+node*band(c)+within(c):node*width+c;
+                value=values[index];
+            }
+            rows(node,0,c)=value;
+        });
+    mh1_exchange_(reverse,rows);
+    Kokkos::parallel_for("MH1 unpack halo",Range(0,nodes*width),
+        KOKKOS_LAMBDA(const std::size_t i) {
+            const auto c=i%width;
+            const auto node=i/width;
+            const auto index=level_major
+                ?nodes*prefix(c)+node*band(c)+within(c):i;
+            values[index]=reverse&&node>=owned?Precision(0):rows(node,0,c);
+        });
+}
+
 template<typename Precision>
 symmetrix::mh1_pipeline::Mh1PipelineForwardReport
 MaceBackboneKokkosT<Precision>::execute_mh1_pipeline_forward(
@@ -3322,6 +3380,12 @@ MaceBackboneKokkosT<Precision>::execute_mh1_pipeline_forward(
         // whether a consumer asked for it. Publishing here (rather than after
         // the walk returns) is what makes the composition an observable,
         // ordered transition instead of a post-hoc tap.
+        if(mh1_exchange_)
+            cursor.set_hidden_exchange([this,&workspace](std::size_t layer) {
+                mh1_transfer(layer,workspace.num_nodes,
+                    workspace.slot->layers[layer].node_program.device_data(),
+                    true,HaloStep::forward);
+            });
         cursor.set_retained_product_publisher(
             [this](symmetrix::mh1_pipeline::Mh1PipelineWorkspaceT<Precision>&
                        target) {
@@ -3462,9 +3526,18 @@ MaceBackboneKokkosT<Precision>::execute_mh1_pipeline_reverse(
     // `h1_reverse`, `h0_product_seed` between `fold` and `h0_reverse`. Folding
     // it here instead would run both merges before the fold, which is exactly
     // the ordering defect the poisoned-buffer reset makes fatal.
+    if(mh1_exchange_)
+        for(std::size_t layer=0;layer<mh1_layer_count();++layer)
+            mh1_transfer(layer,workspace.num_nodes,
+                workspace.slot->layers[layer].node_program_adjoint.device_data(),
+                true,HaloStep::mask_readout);
     cursor.set_product_seed_publisher(
         [this](mh1::Mh1PipelineWorkspaceT<Precision>& ws,
             const std::size_t layer) {
+            if(mh1_exchange_)
+                mh1_transfer(layer,ws.num_nodes,
+                    symmetrix::mh1_pipeline::mh1_pipeline_layer_output_adjoint(
+                        ws,layer).device_data(),true,HaloStep::reverse);
             merge_mh1_pipeline_product_seed(ws,layer);
         });
     cursor.run_all();
@@ -10345,6 +10418,9 @@ void MaceBackboneKokkosT<Precision>::compute_node_energies_forces(int num_nodes,
             &&uses_direct_execution(streamed_edges)
             &&jit_mh1_host_plugin_v7_ready()
             &&execution_mh1_host_node_backend_request!="kokkos";
+    if(mh1_exchange_&&generated_node_program)
+        throw std::invalid_argument(
+            "MH-1 halo exchange does not support whole-module RTC plugins.");
     const bool shared_host_product_program=
         jit_mh1_host_plugin_v7_ready();
     const bool shared_device_product_program=
@@ -12066,6 +12142,7 @@ void MaceBackboneKokkosT<Precision>::compute_node_energies_forces(int num_nodes,
                 ?E3ProductBasisKokkosT<Precision>::InputLayout::block_major
                 :E3ProductBasisKokkosT<Precision>::InputLayout::native,
             interaction.skip.active_output_prefix_dimension());
+        mh1_transfer(layer,num_nodes,state.output.data(),false,HaloStep::forward);
         features=state.output;
         const bool generated_wide_final=generated_node_program
             &&mh1_portable_final_layer_ready_
@@ -12099,6 +12176,8 @@ void MaceBackboneKokkosT<Precision>::compute_node_energies_forces(int num_nodes,
             readouts[layer].reverse_portable_scalar(
                 state.output,scale,state.layer_adjoint);
         else readouts[layer].reverse(state.output,scale,state.layer_adjoint);
+        mh1_transfer(layer,num_nodes,state.layer_adjoint.data(),false,
+            HaloStep::mask_readout);
     }
     if(generated_node_program)
         for(int layer=0;layer<static_cast<int>(states.size());++layer) {
@@ -12217,6 +12296,8 @@ void MaceBackboneKokkosT<Precision>::compute_node_energies_forces(int num_nodes,
         const int layer_output_width=products[layer].output_dimension();
         const int pre_gate_width=state.pre_gate.extent(1);
         const int skip_width=interaction.skip.output_dimension();
+        mh1_transfer(layer,num_nodes,state.layer_adjoint.data(),false,
+            HaloStep::reverse);
         const bool fold_product_seed=
             generated_node_program&&!shared_product_program;
         if(fold_product_seed) {

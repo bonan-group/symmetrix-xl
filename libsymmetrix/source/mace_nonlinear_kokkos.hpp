@@ -2,6 +2,7 @@
 
 #include <Kokkos_Core.hpp>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <functional>
@@ -70,6 +71,20 @@ public:
     std::string selected_head;
     std::vector<std::string> available_heads;
     bool is_mh1_family() const { return mh1_family.compatible; }
+    // LAMMPS supplies owned rows first, followed by source-only ghosts.
+    // A fixed width lets its communication buffers cover every transition.
+    using HaloRows=Kokkos::View<Precision***,Kokkos::LayoutRight>;
+    using HaloExchange=std::function<void(bool reverse,HaloRows)>;
+    int mh1_halo_width() const {
+        int width=0;
+        for(std::size_t layer=0;layer+1<mh1_layer_count();++layer)
+            width=std::max(width,mh1_layer_retained_feature_layout(layer).width);
+        return width;
+    }
+    void set_mh1_halo(int owned,HaloExchange exchange) {
+        mh1_owned_=owned;
+        mh1_exchange_=std::move(exchange);
+    }
     int mh1_node_channels() const { return mh1_family.node_channels; }
     std::size_t mh1_layer_count() const { return mh1_family.layer_count(); }
     const MaceMH1LayerDescriptor& mh1_layer_descriptor(
@@ -951,6 +966,12 @@ private:
     bool direct_node_tensor_reverse_enabled=true;
     std::string execution_mh1_host_node_backend_request="auto";
     MaceMH1FamilyDescriptor mh1_family;
+    int mh1_owned_=0;
+    HaloExchange mh1_exchange_;
+    HaloRows mh1_halo_rows_;
+    enum class HaloStep { forward, mask_readout, reverse };
+    void mh1_transfer(std::size_t layer,std::size_t nodes,Precision* values,
+        bool level_major,HaloStep step);
     std::string mh1_fast_path_rejection;
     ExecutionMode streamed_edges=ExecutionMode::direct;
     Kokkos::DefaultExecutionSpace factorized_execution_space;
