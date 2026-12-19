@@ -184,6 +184,11 @@ std::vector<std::string> artifact_stages(const std::string& pipeline, std::size_
     throw std::invalid_argument("stage set pipeline must be mh0 or mh1");
 }
 
+std::vector<std::string> artifact_stages(const std::string& pipeline)
+{
+    return artifact_stages(pipeline, 2);
+}
+
 
 
 } // namespace symmetrix::stagebundle
