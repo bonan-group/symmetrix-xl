@@ -70,8 +70,8 @@ def test_scalar_polar_contract_generates_one_layer_with_linear_readout(
     )
 
 
-def test_scalar_polar_native_admission_preserves_family_identity(scalar_polar_model):
-    """The shared scalar backbone does not grant Polar RTC identity to MH-1."""
+def test_scalar_linear_backbone_is_admitted_for_both_families(scalar_polar_model):
+    """Polar S and ordinary one-layer MH-1 share a scalar linear readout."""
 
     _, data = scalar_polar_model
     native = symmetrix.load_backend()
@@ -84,8 +84,10 @@ def test_scalar_polar_native_admission_preserves_family_identity(scalar_polar_mo
         make_execution_mh1_v4_contract,
     )
 
-    with pytest.raises(ValueError, match="nonlinear or bias readout for the last"):
-        make_execution_mh1_v4_contract(ordinary)
+    contract = make_execution_mh1_v4_contract(ordinary)
+    assert contract["interaction_count"] == 1
+    layer = contract["node_program"]["layers"][0]
+    assert layer["readout"]["class"] == "LinearReadoutBlock"
 
 
 @pytest.mark.parametrize(

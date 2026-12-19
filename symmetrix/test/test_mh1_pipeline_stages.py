@@ -1093,7 +1093,7 @@ _REJECTIONS = {
     ),
     "layers": (
         lambda model: model["execution_contracts"]["MH1_UVU"]["interactions"].pop(),
-        "exactly two layers",
+        "one product and readout per interaction",
     ),
     "missing_contract": (
         lambda model: model.pop("execution_contracts"),

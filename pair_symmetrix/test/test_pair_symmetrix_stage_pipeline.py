@@ -918,10 +918,8 @@ def test_mh1_skin_candidate_activates_without_neighbor_rebuild(mh1_staged):
 
 
 @pytest.mark.parametrize("precision", ["float32", "float64"])
-@pytest.mark.parametrize(
-    ("pipeline", "depth"),
-    [("whole-module", 1), ("whole-module", 2), ("whole-module", 3), ("staged", 2)],
-)
+@pytest.mark.parametrize("pipeline", ["whole-module", "staged"])
+@pytest.mark.parametrize("depth", [1, 2, 3])
 def test_mh1_mpi_rebuild_and_migration(tmp_path, precision, pipeline, depth):
     """Exercise the owner-to-ghost map and its transpose across a rank crossing."""
     launcher = shutil.which("mpirun") or shutil.which("mpiexec")
@@ -940,10 +938,10 @@ def test_mh1_mpi_rebuild_and_migration(tmp_path, precision, pipeline, depth):
     atoms.write(tmp_path / "atoms.data", format="lammps-data", masses=True)
     cache = tmp_path / "jit"
 
-    def run(ranks):
+    def run(ranks, route):
         mode = "mpi_message_passing" if ranks == 2 else "no_domain_decomposition"
-        options = f"{mode} execution_stage_pipeline {pipeline}"
-        if pipeline == "staged":
+        options = f"{mode} execution_stage_pipeline {route}"
+        if route == "staged":
             options += " stage_compile_on_miss yes"
         if precision == "float32":
             options = "float32 " + options
@@ -966,7 +964,7 @@ run 4
 """
         code, log = _run_lmp(
             tmp_path,
-            f"rank-{ranks}",
+            f"rank-{ranks}-{route}",
             body,
             cache=cache,
             launcher=[launcher, "-n", str(ranks)],
@@ -975,10 +973,10 @@ run 4
             else "1",
         )
         assert code == 0, log[-4000:]
-        assert ("Activated MH1 stage set" in log) == (pipeline == "staged")
+        assert ("Activated MH1 stage set" in log) == (route == "staged")
         rows = np.asarray(_thermo_rows(log, columns=8))
         assert rows.shape == (5, 8)
-        if pipeline == "staged":
+        if route == "staged":
             counters = _route_counters(log)
             assert counters["rebuilds"] == 3
             assert counters["geometry_refreshes"] == 2
@@ -995,11 +993,14 @@ run 4
         rows[:, 2:] *= atoms.get_volume() / 1.6021765e6
         return rows[:, 1:], frames[:, :, 2:]
 
-    reference, reference_forces = run(1)
-    distributed, forces = run(2)
+    reference, reference_forces = run(1, "whole-module")
     tolerance = 2e-5 if precision == "float32" else 2e-10
-    np.testing.assert_allclose(distributed, reference, rtol=tolerance, atol=tolerance)
-    np.testing.assert_allclose(forces, reference_forces, rtol=tolerance, atol=tolerance)
+    for ranks in [1, 2] if pipeline == "staged" else [2]:
+        thermo, forces = run(ranks, pipeline)
+        np.testing.assert_allclose(thermo, reference, rtol=tolerance, atol=tolerance)
+        np.testing.assert_allclose(
+            forces, reference_forces, rtol=tolerance, atol=tolerance
+        )
 
 
 def test_mh1_staged_single_rank_mpi_smoke(mh1_staged):

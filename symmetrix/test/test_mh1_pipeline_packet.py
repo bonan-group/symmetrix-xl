@@ -142,6 +142,7 @@ def test_variable_depth_packet_and_sequence(depth):
 
     _, model = _make_generalized_mh1((8, 4, 8, 2, [7, 9]), num_interactions=depth)
     extents = mh1_model_extents(model)
+    assert mh1_packet_extents(make_execution_mh1_v4_contract(model)) == extents
     assert extents["identity"] == mh1_pipeline_identity(depth)
     assert extents["identity"] != MH1_PIPELINE_ABI_TAG
     admitted = admit_mh1_pipeline_packet(extents, extents, extents)
@@ -391,16 +392,17 @@ def test_v1_packet_is_refused_by_name():
     assert MH1_PIPELINE_ABI_TAG in str(error.value)
 
 
-def test_admission_rejects_layer_count_invariant(mh1_extents):
+def test_admission_rejects_variable_depth_with_legacy_identity(mh1_extents):
     packet, model = mh1_extents
     triple = (
         _mutated(packet, "layers", None, delta=1),
         _mutated(copy.deepcopy(packet), "layers", None, delta=1),
         _mutated(model, "layers", None, delta=1),
     )
-    with pytest.raises(ValueError, match="contract invariant") as error:
+    with pytest.raises(ValueError, match="identity") as error:
         admit_mh1_pipeline_packet(*triple)
-    assert "layers: 3 != 2" in str(error.value)
+    assert "for layers: 3" in str(error.value)
+    assert mh1_pipeline_identity(3) in str(error.value)
 
 
 def test_admission_rejects_empty_layer_one_embedding(mh1_extents):
