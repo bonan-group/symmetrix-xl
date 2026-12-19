@@ -324,7 +324,7 @@ JSON remains solver-neutral. On one rank, `polar_electrostatics auto` chooses
 real space for isolated systems, direct reciprocal space for partial PBC,
 and PME for fully periodic systems at the 40 million atom-mode threshold
 when the provider and backend support it. Build with `--particle-mesh on`
-for FFTW on OpenMP or cuFFT on CUDA. Explicit PME accepts
+for FFTW on OpenMP, cuFFT on CUDA, or hipFFT on HIP. Explicit PME accepts
 `polar_pme_mesh NX NY NZ` (default 64 on each axis) and
 `polar_pme_order N` (2–6, default 6). Each extent must cover the order.
 Use `execution_stage_pipeline staged` for the MH-1 backbone of S, M or L.

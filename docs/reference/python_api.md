@@ -540,7 +540,7 @@ Explicit Polar-only options are rejected for other model families.
 direct reciprocal space for partial periodicity. For full periodicity it can
 select PME at the 40 million atom-mode threshold on a supported build.
 Use `polar_electrostatics="pme"` with `polar_pme_mesh=(64, 64, 64)` and
-`polar_pme_order=6` to pin the mesh and order on OpenMP or CUDA with an
+`polar_pme_order=6` to pin the mesh and order on OpenMP, CUDA, or HIP with an
 enabled FFT provider. The calculator reports its selection through
 `polar_electrostatics_diagnostics["resolved_solver"]`. The
 exported JSON carries no solver or reverse-strategy selection. FP32 and FP64 E,

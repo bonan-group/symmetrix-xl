@@ -711,3 +711,146 @@ def test_polar_tile_v4_selective_property_combinations(tmp_path_factory):
     t4_iso.calculate(isolated, properties=["energy", "stress"])
     assert t4_iso.polar_electrostatics_diagnostics["reverse_executed"] is False
     assert np.all(t4_iso.results["stress"] == 0.0)
+
+
+@pytest.mark.parametrize("dtype", ["float64", "float32"])
+def test_polar_pme_parity_untiled_and_tile_v4_across_depths(polar_model, dtype):
+    """Polar S/M/L PME matches direct_reciprocal and tile-v4 matches untiled PME."""
+    native = symmetrix.load_backend()
+    if not native._kokkos_is_initialized():
+        native._init_kokkos()
+    if not native._particle_mesh_capability()["available"]:
+        pytest.skip("requires a particle-mesh FFT provider")
+
+    model_path, depth, variant, species = polar_model
+    atoms = _make_skewed_periodic(species)
+    atoms.info["total_charge"] = 0.5
+    props = ["energy", "forces", "stress", "dipole"]
+    common = dict(
+        dtype=dtype,
+        execution_pipeline="staged",
+        total_spin=1.0,
+        electric_field=[0.06, -0.02, 0.03],
+    )
+
+    direct = symmetrix.Symmetrix(
+        str(model_path), polar_electrostatics="direct_reciprocal", **common
+    )
+    direct.calculate(atoms, properties=props)
+
+    untiled_pme = symmetrix.Symmetrix(
+        str(model_path),
+        polar_electrostatics="pme",
+        polar_pme_mesh=(64, 64, 64),
+        polar_pme_order=6,
+        **common,
+    )
+    untiled_pme.calculate(atoms, properties=props)
+
+    pme_diag = untiled_pme.polar_electrostatics_diagnostics
+    assert pme_diag["resolved_solver"] == "pme"
+    assert pme_diag["solver_reason"] == "explicit_pme"
+    assert pme_diag["reciprocal_table_elements"] == 0
+    assert pme_diag["particle_mesh_active_bytes"] > 0
+    assert pme_diag["particle_mesh_shape"] == [64, 64, 64]
+    assert pme_diag["backbone_fallback_count"] == 0
+
+    pme_vs_direct_tol = 3e-3 if dtype == "float32" else 2e-5
+    for key in props:
+        _assert_close(
+            untiled_pme.results[key],
+            direct.results[key],
+            tol=pme_vs_direct_tol,
+            label=f"polar-{variant} {dtype} untiled PME vs direct {key}",
+        )
+
+    t4_pme = symmetrix.Symmetrix(
+        str(model_path),
+        polar_electrostatics="pme",
+        polar_pme_mesh=(64, 64, 64),
+        polar_pme_order=6,
+        execution_staged={"tile_mode": "tile-v4", "tile_atoms": 4},
+        **common,
+    )
+    tile_tol = _parity_tolerances(dtype)
+    for tile_atoms in (1, 4, len(atoms)):
+        t4_pme.execution_tile_atoms = tile_atoms
+        t4_pme.calculate(atoms, properties=props)
+        diag = t4_pme.polar_electrostatics_diagnostics
+        assert diag["plan"] == "polar-pipeline-v4-tiled"
+        assert diag["resolved_solver"] == "pme"
+        assert diag["reciprocal_table_elements"] == 0
+        assert diag["particle_mesh_active_bytes"] > 0
+        assert diag["backbone_fallback_count"] == 0
+        assert int(t4_pme.evaluator.mh1_tile_v4_report["layers"]) == depth
+        for key in props:
+            _assert_close(
+                t4_pme.results[key],
+                untiled_pme.results[key],
+                tol=tile_tol[key],
+                label=f"polar-{variant} {dtype} tile-v4 B={tile_atoms} vs untiled PME {key}",
+            )
+
+
+def test_polar_auto_selects_pme_above_threshold_untiled_and_tile_v4(
+    tmp_path, tmp_path_factory
+):
+    """polar_electrostatics='auto' switches to PME at 40M atom-mode pairs on CPU/CUDA/HIP."""
+    _require_staged_backend("MACE_Polar")
+    native = symmetrix.load_backend()
+    if not native._kokkos_is_initialized():
+        native._init_kokkos()
+    if not native._particle_mesh_capability()["available"]:
+        pytest.skip("requires a particle-mesh FFT provider")
+
+    from symmetrix.mace_polar_execution_contract import POLAR_CONTRACT_KEY
+
+    base_path = _resolve_polar_model("S", tmp_path_factory)
+    model = json.loads(base_path.read_text())
+    model["polar"]["kspace_cutoff"] = 46.0
+    model["execution_contracts"][POLAR_CONTRACT_KEY]["field"]["kspace_cutoff"] = 46.0
+    auto_path = tmp_path / "polar_auto_pme.json"
+    auto_path.write_text(json.dumps(model, separators=(",", ":")))
+
+    z0, _ = _model_two_species(auto_path)
+    grid = np.stack(
+        np.meshgrid(
+            np.linspace(0.4, 7.6, 5),
+            np.linspace(0.4, 7.6, 5),
+            np.linspace(0.5, 7.5, 4),
+            indexing="ij",
+        ),
+        axis=-1,
+    ).reshape(-1, 3)
+    atoms = Atoms(numbers=[z0] * 100, positions=grid, cell=np.eye(3) * 8.0, pbc=True)
+
+    untiled = symmetrix.Symmetrix(
+        str(auto_path),
+        dtype="float32",
+        execution_pipeline="staged",
+        polar_electrostatics="auto",
+    )
+    t4 = symmetrix.Symmetrix(
+        str(auto_path),
+        dtype="float32",
+        execution_pipeline="staged",
+        polar_electrostatics="auto",
+        execution_staged={"tile_mode": "tile-v4", "tile_atoms": 32},
+    )
+    untiled.calculate(atoms, properties=["energy"])
+    t4.calculate(atoms, properties=["energy"])
+
+    for label, calc in (("untiled", untiled), ("tile-v4", t4)):
+        diag = calc.polar_electrostatics_diagnostics
+        assert diag["resolved_solver"] == "pme", (label, diag)
+        assert diag["solver_reason"] == "automatic_pme_atom_mode_pairs", (label, diag)
+        assert diag["automatic_atom_count"] == 100
+        assert diag["automatic_atom_mode_pair_count"] == 40_000_000
+        assert diag["particle_mesh_shape"] == [64, 64, 64]
+
+    _assert_close(
+        t4.results["energy"],
+        untiled.results["energy"],
+        tol=5e-4,
+        label="auto-pme tile-v4 vs untiled energy",
+    )

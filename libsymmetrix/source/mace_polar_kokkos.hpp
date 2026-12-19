@@ -212,7 +212,7 @@ class MacePolarKokkosT final : public MaceBackboneKokkosT<Precision> {
 #if defined(SYMMETRIX_PARTICLE_MESH_AVAILABLE) && SYMMETRIX_PARTICLE_MESH_AVAILABLE
         result.pme_fft_provider_available=
             polar_state_.particle_mesh_workspace!=nullptr;
-#if defined(KOKKOS_ENABLE_CUDA) || (defined(KOKKOS_ENABLE_OPENMP) && !defined(KOKKOS_ENABLE_HIP))
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_OPENMP)
         result.pme_backend_qualified=
             polar_state_.particle_mesh_workspace!=nullptr;
 #endif
