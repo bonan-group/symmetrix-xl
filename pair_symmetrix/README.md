@@ -829,12 +829,13 @@ device count, for example `-k on g 4`, and normally launch one local MPI rank
 per GPU. When the scheduler masks one physical GPU into each rank, as in the
 qualified scheduler jobs, each rank sees one logical device and must use `g 1`.
 
-GPU-aware selection is owned by the linked LAMMPS Kokkos runtime, not by
-Symmetrix-XL. OpenMPI/HPC-X builds are queried through `MPIX_Query_cuda_support()`;
+For MH-0 the linked LAMMPS Kokkos runtime selects GPU-aware MPI.
+OpenMPI/HPC-X builds are queried through `MPIX_Query_cuda_support()` and
 the qualified logs contain no LAMMPS fallback warning. Other MPI providers may
 require an explicit `-pk kokkos gpu/aware off` if their device-buffer support is
 unknown or fails at runtime. Same-node success does not qualify cross-node
-GPUDirect transport, and Symmetrix-XL does not provide an NCCL communication path.
+GPUDirect transport. NCCL is available for
+[MH-1 and Polar](#mh-1-and-polar-mpi-transport) only.
 
 For `pair_style symmetrix/mace/float32/kk`, prepare with
 `--precision float32`. The command emits JSON by default. `--path-only`
