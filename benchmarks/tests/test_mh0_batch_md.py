@@ -150,3 +150,12 @@ def test_fixed_group_rejects_other_routes(
     )
     with pytest.raises(ValueError, match="fixed groups require staged MH0"):
         driver._fixed_evaluation(batch)
+
+
+def test_joined_cache_reuse_counts_fixed_cell_shortcut(driver):
+    assert driver.joined_cache_reuses(12, 3, 2) == 9
+    assert driver.joined_cache_reuses(12, 3, 9) == 9
+    with pytest.raises(AssertionError):
+        driver.joined_cache_reuses(12, 3, 10)
+    with pytest.raises(AssertionError):
+        driver.joined_cache_reuses(12, 13, 0)

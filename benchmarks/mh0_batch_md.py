@@ -128,6 +128,16 @@ def workload(repeat, count, mixed):
     return cells
 
 
+def joined_cache_reuses(requests, builds, reported_reuses):
+    """Count reuse of source-keyed topologies, including fixed-cell fast returns."""
+    # Each joined structure resolves exactly one candidate topology. The
+    # fixed-cell reuse shortcut does not enter the calculator's cache counter.
+    reuses = requests - builds
+    if not 0 <= reported_reuses <= reuses:
+        raise AssertionError((requests, builds, reported_reuses))
+    return reuses
+
+
 def digest(path):
     return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
@@ -308,6 +318,8 @@ def run(args, barrier=None):
             profile.disable()
             profile.dump_stats(f"{args.profile}-{mode}.prof")
         builds, reuses, prepares = (counters() - before).tolist()
+        if args.arm in ("joined", "oneshot", "torchsim"):
+            reuses = joined_cache_reuses(len(cells) * args.steps, builds, reuses)
         if mode != "rebuild":
             assert (
                 builds == 0 and reuses == len(cells) * args.steps and prepares == 0

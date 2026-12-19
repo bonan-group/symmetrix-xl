@@ -15,7 +15,14 @@ from ase import Atoms, units
 from ase.calculators.singlepoint import SinglePointCalculator
 from ase.md.verlet import VelocityVerlet
 from ase.optimize import FIRE
-from mh0_batch_md import DT, PROPERTIES, _fixed_evaluation, digest, nve_step
+from mh0_batch_md import (
+    DT,
+    PROPERTIES,
+    _fixed_evaluation,
+    digest,
+    joined_cache_reuses,
+    nve_step,
+)
 
 FMAX = 0.05
 
@@ -399,6 +406,9 @@ def run(args, barrier=None):
         times = np.asarray(group.finished).reshape(-1, args.steps + 1)
         intervals = np.diff(times, axis=1).sum(axis=0).tolist()
     builds, reuses, prepares = (counts() - before).tolist()
+    joined_requests = sum(len(ids) for ids in group.calls if len(ids) > 1)
+    if joined_requests:
+        reuses = joined_cache_reuses(joined_requests, builds, reuses)
     visits = Counter(k for call in group.calls for k in call)
     assert set(result) == set(group.cells) == set(visits)
     summaries = []

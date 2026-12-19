@@ -163,7 +163,9 @@ Use `--neighbors automatic` to measure the deployment default separately.
 A standalone CUDA cell can select Kokkos while joining uses host lists.
 Divide the reference mean microseconds by the joined mean separately for position updates and
 fixed-cell NVE. A ratio of at least 0.90 passes. Check the per-cell directed
-active and candidate counts before comparing. Two warm steps precede each
+active and candidate counts before comparing. Joined cache reuse counts are
+computed from topology requests minus observed builds, including fixed-cell
+fast-path reuse. Two warm steps precede each
 loop. Rebuilds use alternating displacements of 0.6 times the skin.
 Use `--check` separately for three-step independent parity and reordered,
 strained, partially periodic and displaced frames. Use `--profile PREFIX`
