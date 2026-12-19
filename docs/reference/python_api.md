@@ -667,6 +667,35 @@ A family that
 declares no plan candidate space reports the single implementation it selected
 as its one implicit candidate, so the report is never an empty plan.
 
+
+### Radial table caching
+
+MH0 compact radial and MH1 pair-spline evaluators retain prepared element-pair
+tables and assembled tables in memory. The caches belong to the evaluator and
+its staged calculator session. A species set is the sorted set of element
+types and is independent of atom count, ordering, and stoichiometry.
+
+```python
+# Set limits for each cache, in bytes and entries.
+calc.set_radial_table_cache_limits(
+    max_pair_bytes=256 * 1024**2,
+    max_pair_entries=1024,
+    max_set_bytes=128 * 1024**2,
+    max_set_entries=4,
+)
+print(calc.radial_table_cache_report())
+```
+
+These are the defaults. The least recently used entries are evicted when a
+limit is exceeded. A zero limit disables retention in the corresponding cache.
+The report includes `pair` and `set` statistics (hits, misses, evictions,
+entries, retained bytes, and configured limits). MH0 counts its native base and
+staged representations as separate assembled entries. MH1 counts its native
+assembled tables and, for the ASE staged calculator, also reports a
+`launch_set` cache of converted tables with the same assembled limits.
+Active tables required by an evaluation are kept alive independently of these
+retention budgets. The caches are released with their owning evaluator or calculator.
+
 ## Alchemical Message Mixing
 
 Pass one reference-element mapping to apply a shared composition to every atom
@@ -887,7 +916,7 @@ with no alias.
 
 - `mace` — the foundation cursor family declared by `MACE`, `MACEField`, and
   `MACELES`: `state_policy`, `stage_variants`, `compile_policy`,
-  `policy_cell`, `deterministic`. `stage_variants`, `compile_policy`, and
+  `policy_cell`, `deterministic`, `r1_schedule`, `autotune`. `stage_variants`, `compile_policy`, and
   `policy_cell` are admission knobs of the staged bundle and have no
   calculator keyword of their own.
 - `mace_nonlinear` — the MH-1 cursor family declared by `MACE_Nonlinear` and
@@ -896,15 +925,15 @@ with no alias.
   `scratch_budget_bytes`.
 
 Each surface consumes only the keys it honors. `Symmetrix` honors
-`state_policy`, `deterministic`, `pipeline_walk`, `node_state_policy`,
+`state_policy`, `deterministic`, `r1_schedule`, `autotune`, `pipeline_walk`, `node_state_policy`,
 `node_arena_policy`, `tile_mode`, `tile_rows`, `l0_route`, and
-`scratch_budget_bytes` (the nine attributes the deprecated keywords spell);
-it derives `stage_variants`, `compile_policy`, and `policy_cell` from the
+`scratch_budget_bytes`.
+It derives `stage_variants`, `compile_policy`, and `policy_cell` from the
 model's artifact recipe, so an explicitly supplied one of those three is a
 `ValueError` naming the key and `Pipeline`'s `staged` mapping, the surface
 that honors them. `Pipeline` honors `state_policy`, `node_state_policy`,
 `tile_mode`, `tile_rows`, `l0_route`, `stage_variants`, `compile_policy`,
-`policy_cell`, and `deterministic`, threading them into every session it
+`policy_cell`, `r1_schedule`, `autotune`, and `deterministic`, threading them into every session it
 prepares; it never consumes `pipeline_walk`, `node_arena_policy`, or
 `scratch_budget_bytes`, so an explicitly supplied one of those three is a
 `ValueError` naming the key and the calculator's `execution_staged` mapping,
@@ -935,6 +964,179 @@ explicit request, so it does not warn. The aliases are deprecated in v0.3.0.
 | `mh1_tile_mode` | `staged={"tile_mode": ...}` |
 | `mh1_tile_rows` | `staged={"tile_rows": ...}` |
 | `mh1_l0_route` | `staged={"l0_route": ...}` |
+
+#### R1 schedules and diagnostics
+
+For two-layer MH0 CUDA FP32 models, `r1_schedule` controls how the forward
+and reverse R1 stages share edge data. A string applies to both stages.
+A mapping can specify either or both directions. Each omitted direction
+keeps its recipe. Each block launches one thread per model channel.
+The logical edge tiles are 64 edges forward and 128 reverse.
+
+```python
+calc = Symmetrix(
+    "model.json",
+    dtype="float32",
+    execution_pipeline="staged",
+    execution_staged={"r1_schedule": "adaptive"},
+)
+calc.get_forces(atoms)
+print(calc.r1_schedule_report()["r1_reverse"])
+
+pipeline = Pipeline(
+    "model.json",
+    target="sm_120",
+    precision="float32",
+    staged={"r1_schedule": {"r1_forward": "warp", "r1_reverse": "block"}},
+)
+with pipeline.prepare(atoms) as session:
+    print(session.r1_schedule_report())
+```
+
+| Setting | Behavior |
+|---|---|
+| `auto` (default) | Preserve the existing recipe. CUDA FP32 uses warp staging for forward and for packed reverse on `sm_120`. Other CUDA targets use block staging for packed reverse. |
+| `block` | Compile a fixed schedule sharing edge data across a thread block. |
+| `warp` | Compile a fixed schedule staging edges privately in each warp for a 32-channel slice of a receiver. |
+| `adaptive` | Compile both schedules into one stage module. The native launcher chooses between them for each launch. |
+| `autotune` | Measure the R1 kernel and angular group candidates on the first nonempty launch and cache the winning configuration for this GPU architecture and compiled stage. |
+
+Adaptive dispatch follows the target default unless a threshold is set.
+Set `SYMMETRIX_R1_FORWARD_WARP_MIN_ROWS` or
+`SYMMETRIX_R1_REVERSE_WARP_MIN_ROWS` before loading the corresponding
+module. Each variable accepts a nonnegative integer. A launch with at least
+that many rows uses warp staging. Smaller launches use block staging. Zero
+always selects warp staging. Changes to the environment after loading do
+not affect a loaded module. The threshold applies to the rows in each launch,
+which can differ from the total atom count in tiled execution.
+
+The corresponding `Pipeline` stage variants are `block_rows`, `warp_rows`,
+`adaptive_rows`, and `autotune_rows`. They have distinct JIT cache keys. Conflicting requests
+through `stage_variants` and `r1_schedule` raise `ValueError`. With
+`deterministic=True`, leave reverse at `auto` so the deterministic variant
+can run. For example, use `{"r1_schedule": {"r1_forward": "adaptive"},
+"deterministic": True}` to change only the forward schedule.
+
+`calc.r1_schedule_report()` and `session.r1_schedule_report()` return a
+dictionary keyed by `r1_forward` and `r1_reverse` for available CUDA FP32
+row schedules. The session reports its own active modules, including live
+replacements made with `swap_stage()`. An empty dictionary means no eligible
+stage reported a schedule. Each record contains the following fields.
+
+| Fields | Meaning |
+|---|---|
+| `mode`, `variant`, `target`, `channels`, `threads` | Schedule mode, JIT variant, CUDA target, model width and threads per block. |
+| `selected`, `entry_point`, `reason` | Last selection, kernel name and explanation. `selected` is `None` before launch, then `"warp"` or `"block"`. |
+| `warp_min_rows`, `threshold_source` | Row threshold (`None` without an override) and source (`environment`, `target` or `explicit`). |
+| `rows`, `edges`, `grid` | Launch row count, packet edge count and grid dimensions `[x, y, z]`. |
+| `block_launches`, `warp_launches` | Successful kernel enqueues per schedule since module load. A tiled evaluation can enqueue several kernels per stage. |
+
+#### Architecture-specific staged autotuning
+
+The `autotune` option tunes each selected R0 and R1 stage independently on
+two-layer MH0 CUDA FP32 models. Set it to `True` to tune all four directions,
+or pass a sequence containing any of `r0_forward`, `r1_forward`,
+`r1_reverse`, and `r0_reverse`. The default is `False`, and an empty
+sequence also disables this request. With `deterministic=True`, select
+forward stages explicitly so the deterministic reverse variants are preserved.
+Conflicting stage selections through `r1_schedule` or `stage_variants`
+raise `ValueError`. Existing `r1_schedule="autotune"` requests still tune
+only R1.
+
+```python
+calc = Symmetrix(
+    "model.json",
+    dtype="float32",
+    execution_pipeline="staged",
+    execution_staged={"autotune": True},
+)
+calc.get_forces(atoms)
+for stage, report in calc.autotune_report().items():
+    tuning = report["tuning"]
+    print(stage, tuning["status"], tuning["cache_path"])
+    if tuning["result"] is not None:
+        print(tuning["result"]["configuration"])
+
+pipeline = Pipeline(
+    "model.json",
+    target="sm_120",
+    precision="float32",
+    staged={"autotune": ["r0_forward", "r0_reverse"]},
+)
+with pipeline.prepare(atoms) as session:
+    session.run_until("finalize")
+    print(session.autotune_report())
+```
+
+The lower-level R0 variant name is `autotune`. Both R1 stages use
+`autotune_rows`. `calc.autotune_report()` and
+`session.autotune_report()` return only stages that have a tuner, including
+pending decisions. The older `r1_schedule_report()` returns the R1
+schedule diagnostics as before.
+
+Use a representative structure for the first evaluation. Each stage reuses
+its decision across atom counts, active species, and neighbor degrees. For
+tiled execution the tuner measures the first tile containing edges. An empty
+launch keeps the target default and leaves tuning pending. The adaptive row
+thresholds apply only to `adaptive`.
+
+R0 generates four CUDA kernels per direction. They stage 32 (baseline),
+16, 8, or 64 edges at a time, using the same launch geometry and arithmetic.
+R1 generates seven kernels per direction. Each kernel can run with one or
+four angular groups, giving 14 candidates per R1 stage.
+
+| Edge sharing | Edges staged at once | Inner edge loop |
+|---|---|---|
+| Block | Smaller of 64 and the model channel count | Compiler default or two-way unrolling |
+| Block | 16 | Compiler default |
+| Warp | 4 forward, 3 reverse | Compiler default or two-way unrolling |
+| Warp | 2 or 8 | Compiler default |
+
+The R1 staging count controls temporary storage and the frequency of
+synchronization within a block or warp. The logical edge tiles in the
+R1 descriptor stay at 64 forward and 128 reverse. A single angular group
+computes all angular components. Four groups divide that work across blocks.
+The reverse launch adjusts receiver splitting to the grid.
+
+Setting `SYMMETRIX_FOUNDATION_ANGULAR_GROUP_THRESHOLD` before module load
+keeps the per-window angular policy. This limits R1 tuning to the seven
+compiled kernels with the angular shape chosen for the first window.
+The threshold and whether it was explicitly set are part of the cache key.
+
+On a cache miss the first call allocates two temporary copies of the stage's
+output storage. Trial launches use zeroed scratch, so they cannot accumulate
+extra forces in the evaluation. Every candidate is checked against the
+baseline R0 or original block R1 kernel. The tuner checks finite outputs,
+bitwise forward agreement, and absolute reverse differences up to `7e-6`
+for the R1 H1 adjoint and `1e-5` for directed forces in either stage.
+A disagreement raises an error before publishing a decision. CUDA events measure seven launches per candidate,
+reversing the order each round and excluding warmup, scratch resets and
+validation. The fastest median wins if it beats the target default by
+more than 2%. Otherwise the default wins.
+Only the final production launch contributes to the launch counters.
+
+The `tuning` record contains `cache_key`, `cache_path`, `status` and `result`.
+Status is `pending`, `measured`, `hit` or `memory_only` when persistence failed.
+The result is `None` until a choice is available. The `configuration`
+field gives the winning `entry_point`, `staging_edges`, and `median_us`.
+For R1 it also gives the schedule, `unroll` (0 for compiler default), and
+`angular_groups`. The `candidates` list gives these fields for every trial.
+With a manual angular threshold, `angular_groups` is `None` and the latest
+grid reports the actual group count. For R1 compatibility, `winner` gives
+the ownership alone and the top-level `median_us` gives timings of the
+original block and warp kernels. The result also includes sample count, parity and the original
+tuning workload. The outer `rows` and `edges` describe the latest
+launch. The tuning workload records compact edges and active species.
+
+Decisions are separate JSON files under `schedules/` in the JIT cache.
+An explicit private `Pipeline` cache takes precedence. The key includes
+CUDA target, driver, precision, stage, structure fingerprint, cubin digest,
+R1 angular group threshold where applicable, and tuning policy version.
+An `sm_80` result cannot
+select an `sm_120` schedule. An invalid record triggers new measurement.
+To retune, remove the reported JSON file and load a new module, or select
+a fresh `SYMMETRIX_JIT_CACHE` before starting a process. A loaded module
+keeps its decision in memory.
 
 ### One declaration and one session contract
 
@@ -1257,6 +1459,7 @@ metadata and scalar summaries only, never stored arrays.
 Comparison fences and state scans perturb execution. Use reports as
 correctness evidence only; measure launch performance with separate
 single-pipeline benchmark runs.
+
 
 ## Direct Artifacts
 

@@ -10,6 +10,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <type_traits>
 #include <utility>
@@ -26,10 +27,12 @@
 #include "execution_mode.hpp"
 #include "mace_prediction_heads.hpp"
 #include "mace_nonlinear_stage.hpp"
+#include "mh1_l0_tables.hpp"
 #include "mh1_model_reduction.hpp"
 #include "mh1_pipeline_forward.hpp"
 #include "mh1_pipeline_reverse.hpp"
 #include "radial_function_set_kokkos.hpp"
+#include "radial_table_cache.hpp"
 #include "mace_nonlinear_jit_cuda_plugin.hpp"
 #include "mace_nonlinear_jit_host_plugin.hpp"
 #include "mace_nonlinear_split_phase_admission.hpp"
@@ -299,12 +302,20 @@ public:
     void set_streamed_edges(std::string mode);
     const std::string& mh1_edge_executor() const { return mh1_edge_executor_; }
     void set_mh1_edge_executor(std::string executor);
+    nlohmann::json radial_table_cache_report() const;
+    void set_radial_table_cache_limits(
+        std::size_t max_pair_bytes=256*1024*1024,
+        std::size_t max_pair_entries=1024,
+        std::size_t max_set_bytes=128*1024*1024,
+        std::size_t max_set_entries=4);
     bool mh1_pair_spline_ready() const { return mh1_pair_spline_ready_; }
     int mh1_pair_spline_nodes() const { return mh1_pair_spline_nodes_; }
     int mh1_pair_spline_type_count() const { return mh1_spline_type_count_; }
-    nlohmann::json mh1_pair_spline_fixture_tables() const;
-    nlohmann::json mh1_pair_spline_tables() const {
-        return mh1_pair_spline_fixture_tables();
+    using SplineArrayAllocator = std::function<Precision*(std::size_t, std::size_t)>;
+    nlohmann::json mh1_pair_spline_tables(
+        const SplineArrayAllocator& allocate = {}) const;
+    nlohmann::json mh1_pair_spline_fixture_tables() const {
+        return mh1_pair_spline_tables();
     }
     nlohmann::json mh1_pipeline_fixture_intermediates() const;
     nlohmann::json mh1_pipeline_node_parameter_packs();
@@ -317,8 +328,9 @@ public:
     }
     void prepare_mh1_pair_spline_for_graph(
         Kokkos::View<const int*> node_types,
-        Kokkos::View<const int*> neigh_types) {
-        prepare_mh1_pair_spline_for_graph(node_types, neigh_types, 0);
+        Kokkos::View<const int*> neigh_types, const Mh1L0Source* source = nullptr) {
+        nlohmann::json scratch;
+        prepare_mh1_pair_spline_for_graph(node_types, neigh_types, 0, scratch, source);
     }
     void set_execution_mh1_node_arena_policy(std::string policy);
     const std::string& execution_mh1_node_arena_policy() const {
@@ -740,6 +752,21 @@ public:
     // estimate), the L0 table cache, and the loaded stage-module count.
     std::vector<std::pair<std::string, std::uint64_t>>
     mh1_load_byte_diagnostics();
+    // The calculator builds its walk from the model already reduced by
+    // the evaluator constructor, while the validated model tree is present.
+    const Mh1ReducedModel& mh1_walk_reduction() const {
+        if(!mh1_reduced_model_)
+            throw std::logic_error("MH1 walk model reduction is unavailable.");
+        return *mh1_reduced_model_;
+    }
+    Mh1L0Source mh1_walk_l0_source() const {
+        if(mh1_model_json_.is_null())
+            throw std::logic_error("MH1 walk model tree has already been released.");
+        return make_mh1_l0_source(mh1_model_json_, mh1_walk_reduction());
+    }
+    const std::string& mh1_walk_model_identity() const {
+        return mh1_model_sha256_;
+    }
     void release_staged_model_json();
     void set_mh1_model_source_file(std::string filename);
     // Production walk boundary: release the buffers the next evaluation
@@ -820,16 +847,19 @@ private:
         RadialFunctionSetKokkos<Precision> pair_spline;
         int pair_spline_weight_count=0;
         bool pair_spline_ready=false;
+        RadialTableCache<std::pair<int,int>,std::vector<Precision>>
+            pair_spline_cache{0,0};
         Precision alpha,beta;
         explicit Interaction(const nlohmann::json& data);
         bool prepare_pair_conditioning(
             const nlohmann::json& data,int radial_size,int model_element_count,
             const std::vector<int>& selected_model_indices);
         bool prepare_pair_spline(
-            const nlohmann::json& data,const nlohmann::json& radial_data,
-            double cutoff,int radial_size,int model_element_count,
+            const std::function<const nlohmann::json&()>& model,
+            int layer,double cutoff,int radial_size,int model_element_count,
             const std::vector<int>& selected_model_indices,
-            const std::vector<int>& model_atomic_numbers,int spline_nodes);
+            const std::vector<int>& model_atomic_numbers,int spline_nodes,
+            RadialFunctionSetKokkos<Precision>& output);
         void set_e3_linear_backend(const std::string& backend);
         void set_e3_linear_workspace(
             const std::shared_ptr<typename E3LinearKokkosT<Precision>::Workspace>& workspace);
@@ -841,7 +871,9 @@ private:
     void prepare_mh1_pair_spline_for_graph(
         Kokkos::View<const int*> node_types,
         Kokkos::View<const int*> neigh_types,
-        std::uint64_t graph_generation);
+        std::uint64_t graph_generation, nlohmann::json& scratch,
+        const Mh1L0Source* source = nullptr);
+    const nlohmann::json& mh1_preparation_model(nlohmann::json& scratch) const;
 public:
     struct Readout {
         // ``nonlinear`` is the plain nonlinear readout (one activation between
@@ -972,6 +1004,10 @@ private:
     std::vector<int> mh1_model_atomic_numbers_host_;
     nlohmann::json mh1_pair_spline_interactions_data_;
     nlohmann::json mh1_pair_spline_radial_data_;
+    RadialTableCache<std::vector<int>,
+        std::vector<RadialFunctionSetKokkos<Precision>>> mh1_spline_set_cache_{
+            128*1024*1024,4};
+    double mh1_spline_preparation_seconds_=0.0;
     std::vector<int> mh1_spline_global_types_;
     std::vector<int> mh1_spline_global_to_active_;
     Kokkos::View<int*> mh1_spline_node_types_;
@@ -1511,7 +1547,7 @@ private:
         symmetrix::mh1_pipeline::Mh1PipelineWorkspaceT<Precision>& workspace);
     void prepare_mh1_pipeline_walk_plan(
         Kokkos::View<const int*> node_types,
-        Kokkos::View<const int*> neigh_types);
+        Kokkos::View<const int*> neigh_types, nlohmann::json& scratch);
     void ensure_mh1_pipeline_walk_workspace(
         std::size_t num_nodes, std::size_t num_edges);
     void prepare_mh1_factorized_l0(std::uint64_t graph_generation);

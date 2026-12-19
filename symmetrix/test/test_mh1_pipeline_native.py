@@ -772,6 +772,10 @@ def test_production_large_active_species_compute_resident_evicted_and_reprepared
     token = native._prepared_token
 
     _prepare_vocabulary(native, case, np.zeros(64, np.int32))
+    # Independently prepare the radial tables, which may exceed their own
+    # cache limit. The L0 token remains evicted, so the run must use the
+    # legacy L0 route with this graph's resident radial tables.
+    native._layer_tables(state)
     native._prepared_token = token
     evicted = _run(native, state)
     assert native.diagnostics()["fallback_reason"].startswith("l0_entry_evicted:")

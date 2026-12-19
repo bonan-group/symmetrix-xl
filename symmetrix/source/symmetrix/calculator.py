@@ -16,6 +16,7 @@ import warnings
 import weakref
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 from ase import Atoms, units
@@ -38,7 +39,12 @@ from .policy import concrete_stage_variants as _concrete_stage_variants
 from .policy import resolve_policy as _resolve_selection_policy
 from .policy import resolve_size_regime as _resolve_size_regime_policy
 from .policy import resolved_policy_path as _resolved_policy_path
-from .staged_options import resolve_staged_options
+from .staged_options import (
+    radial_schedule_variants,
+    read_autotune_report,
+    read_r1_schedule_report,
+    resolve_staged_options,
+)
 from .staged_session import StagedSession
 from .mace_alchemical import (
     expand_alchemical_topology,
@@ -1897,7 +1903,20 @@ class Symmetrix(Calculator):
             # native loader can name the retired format; the radial rejection
             # takes precedence over that validation.
             self._refuse_pair_spline_radials(identity_model_data)
-        json_metadata = self._json_metadata(model_file)
+        if (
+            normalized_execution_pipeline == _EXECUTION_PIPELINE_STAGED
+            and identity_model_data is not None
+            and isinstance(identity_model_data.get("model_type", "MACE"), str)
+            and isinstance(identity_model_data.get("has_field_coupling", False), bool)
+        ):
+            json_metadata = {
+                "model_type": identity_model_data.get("model_type", "MACE"),
+                "has_field_coupling": identity_model_data.get(
+                    "has_field_coupling", False
+                ),
+            }
+        else:
+            json_metadata = self._json_metadata(model_file)
         if alchemical is not None and json_metadata is not None:
             validate_alchemical_model(
                 identity_model_data,
@@ -1941,7 +1960,13 @@ class Symmetrix(Calculator):
             json_model_type if json_model_type is not None else "MACE",
             dtype,
         )
-        jit_model_data = None
+        # Keep the parsed source through staged admission. Both the JIT
+        # identity and the head projection refer to this same model file.
+        jit_model_data = (
+            identity_model_data
+            if normalized_execution_pipeline == _EXECUTION_PIPELINE_STAGED
+            else None
+        )
         try:
             self.evaluator = MACE(str(model_file), "" if head is None else head)
         except RuntimeError as error:
@@ -2112,6 +2137,8 @@ class Symmetrix(Calculator):
                 "Pipeline's staged mapping to override it"
             )
         self.execution_deterministic = staged_options["deterministic"]
+        self._r1_schedule = staged_options["r1_schedule"]
+        self._stage_autotune = staged_options["autotune"]
         self.execution_mh1_node_state_policy = staged_options["node_state_policy"]
         self.execution_mh1_node_arena_policy = staged_options["node_arena_policy"]
         self.execution_mh1_tile_mode = staged_options["tile_mode"]
@@ -2196,19 +2223,13 @@ class Symmetrix(Calculator):
             model_file
         )
         if self.execution_pipeline == _EXECUTION_PIPELINE_STAGED:
-            # The staged arm's prepare re-reads the durable extracted/JSON file
-            # on demand; the evaluator keeps no parsed model-tree copy. The
-            # whole-module route never calls this and keeps its tree.
+            # The staged arm can read the durable model file on demand after
+            # admission releases the evaluator's parsed model tree.
             set_model_source = getattr(
                 self.evaluator, "_set_mh1_model_source_file", None
             )
             if set_model_source is not None:
                 set_model_source(self._staged_model_file)
-            release_model_json = getattr(
-                self.evaluator, "_release_staged_model_json", None
-            )
-            if release_model_json is not None:
-                release_model_json()
         mh1_tiled_request = (
             self.use_tiled_execution
             and self.execution_pipeline == _EXECUTION_PIPELINE_STAGED
@@ -2254,6 +2275,7 @@ class Symmetrix(Calculator):
         # rebuilt for a new neighbour graph reuses them instead of re-running
         # the 3.80 s Task-1 preparation.
         self._mh1_l0_store = None
+        self._mh1_spline_store = None
         self._mh1_pipeline_native = None
         # The retained staged MH-1 session: one Pipeline over this
         # calculator's own evaluator and admitted bundle, reused across
@@ -2507,6 +2529,12 @@ class Symmetrix(Calculator):
                 streamed_edges=self._native_streamed_edges,
             )
         self._configure_staged_pipeline()
+        if self.execution_pipeline == _EXECUTION_PIPELINE_STAGED:
+            release_model_json = getattr(
+                self.evaluator, "_release_staged_model_json", None
+            )
+            if release_model_json is not None:
+                release_model_json()
         if self.metal_request and self.metal_status != "ready":
             raise RuntimeError(
                 "metal=True requires generated direct R1 execution on a host "
@@ -2679,6 +2707,39 @@ class Symmetrix(Calculator):
             )
         return policy
 
+    def radial_table_cache_report(self) -> dict[str, Any]:
+        """Return pair and assembled radial-table cache statistics."""
+        report = dict(self.evaluator.radial_table_cache_report())
+        store = getattr(self, "_mh1_spline_store", None)
+        if store is not None:
+            report["launch_set"] = store.report()
+        return report
+
+    def set_radial_table_cache_limits(
+        self, max_pair_bytes, max_pair_entries, max_set_bytes, max_set_entries
+    ):
+        """Set the in-memory pair and assembled radial-table cache limits."""
+        self.evaluator.set_radial_table_cache_limits(
+            max_pair_bytes, max_pair_entries, max_set_bytes, max_set_entries
+        )
+        store = getattr(self, "_mh1_spline_store", None)
+        if store is not None:
+            store.set_limits(max_set_bytes, max_set_entries)
+
+    def autotune_report(self) -> dict[str, dict[str, Any]]:
+        """Return tuning diagnostics keyed by the tuned stage name."""
+
+        return read_autotune_report(
+            getattr(self.evaluator, "foundation_pipeline_report", {})
+        )
+
+    def r1_schedule_report(self) -> dict[str, dict[str, Any]]:
+        """Return available R1 schedule diagnostics keyed by stage name."""
+
+        return read_r1_schedule_report(
+            getattr(self.evaluator, "foundation_pipeline_report", {})
+        )
+
     def _configure_staged_pipeline_selection(self, jit_model_data):
         """Resolve the family mechanism, recipe, variants, and target.
 
@@ -2689,6 +2750,10 @@ class Symmetrix(Calculator):
         """
 
         if self.execution_pipeline != _EXECUTION_PIPELINE_STAGED:
+            if self._stage_autotune:
+                raise ValueError("autotune requires execution_pipeline='staged'")
+            if self._r1_schedule != "auto":
+                raise ValueError("r1_schedule requires execution_pipeline='staged'")
             if self.execution_deterministic:
                 # The switch is a staged-route selection modifier: it has no
                 # whole-module meaning, so the combination is refused by name
@@ -2898,6 +2963,16 @@ class Symmetrix(Calculator):
         )
         self.staged_recipe = recipe_id
         self.staged_stage_variants = dict(variants)
+        self.staged_stage_variants.update(
+            radial_schedule_variants(
+                self._r1_schedule,
+                self._stage_autotune,
+                target=target,
+                precision=self._dtype,
+                single_layer=route.is_single_layer,
+                deterministic=self.execution_deterministic,
+            )
+        )
         self.staged_target = target
         self.staged_selection_reason = (
             f"execution_pipeline='staged' selected the {recipe_id} stage recipe "
@@ -4800,11 +4875,9 @@ class Symmetrix(Calculator):
         if self.staged_mechanism == "mh1-bundle":
             from .foundation_pipeline_artifact import _canonical_fingerprint
 
-            model_identity = getattr(
-                self,
-                "_staged_bundle_model_identity",
-                _canonical_fingerprint({"model_file": model_data}),
-            )
+            model_identity = getattr(self, "_staged_bundle_model_identity", None)
+            if model_identity is None:
+                model_identity = _canonical_fingerprint({"model_file": model_data})
             self._configure_mh1_pipeline_bundle(
                 model_data=model_data,
                 model_identity=model_identity,
@@ -6184,7 +6257,7 @@ class Symmetrix(Calculator):
             # thread is recorded, so a same-thread caller never reaches this.
             pass
 
-    def _build_mh1_session(self, atoms, identity, spline_tables):
+    def _build_mh1_session(self, atoms, identity):
         """One session over this calculator's evaluator and admitted bundle."""
 
         from . import pipeline_artifacts as artifacts
@@ -6222,7 +6295,7 @@ class Symmetrix(Calculator):
         session = pipeline.prepare(
             atoms,
             handle=artifacts.EvaluatorHandle(
-                evaluator=self.evaluator, mh1_layer_tables=spline_tables
+                evaluator=self.evaluator, mh1_spline_store=self._mh1_spline_store
             ),
             prepared=prepared,
             packet_extents=packet_extents,
@@ -6237,6 +6310,7 @@ class Symmetrix(Calculator):
         # construction.
         self._mh1_pipeline_native = session._carrier
         self._mh1_l0_store = session.l0_store()
+        self._mh1_spline_store = session._carrier._spline_store
         return session
 
     def _mh1_session_for(self, atoms, *, rebuild=False):
@@ -6246,7 +6320,6 @@ class Symmetrix(Calculator):
 
         identity = self._mh1_session_geometry_identity(atoms)
         session = self._mh1_session
-        spline_tables = None
         if (
             session is not None
             and self._mh1_session_thread == threading.get_ident()
@@ -6268,9 +6341,8 @@ class Symmetrix(Calculator):
                     return session
                 except NeighborGraphStaleError:
                     pass
-            spline_tables = session._handle.mh1_layer_tables
         self._retire_mh1_session()
-        return self._build_mh1_session(atoms, identity, spline_tables)
+        return self._build_mh1_session(atoms, identity)
 
     def _compute_mh1_pipeline_session(self, session, properties):
         """Run the retained staged session and publish the reductions it owns."""
@@ -6492,7 +6564,11 @@ class Symmetrix(Calculator):
                 stage_requests.append(record)
             bundle = mh1_pipeline_bundle_json(packet_extents, stage_requests)
             load_mh1_pipeline_bundle(
-                self.evaluator, bundle, packet_extents, model_extents
+                self.evaluator,
+                bundle,
+                packet_extents,
+                model_extents,
+                return_manifest=False,
             )
             if not bool(self.evaluator.mh1_pipeline_bundle_ready):
                 raise RuntimeError(
@@ -6589,8 +6665,11 @@ class Symmetrix(Calculator):
         # an FP64 native carrier must not start from float32-quantized model
         # parameters. The Python reference walk keeps its own float32
         # preparation (it is built by its own entry point).
+        # The native evaluator has already validated and reduced this loaded
+        # model. Reuse its arrays while the original model tree is retained.
         self._mh1_pipeline_preparation = prepare_walk(
             model_data,
+            reduction=self.evaluator._mh1_walk_model_reduction(),
             precision=(
                 self._kernel_launch_dtype
                 if self.mh1_pipeline_walk == _MH1_WALK_NATIVE
@@ -6604,6 +6683,7 @@ class Symmetrix(Calculator):
         # belongs to this bundle's evaluator.
         self._mh1_pipeline_native = None
         self._mh1_l0_store = None
+        self._mh1_spline_store = None
 
     def _compute_mh1_pipeline(self, mace_inputs, atoms=None, properties=None):
         """The MH1 reference walk over the calculator's host graph.

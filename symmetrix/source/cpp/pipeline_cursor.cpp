@@ -886,6 +886,28 @@ void bind_foundation_pipeline_cursor(py::module_& m, const char* name)
                const std::string& stage) {
                 return self.cursor->artifact_generation(stage);
             }, py::arg("stage"))
+        .def("_r1_schedule_records",
+            [](const FoundationPipelineCursorHandle<Precision>& self) {
+                self.cursor->require_current_generation();
+                std::map<std::string, std::string> records;
+                // A live swap replaces only the cursor's module. The
+                // evaluator retains its original bundle for other sessions.
+                for (const int slot : self.cursor->stage_ids()) {
+                    const char* key = nullptr;
+                    switch (slot) {
+                    case 0: key = "r0_forward_schedule"; break;
+                    case 2: key = "r1_forward_schedule"; break;
+                    case 6: key = "r1_reverse_schedule"; break;
+                    case 8: key = "r0_reverse_schedule"; break;
+                    default: continue;
+                    }
+                    auto record =
+                        self.cursor->module(slot).foundation_stage_schedule_report();
+                    if (!record.empty())
+                        records[key] = std::move(record);
+                }
+                return records;
+            })
         .def("_launched_module_path",
             [](const FoundationPipelineCursorHandle<Precision>& self,
                const std::string& stage) {

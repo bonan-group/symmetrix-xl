@@ -1262,6 +1262,30 @@ def test_stage_descriptor_encodes_launch_and_entry_points(compact_model):
         assert "symmetrix_operator_term_count_v1" not in source
 
 
+@pytest.mark.parametrize("stage", ["r1_forward", "r1_reverse"])
+@pytest.mark.parametrize("profile", ["generic_abi3", FOUNDATION_STAGE_PROFILE_V3])
+@pytest.mark.parametrize("variant", ["adaptive_rows", "autotune_rows"])
+def test_r1_multi_entry_schedules_export_expected_entries(
+    compact_model, stage, profile, variant
+):
+    source = render_foundation_pipeline_stage(
+        compact_model,
+        stage,
+        variant=variant,
+        artifact_id=f"{stage}:{variant}",
+        profile=profile,
+    )
+    entry = f"symmetrix_foundation_{stage}"
+    expected = [entry, f"{entry}_warp"]
+    if variant == "autotune_rows":
+        expected.extend(["r1_b16", "r1_w2", "r1_w8", "r1_wu2", "r1_bu2"])
+    descriptor = _stage_descriptor(source)
+    assert descriptor["entry_points"] == expected
+    assert len(json.dumps(descriptor, separators=(",", ":")).encode()) < 512
+    for symbol in expected:
+        assert source.count(f"void {symbol}(") == 1
+
+
 def test_generic_identity_is_frozen_and_v3_changes_profile_only(compact_model):
     generic = render_foundation_pipeline_stage(
         compact_model,
@@ -1429,6 +1453,21 @@ def test_r1_reverse_sparse_hoist_variant_emits_key_hoisted_chains(compact_model)
         _cpp_stage_body(compact_model, "r1_reverse", "unknown")
 
 
+@pytest.mark.parametrize("stage", ["r1_forward", "r1_reverse"])
+def test_r1_row_schedules_share_the_stage_comparison_policy(stage):
+    for ref, candidate in (
+        ("block_rows", "warp_rows"),
+        ("warp_rows", "block_rows"),
+        ("autotune_rows", "block_rows"),
+        ("adaptive_rows", "autotune_rows"),
+        (DEFAULT_STAGE_VARIANTS[stage], "autotune_rows"),
+    ):
+        policy = get_stage_comparison(
+            stage, reference_variant=ref, candidate_variant=candidate
+        )
+        assert policy == get_stage_spec(stage).comparison
+
+
 def test_r1_reverse_sparse_hoist_declared_with_packed_edge_default(compact_model):
     spec = get_stage_spec("r1_reverse")
     assert spec.variants == (
@@ -1437,6 +1476,10 @@ def test_r1_reverse_sparse_hoist_declared_with_packed_edge_default(compact_model
         "sparse_hoist_v4",
         "upstream_full",
         "packed_edge",
+        "warp_rows",
+        "block_rows",
+        "adaptive_rows",
+        "autotune_rows",
         "upstream_v03",
         "eb_tiled",
         "deterministic",
@@ -1750,7 +1793,7 @@ PINNED_R1_RENDER_SHA256 = {
         "r1_forward",
         "baseline",
         64,
-    ): "686ba9cf333a64947d58b9b29621037d69de6bc58ef69a5171208811115715f5",
+    ): "9c03944fe9da0d5b53bcea0630bd2c97a4e3dda2fa9161f09580c7d3e0c12f0f",
     (
         "r1_forward",
         "baseline",
@@ -3170,6 +3213,10 @@ def test_readout_declares_all_variants_and_keeps_others_default():
         "sparse_hoist_v4",
         "upstream_full",
         "packed_edge",
+        "warp_rows",
+        "block_rows",
+        "adaptive_rows",
+        "autotune_rows",
         "upstream_v03",
         "eb_tiled",
         "deterministic",

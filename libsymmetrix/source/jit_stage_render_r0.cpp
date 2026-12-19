@@ -1,3 +1,4 @@
+#include "foundation_launch_policy.hpp"
 // C++ port of symmetrix.foundation_pipeline_r0_codegen (M1 Task 6).
 //
 // Mirrors the Python renderer exactly: the same staged solid harmonics, the
@@ -1259,6 +1260,56 @@ std::string render_r0_reverse_deterministic_device(
 }
 } // namespace
 
+// Every candidate visits edges in their original order, with the same
+// per-receiver/per-species basis ownership. Only the staging batch changes.
+// In the forward 64-edge candidate each lane loads two edge records. The
+// reverse block already has enough threads to load 64 records directly.
+namespace {
+std::string render_r0_autotune(const R0Parts& parts, bool forward)
+{
+    using execution::FoundationR0Schedule;
+    const auto schedule = FoundationR0Schedule::derive("autotune");
+    const std::string primary = forward
+        ? "symmetrix_foundation_r0_forward" : "symmetrix_foundation_r0_reverse";
+    const std::string& baseline = forward ? parts.forward : parts.reverse;
+    std::string source = parts.prelude + baseline;
+    for (unsigned index = 1; index < schedule.entry_count(); ++index) {
+        const auto& kernel = schedule.kernels[index];
+        const std::string tile = std::to_string(kernel.staging_edges);
+        std::string body = baseline;
+        const auto replace = [&](const std::string& from, const std::string& to) {
+            if (body.find(from) == std::string::npos)
+                throw std::logic_error("R0 autotune kernel transform missing: " + from);
+            body = replace_all(body, from, to);
+        };
+        replace(primary, schedule.entry(primary, index));
+        if (forward) {
+            replace("staged[2][32]", "staged[2][" + tile + "]");
+            replace("tile += 32)", "tile += " + tile + ")");
+            replace("min(32, end - tile)", "min(" + tile + ", end - tile)");
+            if (kernel.staging_edges > 32)
+                replace(
+                    "if (lane < count)\n"
+                    "            pipeline_r0_stage(packet, tile + lane, staged[warp][lane]);",
+                    "for (int load = lane; load < count; load += 32)\n"
+                    "            pipeline_r0_stage(packet, tile + load, staged[warp][load]);");
+        } else {
+            replace("staged[32]", "staged[" + tile + "]");
+            replace("tile += 32)", "tile += " + tile + ")");
+            // The tiled-basis body spells the tile variable edge_tile.
+            replace(body.find("min(32, end - edge_tile)") != std::string::npos
+                    ? "min(32, end - edge_tile)" : "min(32, end - tile)",
+                body.find("min(32, end - edge_tile)") != std::string::npos
+                    ? "min(" + tile + ", end - edge_tile)"
+                    : "min(" + tile + ", end - tile)");
+            replace("threadIdx.x < 32 &&", "threadIdx.x < " + tile + " &&");
+        }
+        source += body;
+    }
+    return source;
+}
+} // namespace
+
 // Python: render_r0_stage_kernels(model_data, stage=..., variant=...)
 // (foundation_pipeline_r0_codegen.py:461-571). The baseline bodies and the
 // upstream_v03 transform both mirror the Python emission byte for byte.
@@ -1270,13 +1321,15 @@ std::string render_r0_stage_kernels(
     if (!forward && stage != "r0_reverse")
         reject("unknown R0 stage '" + stage + "'");
     if (variant != "baseline" && variant != "upstream_v03"
-        && variant != "deterministic")
+        && variant != "deterministic" && variant != "autotune")
         reject("unknown R0 variant '" + variant + "'");
     if (variant == "deterministic" && forward)
         reject(
             "the R0 deterministic variant specialises the reverse stage "
             "only");
     const R0Parts parts = r0_parts(model);
+    if (variant == "autotune")
+        return render_r0_autotune(parts, forward);
     if (variant == "upstream_v03") {
         const int basis_width = r0_shape(model).basis_width;
         if (basis_width != 64)
@@ -1929,6 +1982,9 @@ std::string render_stage_source(
             source, device, scalar_kind, scalar_size);
     };
     if (kind == "r0_forward" || kind == "r0_reverse") {
+        if (variant == "autotune" && (!target.starts_with("sm_")
+                || scalar_kind != 1u || scalar_size != 4u))
+            reject("R0 autotune requires a CUDA float32 stage target");
         if (device)
             return spell(
                 device_source(render_r0_stage_kernels(model, kind, variant)));
@@ -1954,11 +2010,45 @@ std::string render_stage_source(
                     "foundation stage " + kind
                     + " variant 'eb_tiled' is host-only; "
                       "request it on the host target");
-            const bool allow_warp_rows = scalar_kind == 1u && scalar_size == 4u
-                && (kind == "r1_forward" ? stageidentity::is_cuda_target(target)
-                                         : target == "sm_120");
+            const bool cuda_fp32 = scalar_kind == 1u && scalar_size == 4u
+                && stageidentity::is_cuda_target(target);
+            const bool forward = kind == "r1_forward";
+            using execution::FoundationR1Schedule;
+            const auto rows = FoundationR1Schedule::derive(
+                forward, variant, target, edge_tile);
+            if (FoundationR1Schedule::row_variant(variant)) {
+                if (!cuda_fp32)
+                    throw std::invalid_argument(
+                        "foundation R1 row schedules require CUDA FP32");
+                const auto render = [&](unsigned i) {
+                    const auto& kernel = rows.kernels[i];
+                    const auto ownership = kernel.warp
+                        ? R1RowSchedule::warp : R1RowSchedule::block;
+                    return render_r1_stage_source(model, kind,
+                        forward ? "baseline" : "packed_edge",
+                        forward ? 64 : 128, ownership, kernel.tile, kernel.unroll);
+                };
+                if (!rows.multiple_entries)
+                    return render(rows.default_warp ? 1 : 0);
+                // Isolate device helpers. C linkage preserves kernel names.
+                const auto entry = "symmetrix_foundation_" + kind;
+                std::string source;
+                for (unsigned i = 0; i < rows.entry_count(); ++i) {
+                    const std::string scope = i == 0 ? "block_rows"
+                        : i == 1 ? "warp_rows" : "rows_" + std::to_string(i);
+                    source += "namespace " + scope + " {\n"
+                        + (i ? replace_all(render(i), entry, rows.entry(entry, i))
+                             : render(i))
+                        + "\n}\n";
+                }
+                return source;
+            }
+            auto schedule = R1RowSchedule::generic;
+            if (cuda_fp32 && rows.enabled)
+                schedule = rows.default_warp
+                    ? R1RowSchedule::warp : R1RowSchedule::block;
             return spell(device_source(render_r1_stage_source(
-                model, kind, variant, edge_tile, allow_warp_rows)));
+                model, kind, variant, edge_tile, schedule)));
         }
         if (variant == "baseline")
             return spell(kind == "r1_forward"

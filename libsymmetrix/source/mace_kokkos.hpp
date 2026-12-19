@@ -865,6 +865,10 @@ std::vector<std::string> available_heads;
 std::vector<int> atomic_numbers_host;
 std::vector<int> active_atomic_numbers;
 void prepare_active_types(std::vector<int> node_types);
+void set_radial_table_cache_limits(std::size_t max_pair_bytes=256*1024*1024,
+    std::size_t max_pair_entries=1024, std::size_t max_set_bytes=128*1024*1024,
+    std::size_t max_set_entries=4);
+nlohmann::json radial_table_cache_report() const;
 
 // Node energies, forces, and graph stress
 Kokkos::View<double*> node_energies, node_forces, atom_forces, stress_tensor;
@@ -1045,6 +1049,39 @@ ZBLKokkos zbl;
 
 // R0
 std::unique_ptr<CompactRadialModel> compact_radial_model;
+// Assembled table views are immutable and may be rebound to another graph.
+// Their shared Kokkos allocations stay alive until both the active state and
+// the bounded cache release them.
+struct ActiveRadialTableSet {
+    Kokkos::View<const Precision****,Kokkos::LayoutRight> r0;
+    RadialFunctionSetKokkos<Precision> r1;
+    RadialFunctionSetKokkos<double> a0, a1;
+    Kokkos::View<int*> type_map;
+
+    std::size_t bytes() const {
+        const auto radial_bytes = [](const auto& radial, std::size_t scalar_bytes) {
+            return radial.edge_type_count() > 0
+                ? static_cast<std::size_t>(radial.edge_type_count())
+                    *radial.interval_count()*4*radial.function_count()*scalar_bytes
+                : 0;
+        };
+        return r0.span()*sizeof(Precision)+type_map.span()*sizeof(int)
+            +radial_bytes(r1, sizeof(Precision))+radial_bytes(a0, sizeof(double))
+            +radial_bytes(a1, sizeof(double));
+    }
+};
+struct FoundationRadialTableSet {
+    Kokkos::View<Precision*> r0, r1, q, q_trans;
+
+    std::size_t bytes() const {
+        return sizeof(Precision)*(r0.span()+r1.span()+q.span()+q_trans.span());
+    }
+};
+enum class RadialTableSetKind { active, foundation };
+using RadialTableSetKey = std::pair<RadialTableSetKind, std::vector<int>>;
+using RadialTableSet = std::variant<ActiveRadialTableSet, FoundationRadialTableSet>;
+RadialTableCache<RadialTableSetKey, RadialTableSet> radial_table_set_cache{
+    128u*1024u*1024u, 4};
 std::vector<int> active_types;
 Kokkos::View<int*> type_to_active;
 int num_active_types = 0;
@@ -1591,7 +1628,9 @@ void validate_foundation_pipeline_active_stream(
 // Rebuilds active-species Q and symmetric radial pair coefficients after
 // active_types changes; no-op when the table set is
 // current. Called from prepare_active_types once the module is ready.
-void refresh_foundation_pipeline_active_tables();
+void refresh_foundation_pipeline_active_tables(
+    const std::vector<std::vector<std::vector<double>>>& r1_values = {},
+    const std::vector<std::vector<std::vector<double>>>& r1_derivatives = {});
 // Uploads every model-derived fixed pipeline table (M0/M1 weights, folded
 // readout, phi path offsets, R1 term tables, atomic energies) from the
 // foundation pipeline payload and model views. Backend-neutral; shared by
@@ -2694,7 +2733,7 @@ void finish_factorized_reverse_observation();
 void begin_standard_r0_reverse_observation(int num_nodes, int num_edges);
 void finish_standard_r0_reverse_observation();
 void prepare_factorized_model(
-    const std::vector<CompactRadialFactorizedPairTables>& pair_tables,
+    const std::vector<std::shared_ptr<const CompactRadialFactorizedPairTables>>& pair_tables,
     double h,
     double x0);
 void prepare_factorized_schedule(

@@ -13,6 +13,10 @@
 
 namespace symmetrix::render {
 
+// CUDA FP32 row schedules select ownership at JIT time. Other stage
+// variants, targets and precisions retain their own staging rules.
+enum class R1RowSchedule { generic, block, warp };
+
 // Python: render_r1_stage_kernels(model_data, stage=..., edge_tile=...,
 // reverse_variant=..., forward_variant=...) — one stage body with the
 // shared namespace prelude. Serves the sm_120 device target. The edge
@@ -22,7 +26,8 @@ namespace symmetrix::render {
 // the Python entry does.
 std::string render_r1_stage_source(
     const nlohmann::json& model, const std::string& stage,
-    const std::string& variant, long long edge_tile, bool allow_warp_rows);
+    const std::string& variant, long long edge_tile, R1RowSchedule schedule,
+    int staging_tile = 0, int unroll = 0);
 
 // The deterministic r1_reverse device body (task 3 of the staged device
 // determinism plan): the packed_edge arithmetic with whole-module's

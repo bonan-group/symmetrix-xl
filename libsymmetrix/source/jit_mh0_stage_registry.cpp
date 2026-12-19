@@ -1,3 +1,4 @@
+#include "foundation_launch_policy.hpp"
 #include "jit_mh0_stage_registry.hpp"
 
 #include "foundation_stage_access.hpp"
@@ -207,7 +208,7 @@ std::map<std::string, RawSpec> raw_specs()
                      "r0_spline_coordinates", "pair_types", "r0_intervals",
                      "r0_basis_coefficients", "edge_weights"};
     r0f.overwrite = {"phi0"};
-    add("r0_forward", 0, {"baseline", "upstream_v03"},
+    add("r0_forward", 0, {"baseline", "upstream_v03", "autotune"},
         {{"kind", "r0_row_species_basis"}},
         {{"threads", 64}, {"rows_per_block", 2}, {"grid_y_mode", "active_types"},
          {"group_threshold", 1}, {"groups", 1}, {"edge_tile", 64},
@@ -220,7 +221,7 @@ std::map<std::string, RawSpec> raw_specs()
     r0r.overwrite.clear();
     r0r.read_modify_write = {"directed_forces"};
     r0r.atomic = {"directed_forces"};
-    add("r0_reverse", 8, {"baseline", "upstream_v03", "deterministic"},
+    add("r0_reverse", 8, {"baseline", "upstream_v03", "deterministic", "autotune"},
         {{"kind", "r0_row_species_basis"}},
         {{"threads", 128}, {"rows_per_block", 1}, {"grid_y_mode", "active_types"},
          {"group_threshold", 1}, {"groups", 1}, {"edge_tile", 64},
@@ -237,7 +238,8 @@ std::map<std::string, RawSpec> raw_specs()
                      "r1_coefficients", "r1_intervals", "phi_offsets",
                      "phi_paths", "edge_weights"};
     r1f.overwrite = {"phi1"};
-    add("r1_forward", 2, {"baseline", "packed_edge", "upstream_v03", "eb_tiled"},
+    add("r1_forward", 2,
+        {"baseline", "packed_edge", "upstream_v03", "eb_tiled", "warp_rows", "block_rows", "adaptive_rows", "autotune_rows"},
         {{"kind", "r1_receiver_channel"}, {"channels", 128},
          {"edge_tile", 64}},
         {{"threads", 128}, {"rows_per_block", 1}, {"grid_y_mode", "adaptive_angular"},
@@ -253,7 +255,8 @@ std::map<std::string, RawSpec> raw_specs()
     r1r.atomic = {"h1_adj", "directed_forces"};
     add("r1_reverse", 6,
         {"baseline", "sparse_hoist", "sparse_hoist_v4", "upstream_full",
-         "packed_edge", "upstream_v03", "eb_tiled", "deterministic"},
+         "packed_edge", "upstream_v03", "eb_tiled", "deterministic",
+         "warp_rows", "block_rows", "adaptive_rows", "autotune_rows"},
         {{"kind", "r1_receiver_channel"}, {"channels", 128},
          {"edge_tile", 64}},
         {{"threads", 128}, {"rows_per_block", 1}, {"grid_y_mode", "adaptive_angular"},
@@ -792,7 +795,8 @@ struct LaunchDerivation {
 
 LaunchDerivation effective_launch_topology(
     const json& model, const RawSpec& spec, const std::string& stage,
-    const std::string& variant, long long edge_tile, const std::string& profile)
+    const std::string& variant, long long edge_tile, const std::string& profile,
+    bool cuda_fp32)
 {
     if (profile != "generic_abi3" && profile != "v3_segmented_fp32")
         throw std::invalid_argument(
@@ -806,14 +810,19 @@ LaunchDerivation effective_launch_topology(
     if (channels > 128)
         result.launch["threads"] = channels;
     if (stage == "r1_forward" || stage == "r1_reverse") {
-        if (variant == "packed_edge"
-            || (variant == "upstream_v03" && profile == "v3_segmented_fp32"))
+        const bool forward = stage == "r1_forward";
+        const bool rows = execution::FoundationR1Schedule::row_variant(variant);
+        const bool packed = variant == "packed_edge" || variant == "upstream_v03"
+            || (rows && !forward);
+        if (packed)
             result.edge_tile = 128;
-        if (stage == "r1_reverse"
-            && (variant == "packed_edge"
-                || (variant == "upstream_v03"
-                    && profile == "v3_segmented_fp32")))
+        else if (rows)
+            result.edge_tile = 64;
+        if (!forward && packed)
             result.launch["max_receiver_split"] = 4;
+        if (cuda_fp32 && (rows || (forward ? variant == "baseline" && edge_tile == 64
+                                           : variant == "packed_edge")))
+            result.launch["threads"] = channels;
         result.launch["edge_tile"] = result.edge_tile;
         result.topology["edge_tile"] = result.edge_tile;
     }
@@ -1187,6 +1196,10 @@ StageSetResolution resolve_mh0_stage_set(
             throw std::invalid_argument(
                 "foundation stage " + stage_name + " does not support variant '"
                 + variant + "'");
+        if (variant == "autotune" && (single_layer || scalar.kind != 1u
+                || scalar.size != 4u || !stageidentity::is_cuda_target(policy.target)))
+            throw std::invalid_argument(
+                "R0 autotune requires a two-layer CUDA float32 model");
         if (policy.target == "host"
             && !host_variant_allowed(stage_name, variant))
             throw std::invalid_argument(
@@ -1203,7 +1216,9 @@ StageSetResolution resolve_mh0_stage_set(
                 "foundation stage " + stage_name + " variant '" + variant
                 + "' is host-only; request it on the host target");
         const LaunchDerivation launch = effective_launch_topology(
-            *model, raw, stage_name, variant, policy.edge_tile, policy.profile);
+            *model, raw, stage_name, variant, policy.edge_tile, policy.profile,
+            scalar.kind == 1u && scalar.size == 4u
+                && stageidentity::is_cuda_target(policy.target));
         const json model_identity = stage_model_identity(*model, stage_name);
         const std::string model_digest = canonical_fingerprint(model_identity);
 
@@ -1236,6 +1251,15 @@ StageSetResolution resolve_mh0_stage_set(
                                     ? "symmetrix_foundation_stage_launch_v1"
                                     : std::string("symmetrix_foundation_")
                                           + stage_name};
+        const auto rows = execution::FoundationR1Schedule::derive(
+            stage_name == "r1_forward", variant, policy.target, launch.edge_tile);
+        for (unsigned i = 1; i < rows.entry_count(); ++i)
+            symbols.entry_points.push_back(
+                rows.entry(symbols.entry_points.front(), i));
+        const auto r0 = execution::FoundationR0Schedule::derive(variant);
+        for (unsigned i = 1; i < r0.entry_count(); ++i)
+            symbols.entry_points.push_back(
+                r0.entry(symbols.entry_points.front(), i));
         symbols.topology = launch.topology;
         symbols.launch = launch.launch;
         symbols.sequence_version = policy.sequence_version;

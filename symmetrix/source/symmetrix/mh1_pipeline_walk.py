@@ -43,6 +43,7 @@ self-gradient proof.
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import json
 import math
 from pathlib import Path
@@ -1517,7 +1518,7 @@ def _linear_pack(descriptor, base_offset):
 _NODE_LINEAR_ORDER = ("linear_up", "linear_res", "skip", "linear_1", "linear_2")
 
 
-def node_program_pack(model_data, layer):
+def node_program_pack(model_data, layer, *, tree=None):
     """One layer's node-program pack, exactly like the renderer's layout."""
 
     program = _node_program_render_payload(model_data, layer)["node_program"]
@@ -1537,7 +1538,8 @@ def node_program_pack(model_data, layer):
         for instruction in product_linear["instructions"]
     ]
     offset += product_linear["parameter_count"]
-    tree = product_tree_payload(model_data, layer)
+    if tree is None:
+        tree = product_tree_payload(model_data, layer)
     tree_weights = np.ascontiguousarray(
         np.asarray(tree["weights"], dtype=np.float32).reshape(-1)
     )
@@ -1760,7 +1762,7 @@ def product_tree_payload(model_data, layer, *, precision="float32"):
     return project_product_tree(model_data, layer, precision=precision)
 
 
-def _real_product_parameters(model_data, layer, *, precision="float32"):
+def _real_product_parameters(model_data, layer, *, precision="float32", pack=None):
     """The folded correlation coefficients, term-major x channels.
 
     LEGACY (``FOLDED_PRODUCT_COEFFICIENTS_LEGACY``): the composed
@@ -1775,7 +1777,9 @@ def _real_product_parameters(model_data, layer, *, precision="float32"):
     """
 
     product = model_data["products"][layer]
-    pack = node_program_pack(model_data, layer)["product"]
+    if pack is None:
+        pack = node_program_pack(model_data, layer)
+    pack = pack["product"]
     # The fold's angular axis is the summed component count (one per l
     # component, no multiplicity): the contract's own angular layout length.
     angular_dimension = len(pack["angular_layout"])
@@ -1844,7 +1848,7 @@ def _real_product_parameters(model_data, layer, *, precision="float32"):
     return coefficients.astype(_pipeline_scalar_dtype(precision))
 
 
-def _reduced_model_arrays(model_data):
+def _model_reduction(model_data):
     """The model's reduced weight arrays, built once per parsed model.
 
     The reduction serializes and reduces the whole model, and one
@@ -1856,12 +1860,18 @@ def _reduced_model_arrays(model_data):
     """
     from . import symmetrix as native
 
-    for data, reduced in _REDUCED_MODEL_MEMO:
+    for data, reduction in _REDUCED_MODEL_MEMO:
         if data is model_data:
-            return reduced
-    reduced = native._mh1_reduce_model(json.dumps(model_data, separators=(",", ":")))
-    _REDUCED_MODEL_MEMO[:] = [(model_data, reduced)]
-    return reduced
+            return reduction
+    payload = json.dumps(model_data, separators=(",", ":"))
+    arrays, source = native._mh1_reduce_model(payload, with_l0_source=True)
+    reduction = (arrays, source, hashlib.sha256(payload.encode()).hexdigest())
+    _REDUCED_MODEL_MEMO[:] = [(model_data, reduction)]
+    return reduction
+
+
+def _reduced_model_arrays(model_data):
+    return _model_reduction(model_data)[0]
 
 
 _REDUCED_MODEL_MEMO: list = []
@@ -1894,13 +1904,13 @@ def node_species_index(model_data, node_types):
     missing = [int(value) for value in types if int(value) not in inverse]
     if missing:
         raise ValueError(
-            "node_types contains an element outside the exported species " "domain"
+            "node_types contains an element outside the exported species domain"
         )
     return np.asarray([inverse[int(value)] for value in types], dtype=np.int32)
 
 
 def packed_node_program_parameters(
-    model_data, layer, *, precision="float32", reduced_arrays=None
+    model_data, layer, *, precision="float32", reduced_arrays=None, pack=None
 ):
     """The packed node-program parameters from the model's reduced tensors.
 
@@ -1918,7 +1928,8 @@ def packed_node_program_parameters(
     """
 
     interaction = model_data["interactions"][layer]
-    pack = node_program_pack(model_data, layer)
+    if pack is None:
+        pack = node_program_pack(model_data, layer)
     dtype = _pipeline_scalar_dtype(precision)
     parameters = np.zeros(pack["parameter_count"], dtype=dtype)
     descriptors = {
@@ -1962,7 +1973,9 @@ def packed_node_program_parameters(
     parameters[int(pack["normalization_offset"]) + 1] = dtype.type(
         float(reduced_arrays[f"h{layer}.density_scale"][0])
     )
-    return parameters, _real_product_parameters(model_data, layer, precision=precision)
+    return parameters, _real_product_parameters(
+        model_data, layer, precision=precision, pack=pack
+    )
 
 
 def _layer_output_width(model_data, layer):
@@ -1970,12 +1983,14 @@ def _layer_output_width(model_data, layer):
     return int(pack["product"]["output_dimension"])
 
 
-def packed_readout_parameters(model_data, *, precision="float32"):
+def packed_readout_parameters(model_data, *, precision="float32", reduced_arrays=None):
     """Cast the native composed arenas once, including folded mid weights."""
 
     pack = readout_pack(model_data)
     dtype = _pipeline_scalar_dtype(precision)
-    reduced = _reduced_model_arrays(model_data)
+    reduced = (
+        _reduced_model_arrays(model_data) if reduced_arrays is None else reduced_arrays
+    )
     arenas = []
     for index, layer in enumerate(pack["layers"]):
         values = np.array(reduced[f"layer_{index}.readout"], dtype=dtype, copy=True)
@@ -2197,28 +2212,27 @@ class Mh1WalkPreparation:
     it is memoized here on the attribute array's bytes.
     """
 
-    def __init__(self, model_data, *, precision="float32"):
+    def __init__(self, model_data, *, precision="float32", reduction=None):
         self.model_data = model_data
         self.precision = precision
-        self.reduced_arrays = _reduced_model_arrays(model_data)
+        self.reduced_arrays, self.l0_source, self.model_identity = (
+            _model_reduction(model_data) if reduction is None else reduction
+        )
         dtype = _pipeline_scalar_dtype(precision)
         self.layouts = interaction_layouts_for_model(model_data)
         self.layers = []
         for layer in (0, 1):
-            pack = node_program_pack(model_data, layer)
+            # Validate and project the product tree once per layer. The
+            # packed program and folded coefficients use the same topology.
+            tree = product_tree_payload(model_data, layer, precision=precision)
+            pack = node_program_pack(model_data, layer, tree=tree)
             parameters, product_parameters = packed_node_program_parameters(
                 model_data,
                 layer,
                 precision=precision,
                 reduced_arrays=self.reduced_arrays,
+                pack=pack,
             )
-            try:
-                tree = product_tree_payload(model_data, layer, precision=precision)
-            except ValueError:
-                # Models outside the upstream tree plan cannot render the
-                # forward product phase; the walk still prepares the other
-                # stages, and the packet arena stays unbound.
-                tree = None
             product_weights = (
                 np.ascontiguousarray(
                     np.asarray(tree["weights"], dtype=dtype).reshape(-1)
@@ -2258,7 +2272,7 @@ class Mh1WalkPreparation:
                 }
             )
         self.readout_pack, self.readout_parameters = packed_readout_parameters(
-            model_data, precision=precision
+            model_data, precision=precision, reduced_arrays=self.reduced_arrays
         )
         self.layer_output_width = int(
             self.layers[0]["pack"]["product"]["output_dimension"]
@@ -2316,10 +2330,10 @@ class Mh1WalkPreparation:
         )
 
 
-def prepare_walk(model_data, *, precision="float32"):
+def prepare_walk(model_data, *, precision="float32", reduction=None):
     """One walk preparation for one configured bundle (see the class)."""
 
-    return Mh1WalkPreparation(model_data, precision=precision)
+    return Mh1WalkPreparation(model_data, precision=precision, reduction=reduction)
 
 
 def _reject_non_float32_python_walk(preparation):

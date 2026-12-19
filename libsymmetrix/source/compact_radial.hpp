@@ -3,9 +3,12 @@
 #include <array>
 #include <memory>
 #include <string>
+#include <tuple>
+#include <variant>
 #include <vector>
 
 #include "multilayer_perceptron.hpp"
+#include "radial_table_cache.hpp"
 
 struct RadialSplineData {
     std::vector<std::vector<double>> values;
@@ -24,6 +27,7 @@ struct FactorizedRadialData {
     CompactRadialProjectionLayout projection_layout =
         CompactRadialProjectionLayout::row_major_output_by_embedding;
 
+    void validate() const;
     RadialSplineData reconstruct_projected() const;
 };
 
@@ -82,6 +86,17 @@ public:
     CompactRadialFactorizedPairTables materialize_factorized_pair(
         int type_i,
         int type_j);
+    std::shared_ptr<const CompactRadialPairTables> cached_projected_pair(
+        int type_i, int type_j);
+    std::shared_ptr<const FactorizedRadialData> cached_factorized_r0(
+        int type_i, int type_j);
+    std::shared_ptr<const CompactRadialFactorizedPairTables> cached_factorized_pair(
+        int type_i, int type_j);
+    void set_cache_limits(std::size_t max_bytes, std::size_t max_entries)
+    {
+        pair_cache.set_limits(max_bytes, max_entries);
+    }
+    nlohmann::json cache_report() const { return pair_cache.report(); }
     CompactRadialFactorizationReport factorization_report(
         const std::string& network_name,
         int type_i,
@@ -151,6 +166,16 @@ private:
     std::unique_ptr<Network> A0_network;
     std::unique_ptr<Network> A1_network;
     std::array<std::vector<double>,2> spline_derivative_operators;
+
+    enum class PairTableKind { projected, factorized_r0, factorized_both };
+    using PairTableKey = std::tuple<int, int, PairTableKind>;
+    using PairTable = std::variant<CompactRadialPairTables, FactorizedRadialData,
+        CompactRadialFactorizedPairTables>;
+    RadialTableCache<PairTableKey, PairTable> pair_cache{256u*1024u*1024u, 1024};
+
+    template <typename Table, typename Build>
+    std::shared_ptr<const Table> cached_pair(
+        int type_i, int type_j, PairTableKind kind, Build build);
 
     static int interaction_index(const std::string& network_name);
     int network_spline_points(const std::string& network_name) const;

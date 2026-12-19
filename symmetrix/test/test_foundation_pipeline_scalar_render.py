@@ -290,7 +290,7 @@ FP32_SOURCE_DIGESTS = {
         "baseline",
         "sm_120",
         None,
-    ): "686ba9cf333a64947d58b9b29621037d69de6bc58ef69a5171208811115715f5",
+    ): "9c03944fe9da0d5b53bcea0630bd2c97a4e3dda2fa9161f09580c7d3e0c12f0f",
     (
         "r1_forward",
         "eb_tiled",

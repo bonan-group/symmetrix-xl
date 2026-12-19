@@ -5,6 +5,7 @@
 #include "foundation_pipeline_abi.h"
 #include "mh1_pipeline_abi.h"
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <string>
@@ -191,6 +192,8 @@ public:
     bool foundation_group_threshold_from_environment() const noexcept;
     std::int64_t foundation_last_launch_nodes() const noexcept;
     std::int64_t foundation_last_launch_grid_y() const noexcept;
+    std::string foundation_r1_schedule_report() const;
+    std::string foundation_stage_schedule_report() const;
 
     // The loaded MH1 stage artifact's declared descriptor (empty for a module
     // of another family). Read by the MH1 bundle loader to record the
@@ -302,8 +305,15 @@ public:
         const SymmetrixMh1RadialEdgeArgsV1& edge_args, void* stream,
         std::int32_t radial_blocks) const;
 
+    // Owned allocation sizes, in scalar elements, for isolated tuning trials.
+    // Keep these host-only extents out of the generated kernel ABI.
+    struct RadialOutputExtents {
+        std::size_t phi1, h1_adj, directed_forces, phi0;
+    };
+    using R1OutputExtents = RadialOutputExtents;
     void launch_foundation_stage(
-        const SymmetrixFoundationPipelineArgsV1& args, void* stream) const;
+        const SymmetrixFoundationPipelineArgsV1& args, void* stream,
+        RadialOutputExtents extents = {}) const;
     // The optional descriptor key ``source_row_index``: a module that
     // declares it (the deterministic r1_reverse device variant) takes the
     // evaluator's source-row index as two kernel arguments after the

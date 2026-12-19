@@ -194,7 +194,7 @@ def foundation_stage_abi_header(header: str, precision: str = "float32") -> str:
     spelling = "float" if scalar_size == 4 else "double"
     if "void*" not in header:
         raise ValueError(
-            "foundation stage ABI header declares no scalar `void*` slot to " "spell"
+            "foundation stage ABI header declares no scalar `void*` slot to spell"
         )
     header = header.replace("const void*", f"const {spelling}*")
     return header.replace("void*", f"{spelling}*")
@@ -413,6 +413,8 @@ _M_TOPOLOGY = {
     "input_components": 16,
     "value_count": 18,
 }
+_R1_MULTI_ENTRY_VARIANTS = ("adaptive_rows", "autotune_rows")
+_R1_ROW_VARIANTS = ("warp_rows", "block_rows", *_R1_MULTI_ENTRY_VARIANTS)
 _R1_TOPOLOGY = {
     "kind": "r1_receiver_channel",
     "channels": 128,
@@ -783,7 +785,7 @@ _SPECS = (
         "r0_forward",
         0,
         _CPP_RENDERER["r0"],
-        (DEFAULT_STAGE_VARIANTS["r0_forward"], "upstream_v03"),
+        (DEFAULT_STAGE_VARIANTS["r0_forward"], "upstream_v03", "autotune"),
         ("symmetrix_foundation_r0_forward",),
         dict(_R0_TOPOLOGY),
         _CANONICAL_ABI,
@@ -817,7 +819,13 @@ _SPECS = (
         "r1_forward",
         2,
         _CPP_RENDERER["r1"],
-        ("baseline", "packed_edge", "upstream_v03", "eb_tiled"),
+        (
+            "baseline",
+            "packed_edge",
+            "upstream_v03",
+            "eb_tiled",
+            *_R1_ROW_VARIANTS,
+        ),
         ("symmetrix_foundation_r1_forward",),
         dict(_R1_TOPOLOGY),
         _CANONICAL_ABI,
@@ -916,6 +924,7 @@ _SPECS = (
             "sparse_hoist_v4",
             "upstream_full",
             "packed_edge",
+            *_R1_ROW_VARIANTS,
             "upstream_v03",
             "eb_tiled",
             "deterministic",
@@ -983,7 +992,12 @@ _SPECS = (
         _CPP_RENDERER["r0"],
         # The opt-in deterministic body serves both targets: the baseline
         # arithmetic with a fixed-order multi-warp force tail.
-        (DEFAULT_STAGE_VARIANTS["r0_reverse"], "upstream_v03", "deterministic"),
+        (
+            DEFAULT_STAGE_VARIANTS["r0_reverse"],
+            "upstream_v03",
+            "deterministic",
+            "autotune",
+        ),
         ("symmetrix_foundation_r0_reverse",),
         dict(_R0_TOPOLOGY),
         _CANONICAL_ABI,
@@ -1091,6 +1105,25 @@ def get_stage_comparison(
     if reference_variant == candidate_variant:
         return dict(spec.comparison)
     if (
+        stage in ("r0_forward", "r0_reverse")
+        and "autotune" in (reference_variant, candidate_variant)
+        and {reference_variant, candidate_variant}
+        <= (
+            {"baseline", "autotune", "upstream_v03"}
+            if profile == FOUNDATION_STAGE_PROFILE_V3
+            else {"baseline", "autotune"}
+        )
+    ):
+        # R0 tuning changes only the size of the shared edge staging tile.
+        # The segmented v03 comparison uses the same declared policy.
+        return dict(spec.comparison)
+    if stage in ("r1_forward", "r1_reverse"):
+        # Both row schedules use the same per-edge arithmetic. Only the
+        # reverse atomic accumulation order can differ.
+        schedules = {*_R1_ROW_VARIANTS, DEFAULT_STAGE_VARIANTS[stage]}
+        if reference_variant in schedules and candidate_variant in schedules:
+            return dict(spec.comparison)
+    if (
         stage == "readout"
         and reference_variant == "baseline"
         and candidate_variant == "warp_double"
@@ -1134,7 +1167,7 @@ def get_stage_comparison(
     if (
         stage == "r1_reverse"
         and reference_variant == "baseline"
-        and candidate_variant in ("upstream_full", "packed_edge")
+        and candidate_variant in ("upstream_full", "packed_edge", *_R1_ROW_VARIANTS)
     ):
         policy = dict(spec.comparison)
         policy["directed_forces"] = {
@@ -1210,6 +1243,8 @@ def effective_launch_topology(
     edge_tile: int,
     profile=FOUNDATION_STAGE_PROFILE_GENERIC,
     model_data: Any = None,
+    target: str = "sm_120",
+    precision: str = "float32",
 ) -> tuple[dict[str, Any], dict[str, Any], int]:
     """Return the launch/topology identity actually emitted for a stage.
 
@@ -1226,20 +1261,29 @@ def effective_launch_topology(
     if topology.get("channels", 0) > 128:
         launch["threads"] = topology["channels"]
     effective_edge_tile = edge_tile
-    if stage in ("r1_forward", "r1_reverse") and variant == "packed_edge":
-        effective_edge_tile = 128
-    elif (
-        stage in ("r1_forward", "r1_reverse")
-        and variant == "upstream_v03"
-        and profile == FOUNDATION_STAGE_PROFILE_V3
-    ):
-        effective_edge_tile = 128
-    if stage.startswith("r1"):
-        if stage == "r1_reverse" and (
-            (variant == "packed_edge")
-            or (variant == "upstream_v03" and profile == FOUNDATION_STAGE_PROFILE_V3)
-        ):
+    if stage in ("r1_forward", "r1_reverse"):
+        from .pipeline_targets import is_cuda_stage_target
+
+        forward = stage == "r1_forward"
+        rows = variant in _R1_ROW_VARIANTS
+        packed = variant in ("packed_edge", "upstream_v03") or (rows and not forward)
+        if packed:
+            effective_edge_tile = 128
+        elif rows:
+            effective_edge_tile = 64
+        if not forward and packed:
             launch["max_receiver_split"] = 4
+        production_rows = (
+            variant == "baseline" and edge_tile == 64
+            if forward
+            else variant == "packed_edge"
+        )
+        if (
+            is_cuda_stage_target(target)
+            and precision == "float32"
+            and (rows or production_rows)
+        ):
+            launch["threads"] = topology["channels"]
         launch["edge_tile"] = effective_edge_tile
         topology["edge_tile"] = effective_edge_tile
     return launch, topology, effective_edge_tile
@@ -1265,6 +1309,8 @@ def _stage_symbols(
         edge_tile=edge_tile,
         profile=profile,
         model_data=model_data,
+        target=target,
+        precision=precision,
     )
     descriptor = {
         "version": 1,
@@ -1280,6 +1326,15 @@ def _stage_symbols(
     }
     if profile == FOUNDATION_STAGE_PROFILE_V3:
         descriptor["profile"] = profile
+    if variant == "autotune" and spec.name in ("r0_forward", "r0_reverse"):
+        descriptor["entry_points"].extend(["r0_t16", "r0_t8", "r0_t64"])
+    if variant in _R1_MULTI_ENTRY_VARIANTS:
+        descriptor["entry_points"].append(f"{spec.entry_points[0]}_warp")
+    if variant == "autotune_rows":
+        # Short names keep the V3 descriptor within its 512-byte ABI limit.
+        descriptor["entry_points"].extend(
+            ["r1_b16", "r1_w2", "r1_w8", "r1_wu2", "r1_bu2"]
+        )
     if spec.name == "r1_reverse" and variant == "deterministic" and target != "host":
         # The deterministic device reverse kernel takes the evaluator's
         # source-row index as two kernel arguments after the packet, so its
@@ -1353,6 +1408,12 @@ def render_foundation_pipeline_stage(
         and not is_gfx_stage_target(target)
     ):
         raise ValueError(f"unknown foundation stage target {target!r}")
+    if variant == "autotune" and (
+        not is_cuda_stage_target(target)
+        or precision != "float32"
+        or (isinstance(model_data, Mapping) and model_data.get("num_interactions") == 1)
+    ):
+        raise ValueError("R0 autotune requires a two-layer CUDA float32 model")
     if target == "host":
         allowed = HOST_STAGE_ALLOWED.get(stage, ("baseline",))
         if variant not in allowed:
@@ -1389,6 +1450,8 @@ def render_foundation_pipeline_stage(
         edge_tile=edge_tile,
         profile=profile,
         model_data=model_data,
+        target=target,
+        precision=precision,
     )
     native = _native_stage_binding()
     parts = [

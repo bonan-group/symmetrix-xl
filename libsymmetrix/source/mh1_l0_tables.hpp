@@ -10,6 +10,8 @@
 
 #include <nlohmann/json.hpp>
 
+#include "mh1_model_reduction.hpp"
+
 // FP64, model-preparation-owned layer-0 radial factoring tables. The basis is
 // ordered [source][receiver][interval][coefficient][NB+1]; column NB is the
 // density spline. Q is source-species indexed and receiver independent.
@@ -38,9 +40,18 @@ struct Mh1L0TablePreparation {
     std::string unavailable_reason;
 };
 
+// Frozen subset of the loaded model used to fit new active species sets.
+struct Mh1L0Source {
+    nlohmann::json model;
+    Mh1ReducedModel reduced;
+    std::string unavailable_reason;
+};
+
+Mh1L0Source make_mh1_l0_source(nlohmann::json model, Mh1ReducedModel reduced);
 Mh1L0TablePreparation prepare_mh1_l0_tables(
     const nlohmann::json& model,
-    const std::vector<int>& sorted_active_model_indices);
+    const std::vector<int>& sorted_active_model_indices,
+    const Mh1ReducedModel* reduced = nullptr);
 
 struct Mh1L0CacheKey {
     std::string model_sha256;

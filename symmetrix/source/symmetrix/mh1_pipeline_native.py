@@ -76,9 +76,6 @@ class _Mh1L0Store:
         self.bytes = 0
         self.max_entries = int(max_entries)
         self.max_bytes = int(max_bytes)
-        # The canonical model JSON the Task-1 preparation consumes. Serialized
-        # once per store (1.45 s at 5,000 atoms) and only on a cache miss.
-        self.model_json = None
         self.counters = {
             "cache_hits": 0,
             "cache_misses": 0,
@@ -87,6 +84,93 @@ class _Mh1L0Store:
             "preparations": 0,
             "timed_preparations": 0,
             "timed_workspace_growth_bytes": 0,
+        }
+
+
+class _Mh1SplineStore:
+    """Bounded host launch tables retained across cursor rebuilds.
+
+    Each entry owns its coefficients and is independent of a graph/workspace.
+    A live cursor retains its current table even when the LRU evicts it.
+    """
+
+    def __init__(self, evaluator, preparation):
+        self.evaluator_identity = id(evaluator)
+        self.preparation = preparation
+        self.generation = evaluator.mh1_pipeline_table_generation
+        self.entries = OrderedDict()
+        self._sizes = {}
+        self.bytes = 0
+        self.hits = 0
+        self.misses = 0
+        self.evictions = 0
+        self.sync_limits(evaluator)
+
+    def matches(self, evaluator, preparation):
+        return (
+            self.evaluator_identity == id(evaluator)
+            and self.preparation is preparation
+            and self.generation == evaluator.mh1_pipeline_table_generation
+        )
+
+    def sync_limits(self, evaluator):
+        limits = evaluator.radial_table_cache_report()["set"]
+        self.set_limits(limits["max_bytes"], limits["max_entries"])
+
+    def set_limits(self, max_bytes, max_entries):
+        self.max_bytes = int(max_bytes)
+        self.max_entries = int(max_entries)
+        self._evict_to_limit()
+
+    def _evict_to_limit(self):
+        while self.entries and (
+            not self.max_entries
+            or not self.max_bytes
+            or len(self.entries) > self.max_entries
+            or self.bytes > self.max_bytes
+        ):
+            key, _ = self.entries.popitem(last=False)
+            self.bytes -= self._sizes.pop(key)
+            self.evictions += 1
+
+    def find(self, vocabulary):
+        tables = self.entries.get(vocabulary)
+        if tables is None:
+            self.misses += 1
+        else:
+            self.hits += 1
+            self.entries.move_to_end(vocabulary)
+        return tables
+
+    def insert(self, vocabulary, tables):
+        # Shared static arrays are charged once per entry. This deliberately
+        # bounds retained table storage even if an array is shared by entries.
+        arrays = {
+            id(array): array
+            for layer in tables
+            for array in layer.values()
+            if isinstance(array, np.ndarray)
+        }
+        size = sum(array.nbytes for array in arrays.values())
+        if not self.max_entries or not self.max_bytes or size > self.max_bytes:
+            return
+        if vocabulary in self.entries:
+            self.entries.pop(vocabulary)
+            self.bytes -= self._sizes.pop(vocabulary)
+        self.entries[vocabulary] = tables
+        self._sizes[vocabulary] = size
+        self.bytes += size
+        self._evict_to_limit()
+
+    def report(self):
+        return {
+            "hits": self.hits,
+            "misses": self.misses,
+            "evictions": self.evictions,
+            "entries": len(self.entries),
+            "bytes": self.bytes,
+            "max_entries": self.max_entries,
+            "max_bytes": self.max_bytes,
         }
 
 
@@ -311,6 +395,7 @@ class Mh1NativePipeline:
         tile_rows=None,
         l0_route="auto",
         l0_store=None,
+        spline_store=None,
         _cache_max_entries=_MH1_L0_CACHE_ENTRIES,
         _cache_max_bytes=_MH1_L0_CACHE_BYTES,
     ):
@@ -357,19 +442,10 @@ class Mh1NativePipeline:
                 max_bytes=int(_cache_max_bytes),
             )
         )
-        # The prepared layer-0 cache identity includes the retained canonical
-        # model identity. The calculator passes the same fingerprint it used
-        # for the bundle; an explicit caller (tests, alternate export maps)
-        # may supply its own. The model JSON is serialized once per store,
-        # because every cache miss hands it to the Task-1 preparation: it is
-        # 1.45 s at 5,000 atoms and no cache miss needs a second copy.
-        model_json = self._l0_store.model_json
-        if model_json is None:
-            model_json = json.dumps(model_data, separators=(",", ":"))
-            self._l0_store.model_json = model_json
-        self._model_json = model_json
+        # Keep the canonical full-model digest in the cache key even though
+        # a new active set now needs only the retained layer-0 inputs.
         self.model_identity = (
-            hashlib.sha256(self._model_json.encode()).hexdigest()
+            preparation.model_identity
             if model_identity is None
             else str(model_identity)
         )
@@ -473,17 +549,15 @@ class Mh1NativePipeline:
                     "radial_source_width": int(dimensions["input_1"]),
                 }
             )
-        # The pair-spline tables converted once per species vocabulary
-        # (M5 Task 8; the T6-deferred conversion). The ``json`` projection
-        # `mh1_pair_spline_tables` re-materialises every coefficient of both
-        # layers per call (~6 ms of a 36 ms evaluation at 512 nodes), while
-        # the fitted tables depend on the model and on the graph's *species
-        # set* alone. The cache is keyed on that set and is growth-only:
-        # a new vocabulary appends an entry, existing entries are never
-        # evicted or reallocated, and each entry owns scalar copies of its
-        # coefficients (so a later refit for another vocabulary cannot
-        # invalidate it).
-        self._spline_cache = {}
+        # The fitted pair-splines in their launch precision depend only on
+        # the model and vocabulary. Retain them across calculator cursors.
+        self._spline_store = (
+            spline_store
+            if spline_store is not None and spline_store.matches(evaluator, preparation)
+            else _Mh1SplineStore(evaluator, preparation)
+        )
+        self._spline_cache = self._spline_store.entries
+        self._active_splines = None
         # The graph's sorted unique species set, computed once per graph. A
         # walk asks for it twice (the l0 cache identity and the spline
         # tables), and the neighbour rows carry one entry per directed edge,
@@ -672,7 +746,9 @@ class Mh1NativePipeline:
         prepared = None
         try:
             prepared = dict(
-                symmetrix._mh1_prepare_l0_tables(self._model_json, list(active))
+                symmetrix._mh1_prepare_l0_tables(
+                    self.preparation.l0_source, list(active)
+                )
             )
         except MemoryError as error:
             reason = f"allocation_failure: {error}"
@@ -946,28 +1022,32 @@ class Mh1NativePipeline:
     def _cached_layer_tables(self, graph_state):
         """Read-only lookup of this vocabulary's prepared layer tables."""
 
-        return self._spline_cache.get(self._spline_vocabulary(graph_state))
+        vocabulary = self._spline_vocabulary(graph_state)
+        if self._active_splines is not None and self._active_splines[0] == vocabulary:
+            return self._active_splines[1]
+        return self._spline_cache.get(vocabulary)
 
     def _layer_tables(self, graph_state):
-        """One evaluation's layer tables: static fields + the graph's splines.
-
-        The fitted pair-spline tables depend on the model and on the graph's
-        species vocabulary only, so they are converted to their pipeline-scalar
-        launch form once per vocabulary and reused (growth-only cache). The
-        first evaluation of a vocabulary still runs the evaluator's own lazy
-        fit and reads `mh1_pair_spline_tables` exactly as before; later
-        evaluations of the same vocabulary skip both (M5 Task 8).
-        """
+        """One evaluation's static fields and fitted pair-spline tables."""
 
         vocabulary = self._spline_vocabulary(graph_state)
-        cached = self._spline_cache.get(vocabulary)
+        self._spline_store.sync_limits(self.evaluator)
+        cached = self._spline_store.find(vocabulary)
+        if (
+            cached is None
+            and self._active_splines is not None
+            and self._active_splines[0] == vocabulary
+        ):
+            cached = self._active_splines[1]
         if cached is None:
             from .mh1_pipeline_walk import reverse_panel_parameters
 
             self.evaluator._prepare_mh1_pair_splines(
-                _int32(graph_state["node_types"]), _int32(graph_state["neigh_types"])
+                _int32(graph_state["node_types"]),
+                _int32(graph_state["neigh_types"]),
+                self.preparation.l0_source,
             )
-            splines = self.evaluator.mh1_pair_spline_tables()
+            splines = self.evaluator.mh1_pair_spline_tables(as_arrays=True)
             global_types = _int32(splines["global_types"])
             cached = []
             for layer in (0, 1):
@@ -1001,7 +1081,8 @@ class Mh1NativePipeline:
                         ),
                     }
                 )
-            self._spline_cache[vocabulary] = cached
+            self._spline_store.insert(vocabulary, cached)
+        self._active_splines = (vocabulary, cached)
         return cached
 
     def _validate_h0_species(self, node_types):
@@ -1073,6 +1154,8 @@ class Mh1NativePipeline:
 
         with self._lock:
             snapshot = dict(self._cache_counters)
+            snapshot["radial_table_cache"] = self.evaluator.radial_table_cache_report()
+            snapshot["radial_table_cache"]["launch_set"] = self._spline_store.report()
             snapshot["cache_entries"] = len(self._l0_cache)
             snapshot["cache_bytes"] = int(self._l0_cache_bytes)
             snapshot["cache_pinned_entries"] = sum(
