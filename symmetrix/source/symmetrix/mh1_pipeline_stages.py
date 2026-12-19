@@ -602,8 +602,8 @@ def stage_order() -> tuple[str, ...]:
     return tuple(mh1_pipeline_artifact_stages())
 
 
-def mh1_stage_order(model_data: Mapping[str, Any]) -> tuple[str, ...]:
-    """Return the native artifact order for this interaction count."""
+def mh1_interaction_count(model_data: Mapping[str, Any]) -> int:
+    """Resolve model depth, retaining v3 for a family-only prepare header."""
     # Registry callers can request the sequence from the model header alone.
     count = model_data.get("num_interactions")
     if "interactions" in model_data:
@@ -611,9 +611,21 @@ def mh1_stage_order(model_data: Mapping[str, Any]) -> tuple[str, ...]:
         if count is not None and count != layers:
             raise ValueError("num_interactions disagrees with the MH1 interaction list")
         count = layers
-    if count is None:
-        raise ValueError("MH1 stage order requires an interaction count")
-    return tuple(mh1_pipeline_artifact_stages(count))
+    if count is None and "num_interactions" not in model_data:
+        return LAYER_COUNT
+    if isinstance(count, bool) or not isinstance(count, int) or count not in (1, 2, 3):
+        raise ValueError("MH1 stage order requires one, two, or three interactions")
+    return count
+
+
+def mh1_stage_order(model_data: Mapping[str, Any]) -> tuple[str, ...]:
+    """Return the native artifact order for this interaction count."""
+    return tuple(mh1_pipeline_artifact_stages(mh1_interaction_count(model_data)))
+
+
+def mh1_stage_defaults(layers: int) -> dict[str, str]:
+    """Native sequence defaults, including the third layer absent from v3."""
+    return {name: _DEFAULT_VARIANT for name in mh1_pipeline_artifact_stages(layers)}
 
 
 def mh1_stage_specs() -> ModuleType:

@@ -540,8 +540,10 @@ def _prepare_mh1_module(
     return [MH1_CONTRACT_KEY], [Path(result.artifact_path)]
 
 
-def _mh1_pending_slots(prepared_stages: set[str], layers: int) -> list[dict[str, Any]]:
-    """Sequence v3 slots without a prepared artifact, in sequence order.
+def _mh1_pending_slots(
+    prepared_stages: set[str], layers: int = 2
+) -> list[dict[str, Any]]:
+    """Native sequence slots without a prepared artifact, in sequence order.
 
     The ``e`` slot is a native interlude by design and is reported as
     ``native-interlude``; an artifact slot whose family has no native renderer
@@ -690,12 +692,18 @@ def _plan_prepare(
             _refuse_unserved_foundation_fp64(model_type, backend, resolved_precision)
             planned_stages = list(foundation_stage_order(model_data))
         else:
-            from .mh1_pipeline_stages import mh1_stage_order
-
-            planned_stages = list(mh1_stage_order(model_data))
-            pending_slots = _mh1_pending_slots(
-                set(planned_stages), len(model_data["interactions"])
+            from .mh1_pipeline_stages import (
+                mh1_interaction_count,
+                mh1_stage_defaults,
             )
+
+            layers = mh1_interaction_count(model_data)
+            defaults = mh1_stage_defaults(layers)
+            planned_stages = list(defaults)
+            pending_slots = _mh1_pending_slots(set(planned_stages), layers)
+            # The policy recipe covers the v3 slots. Extend only the native
+            # depth-specific slots and preserve every explicit recipe choice.
+            stage_variants = {**defaults, **stage_variants}
         stage_variants = {stage: stage_variants[stage] for stage in planned_stages}
     else:
         execution_path = "whole-module"

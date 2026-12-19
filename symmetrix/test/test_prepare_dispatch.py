@@ -361,44 +361,28 @@ def test_prepare_reports_the_retained_non_staged_route(tmp_path, model_type, rou
     assert list(tmp_path.iterdir()) == [model]
 
 
-def _polar_mh1_backbone_model(tmp_path):
-    """Write a two-layer polar model whose backbone the MH-1 stages admit.
+def _polar_mh1_backbone_model(tmp_path, depth=2):
+    from test_polar_staged_pipeline import _polar_model_data
 
-    The architecture is the smallest one the MH1 stage renderers support
-    (4x0e+4x1o node irreps, 2x0e+2x1o edge irreps, the polar family's
-    ``NonLinearBiasReadoutBlock`` node head), so the real staged prepare runs
-    in seconds instead of minutes while exercising the production projection,
-    the released readout class, and every artifact slot.
-    """
-
-    pytest.importorskip("torch")
-    pytest.importorskip("mace")
-    from mace.modules.blocks import NonLinearBiasReadoutBlock
-    from symmetrix.extract_mace_polar import extract_mace_polar_data
-    from test_mace_polar_backbone import _build_polar_shaped_model
-
-    model = _build_polar_shaped_model(
-        num_interactions=2,
-        readout_cls=NonLinearBiasReadoutBlock,
-        hidden_irreps="4x0e+4x1o",
-    )
-    data = extract_mace_polar_data(model)
-    assert data["model_type"] == "MACE_Polar"
+    data = _polar_model_data(depth)
     path = tmp_path / "polar-mh1-backbone.json"
     path.write_text(json.dumps(data, separators=(",", ":")))
     return data, path
 
 
 @pytest.mark.parametrize("precision", ("float32", "float64"))
-def test_prepare_executes_real_polar_stage_bundle(tmp_path, monkeypatch, precision):
+@pytest.mark.parametrize("depth", [1, 2, 3])
+def test_prepare_executes_real_polar_stage_bundle(
+    tmp_path, monkeypatch, precision, depth
+):
     """``stages=True`` on a polar model prepares its backbone's whole stage set."""
 
     import symmetrix
-    from symmetrix.mh1_pipeline_stages import stage_order
+    from symmetrix.mh1_pipeline_stages import mh1_stage_order
 
     loaded = str(symmetrix._backend_build_info()["backend"])
     backend = "host" if loaded == "cpu" else loaded
-    _, path = _polar_mh1_backbone_model(tmp_path)
+    data, path = _polar_mh1_backbone_model(tmp_path, depth)
     cache_root = tmp_path / "jit-cache"
     cache_root.mkdir(mode=0o700)
     monkeypatch.setenv("SYMMETRIX_JIT_CACHE", str(cache_root))
@@ -415,7 +399,8 @@ def test_prepare_executes_real_polar_stage_bundle(tmp_path, monkeypatch, precisi
     assert report.execution_path == "bundle"
     assert report.artifact_recipe == "polar-mh1-backbone-bundle"
     assert report.execution_profile is None
-    assert report.stages == list(stage_order())
+    assert report.stages == list(mh1_stage_order(data))
+    assert len(report.stages) == 8 * depth + 1
     assert len(report.artifacts) == len(report.stages)
     assert set(report.stage_variants) == set(report.stages)
     assert set(report.stage_variants.values()) == {"baseline"}
@@ -521,6 +506,23 @@ def test_prepare_rejects_invalid_precision_before_dispatch(tmp_path):
 # --------------------------------------------------------------------------
 # MH1 stage extraction: the per-stage bundle surface
 # --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("family", ["MACE_Nonlinear", "MACE_Polar"])
+@pytest.mark.parametrize("depth", [1, 2, 3])
+def test_plan_mh1_header_uses_native_slots_and_preserves_recipe(family, depth):
+    from symmetrix.mh1_pipeline_topology import mh1_pipeline_artifact_stages
+
+    _, report = prepare._plan_prepare(
+        {"model_type": family, "num_interactions": depth},
+        backend="host",
+        precision="float64",
+        stages=True,
+        execution_profile=None,
+    )
+    assert report.stages == list(mh1_pipeline_artifact_stages(depth))
+    assert report.stage_variants == dict.fromkeys(report.stages, "baseline")
+    assert [slot["stage"] for slot in report.pending_slots] == ["e"]
 
 
 def test_prepare_requests_mh1_stage_bundle(tmp_path, monkeypatch):
