@@ -356,6 +356,10 @@ three model dipole components per evaluation for validation.
 Use a fully periodic box and at least two ranks. Each rank needs at least one
 owned atom throughout the run. The mesh needs at least one x slab and one
 frequency pencil per rank. Leave whole-module JIT artifacts unset.
+For two CUDA devices on a single host, launch with
+`mpiexec -n 2 lmp -k on g 2 -pk kokkos neigh half newton on -in in.polar`.
+The package setting permits Newton communication. The Polar pair style
+requests a full receiver list for its own graph.
 
 ```text
 newton on

@@ -271,6 +271,13 @@ def _run_lmp(
         "-k",
         "on",
         *(("g", str(gpus)) if device else ("t", "1")),
+        # Device full-list defaults prohibit Newton forces. The pair still
+        # requests its own full receiver list under the half-list package.
+        *(
+            ("-pk", "kokkos", "neigh", "half", "newton", "on")
+            if device and launcher
+            else ()
+        ),
         "-log",
         "none",
         "-in",
