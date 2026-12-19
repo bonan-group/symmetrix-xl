@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import os
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -43,7 +44,7 @@ READOUT_NODE_REFERENCE = np.array(
 )
 
 
-def _polar_model_data():
+def _polar_model_data(depth=2):
     pytest.importorskip("torch")
     pytest.importorskip("mace")
     from mace.modules.blocks import NonLinearBiasReadoutBlock
@@ -51,9 +52,10 @@ def _polar_model_data():
     from test_mace_polar_backbone import _build_polar_shaped_model
 
     model = _build_polar_shaped_model(
-        num_interactions=2,
+        num_interactions=depth,
         readout_cls=NonLinearBiasReadoutBlock,
-        hidden_irreps="4x0e+4x1o",
+        hidden_irreps={1: "4x0e", 2: "4x0e+4x1o", 3: "4x0e+4x1o+4x2e"}[depth],
+        edge_irreps="2x0e+2x1o+2x2e" if depth == 3 else "2x0e+2x1o",
     )
     data = extract_mace_polar_data(model)
     assert data["model_type"] == "MACE_Polar"
@@ -824,9 +826,21 @@ def test_the_seam_resolves_the_stage_set_the_family_mounts(staged_polar):
     assert produced == expected
 
 
+@pytest.fixture(scope="module", params=[1, 2, 3])
+def compact_polar_backbone(request, tmp_path_factory):
+    _require_staged_admission()
+    depth = request.param
+    if depth == 2:
+        path, _, _ = request.getfixturevalue("staged_polar")
+    else:
+        path = tmp_path_factory.mktemp("polar-depth") / f"polar-{depth}.json"
+        path.write_text(json.dumps(_polar_model_data(depth), separators=(",", ":")))
+    return path, depth
+
+
 @pytest.mark.parametrize("dtype", ("float64", "float32"))
-def test_staged_polar_tiled_seeded_reverse(staged_polar, dtype):
-    path, _, _ = staged_polar
+def test_staged_polar_tiled_seeded_reverse(compact_polar_backbone, dtype):
+    path, depth = compact_polar_backbone
     properties = ["energy", "forces", "stress", "dipole"]
     whole = _calculate(path, staged=False, dtype=dtype, properties=properties)
     tiled = _calculate(
@@ -845,8 +859,8 @@ def test_staged_polar_tiled_seeded_reverse(staged_polar, dtype):
         report = tiled.evaluator.mh1_l0_diagnostics
         assert report["tile_rows"] == 2
         assert report["tile_count"] == 2
-        assert report["tile_launches"] == [2, 2]
-        assert report["radial_tile_launches"] == 4
+        assert report["tile_launches"] == [2] * depth
+        assert report["radial_tile_launches"] == 2 * depth
         assert report["route"] == report["reverse_l0_route"] == "legacy"
         assert report["fallback_evaluations"] == 0
         assert tiled.polar_electrostatics_diagnostics["backbone_fallback_count"] == 0
@@ -871,16 +885,46 @@ def test_staged_polar_tiled_seeded_reverse(staged_polar, dtype):
             )
 
 
-@pytest.mark.extended
-@pytest.mark.parametrize(("variant", "depth"), [("S", 1), ("M", 2), ("L", 3)])
-@pytest.mark.parametrize("dtype", ["float64", "float32"])
-def test_released_polar_staged_matches_whole_module(variant, depth, dtype):
+@pytest.fixture(scope="module", params=["S", "M", "L"])
+def released_polar_backbone(request, tmp_path_factory):
     from model_downloads import test_model_cache_dir
 
     _require_staged_admission()
-    path = test_model_cache_dir() / f"MACE-POLAR-1-{variant}.json"
+    variant = request.param
+    name = f"MACE-POLAR-1-{variant}"
+    configured = os.environ.get(f"SYMMETRIX_POLAR_MODEL_{variant}")
+    path = Path(configured) if configured else test_model_cache_dir() / f"{name}.model"
+    if not configured and not path.is_file():
+        path = path.with_suffix(".json")
     if not path.is_file():
-        pytest.skip(f"the extracted Polar checkpoint is absent at {path}")
+        pytest.skip(f"set SYMMETRIX_POLAR_MODEL_{variant} to a checkpoint or export")
+    if path.suffix != ".json":
+        torch = pytest.importorskip("torch")
+        pytest.importorskip("mace")
+        pytest.importorskip("graph_longrange")
+        from symmetrix.extract_mace_polar import extract_mace_polar_data
+
+        # A cached JSON can predate the native product tree export. Derive
+        # the current tree from the checkpoint once for both precisions.
+        model = torch.load(path, map_location="cpu", weights_only=False)
+        data = extract_mace_polar_data(model.to(torch.float64))
+        path = tmp_path_factory.mktemp(name) / f"{name}.json"
+        path.write_text(json.dumps(data, separators=(",", ":")))
+    return path, "SML".index(variant) + 1
+
+
+@pytest.mark.extended
+@pytest.mark.parametrize("dtype", ["float64", "float32"])
+def test_released_polar_staged_matches_whole_module(released_polar_backbone, dtype):
+    _assert_staged_matches_whole_module(*released_polar_backbone, dtype)
+
+
+@pytest.mark.parametrize("dtype", ["float64", "float32"])
+def test_compact_polar_staged_matches_whole_module(compact_polar_backbone, dtype):
+    _assert_staged_matches_whole_module(*compact_polar_backbone, dtype)
+
+
+def _assert_staged_matches_whole_module(path, depth, dtype):
     properties = ["energy", "forces", "stress", "dipole"]
     whole = _calculate(path, staged=False, dtype=dtype, properties=properties)
     staged = _calculate(path, staged=True, dtype=dtype, properties=properties)

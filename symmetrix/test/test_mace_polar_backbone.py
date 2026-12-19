@@ -129,6 +129,7 @@ def _build_polar_shaped_model(
     multipoles_max_l=1,
     readout_cls=None,
     hidden_irreps=HIDDEN_IRREPS,
+    edge_irreps="2x0e+2x1o",
 ):
     _require_polar_stack()
     previous_dtype = torch.get_default_dtype()
@@ -157,7 +158,7 @@ def _build_polar_shaped_model(
             correlation=3,
             gate=torch.nn.functional.silu,
             use_agnostic_product=True,
-            edge_irreps=o3.Irreps("2x0e+2x1o"),
+            edge_irreps=o3.Irreps(edge_irreps),
             use_edge_irreps_first=True,
             radial_MLP=[7, 9],
             heads=["test"],
