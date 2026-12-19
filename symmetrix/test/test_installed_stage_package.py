@@ -261,7 +261,7 @@ def test_stage_set_resolvers_default_to_installed_package_roots(monkeypatch, tmp
 
     recorded.clear()
     mh1_result = mh1.resolve_mh1_stage_set_bundle(
-        {"model_type": "MACE_Nonlinear"},
+        {"model_type": "MACE_Nonlinear", "interactions": [{}, {}]},
         evaluator=None,
         target="host",
         compile_policy="package-only",
@@ -861,7 +861,7 @@ def test_mh1_explicit_portable_package_is_only_an_automatic_fp32_probe(
 
     monkeypatch.setattr(native, "_resolve_stage_set", lookup)
     result = resolve_mh1_stage_set_bundle(
-        {"model_type": "MACE_Nonlinear"},
+        {"model_type": "MACE_Nonlinear", "interactions": [{}, {}]},
         evaluator=None,
         target="host",
         precision=precision,
