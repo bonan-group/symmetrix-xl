@@ -742,6 +742,9 @@ public:
     std::int64_t mh1_tile_v4_tile_atoms() const {
         return mh1_tile_v4_tile_atoms_request_;
     }
+    std::int64_t mh1_tile_v4_active_workspace_tile_atoms() const {
+        return mh1_tile_v4_workspace_tile_atoms_;
+    }
     std::size_t mh1_tile_v4_memory_budget() const {
         return mh1_tile_v4_memory_budget_bytes_;
     }

@@ -309,7 +309,7 @@ void NodeLocalUvuTensorProductKokkosT<Precision>::evaluate(
     if (samples == 0)
         return;
     if (dense_512_specialization_) {
-        if (workspace_samples_ != samples
+        if (samples > workspace_samples_
             || packed_input_2_workspace_.data() == nullptr)
             throw std::logic_error(
                 "polar uvu dense workspace was not prepared for the batch.");
@@ -511,7 +511,7 @@ void NodeLocalUvuTensorProductKokkosT<Precision>::reverse(
     if (samples == 0)
         return;
     if (dense_512_specialization_) {
-        if (workspace_samples_ != samples
+        if (samples > workspace_samples_
             || packed_input_2_workspace_.data() == nullptr)
             throw std::logic_error(
                 "polar uvu dense workspace was not prepared for the batch.");
@@ -1177,11 +1177,25 @@ void PolarGatedReadoutKokkosT<Precision>::evaluate(
 {
     require_rows<Precision>(input, input_dimension(), "readout input");
     require_rows<Precision>(output, output_dimension(), "readout output");
-    linear_1_.evaluate(input, hidden_);
-    gate_.evaluate(hidden_, gate_input_);
-    linear_mid_.evaluate(gate_input_, gated_);
-    gate_.evaluate(gated_, gate_output_);
-    linear_2_.evaluate(gate_output_, output);
+    const std::size_t rows = input.extent(0);
+    if (rows != output.extent(0))
+        throw std::invalid_argument(
+            "polar readout batch dimensions are inconsistent.");
+    if (rows == 0)
+        return;
+    if (rows > hidden_.extent(0))
+        throw std::logic_error(
+            "polar readout workspace was not prepared for the batch.");
+    const auto row_range = std::make_pair(std::size_t(0), rows);
+    auto hidden = Kokkos::subview(hidden_, row_range, Kokkos::ALL);
+    auto gated = Kokkos::subview(gated_, row_range, Kokkos::ALL);
+    auto gate_input = Kokkos::subview(gate_input_, row_range, Kokkos::ALL);
+    auto gate_output = Kokkos::subview(gate_output_, row_range, Kokkos::ALL);
+    linear_1_.evaluate(input, hidden);
+    gate_.evaluate(hidden, gate_input);
+    linear_mid_.evaluate(gate_input, gated);
+    gate_.evaluate(gated, gate_output);
+    linear_2_.evaluate(gate_output, output);
 }
 
 template<typename Precision>
@@ -1192,11 +1206,22 @@ void PolarGatedReadoutKokkosT<Precision>::reverse(
     const bool initialize_input_adjoint)
 {
     (void)input;
-    linear_2_.reverse(output_adjoint, adjoint_a_, true);
-    gate_.reverse(adjoint_a_, gated_, adjoint_b_, true);
-    linear_mid_.reverse(adjoint_b_, adjoint_a_, true);
-    gate_.reverse(adjoint_a_, hidden_, adjoint_b_, true);
-    linear_1_.reverse(adjoint_b_, input_adjoint, initialize_input_adjoint);
+    const std::size_t rows = output_adjoint.extent(0);
+    if (rows == 0)
+        return;
+    if (rows > hidden_.extent(0))
+        throw std::logic_error(
+            "polar readout workspace was not prepared for the reverse batch.");
+    const auto row_range = std::make_pair(std::size_t(0), rows);
+    auto hidden = Kokkos::subview(hidden_, row_range, Kokkos::ALL);
+    auto gated = Kokkos::subview(gated_, row_range, Kokkos::ALL);
+    auto adjoint_a = Kokkos::subview(adjoint_a_, row_range, Kokkos::ALL);
+    auto adjoint_b = Kokkos::subview(adjoint_b_, row_range, Kokkos::ALL);
+    linear_2_.reverse(output_adjoint, adjoint_a, true);
+    gate_.reverse(adjoint_a, gated, adjoint_b, true);
+    linear_mid_.reverse(adjoint_b, adjoint_a, true);
+    gate_.reverse(adjoint_a, hidden, adjoint_b, true);
+    linear_1_.reverse(adjoint_b, input_adjoint, initialize_input_adjoint);
 }
 
 template<typename Precision>
@@ -1312,11 +1337,27 @@ void PolarNonLinearBiasReadoutKokkosT<Precision>::evaluate(
 {
     require_rows<Precision>(input, input_dimension(), "bias readout input");
     require_rows<Precision>(output, output_dimension(), "bias readout output");
-    linear_1_.evaluate(input, first_pre_);
-    activate(first_pre_, first_activated_);
-    linear_mid_.evaluate(first_activated_, second_pre_);
-    activate(second_pre_, second_activated_);
-    linear_2_.evaluate(second_activated_, output);
+    const std::size_t rows = input.extent(0);
+    if (rows != output.extent(0))
+        throw std::invalid_argument(
+            "polar bias readout batch dimensions are inconsistent.");
+    if (rows == 0)
+        return;
+    if (rows > first_pre_.extent(0))
+        throw std::logic_error(
+            "polar bias readout workspace was not prepared for the batch.");
+    const auto row_range = std::make_pair(std::size_t(0), rows);
+    auto first_pre = Kokkos::subview(first_pre_, row_range, Kokkos::ALL);
+    auto first_activated =
+        Kokkos::subview(first_activated_, row_range, Kokkos::ALL);
+    auto second_pre = Kokkos::subview(second_pre_, row_range, Kokkos::ALL);
+    auto second_activated =
+        Kokkos::subview(second_activated_, row_range, Kokkos::ALL);
+    linear_1_.evaluate(input, first_pre);
+    activate(first_pre, first_activated);
+    linear_mid_.evaluate(first_activated, second_pre);
+    activate(second_pre, second_activated);
+    linear_2_.evaluate(second_activated, output);
 }
 
 template<typename Precision>
@@ -1327,11 +1368,23 @@ void PolarNonLinearBiasReadoutKokkosT<Precision>::reverse(
     const bool initialize_input_adjoint)
 {
     (void)input;
-    linear_2_.reverse(output_adjoint, adjoint_a_, true);
-    reverse_activate(second_pre_, adjoint_a_);
-    linear_mid_.reverse(adjoint_a_, adjoint_b_, true);
-    reverse_activate(first_pre_, adjoint_b_);
-    linear_1_.reverse(adjoint_b_, input_adjoint, initialize_input_adjoint);
+    const std::size_t rows = output_adjoint.extent(0);
+    if (rows == 0)
+        return;
+    if (rows > first_pre_.extent(0))
+        throw std::logic_error(
+            "polar bias readout workspace was not prepared for the reverse "
+            "batch.");
+    const auto row_range = std::make_pair(std::size_t(0), rows);
+    auto first_pre = Kokkos::subview(first_pre_, row_range, Kokkos::ALL);
+    auto second_pre = Kokkos::subview(second_pre_, row_range, Kokkos::ALL);
+    auto adjoint_a = Kokkos::subview(adjoint_a_, row_range, Kokkos::ALL);
+    auto adjoint_b = Kokkos::subview(adjoint_b_, row_range, Kokkos::ALL);
+    linear_2_.reverse(output_adjoint, adjoint_a, true);
+    reverse_activate(second_pre, adjoint_a);
+    linear_mid_.reverse(adjoint_a, adjoint_b, true);
+    reverse_activate(first_pre, adjoint_b);
+    linear_1_.reverse(adjoint_b, input_adjoint, initialize_input_adjoint);
 }
 
 // ---------------------------------------------------------------------------
@@ -1568,11 +1621,13 @@ void PolarPotentialEmbeddingKokkosT<Precision>::evaluate(
             throw std::length_error(
                 "the polar embedding packed row extent exceeds INT_MAX.");
         const int nodes = static_cast<int>(output.extent(0));
-        if (composed_workspace_nodes_ != nodes || !packed_input_.data())
+        if (nodes > composed_workspace_nodes_ || !packed_input_.data())
             throw std::logic_error(
                 "the composed polar embedding workspace is not prepared.");
-        auto packed_input = packed_input_;
-        auto packed_output = packed_output_;
+        auto packed_input = Kokkos::subview(
+            packed_input_, std::make_pair(0, 4 * nodes), Kokkos::ALL);
+        auto packed_output = Kokkos::subview(
+            packed_output_, std::make_pair(0, 4 * nodes), Kokkos::ALL);
         auto scalar_sources = scalar_input_sources_;
         auto vector_sources = vector_input_sources_;
         const std::size_t packed_elements = packed_input.size();
@@ -1630,12 +1685,20 @@ void PolarPotentialEmbeddingKokkosT<Precision>::evaluate(
             });
         return;
     }
-    potential_linear_.evaluate(potential_features, potential_part_);
-    node_feats_linear_.evaluate(node_features, node_part_);
-    charge_embedding_.evaluate(charges, charge_part_);
-    auto potential_part = potential_part_;
-    auto node_part = node_part_;
-    auto charge_part = charge_part_;
+    const std::size_t rows = output.extent(0);
+    if (rows == 0)
+        return;
+    if (rows > potential_part_.extent(0))
+        throw std::logic_error(
+            "the polar embedding workspace is not prepared for the batch.");
+    const auto row_range = std::make_pair(std::size_t(0), rows);
+    auto potential_part =
+        Kokkos::subview(potential_part_, row_range, Kokkos::ALL);
+    auto node_part = Kokkos::subview(node_part_, row_range, Kokkos::ALL);
+    auto charge_part = Kokkos::subview(charge_part_, row_range, Kokkos::ALL);
+    potential_linear_.evaluate(potential_features, potential_part);
+    node_feats_linear_.evaluate(node_features, node_part);
+    charge_embedding_.evaluate(charges, charge_part);
     const std::size_t columns = output.extent(1);
     Kokkos::parallel_for(
         "polar embedding sum",
@@ -1679,11 +1742,13 @@ void PolarPotentialEmbeddingKokkosT<Precision>::reverse(
             throw std::length_error(
                 "the polar embedding packed row extent exceeds INT_MAX.");
         const int nodes = static_cast<int>(output_adjoint.extent(0));
-        if (composed_workspace_nodes_ != nodes || !packed_input_.data())
+        if (nodes > composed_workspace_nodes_ || !packed_input_.data())
             throw std::logic_error(
                 "the composed polar embedding workspace is not prepared.");
-        auto packed_input = packed_input_;
-        auto packed_output = packed_output_;
+        auto packed_input = Kokkos::subview(
+            packed_input_, std::make_pair(0, 4 * nodes), Kokkos::ALL);
+        auto packed_output = Kokkos::subview(
+            packed_output_, std::make_pair(0, 4 * nodes), Kokkos::ALL);
         auto scalar_sources = scalar_input_sources_;
         auto vector_sources = vector_input_sources_;
         Kokkos::parallel_for(
