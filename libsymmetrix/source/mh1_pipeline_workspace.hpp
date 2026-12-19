@@ -297,7 +297,7 @@ struct Mh1PipelineLayerWidths {
 };
 
 struct Mh1PipelineWalkWidths {
-    std::array<Mh1PipelineLayerWidths, mh1_pipeline_layer_count> layers{};
+    std::array<Mh1PipelineLayerWidths, mh1_pipeline_layer_capacity> layers{};
 };
 
 // One layer's walk-private stage scratch: the `h` stage's retained tensors
@@ -414,7 +414,7 @@ using Mh1PipelineForwardLayerScratch = Mh1PipelineForwardLayerScratchT<float>;
 template <typename Scalar>
 struct Mh1PipelineForwardScratchT {
     std::array<Mh1PipelineForwardLayerScratchT<Scalar>,
-        mh1_pipeline_layer_count> layers;
+        mh1_pipeline_layer_capacity> layers;
     // The `e` interlude's one-hot attributes and per-node product elements.
     // The graph's compacted edge geometry, the receiver CSR, and the compact
     // species now live in the walk's device-compacted graph
@@ -724,6 +724,7 @@ struct Mh1PipelineWorkspaceT {
     // shift is stored at double precision: rounding it to the pipeline width
     // would bias every node energy by a per-species FP32 constant.
     Mh1PipelineBuffer<Scalar> h1_bias;
+    Mh1PipelineBuffer<Scalar> h2_zero_bias;
     Mh1PipelineDoubleBuffer atomic_energy_shift;
     Mh1PipelineDoubleBuffer atomic_energies_mirror;
     std::size_t h0_table_rows = 0;
@@ -840,6 +841,7 @@ private:
         add(h0_residual);
         add(h0_model_indices);
         add(h1_bias);
+        add(h2_zero_bias);
         add(atomic_energy_shift);
         add(atomic_energies_mirror);
         // The explicit factored layer-0 route's grow-only Phi0/dPhi0 buffers and
@@ -1043,7 +1045,7 @@ void ensure_mh1_pipeline_factored_l0_scratch(
 // packet's declared field type follows the workspace's Scalar, so an FP64
 // workspace publishes float64 arenas and can never be read as FP32.
 template <typename Scalar>
-SymmetrixMh1PipelineArgsV1 build_mh1_pipeline_workspace_packet(
+Mh1PipelinePacket build_mh1_pipeline_workspace_packet(
     Mh1PipelineWorkspaceT<Scalar>& workspace);
 
 // Number of bound buffers a workspace holds at its current sizing: the
@@ -1070,7 +1072,7 @@ void poison_mh1_pipeline_dynamic_buffers(
 // bit-identically (M5 Task 3 R2), which is why both the sizing and the fill
 // read this one table.
 inline constexpr Mh1PipelineDynamicField
-    mh1_pipeline_node_program_pack_fields[mh1_pipeline_layer_count][7] = {
+    mh1_pipeline_node_program_pack_fields[mh1_pipeline_layer_capacity][7] = {
         {Mh1PipelineDynamicField::layer_0_linear_up,
             Mh1PipelineDynamicField::layer_0_linear_res,
             Mh1PipelineDynamicField::layer_0_skip,
@@ -1085,6 +1087,13 @@ inline constexpr Mh1PipelineDynamicField
             Mh1PipelineDynamicField::layer_1_linear_2,
             Mh1PipelineDynamicField::layer_1_product_linear,
             Mh1PipelineDynamicField::layer_1_normalization_alpha_beta},
+        {Mh1PipelineDynamicField::layer_2_linear_up,
+            Mh1PipelineDynamicField::layer_2_linear_res,
+            Mh1PipelineDynamicField::layer_2_skip,
+            Mh1PipelineDynamicField::layer_2_linear_1,
+            Mh1PipelineDynamicField::layer_2_linear_2,
+            Mh1PipelineDynamicField::layer_2_product_linear,
+            Mh1PipelineDynamicField::layer_2_normalization_alpha_beta},
     };
 
 // Element count of one layer's node-program pack: the concatenation of the

@@ -58,6 +58,8 @@ typedef long long int64_t;
 // the packet struct below, the native sequence, and the Python registry read
 // one value.
 #define SYMMETRIX_MH1_PIPELINE_LAYER_COUNT_V1 2u
+#define SYMMETRIX_MH1_PIPELINE_LAYER_CAPACITY_V2 3u
+#define SYMMETRIX_MH1_PIPELINE_ABI_VERSION_V2 4u
 
 // Closed stage-kind vocabulary. The values are the ABI's, not an
 // implementation detail: a compiled stage artifact embeds its kind, and the
@@ -140,6 +142,47 @@ typedef struct SymmetrixMh1PipelineArgsV1 {
     double scale;
     double shift;
 } SymmetrixMh1PipelineArgsV1;
+
+// Variable-depth packet. Slots past layers must remain empty.
+typedef struct SymmetrixMh1PipelineArgsV2 {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    int32_t layers;
+    int32_t types;
+    int32_t channels;
+    int32_t l_max;
+    int32_t radial;
+    int32_t edge_channels;
+    int32_t product_correlation[SYMMETRIX_MH1_PIPELINE_LAYER_CAPACITY_V2];
+    // Per-layer node-program arenas.
+    const float* node_embedding; // layer-0 runtime type-embedding table
+    const float* linear_up[SYMMETRIX_MH1_PIPELINE_LAYER_CAPACITY_V2];
+    const float* linear_res[SYMMETRIX_MH1_PIPELINE_LAYER_CAPACITY_V2];
+    const float* skip[SYMMETRIX_MH1_PIPELINE_LAYER_CAPACITY_V2];
+    const float* linear_1[SYMMETRIX_MH1_PIPELINE_LAYER_CAPACITY_V2];
+    const float* linear_2[SYMMETRIX_MH1_PIPELINE_LAYER_CAPACITY_V2];
+    const float* product_linear[SYMMETRIX_MH1_PIPELINE_LAYER_CAPACITY_V2];
+    const float* folded_correlation_coefficients
+        [SYMMETRIX_MH1_PIPELINE_LAYER_CAPACITY_V2];
+    // Raw native product tree weights `[species][num_m][channels]` the
+    // forward product phase reads (descriptor 5). The folded arena above stays
+    // for the reverse until its tree_adjoint lands.
+    const float* product_tree_weights
+        [SYMMETRIX_MH1_PIPELINE_LAYER_CAPACITY_V2];
+    const float* normalization_alpha_beta[SYMMETRIX_MH1_PIPELINE_LAYER_CAPACITY_V2];
+    const float* gate_scalars[SYMMETRIX_MH1_PIPELINE_LAYER_CAPACITY_V2];
+    const float* gate_channels[SYMMETRIX_MH1_PIPELINE_LAYER_CAPACITY_V2];
+    const float* readout[SYMMETRIX_MH1_PIPELINE_LAYER_CAPACITY_V2];
+    // Per-layer conditioning tables.
+    const float* conditioned_mlp[SYMMETRIX_MH1_PIPELINE_LAYER_CAPACITY_V2];
+    const float* density_mlp[SYMMETRIX_MH1_PIPELINE_LAYER_CAPACITY_V2];
+    // Read-only evaluator tables and scalars.
+    const double* radial_basis;
+    const double* atomic_energies;
+    double cutoff;
+    double scale;
+    double shift;
+} SymmetrixMh1PipelineArgsV2;
 
 // ---------------------------------------------------------------------------
 // Radial (`r`) stage launch structs (M2 Task 4).
@@ -714,3 +757,19 @@ typedef struct SymmetrixMh1ReadoutArgsV1 {
     const int32_t* node_species;
     void* node_energies;
 } SymmetrixMh1ReadoutArgsV1;
+
+// The V2 readout binds only the first layer_count slots of the packet.
+// V1 remains binary-compatible for two-interaction bundles.
+typedef struct SymmetrixMh1ReadoutArgsV2 {
+    uint32_t struct_size;
+    uint32_t flags; // reserved; must be zero
+    int64_t num_nodes;
+    uint32_t layer_count;
+    uint32_t reserved;
+    double energy_scale;
+    const void* layer_output[SYMMETRIX_MH1_PIPELINE_LAYER_CAPACITY_V2];
+    const void* readout_parameters[SYMMETRIX_MH1_PIPELINE_LAYER_CAPACITY_V2];
+    void* layer_output_adjoint[SYMMETRIX_MH1_PIPELINE_LAYER_CAPACITY_V2];
+    const int32_t* node_species;
+    void* node_energies;
+} SymmetrixMh1ReadoutArgsV2;

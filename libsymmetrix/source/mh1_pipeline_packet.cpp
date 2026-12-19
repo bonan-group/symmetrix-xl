@@ -135,7 +135,7 @@ bool mh1_pipeline_axis_is_scalar(const Mh1PipelineAxis axis)
     }
 }
 
-const std::array<std::size_t, mh1_pipeline_layer_count>&
+const std::array<std::size_t, mh1_pipeline_layer_capacity>&
 mh1_pipeline_layer_axis(const Mh1PipelineTopology& topology,
     const Mh1PipelineAxis axis)
 {
@@ -171,11 +171,12 @@ mh1_pipeline_layer_axis(const Mh1PipelineTopology& topology,
 std::size_t mh1_pipeline_field_logical_elements(
     const Mh1PipelineFieldSpec& spec, const Mh1PipelineTopology& topology)
 {
-    if (spec.layer >= mh1_pipeline_layer_count)
+    if (spec.layer >= mh1_pipeline_layer_capacity)
         reject(std::string(reject_prefix) + " field '" + spec.name
             + "' addresses layer " + std::to_string(spec.layer)
             + " outside the declared layer count");
-    return mh1_pipeline_layer_axis(topology, spec.axis)[spec.layer];
+    return spec.layer >= topology.layers ? 0
+        : mh1_pipeline_layer_axis(topology, spec.axis)[spec.layer];
 }
 
 void validate_mh1_pipeline_storage(const Mh1PipelinePacketStorage& storage)
@@ -196,7 +197,7 @@ void validate_mh1_pipeline_storage(const Mh1PipelinePacketStorage& storage)
     }
 }
 
-SymmetrixMh1PipelineArgsV1 build_mh1_pipeline_packet(
+Mh1PipelinePacket build_mh1_pipeline_packet(
     const Mh1PipelinePacketStorage& storage,
     const Mh1PipelineReadOnlyTables& read_only_tables)
 {
@@ -210,96 +211,66 @@ SymmetrixMh1PipelineArgsV1 build_mh1_pipeline_packet(
     if (read_only_tables.atomic_energies == nullptr)
         reject(std::string(reject_prefix)
             + " read-only table 'atomic_energies' is null");
-    SymmetrixMh1PipelineArgsV1 packet{};
-    packet.struct_size = sizeof(packet);
-    packet.abi_version = mh1_pipeline_abi_version_v1;
-    packet.layers = static_cast<std::int32_t>(storage.topology.layers);
-    packet.types = static_cast<std::int32_t>(storage.topology.types);
-    packet.channels = static_cast<std::int32_t>(
-        *std::max_element(storage.topology.channels.begin(),
-            storage.topology.channels.end()));
-    packet.l_max = static_cast<std::int32_t>(storage.topology.l_max);
-    packet.radial = static_cast<std::int32_t>(storage.topology.radial);
-    packet.edge_channels = static_cast<std::int32_t>(
-        *std::max_element(storage.topology.edge_channels.begin(),
-            storage.topology.edge_channels.end()));
-    for (std::size_t layer = 0; layer < mh1_pipeline_layer_count; ++layer)
-        packet.product_correlation[layer] = static_cast<std::int32_t>(
-            storage.topology.product_correlation[layer]);
-    using F = Mh1PipelineDynamicField;
-    const auto& data = storage.data;
-    // The arena pointers are handed through unchanged. The ABI header keeps
-    // its FP32 `const float*` spelling (the exact bytes every FP32 generated
-    // stage pins); an FP64 stage source includes the widened header, where
-    // the same slots are `const void*`, so this core mapping may hold a
-    // double arena behind the FP32-typed field without a value conversion.
-    const auto arena = [&data](const Mh1PipelineDynamicField field) {
-        return data[static_cast<std::size_t>(field)];
+    const auto layers = storage.topology.layers;
+    mh1_pipeline_identity_for(layers);
+    const auto build = [&](auto packet) -> Mh1PipelinePacket {
+        packet.struct_size = sizeof(packet);
+        packet.abi_version = layers == mh1_pipeline_layer_count
+            ? mh1_pipeline_abi_version_v1 : SYMMETRIX_MH1_PIPELINE_ABI_VERSION_V2;
+        packet.layers = static_cast<std::int32_t>(storage.topology.layers);
+        packet.types = static_cast<std::int32_t>(storage.topology.types);
+        packet.channels = static_cast<std::int32_t>(
+            *std::max_element(storage.topology.channels.begin(),
+                storage.topology.channels.end()));
+        packet.l_max = static_cast<std::int32_t>(storage.topology.l_max);
+        packet.radial = static_cast<std::int32_t>(storage.topology.radial);
+        packet.edge_channels = static_cast<std::int32_t>(
+            *std::max_element(storage.topology.edge_channels.begin(),
+                storage.topology.edge_channels.end()));
+        for (std::size_t layer = 0; layer < layers; ++layer)
+            packet.product_correlation[layer] = static_cast<std::int32_t>(
+                storage.topology.product_correlation[layer]);
+        using F = Mh1PipelineDynamicField;
+        const auto& data = storage.data;
+        // The arena pointers are handed through unchanged. The ABI header keeps
+        // its FP32 `const float*` spelling (the exact bytes every FP32 generated
+        // stage pins); an FP64 stage source includes the widened header, where
+        // the same slots are `const void*`, so this core mapping may hold a
+        // double arena behind the FP32-typed field without a value conversion.
+        const auto arena = [&data](const Mh1PipelineDynamicField field) {
+            return data[static_cast<std::size_t>(field)];
+        };
+        packet.node_embedding = static_cast<const float*>(
+            arena(F::layer_0_node_embedding));
+        for (std::size_t layer = 0; layer < layers; ++layer) {
+            const auto get = [&](F field) {
+                const auto index = static_cast<std::size_t>(field) + 14 * layer;
+                return static_cast<const float*>(data[index]);
+            };
+            packet.linear_up[layer] = get(F::layer_0_linear_up);
+            packet.linear_res[layer] = get(F::layer_0_linear_res);
+            packet.skip[layer] = get(F::layer_0_skip);
+            packet.linear_1[layer] = get(F::layer_0_linear_1);
+            packet.linear_2[layer] = get(F::layer_0_linear_2);
+            packet.product_linear[layer] = get(F::layer_0_product_linear);
+            packet.folded_correlation_coefficients[layer] = get(F::layer_0_folded_correlation_coefficients);
+            packet.product_tree_weights[layer] = get(F::layer_0_product_tree_weights);
+            packet.normalization_alpha_beta[layer] = get(F::layer_0_normalization_alpha_beta);
+            packet.gate_scalars[layer] = get(F::layer_0_gate_scalars);
+            packet.gate_channels[layer] = get(F::layer_0_gate_channels);
+            packet.readout[layer] = get(F::layer_0_readout);
+            packet.conditioned_mlp[layer] = get(F::layer_0_conditioned_mlp);
+            packet.density_mlp[layer] = get(F::layer_0_density_mlp);
+        }
+        packet.radial_basis = read_only_tables.radial_basis;
+        packet.atomic_energies = read_only_tables.atomic_energies;
+        packet.cutoff = read_only_tables.cutoff;
+        packet.scale = read_only_tables.scale;
+        packet.shift = read_only_tables.shift;
+        return packet;
     };
-    packet.node_embedding = static_cast<const float*>(
-        arena(F::layer_0_node_embedding));
-    const auto fill = [&](const Mh1PipelineDynamicField fields[mh1_pipeline_layer_count],
-                          const float* slots[mh1_pipeline_layer_count]) {
-        for (std::size_t layer = 0; layer < mh1_pipeline_layer_count; ++layer)
-            slots[layer] = static_cast<const float*>(arena(fields[layer]));
-    };
-    {
-        const Mh1PipelineDynamicField up[mh1_pipeline_layer_count] = {
-            F::layer_0_linear_up, F::layer_1_linear_up};
-        const Mh1PipelineDynamicField res[mh1_pipeline_layer_count] = {
-            F::layer_0_linear_res, F::layer_1_linear_res};
-        const Mh1PipelineDynamicField skip[mh1_pipeline_layer_count] = {
-            F::layer_0_skip, F::layer_1_skip};
-        const Mh1PipelineDynamicField one[mh1_pipeline_layer_count] = {
-            F::layer_0_linear_1, F::layer_1_linear_1};
-        const Mh1PipelineDynamicField two[mh1_pipeline_layer_count] = {
-            F::layer_0_linear_2, F::layer_1_linear_2};
-        const Mh1PipelineDynamicField product[mh1_pipeline_layer_count] = {
-            F::layer_0_product_linear, F::layer_1_product_linear};
-        const Mh1PipelineDynamicField coefficients[mh1_pipeline_layer_count] = {
-            F::layer_0_folded_correlation_coefficients,
-            F::layer_1_folded_correlation_coefficients};
-        const Mh1PipelineDynamicField tree_weights[mh1_pipeline_layer_count] = {
-            F::layer_0_product_tree_weights,
-            F::layer_1_product_tree_weights};
-        const Mh1PipelineDynamicField normalization[mh1_pipeline_layer_count] =
-            {
-                F::layer_0_normalization_alpha_beta,
-                F::layer_1_normalization_alpha_beta};
-        const Mh1PipelineDynamicField gate_scalars[mh1_pipeline_layer_count] =
-            {
-                F::layer_0_gate_scalars, F::layer_1_gate_scalars};
-        const Mh1PipelineDynamicField gate_channels[mh1_pipeline_layer_count] =
-            {
-                F::layer_0_gate_channels, F::layer_1_gate_channels};
-        const Mh1PipelineDynamicField readout[mh1_pipeline_layer_count] = {
-            F::layer_0_readout, F::layer_1_readout};
-        const Mh1PipelineDynamicField conditioned[mh1_pipeline_layer_count] =
-            {
-                F::layer_0_conditioned_mlp, F::layer_1_conditioned_mlp};
-        const Mh1PipelineDynamicField density[mh1_pipeline_layer_count] = {
-            F::layer_0_density_mlp, F::layer_1_density_mlp};
-        fill(up, packet.linear_up);
-        fill(res, packet.linear_res);
-        fill(skip, packet.skip);
-        fill(one, packet.linear_1);
-        fill(two, packet.linear_2);
-        fill(product, packet.product_linear);
-        fill(coefficients, packet.folded_correlation_coefficients);
-        fill(tree_weights, packet.product_tree_weights);
-        fill(normalization, packet.normalization_alpha_beta);
-        fill(gate_scalars, packet.gate_scalars);
-        fill(gate_channels, packet.gate_channels);
-        fill(readout, packet.readout);
-        fill(conditioned, packet.conditioned_mlp);
-        fill(density, packet.density_mlp);
-    }
-    packet.radial_basis = read_only_tables.radial_basis;
-    packet.atomic_energies = read_only_tables.atomic_energies;
-    packet.cutoff = read_only_tables.cutoff;
-    packet.scale = read_only_tables.scale;
-    packet.shift = read_only_tables.shift;
-    return packet;
+    return layers == mh1_pipeline_layer_count
+        ? build(SymmetrixMh1PipelineArgsV1{}) : build(SymmetrixMh1PipelineArgsV2{});
 }
 
 Mh1PipelineTopology mh1_pipeline_topology_from_json(
@@ -312,13 +283,15 @@ Mh1PipelineTopology mh1_pipeline_topology_from_json(
     if (identity == declared.end() || !identity->is_string())
         reject(std::string(reject_prefix) + " topology '" + source
             + "' is missing the identity literal");
-    if (identity->get_ref<const std::string&>() != mh1_pipeline_identity_v1)
-        reject(std::string(reject_prefix) + " topology '" + source
-            + "' identity: '" + identity->get_ref<const std::string&>()
-            + "' != '" + std::string(mh1_pipeline_identity_v1) + "'");
-
     Mh1PipelineTopology topology;
     topology.layers = checked_axis_value(declared, source, "layers", "layers");
+    const auto expected = mh1_pipeline_identity_for(topology.layers);
+    if (identity->get_ref<const std::string&>() != expected)
+        reject(std::string(reject_prefix) + " topology '" + source
+            + "' identity: '" + identity->get_ref<const std::string&>()
+            + "' != '" + std::string(expected) + "' for layers: "
+            + std::to_string(topology.layers));
+
     topology.types = checked_axis_value(declared, source, "types", "types");
     const std::size_t declared_channels =
         checked_axis_value(declared, source, "channels", "channels");
@@ -328,7 +301,7 @@ Mh1PipelineTopology mh1_pipeline_topology_from_json(
         checked_axis_value(declared, source, "edge_channels", "edge_channels");
     topology.product_tree_species = checked_axis_value(
         declared, source, "product_tree_species", "product_tree_species");
-    for (std::size_t layer = 0; layer < mh1_pipeline_layer_count; ++layer) {
+    for (std::size_t layer = 0; layer < topology.layers; ++layer) {
         const std::string layer_key = "layer_" + std::to_string(layer);
         const auto layer_object = declared.find(layer_key);
         if (layer_object == declared.end() || !layer_object->is_object())
@@ -336,7 +309,7 @@ Mh1PipelineTopology mh1_pipeline_topology_from_json(
                 + "' layer '" + layer_key + "' is missing");
         const auto assign = [&](const Mh1PipelineAxis axis,
                                 const std::size_t value) {
-            const_cast<std::array<std::size_t, mh1_pipeline_layer_count>&>(
+            const_cast<std::array<std::size_t, mh1_pipeline_layer_capacity>&>(
                 mh1_pipeline_layer_axis(topology, axis))[layer] = value;
         };
         const Mh1PipelineAxis layer_axes[] = {
@@ -383,6 +356,14 @@ Mh1PipelineTopology admit_mh1_pipeline_packet(
 {
     const Mh1PipelineTopology packet =
         mh1_pipeline_topology_from_json(packet_extents, "packet");
+    for (const auto& [other,name] : {
+             std::pair{&bundle_topology, "bundle"}, std::pair{&model_topology, "model"}}) {
+        const auto depth = checked_axis_value(*other, name, "layers", "layers");
+        if (depth != packet.layers)
+            reject(std::string(reject_prefix) + " admission failed: layers: "
+                + std::to_string(packet.layers) + " != " + std::to_string(depth)
+                + " (packet != " + name + ")");
+    }
     const Mh1PipelineTopology bundle =
         mh1_pipeline_topology_from_json(bundle_topology, "bundle");
     const Mh1PipelineTopology model =
@@ -431,7 +412,7 @@ Mh1PipelineTopology admit_mh1_pipeline_packet(
         for (const auto axis : axis_order) {
             const auto& packet_axis = mh1_pipeline_layer_axis(packet, axis);
             const auto& other_axis = mh1_pipeline_layer_axis(other, axis);
-            for (std::size_t layer = 0; layer < mh1_pipeline_layer_count;
+            for (std::size_t layer = 0; layer < packet.layers;
                  ++layer)
                 compare(axis, layer, packet_axis[layer], other_axis[layer],
                     "packet", other_name);
@@ -440,7 +421,7 @@ Mh1PipelineTopology admit_mh1_pipeline_packet(
     compare_topology(bundle, "bundle");
     compare_topology(model, "model");
 
-    // Structural invariants of the v4 node contract: exactly two layers,
+    // Structural invariants of the v4 node contract: one to three layers,
     // positive model axes, the layer-0-only embedding arena, and the
     // two-scalar normalization pair (alpha, then the derived beta/alpha).
     const auto require = [](const std::string& name, const std::size_t value,
@@ -450,7 +431,7 @@ Mh1PipelineTopology admit_mh1_pipeline_packet(
                 + ": " + std::to_string(value) + " != "
                 + std::to_string(expected) + " (contract invariant)");
     };
-    require("layers", packet.layers, mh1_pipeline_layer_count);
+    mh1_pipeline_identity_for(packet.layers);
     const auto require_positive = [](const std::string& name,
                                      const std::size_t value) {
         if (value == 0)
@@ -460,8 +441,10 @@ Mh1PipelineTopology admit_mh1_pipeline_packet(
     require_positive("types", packet.types);
     require_positive("radial", packet.radial);
     require_positive("layer_0.node_embedding", packet.node_embedding[0]);
-    require("layer_1.node_embedding", packet.node_embedding[1], 0);
-    for (std::size_t layer = 0; layer < mh1_pipeline_layer_count; ++layer) {
+    for (std::size_t layer = 1; layer < packet.layers; ++layer)
+        require("layer_" + std::to_string(layer) + ".node_embedding",
+            packet.node_embedding[layer], 0);
+    for (std::size_t layer = 0; layer < packet.layers; ++layer) {
         require_positive("layer_" + std::to_string(layer) + ".channels",
             packet.channels[layer]);
         require_positive("layer_" + std::to_string(layer) + ".edge_channels",

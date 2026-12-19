@@ -1267,6 +1267,22 @@ nlohmann::json validate_foundation_stage_descriptor(
     }
 }
 
+std::size_t mh1_expected_depth(const OperatorModuleExpectation& expectation)
+{
+    const auto layers = nlohmann::json::parse(expectation.expected_topology)
+        .at("layers").get<std::size_t>();
+    if (mh1_pipeline::mh1_pipeline_sequence_version_for(layers)
+        != expectation.sequence_version)
+        throw std::invalid_argument("MH1 module sequence does not match its depth.");
+    return layers;
+}
+
+std::uint32_t mh1_expected_abi(const OperatorModuleExpectation& expectation)
+{
+    return mh1_expected_depth(expectation) == SYMMETRIX_MH1_PIPELINE_LAYER_COUNT_V1
+        ? SYMMETRIX_MH1_PIPELINE_ABI_VERSION_V1 : SYMMETRIX_MH1_PIPELINE_ABI_VERSION_V2;
+}
+
 // MH1 stage identity (kind 5): the symbols an MH1 stage artifact exports,
 // compared against the expectation. The stage code is the packed (kind,
 // layer, direction) identity, so one comparison pins the stage family, the
@@ -1284,9 +1300,9 @@ void validate_mh1_stage_identity(const std::string& path,
     if (state.kind != expectation.kind)
         throw named("kind", std::to_string(state.kind),
             std::to_string(expectation.kind));
-    if (abi_version != SYMMETRIX_MH1_PIPELINE_ABI_VERSION_V1)
+    if (abi_version != mh1_expected_abi(expectation))
         throw named("abi_version", std::to_string(abi_version),
-            std::to_string(SYMMETRIX_MH1_PIPELINE_ABI_VERSION_V1));
+            std::to_string(mh1_expected_abi(expectation)));
     if (scalar_kind != expectation.scalar_kind)
         throw named("scalar_kind", std::to_string(scalar_kind),
             std::to_string(expectation.scalar_kind));
@@ -1338,13 +1354,13 @@ nlohmann::json validate_mh1_stage_descriptor(const std::string& path,
             throw named("sequence", "'"+sequence+"'",
                 "'"+std::string(expectation.sequence_version)+"'");
         const auto abi = descriptor.at("abi").get<std::string>();
-        if (abi != mh1_pipeline::mh1_pipeline_identity_v1)
+        if (abi != mh1_pipeline::mh1_pipeline_identity_for(mh1_expected_depth(expectation)))
             throw named("abi", "'"+abi+"'",
-                "'"+std::string(mh1_pipeline::mh1_pipeline_identity_v1)+"'");
+                "'"+std::string(mh1_pipeline::mh1_pipeline_identity_for(mh1_expected_depth(expectation)))+"'");
         const auto abi_version = descriptor.at("abi_version").get<std::uint32_t>();
-        if (abi_version != SYMMETRIX_MH1_PIPELINE_ABI_VERSION_V1)
+        if (abi_version != mh1_expected_abi(expectation))
             throw named("abi_version", std::to_string(abi_version),
-                std::to_string(SYMMETRIX_MH1_PIPELINE_ABI_VERSION_V1));
+                std::to_string(mh1_expected_abi(expectation)));
         const auto layout = descriptor.at("layout").get<std::string>();
         if (layout != "angular-slabs-v1")
             throw named("layout", "'"+layout+"'", "'angular-slabs-v1'");
@@ -1356,10 +1372,10 @@ nlohmann::json validate_mh1_stage_descriptor(const std::string& path,
         const auto layer = descriptor.at("layer").get<std::int32_t>();
         if (layer < 0
             || static_cast<std::uint32_t>(layer)
-                >= SYMMETRIX_MH1_PIPELINE_LAYER_COUNT_V1)
+                >= SYMMETRIX_MH1_PIPELINE_LAYER_CAPACITY_V2)
             throw named("layer", std::to_string(layer),
                 "a layer in [0, "
-                    +std::to_string(SYMMETRIX_MH1_PIPELINE_LAYER_COUNT_V1)
+                    +std::to_string(SYMMETRIX_MH1_PIPELINE_LAYER_CAPACITY_V2)
                     +")");
         const auto direction = descriptor.at("direction").get<std::string>();
         if (direction != "forward" && direction != "reverse")
@@ -1746,13 +1762,13 @@ OperatorModule OperatorModule::load(
             // A legacy serial-only artifact is not a device fallback.
             const auto code = static_cast<std::uint32_t>(state->mh1_stage_code);
             const bool node_program =
-                code/(2u*SYMMETRIX_MH1_PIPELINE_LAYER_COUNT_V1)
+                mh1_pipeline::mh1_stage_code_kind(code)
                 == SYMMETRIX_MH1_STAGE_KIND_NODE_PROGRAM_V1;
             // M2.1: only layer 1's forward still owns an up interlude; layer
             // 0 gathers its up rows from the reduced per-element table.
             const auto node_program_layer =
-                (code/2u) % SYMMETRIX_MH1_PIPELINE_LAYER_COUNT_V1;
-            if (node_program && code%2u == 0u && node_program_layer == 1u) {
+                mh1_pipeline::mh1_stage_code_layer(code);
+            if (node_program && code%2u == 0u && node_program_layer != 0u) {
                 const std::string interlude =
                     "symmetrix_mh1_"+std::string(expectation.stage)
                     +"_up_interlude";
@@ -1915,7 +1931,7 @@ OperatorModule OperatorModule::load(
                         }
                         state->mh1_has_cublas_phase = true;
                     }
-                    if (reverse && expectation.stage == "h1_reverse"
+                    if (reverse && (expectation.stage == "h1_reverse" || expectation.stage == "h2_reverse")
                         && (suffix == "linear_up_gemm"
                             || suffix.rfind("linear_up_gemm_wave", 0) == 0)) {
                         if (kind != 1 && kind != mh1_phase_kind_cublas)
@@ -2036,7 +2052,7 @@ OperatorModule OperatorModule::load(
                 }
                 if (state->mh1_has_cublas_phase)
                     state->mh1_cublas = std::make_unique<Mh1CublasPhaseExecutor>();
-                if (reverse && expectation.stage == "h1_reverse"
+                if (reverse && (expectation.stage == "h1_reverse" || expectation.stage == "h2_reverse")
                     && state->mh1_fold_phase_indices.empty())
                     throw module_error(path,
                         "MH1 h1_reverse exports no linear_up GEMM phase for fold");
@@ -2045,7 +2061,7 @@ OperatorModule OperatorModule::load(
                 // Secondary: absence keeps a tiled fold refused by name in
                 // the launcher instead of running the untiled fold over a
                 // tile.
-                if (reverse && expectation.stage == "h1_reverse") {
+                if (reverse && (expectation.stage == "h1_reverse" || expectation.stage == "h2_reverse")) {
                     // A SIMT fold must own the transpose as well as the join.
                     // Never accept an older join-only kernel for that role.
                     const auto first = state->mh1_fold_phase_indices.front();
@@ -2068,8 +2084,7 @@ OperatorModule OperatorModule::load(
             // keeps a tiled radial reverse refused by name in the launcher
             // instead of launching the untiled entry over a receiver slice.
             const bool radial_reverse = state->mh1_stage_code%2u == 1u
-                && state->mh1_stage_code
-                    /(2u*SYMMETRIX_MH1_PIPELINE_LAYER_COUNT_V1)
+                && mh1_pipeline::mh1_stage_code_kind(state->mh1_stage_code)
                 == SYMMETRIX_MH1_STAGE_KIND_RADIAL_V1;
             if (radial_reverse) {
                 const std::string radial_tile =
@@ -2491,13 +2506,13 @@ OperatorModule OperatorModule::load(
             // A legacy serial-only artifact is not a device fallback.
             const auto code = static_cast<std::uint32_t>(state->mh1_stage_code);
             const bool node_program =
-                code/(2u*SYMMETRIX_MH1_PIPELINE_LAYER_COUNT_V1)
+                mh1_pipeline::mh1_stage_code_kind(code)
                 == SYMMETRIX_MH1_STAGE_KIND_NODE_PROGRAM_V1;
             // M2.1: only layer 1's forward still owns an up interlude; layer
             // 0 gathers its up rows from the reduced per-element table.
             const auto node_program_layer =
-                (code/2u) % SYMMETRIX_MH1_PIPELINE_LAYER_COUNT_V1;
-            if (node_program && code%2u == 0u && node_program_layer == 1u) {
+                mh1_pipeline::mh1_stage_code_layer(code);
+            if (node_program && code%2u == 0u && node_program_layer != 0u) {
                 const std::string interlude =
                     "symmetrix_mh1_"+std::string(expectation.stage)
                     +"_up_interlude";
@@ -2660,7 +2675,7 @@ OperatorModule OperatorModule::load(
                         }
                         state->mh1_has_cublas_phase = true;
                     }
-                    if (reverse && expectation.stage == "h1_reverse"
+                    if (reverse && (expectation.stage == "h1_reverse" || expectation.stage == "h2_reverse")
                         && (suffix == "linear_up_gemm"
                             || suffix.rfind("linear_up_gemm_wave", 0) == 0)) {
                         if (kind != 1 && kind != mh1_phase_kind_cublas)
@@ -2774,7 +2789,7 @@ OperatorModule OperatorModule::load(
                 }
                 if (state->mh1_has_cublas_phase)
                     state->mh1_cublas = std::make_unique<Mh1CublasPhaseExecutor>();
-                if (reverse && expectation.stage == "h1_reverse"
+                if (reverse && (expectation.stage == "h1_reverse" || expectation.stage == "h2_reverse")
                     && state->mh1_fold_phase_indices.empty())
                     throw module_error(path,
                         "MH1 h1_reverse exports no linear_up GEMM phase for fold");
@@ -2783,7 +2798,7 @@ OperatorModule OperatorModule::load(
                 // Secondary: absence keeps a tiled fold refused by name in
                 // the launcher instead of running the untiled fold over a
                 // tile.
-                if (reverse && expectation.stage == "h1_reverse") {
+                if (reverse && (expectation.stage == "h1_reverse" || expectation.stage == "h2_reverse")) {
                     // A SIMT fold must own the transpose as well as the join.
                     // Never accept an older join-only kernel for that role.
                     const auto first = state->mh1_fold_phase_indices.front();
@@ -2808,8 +2823,7 @@ OperatorModule OperatorModule::load(
             // keeps a tiled radial reverse refused by name in the launcher
             // instead of launching the untiled entry over a receiver slice.
             const bool radial_reverse = state->mh1_stage_code%2u == 1u
-                && state->mh1_stage_code
-                    /(2u*SYMMETRIX_MH1_PIPELINE_LAYER_COUNT_V1)
+                && mh1_pipeline::mh1_stage_code_kind(state->mh1_stage_code)
                 == SYMMETRIX_MH1_STAGE_KIND_RADIAL_V1;
             if (radial_reverse) {
                 const std::string radial_tile =
@@ -3222,13 +3236,13 @@ OperatorModule OperatorModule::load(
             // binding runs the same binary. Every other family exports none.
             const auto code=static_cast<std::uint32_t>(state->mh1_stage_code);
             const bool node_program=
-                code/(2u*SYMMETRIX_MH1_PIPELINE_LAYER_COUNT_V1)
+                mh1_pipeline::mh1_stage_code_kind(code)
                 ==SYMMETRIX_MH1_STAGE_KIND_NODE_PROGRAM_V1;
             // M2.1: layer 0's forward gathers its up rows from the reduced
             // table and exports no interlude; layer 1 still owns one.
             const auto node_program_layer=
-                (code/2u)%SYMMETRIX_MH1_PIPELINE_LAYER_COUNT_V1;
-            if(node_program && code%2u==0u && node_program_layer==1u) {
+                mh1_pipeline::mh1_stage_code_layer(code);
+            if(node_program && code%2u==0u && node_program_layer!=0u) {
                 const std::string interlude=
                     "symmetrix_mh1_"+std::string(expectation.stage)
                     +"_up_interlude";
@@ -3259,7 +3273,7 @@ OperatorModule OperatorModule::load(
             // optional secondary entry: absence keeps a tiled fold refused by
             // name in the launcher instead of launching the untiled fold over
             // a tile.
-            if(node_program && code%2u==1u && expectation.stage=="h1_reverse") {
+            if(node_program && code%2u==1u && (expectation.stage == "h1_reverse" || expectation.stage == "h2_reverse")) {
                 const std::string fold_tile=
                     "symmetrix_mh1_"+std::string(expectation.stage)
                     +"_fold_tile";
@@ -3272,7 +3286,7 @@ OperatorModule OperatorModule::load(
             // refused by name in the launcher instead of launching the
             // untiled entry over a receiver slice.
             const bool radial=
-                code/(2u*SYMMETRIX_MH1_PIPELINE_LAYER_COUNT_V1)
+                mh1_pipeline::mh1_stage_code_kind(code)
                 ==SYMMETRIX_MH1_STAGE_KIND_RADIAL_V1;
             if(radial && code%2u==1u) {
                 const std::string tile=
@@ -3886,8 +3900,8 @@ struct Mh1StageIdentity {
 Mh1StageIdentity mh1_stage_identity(const OperatorModuleState& state)
 {
     const auto code = static_cast<std::uint32_t>(state.mh1_stage_code);
-    return {code/(2u*SYMMETRIX_MH1_PIPELINE_LAYER_COUNT_V1),
-        (code/2u)%SYMMETRIX_MH1_PIPELINE_LAYER_COUNT_V1,
+    return {mh1_pipeline::mh1_stage_code_kind(code),
+        mh1_pipeline::mh1_stage_code_layer(code),
         code%2u != 0u};
 }
 
@@ -5013,7 +5027,7 @@ void OperatorModule::launch_mh1_fold(
     require_mh1_stage_binding(state_.get(),
         SYMMETRIX_MH1_STAGE_KIND_NODE_PROGRAM_V1, true, "fold");
     if (args.struct_size != sizeof(args) || args.reserved != 0
-        || args.flags != 0 || args.layer != 1)
+        || args.flags != 0 || args.layer == 0)
         throw std::invalid_argument("MH1 fold launch args are invalid.");
     // Task 5's tile contract: the fold names an in-range row span of the
     // resident l-major tensors exactly like the reverse tile packet. The
@@ -5154,6 +5168,34 @@ void OperatorModule::launch_mh1_stage(
         : 1;
     (void)stream;
     dispatch_mh1_launch<void (*)(const SymmetrixMh1ReadoutArgsV1*)>(
+        *state_, args, args.num_nodes, "readout", stream, mh1_readout_threads,
+        readout_blocks);
+}
+
+void OperatorModule::launch_mh1_stage(
+    const SymmetrixMh1ReadoutArgsV2& args, void* stream) const
+{
+    require_mh1_stage_binding(state_.get(), SYMMETRIX_MH1_STAGE_KIND_READOUT_V1,
+        false, "readout");
+    if (args.struct_size != sizeof(args) || args.flags != 0
+        || args.reserved != 0
+        || (args.layer_count != 1 && args.layer_count != 3))
+        throw std::invalid_argument("MH1 readout launch args are invalid.");
+    require_mh1_count(args.num_nodes, "num_nodes", "readout");
+    for (std::uint32_t layer = 0; layer < args.layer_count; ++layer)
+        require_mh1_storage(
+            !args.layer_output[layer] || !args.readout_parameters[layer]
+            || !args.layer_output_adjoint[layer], "readout");
+    require_mh1_storage(!args.node_energies, "readout");
+    require_mh1_storage(!args.node_species, "readout");
+    // Keep a single block for an empty graph.
+    const std::int64_t readout_blocks =
+        args.num_nodes > 0
+        ? (args.num_nodes + mh1_readout_nodes_per_block - 1)
+            / mh1_readout_nodes_per_block
+        : 1;
+    (void)stream;
+    dispatch_mh1_launch<void (*)(const SymmetrixMh1ReadoutArgsV2*)>(
         *state_, args, args.num_nodes, "readout", stream, mh1_readout_threads,
         readout_blocks);
 }

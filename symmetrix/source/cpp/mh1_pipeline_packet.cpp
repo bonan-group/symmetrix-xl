@@ -67,7 +67,7 @@ py::dict topology_to_dict(const Mh1PipelineTopology& topology)
 {
     py::dict result;
     const auto maximum =
-        [](const std::array<std::size_t, mh1_pipeline_layer_count>& values) {
+        [](const auto& values) {
             return *std::max_element(values.begin(), values.end());
         };
     result["layers"] = py::int_(topology.layers);
@@ -104,8 +104,8 @@ py::dict topology_to_dict(const Mh1PipelineTopology& topology)
         layer_result["density_mlp"] = py::int_(topology.density_mlp[index]);
         return layer_result;
     };
-    result["layer_0"] = layer(0);
-    result["layer_1"] = layer(1);
+    for (std::size_t index = 0; index < topology.layers; ++index)
+        result[py::str("layer_" + std::to_string(index))] = layer(index);
     return result;
 }
 
@@ -133,13 +133,14 @@ std::size_t allocation_count(const nlohmann::json& entry,
 
 void bind_mh1_pipeline_packet(py::module_& module)
 {
-    module.def("_mh1_pipeline_information", [] {
+    module.def("_mh1_pipeline_information", [](std::size_t layers) {
         py::dict result;
-        result["identity"] = std::string(mh1_pipeline_identity_v1);
-        result["abi_version"] = mh1_pipeline_abi_version_v1;
-        result["layer_count"] = mh1_pipeline_layer_count;
+        result["identity"] = std::string(mh1_pipeline_identity_for(layers));
+        result["abi_version"] = layers == mh1_pipeline_layer_count
+            ? mh1_pipeline_abi_version_v1 : SYMMETRIX_MH1_PIPELINE_ABI_VERSION_V2;
+        result["layer_count"] = layers;
         py::list fields;
-        for (const auto& spec : mh1_pipeline_field_specs) {
+        for (const auto& spec : mh1_pipeline_fields(layers)) {
             py::dict field;
             field["name"] = std::string(spec.name);
             field["type"] = std::string(mh1_pipeline_field_type_name(spec.type));
@@ -150,9 +151,9 @@ void bind_mh1_pipeline_packet(py::module_& module)
         }
         result["fields"] = fields;
         result["field_count"] =
-            static_cast<std::size_t>(Mh1PipelineDynamicField::count);
+            fields.size();
         return result;
-    });
+    }, py::arg("layers") = mh1_pipeline_layer_count);
     module.def(
         "_mh1_pipeline_admit",
         [](const py::object& packet_extents, const py::object& bundle_topology,
@@ -171,7 +172,7 @@ void bind_mh1_pipeline_packet(py::module_& module)
                 mh1_pipeline_topology_from_json(
                     topology_to_json(declared), "declared");
             py::dict result;
-            for (const auto& spec : mh1_pipeline_field_specs)
+            for (const auto& spec : mh1_pipeline_fields(topology.layers))
                 result[py::str(spec.name)] = py::int_(
                     mh1_pipeline_field_logical_elements(spec, topology));
             return result;
@@ -188,7 +189,7 @@ void bind_mh1_pipeline_packet(py::module_& module)
             Mh1PipelinePacketStorage storage;
             storage.topology = topology;
             static float backing = 0.0F;
-            for (const auto& spec : mh1_pipeline_field_specs) {
+            for (const auto& spec : mh1_pipeline_fields(topology.layers)) {
                 const auto index = static_cast<std::size_t>(spec.field);
                 const auto entry = elements.find(spec.name);
                 storage.allocation_elements[index] =
@@ -221,7 +222,7 @@ void bind_mh1_pipeline_packet(py::module_& module)
             Mh1PipelinePacketStorage storage;
             storage.topology = topology;
             py::dict arena_addresses;
-            for (const auto& spec : mh1_pipeline_field_specs) {
+            for (const auto& spec : mh1_pipeline_fields(topology.layers)) {
                 const auto index = static_cast<std::size_t>(spec.field);
                 storage.allocation_elements[index] =
                     mh1_pipeline_field_logical_elements(spec, topology);
@@ -239,61 +240,63 @@ void bind_mh1_pipeline_packet(py::module_& module)
             read_only.cutoff = 4.5;
             read_only.scale = 1.25;
             read_only.shift = -0.5;
-            const auto packet =
+            const auto carrier =
                 build_mh1_pipeline_packet(storage, read_only);
-            const auto address = [](const void* pointer) {
-                return py::int_(
-                    reinterpret_cast<std::uintptr_t>(pointer));
-            };
-            py::dict slots;
-            slots["node_embedding"] = address(packet.node_embedding);
-            const auto fill_slots = [&](const char* name,
-                                        const float* const pointers[]) {
-                py::list entries;
-                for (std::size_t layer = 0; layer < mh1_pipeline_layer_count;
-                     ++layer)
-                    entries.append(address(pointers[layer]));
-                slots[name] = entries;
-            };
-            fill_slots("linear_up", packet.linear_up);
-            fill_slots("linear_res", packet.linear_res);
-            fill_slots("skip", packet.skip);
-            fill_slots("linear_1", packet.linear_1);
-            fill_slots("linear_2", packet.linear_2);
-            fill_slots("product_linear", packet.product_linear);
-            fill_slots("folded_correlation_coefficients",
-                packet.folded_correlation_coefficients);
-            fill_slots("product_tree_weights", packet.product_tree_weights);
-            fill_slots("normalization_alpha_beta",
-                packet.normalization_alpha_beta);
-            fill_slots("gate_scalars", packet.gate_scalars);
-            fill_slots("gate_channels", packet.gate_channels);
-            fill_slots("readout", packet.readout);
-            fill_slots("conditioned_mlp", packet.conditioned_mlp);
-            fill_slots("density_mlp", packet.density_mlp);
-            py::dict result;
-            result["arena_addresses"] = arena_addresses;
-            result["slots"] = slots;
-            result["radial_basis"] = address(packet.radial_basis);
-            result["atomic_energies"] = address(packet.atomic_energies);
-            result["cutoff"] = packet.cutoff;
-            result["scale"] = packet.scale;
-            result["shift"] = packet.shift;
-            result["struct_size"] = packet.struct_size;
-            result["abi_version"] = packet.abi_version;
-            py::dict extents;
-            extents["layers"] = packet.layers;
-            extents["types"] = packet.types;
-            extents["channels"] = packet.channels;
-            extents["l_max"] = packet.l_max;
-            extents["radial"] = packet.radial;
-            extents["edge_channels"] = packet.edge_channels;
-            py::list product_correlation;
-            for (const auto value : packet.product_correlation)
-                product_correlation.append(py::int_(value));
-            extents["product_correlation"] = product_correlation;
-            result["extents"] = extents;
-            return result;
+            return std::visit([&](const auto& packet) {
+                const auto address = [](const void* pointer) {
+                    return py::int_(
+                        reinterpret_cast<std::uintptr_t>(pointer));
+                };
+                py::dict slots;
+                slots["node_embedding"] = address(packet.node_embedding);
+                const auto fill_slots = [&](const char* name,
+                                            const float* const pointers[]) {
+                    py::list entries;
+                    for (std::size_t layer = 0; layer < topology.layers;
+                         ++layer)
+                        entries.append(address(pointers[layer]));
+                    slots[name] = entries;
+                };
+                fill_slots("linear_up", packet.linear_up);
+                fill_slots("linear_res", packet.linear_res);
+                fill_slots("skip", packet.skip);
+                fill_slots("linear_1", packet.linear_1);
+                fill_slots("linear_2", packet.linear_2);
+                fill_slots("product_linear", packet.product_linear);
+                fill_slots("folded_correlation_coefficients",
+                    packet.folded_correlation_coefficients);
+                fill_slots("product_tree_weights", packet.product_tree_weights);
+                fill_slots("normalization_alpha_beta",
+                    packet.normalization_alpha_beta);
+                fill_slots("gate_scalars", packet.gate_scalars);
+                fill_slots("gate_channels", packet.gate_channels);
+                fill_slots("readout", packet.readout);
+                fill_slots("conditioned_mlp", packet.conditioned_mlp);
+                fill_slots("density_mlp", packet.density_mlp);
+                py::dict result;
+                result["arena_addresses"] = arena_addresses;
+                result["slots"] = slots;
+                result["radial_basis"] = address(packet.radial_basis);
+                result["atomic_energies"] = address(packet.atomic_energies);
+                result["cutoff"] = packet.cutoff;
+                result["scale"] = packet.scale;
+                result["shift"] = packet.shift;
+                result["struct_size"] = packet.struct_size;
+                result["abi_version"] = packet.abi_version;
+                py::dict extents;
+                extents["layers"] = packet.layers;
+                extents["types"] = packet.types;
+                extents["channels"] = packet.channels;
+                extents["l_max"] = packet.l_max;
+                extents["radial"] = packet.radial;
+                extents["edge_channels"] = packet.edge_channels;
+                py::list product_correlation;
+                for (std::size_t index = 0; index < topology.layers; ++index)
+                    product_correlation.append(py::int_(packet.product_correlation[index]));
+                extents["product_correlation"] = product_correlation;
+                result["extents"] = extents;
+                return result;
+            }, carrier);
         },
         py::arg("declared"), py::arg("back_radial_basis") = true,
         py::arg("back_atomic_energies") = true);

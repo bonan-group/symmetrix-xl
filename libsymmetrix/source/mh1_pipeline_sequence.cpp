@@ -52,6 +52,68 @@ bool mh1_stage_kind_from_name(
     return false;
 }
 
+namespace {
+template<std::size_t Depth>
+constexpr auto depth_sequence()
+{
+    constexpr std::array<const char*, 8> third{
+        "r2_forward", "c2_forward", "m2_forward", "h2_forward",
+        "h2_reverse", "m2_reverse", "c2_reverse", "r2_reverse"};
+    std::array<Mh1StageSlot, 8 * Depth + 2> slots{};
+    std::size_t count = 0;
+    for (const auto& slot : mh1_pipeline_sequence) {
+        if (slot.kind == Mh1StageKind::readout && Depth == 3) {
+            for (std::size_t i = 0; i < third.size(); ++i) {
+                if (i == 4) slots[count++] = slot;
+                auto copy = mh1_pipeline_sequence[i < 4 ? 5 + i : 6 + i];
+                copy.layer = 2;
+                copy.name = third[i];
+                slots[count++] = copy;
+            }
+        } else if (slot.layer < Depth)
+            slots[count++] = slot;
+    }
+    return slots;
+}
+template<std::size_t Depth>
+std::span<const Mh1StageSlot* const> depth_artifacts()
+{
+    static constexpr auto slots = depth_sequence<Depth>();
+    static constexpr auto artifacts = [] {
+        std::array<const Mh1StageSlot*, 8 * Depth + 1> result{};
+        for (std::size_t index = 0; index < result.size(); ++index)
+            result[index] = &slots[index+1];
+        return result;
+    }();
+    return artifacts;
+}
+}
+
+std::span<const Mh1StageSlot> mh1_pipeline_sequence_for(const std::size_t layers)
+{
+    static constexpr auto single = depth_sequence<1>();
+    static constexpr auto triple = depth_sequence<3>();
+    if (layers == 1) return single;
+    if (layers == 2) return mh1_pipeline_sequence;
+    if (layers == 3) return triple;
+    throw std::invalid_argument("MH1 sequence layers must be in [1, 3]");
+}
+
+std::span<const Mh1StageSlot* const> mh1_pipeline_artifact_stages(
+    const std::size_t layers)
+{
+    if (layers == 1) return depth_artifacts<1>();
+    if (layers == 2) return mh1_pipeline_artifact_stages();
+    if (layers == 3) return depth_artifacts<3>();
+    throw std::invalid_argument("MH1 sequence layers must be in [1, 3]");
+}
+
+std::string_view mh1_pipeline_sequence_version_for(const std::size_t layers)
+{
+    mh1_pipeline_sequence_for(layers);
+    return layers == 2 ? mh1_pipeline_sequence_version : "symmetrix.mh1-sequence/4";
+}
+
 std::size_t mh1_pipeline_stage_index(const std::string_view name) noexcept
 {
     for (std::size_t index=0; index<mh1_pipeline_sequence.size(); ++index)
@@ -63,8 +125,11 @@ std::size_t mh1_pipeline_stage_index(const std::string_view name) noexcept
 const Mh1StageSlot* mh1_pipeline_stage_slot(const std::string_view name) noexcept
 {
     const std::size_t index=mh1_pipeline_stage_index(name);
-    return index == mh1_pipeline_stage_count
-        ? nullptr : &mh1_pipeline_sequence[index];
+    if (index != mh1_pipeline_stage_count)
+        return &mh1_pipeline_sequence[index];
+    for (const auto& slot : mh1_pipeline_sequence_for(3))
+        if (name == slot.name) return &slot;
+    return nullptr;
 }
 
 const Mh1StageSlot& mh1_pipeline_stage(const std::size_t index)

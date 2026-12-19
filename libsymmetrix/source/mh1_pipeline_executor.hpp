@@ -125,7 +125,7 @@ Mh1PipelineAdmission admit_mh1_pipeline_bundle(
 // slot's liveness and proof flag), and the artifact slot names. The Python
 // side reads this to single-source the version literal, pin order integrity,
 // and derive the executed order without re-encoding liveness.
-nlohmann::json mh1_pipeline_sequence_manifest();
+
 
 // Artifact launch for one slot: `artifact_index` is the position in the
 // sequence's artifact-slot order (the bundle's stage order), and `state` is
