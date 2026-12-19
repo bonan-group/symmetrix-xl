@@ -99,6 +99,14 @@ payload = {
     "stress": calc.results["stress"].tolist(),
     "dipole": calc.results["dipole"].tolist(),
 }
+if solver == "pme":
+    calc.polar_electrostatics = "direct_reciprocal"
+    calc.calculate(atoms, properties=properties)
+    assert calc.polar_electrostatics_diagnostics["resolved_solver"] == "direct_reciprocal"
+    payload["direct"] = {
+        "energy": float(calc.results["energy"]),
+        **{key: calc.results[key].tolist() for key in ("forces", "stress", "dipole")},
+    }
 print("ASE_POLAR_STAGED_RESULT " + json.dumps(payload))
 """
 
@@ -543,6 +551,16 @@ def test_polar_lammps_staged_matches_ase_staged(
             atol=tol * max(1.0, float(np.abs(expected_arr).max())),
             err_msg=f"ASE vs LAMMPS staged {name} ({dtype})",
         )
+        if solver == "pme":
+            # The interpolation error is separate from same-mesh parity.
+            mesh_tol = 2e-5 if dtype == "float64" else 3e-3
+            np.testing.assert_allclose(
+                actual,
+                ase_ref["direct"][name],
+                rtol=mesh_tol,
+                atol=mesh_tol,
+                err_msg=f"LAMMPS PME vs direct reciprocal {name} ({dtype})",
+            )
 
 
 def test_polar_lammps_staged_warm_cache_prepare_request_and_package_root(
@@ -897,11 +915,21 @@ def test_polar_lammps_staged_variable_depth(tmp_path, size, depth, dtype):
 
 @pytest.mark.parametrize("dtype", ["float32", "float64"])
 @pytest.mark.parametrize("pipeline", ["whole-module", "staged"])
+@pytest.mark.parametrize("size", ["M", "S", "L"])
 def test_polar_pme_mpi_ownership_migration(
-    tmp_path, polar_staged_cache, dtype, pipeline
+    tmp_path, polar_staged_cache, dtype, pipeline, size
 ):
     """A crossing changes both rank sizes and the hidden-feature halo."""
-    executable, model = _require_polar_lammps_fixture()
+    if size == "M":
+        executable, model = _require_polar_lammps_fixture()
+    else:
+        executable = _lmp_executable()
+        key = f"SYMMETRIX_LAMMPS_POLAR_{size}_MODEL"
+        model = os.getenv(key)
+        if not executable or not model or not Path(model).is_file():
+            skip_or_fail(
+                f"Set SYMMETRIX_LAMMPS_EXECUTABLE and {key} to test Polar-{size}"
+            )
     launcher = shutil.which("mpiexec")
     if not launcher or os.getenv("SYMMETRIX_LAMMPS_POLAR_PME") != "1":
         skip_or_fail("requires MPI and SYMMETRIX_LAMMPS_POLAR_PME=1")

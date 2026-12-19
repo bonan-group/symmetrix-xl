@@ -759,9 +759,9 @@ def test_native_polar_apis_belong_only_to_the_polar_evaluator():
         polar = getattr(_native_module(), polar_name)
 
         leaked_names = [name for name in dir(ordinary) if "polar" in name.lower()]
-        assert leaked_names == [], (
-            f"{ordinary_name} leaks Polar-only APIs: {leaked_names}"
-        )
+        assert (
+            leaked_names == []
+        ), f"{ordinary_name} leaks Polar-only APIs: {leaked_names}"
 
         for name in polar_names:
             assert hasattr(polar, name), f"{polar_name} is missing {name}"
