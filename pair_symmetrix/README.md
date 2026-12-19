@@ -62,7 +62,9 @@ Convert an old artifact by re-exporting the checkpoint with
 For CPU or CUDA domain decomposition, select `mpi_message_passing` with
 `newton on` and a full neighbor list. Each rank evaluates owned receivers,
 exchanges hidden features after intermediate layers, and returns summed ghost
-adjoints to their owners before reversing the preceding layer. The portable
+adjoints to their owners before reversing the preceding layer. The
+[MPI transport](#mh-1-and-polar-mpi-transport) is shared with Polar.
+The portable
 whole-module route is the default. Staged execution is an explicit opt-in through
 `execution_stage_pipeline staged`. The pair style derives the stage set
 natively from the model and the high-level target policy and resolves it stage
@@ -376,9 +378,12 @@ pair_coeff * * /absolute/path/MACE-POLAR-1-M.json H O
 
 Each rank passes only owned rows to the Polar heads. The forward and reverse
 passes reduce charge, spin, and field contributions across the communicator.
-The FFT uses x slabs and frequency pencils with host-staged MPI transposes.
-Spreading and gathering still allocate complete grids per rank. Increasing
-the rank count does not divide those allocations. LAMMPS sums the partial
+Particle stencils go to the x slab that owns the first spline point. Each
+rank stores its own planes plus `polar_pme_order - 1` overlap planes. Spread
+adds overlapping planes to their owners and gather copies them back. The
+FFT transposes between these slabs and local frequency pencils. Spectral
+operators and cell derivatives work on those pencils. The LAMMPS processor
+grid can split any axis independently of the FFT. LAMMPS sums the partial
 energies and virials and returns ghost forces through Newton communication.
 `auto` and direct reciprocal are single-rank choices.
 
@@ -392,6 +397,7 @@ CMake build directory.
 cmake --build "$build" --target symmetrix_polar_mesh_mpi_test
 mpiexec -n 2 "$build/symmetrix_polar_mesh_mpi_test"
 mpiexec -n 3 "$build/symmetrix_polar_mesh_mpi_test"
+mpiexec -n 4 "$build/symmetrix_polar_mesh_mpi_test"
 ```
 
 For the coupled regression, set `SYMMETRIX_LAMMPS_EXECUTABLE` to the
@@ -403,6 +409,36 @@ Select the matching `SYMMETRIX_BACKEND` and set
 `python -m pytest -n 0 pair_symmetrix/test/test_pair_symmetrix_mace_polar_staged.py`.
 The migration cases move an atom across the partition and compare every
 force, the six virial components, energy and dipole over four NVE steps.
+The processor-grid cases use 2×1×1, 1×2×1, 1×1×2 and 2×2×1.
+
+#### MH-1 and Polar MPI transport
+
+Set `SYMMETRIX_MPI_TRANSPORT` consistently on all ranks. Look for
+`MH-1 halo transport` or `MACE Polar PME transport` in the rank-zero log
+to check the selected path and reason.
+
+| Value | Behavior |
+| --- | --- |
+| `auto` (default) | Prefer NCCL on distinct CUDA devices, then GPU-aware MPI, then host-staged MPI. |
+| `nccl` | Load `libnccl.so.2` at runtime. Each rank needs a distinct CUDA device. |
+| `gpu-aware-mpi` | Pass device buffers to MPI. The MPI extension query must confirm support when available. Otherwise the Kokkos GPU-aware setting applies. |
+| `host-staged-mpi` | Use MPI on host buffers. CPU uses its native buffers and accelerators stage the payload. |
+
+An unavailable explicit choice stops the run. NCCL sends mesh planes,
+transpose blocks, particle data and hidden rows on the Kokkos CUDA stream
+and reduces device-resident graph sums there. MPI still bootstraps NCCL
+and exchanges routing metadata. A new step reads one particle count per
+rank from the device and reuses the stencil through the recursive updates
+and their adjoints. Neighbor rebuilds refresh the hidden-row ownership map.
+Multiple periodic images of an atom share a message slot per peer.
+LAMMPS manages its own position and Newton force communication separately.
+
+For diagnostic runs set `SYMMETRIX_POLAR_PROFILE=1`. Each rank writes
+`Polar phases_us` to standard error with exclusive wall times in microseconds.
+`hidden` covers backbone exchange, `routing` covers particle redistribution,
+`halo` covers mesh planes and `transpose` includes packing and unpacking.
+The timers fence at phase boundaries. Disable them for throughput measurements.
+For standalone MH-1, enable `compute symmetrix/timing` to time hidden exchanges.
 
 #### Staged MACE Polar backbone
 

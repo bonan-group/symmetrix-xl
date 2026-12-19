@@ -270,8 +270,18 @@ invoke the public ordinary MACE evaluator. The FP32 spelling is
 By default, exactly one MPI rank owns the complete system. For distributed
 PME, use `mpi_message_passing` on two or more ranks, `newton on`, a fully
 periodic box, and explicit `polar_electrostatics pme`. Every rank must retain
-at least one owned atom. The FFT uses slab and pencil decomposition with
-host-staged MPI. The pair style returns energy, forces, and global virial.
+at least one owned atom. Each FFT rank stores an x slab with spline overlap
+and a slice of the frequency pencils. Particle routing follows ownership
+changes even when LAMMPS splits the box along other axes.
+
+Polar PME and MH-1 hidden-state exchange share `SYMMETRIX_MPI_TRANSPORT`.
+The default `auto` prefers NCCL on distinct CUDA devices, then GPU-aware MPI,
+then host-staged MPI. Rank zero reports the choice. Set `nccl`,
+`gpu-aware-mpi`, or `host-staged-mpi` on every rank to require a specific
+transport. NCCL loads `libnccl.so.2` at runtime. Ranks sharing a GPU cannot
+use NCCL. LAMMPS still manages position and force communication.
+
+The pair style returns energy, forces, and global virial.
 Use `polar_dipole yes` to log the global dipole. Hybrid use and per-atom
 energy or virial are unsupported. The atom-type map must cover every LAMMPS
 type, the model must be `MACE_Polar`, and the global atom count must fit the

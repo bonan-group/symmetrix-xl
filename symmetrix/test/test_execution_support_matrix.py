@@ -334,6 +334,9 @@ def test_generated_matrix_documents_lammps_staged_execution_space(matrix):
     )
     assert "`symmetrix/mace/polar/kk`" in generated
     assert "`symmetrix/mace/polar/float32/kk`" in generated
+    assert "`SYMMETRIX_MPI_TRANSPORT`" in generated
+    for transport in ("nccl", "gpu-aware-mpi", "host-staged-mpi"):
+        assert f"`{transport}`" in generated
     assert (
         "Development and qualification happen on `sm_120`, `sm_80`, and "
         "`gfx1151`; those are the architectures with recorded evidence, not "
