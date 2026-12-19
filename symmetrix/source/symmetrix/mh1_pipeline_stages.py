@@ -604,7 +604,16 @@ def stage_order() -> tuple[str, ...]:
 
 def mh1_stage_order(model_data: Mapping[str, Any]) -> tuple[str, ...]:
     """Return the native artifact order for this interaction count."""
-    return tuple(mh1_pipeline_artifact_stages(len(model_data["interactions"])))
+    # Registry callers can request the sequence from the model header alone.
+    count = model_data.get("num_interactions")
+    if "interactions" in model_data:
+        layers = len(model_data["interactions"])
+        if count is not None and count != layers:
+            raise ValueError("num_interactions disagrees with the MH1 interaction list")
+        count = layers
+    if count is None:
+        raise ValueError("MH1 stage order requires an interaction count")
+    return tuple(mh1_pipeline_artifact_stages(count))
 
 
 def mh1_stage_specs() -> ModuleType:
