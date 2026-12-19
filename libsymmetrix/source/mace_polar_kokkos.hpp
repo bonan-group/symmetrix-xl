@@ -15,6 +15,7 @@
 #include "mace_nonlinear_kokkos.hpp"
 #include "mace_polar_family_state.hpp"
 #include "mace_polar_schema.hpp"
+#include "polar_phase_timer.hpp"
 
 namespace symmetrix::mace_polar {
 
@@ -740,6 +741,7 @@ MacePolarKokkosT<Precision>::evaluate_prepared_device(
         this->set_retain_layer_features(true);
         const bool reverse=request.include_forces||request.include_stress;
         const auto evaluate_polar=[&]() {
+            PhaseTimer polar_timer("polar");
             typename symmetrix::mace_polar::PolarDeltaChainKokkosT<Precision>::Inputs
                 inputs;
             inputs.solver_request=request.solver_request;
@@ -797,17 +799,20 @@ MacePolarKokkosT<Precision>::evaluate_prepared_device(
             }
             return reverse;
         };
-        if(this->mh1_staged_walk_active()) {
-            // Keep the compact graph and factored tables live across the
-            // polar calculation so one walk consumes its own product seeds.
-            this->compute_prepared_positions_with_consumer(
-                request.graph_generation,request.positions,evaluate_polar);
-        } else {
-            this->compute_prepared_factorized_positions(
-                request.graph_generation,request.positions);
-            if(evaluate_polar())
+        {
+            PhaseTimer backbone_timer("backbone");
+            if(this->mh1_staged_walk_active()) {
+                // Keep the compact graph and factored tables live across the
+                // polar calculation so one walk consumes its own product seeds.
+                this->compute_prepared_positions_with_consumer(
+                    request.graph_generation,request.positions,evaluate_polar);
+            } else {
                 this->compute_prepared_factorized_positions(
                     request.graph_generation,request.positions);
+                if(evaluate_polar())
+                    this->compute_prepared_factorized_positions(
+                        request.graph_generation,request.positions);
+            }
         }
 
         const auto packed=this->pack_polar_public_outputs_device(

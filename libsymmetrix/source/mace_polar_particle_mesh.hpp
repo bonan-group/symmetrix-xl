@@ -126,6 +126,14 @@ public:
         std::int64_t nodes,
         std::int64_t spline_order);
 
+    // The chain owns immutable coordinates from its first forward update
+    // through its final adjoint. Invalidate even when ownership counts match.
+    void begin_resident_geometry()
+    {
+        chain_geometry_ = true;
+        stencil_valid_ = false;
+    }
+
     [[nodiscard]] PolarParticleMeshUsage usage() const;
     [[nodiscard]] PolarParticleMeshForwardResult scalar_forward(
         std::span<const double> positions,
@@ -350,6 +358,8 @@ private:
     std::uint64_t resident_scalar_validation_transfers_ = 0;
     std::uint64_t resident_completion_fences_ = 0;
     std::string resident_stencil_path_;
+    bool chain_geometry_ = false;
+    bool stencil_valid_ = false;
     // POLAR-owned buffers followed by the six neutral stencil/grid buffers.
     std::array<std::uint64_t, 18> allocation_ids_{};
 
@@ -459,7 +469,7 @@ PolarParticleMeshReserveOutcome PolarParticleMeshWorkspaceT<Precision>::reserve(
         particle_mesh::MeshLayout::right);
     const std::int64_t cell_bin_elements =
         particle_mesh::detail::checked_product(
-            requested_shape.spectrum_point_count(), 9,
+            neutral_.local_bins(requested_shape), 9,
             "POLAR particle-mesh cell-bin adjoints");
     // Reject invalid mesh/order/stencil ranges before any outer allocation.
     neutral_.validate_reserve(
@@ -534,6 +544,7 @@ PolarParticleMeshReserveOutcome PolarParticleMeshWorkspaceT<Precision>::reserve(
     install_if_grown(cell_bin_adjoints_, cell_bin_adjoints);
     allocation_serial_ = allocation_serial;
     allocation_ids_ = allocation_ids;
+    stencil_valid_ = false;
     key_ = requested;
     active_nodes_ = nodes;
     ++reservations_;

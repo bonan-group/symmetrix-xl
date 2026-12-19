@@ -1036,10 +1036,8 @@ public:
     }
     // nvcc requires members enclosing extended device lambdas to be public.
     // These are native composition helpers, not host materialization APIs.
-    void normalize_fukui_device(
-        const Kokkos::View<Precision**, Kokkos::LayoutRight>& raw,
-        const Kokkos::View<Precision**, Kokkos::LayoutRight>& normalized);
     void equilibrate_device(
+        const Kokkos::View<Precision**, Kokkos::LayoutRight>& raw,
         const Kokkos::View<Precision**, Kokkos::LayoutRight>& sources,
         const Kokkos::View<Precision**, Kokkos::LayoutRight>& state);
     void potential_features_device(
@@ -1248,9 +1246,7 @@ private:
     {
         if (!collective_) return;
         auto columns = Kokkos::subview(values, 0, std::make_pair(start, start + count));
-        auto host = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), columns);
-        collective_->sum(host.data(), count);
-        Kokkos::deep_copy(columns, host);
+        collective_->sum_device(Kokkos::DefaultExecutionSpace{}, columns.data(), count);
     }
     Kokkos::View<Precision**, Kokkos::LayoutRight>
         pme_forward_features_, pme_feature_seeds_, pme_source_adjoints_,

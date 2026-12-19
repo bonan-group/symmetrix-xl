@@ -280,6 +280,7 @@ public:
     struct Reservation {
         std::shared_ptr<const MeshAllocation<Float>> allocation;
         MeshShape shape;
+        std::int64_t slab_rows = 0, pencil_count = 0;
         std::uint64_t serial = 0;
         std::uint64_t allocations = 0;
         std::int64_t peak_channels = 0;
@@ -300,7 +301,8 @@ public:
         std::int64_t nx,
         std::int64_t ny,
         std::int64_t nz,
-        std::int64_t channels) const;
+        std::int64_t channels, std::int64_t slab_rows = 0,
+        std::int64_t pencil_count = 0) const;
     void commit(Reservation&& reservation);
 
     [[nodiscard]] std::optional<MeshShape> shape() const { return shape_; }
@@ -326,6 +328,7 @@ private:
     MeshLayout layout_ = MeshLayout::right;
     std::int64_t channel_bound_ = 0;
     std::optional<MeshShape> shape_;
+    std::int64_t slab_rows_ = 0, pencil_count_ = 0;
     std::int64_t peak_channels_ = 0;
     std::uint64_t reservations_ = 0;
     std::uint64_t allocations_ = 0;
@@ -387,10 +390,18 @@ auto MeshStorage<Float>::plan_reserve(
     std::int64_t nx,
     std::int64_t ny,
     std::int64_t nz,
-    std::int64_t channels) const -> Reservation
+    std::int64_t channels, std::int64_t slab_rows, std::int64_t pencil_count) const -> Reservation
 {
     validate_reserve(nx, ny, nz, channels);
     const MeshShape requested(nx, ny, nz, channels, layout_);
+
+    if (slab_rows < 0 || pencil_count < 0 || (slab_rows == 0) != (pencil_count == 0))
+        throw std::invalid_argument("Inconsistent particle-mesh partition.");
+    const auto real_size = detail::checked_product(
+        slab_rows ? slab_rows : nx, channels * ny * nz, "mesh slab");
+    const auto frequency_size = detail::checked_product(
+        pencil_count ? pencil_count : ny * requested.spectrum_extent(),
+        channels * nx, "mesh pencils");
 
     // All-or-nothing: allocate every required replacement locally first.  A
     // failure here - including a failure of the second allocation - leaves the
@@ -398,24 +409,26 @@ auto MeshStorage<Float>::plan_reserve(
     // plan built against the retained allocation stays valid.
     const std::int64_t committed_real = allocation_ ? allocation_->real_elements() : 0;
     const std::int64_t committed_spectrum = allocation_ ? allocation_->spectrum_elements() : 0;
-    const bool real_grown = requested.real_element_count() > committed_real;
-    const bool spectrum_grown = requested.spectrum_element_count() > committed_spectrum;
+    const bool real_grown = real_size > committed_real;
+    const bool spectrum_grown = frequency_size > committed_spectrum;
 
     Kokkos::View<Float*> real_replacement;
     if (real_grown) {
         detail::maybe_fail_allocation("the real mesh");
         real_replacement =
-            Kokkos::View<Float*>("symmetrix_particle_mesh_real", requested.real_element_count());
+            Kokkos::View<Float*>("symmetrix_particle_mesh_real", real_size);
     }
     Kokkos::View<Kokkos::complex<Float>*> spectrum_replacement;
     if (spectrum_grown) {
         detail::maybe_fail_allocation("the spectrum mesh");
         spectrum_replacement = Kokkos::View<Kokkos::complex<Float>*>(
-            "symmetrix_particle_mesh_spectrum", requested.spectrum_element_count());
+            "symmetrix_particle_mesh_spectrum", frequency_size);
     }
 
     Reservation reservation;
     reservation.shape = requested;
+    reservation.slab_rows = slab_rows;
+    reservation.pencil_count = pencil_count;
     reservation.grown = real_grown || spectrum_grown;
     reservation.peak_channels = std::max(peak_channels_, requested.batch());
     reservation.serial = allocation_serial_;
@@ -450,13 +463,15 @@ void MeshStorage<Float>::commit(Reservation&& reservation)
     peak_channels_ = reservation.peak_channels;
     allocation_ = std::move(reservation.allocation);
     shape_ = reservation.shape;
+    slab_rows_ = reservation.slab_rows;
+    pencil_count_ = reservation.pencil_count;
 }
 
 template <typename Float>
 MeshStorageUsage MeshStorage<Float>::usage() const
 {
-    const std::int64_t active_real = shape_ ? shape_->real_element_count() : 0;
-    const std::int64_t active_spectrum = shape_ ? shape_->spectrum_element_count() : 0;
+    const std::int64_t active_real = shape_ ? real_field().size() : 0;
+    const std::int64_t active_spectrum = shape_ ? spectrum().size() : 0;
     const std::int64_t capacity_real = allocation_ ? allocation_->real_elements() : 0;
     const std::int64_t capacity_spectrum = allocation_ ? allocation_->spectrum_elements() : 0;
 
@@ -492,6 +507,10 @@ typename MeshStorage<Float>::real_active_view MeshStorage<Float>::real_field() c
         throw std::runtime_error(
             "Particle-mesh storage holds no reserved mesh; reserve a geometry first.");
     }
+    // Slab rows are contiguous across lanes for plane exchange and batched yz FFTs.
+    if (slab_rows_)
+        return real_active_view(allocation_->real.data(), slab_rows_, shape_->batch(),
+            shape_->extent(1), shape_->extent(2));
     return real_active_view(
         allocation_->real.data(), shape_->batch(), shape_->extent(0), shape_->extent(1),
         shape_->extent(2));
@@ -504,6 +523,9 @@ typename MeshStorage<Float>::spectrum_active_view MeshStorage<Float>::spectrum()
         throw std::runtime_error(
             "Particle-mesh storage holds no reserved mesh; reserve a geometry first.");
     }
+    if (pencil_count_)
+        return spectrum_active_view(allocation_->spectrum.data(), shape_->batch(),
+            pencil_count_, shape_->extent(0), 1);
     return spectrum_active_view(
         allocation_->spectrum.data(), shape_->batch(), shape_->extent(0), shape_->extent(1),
         shape_->spectrum_extent());
