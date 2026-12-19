@@ -389,6 +389,12 @@ pair_style symmetrix/mace/polar/float32/kk &
 pair_coeff * * /absolute/path/MACE-POLAR-1-M.json H O
 ```
 
+On a single rank, add `use_tiled_execution yes` to the staged pair style to
+tile the node programs. Pin the tile size with `polar_tile_rows 128` or
+leave it at zero for automatic selection. This uses legacy layer zero and
+recomputes node intermediates during reverse. Retained features, the graph,
+the third layer's product adjoint and the Polar mesh remain full size.
+
 The pair style derives and resolves the 9-, 17-, or 25-stage MH-1 backbone set
 (`polar-mh1-backbone-bundle`, matching ASE
 `Symmetrix(..., execution_pipeline="staged")`) natively in the same precision

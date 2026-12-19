@@ -260,7 +260,8 @@ On staged `MACE_Nonlinear` and `MACE_Polar`, `use_tiled_execution=True` selects 
 MH1 node grid. Pass `execution_staged={"tile_rows": 128}` to pin a row
 count. Zero selects automatically. The forward and reverse share one grid.
 The flag conflicts with an explicit `tile_mode="untiled"` and the Python
-reference walk. The three-layer reverse fold requires untiled execution.
+reference walk. The third layer retains its interlayer product adjoint
+across tiles until the second layer has consumed it.
 Polar uses the legacy layer-zero kernels for tiles. Tiling limits node-program
 scratch while the graph, retained features, Polar update state, and FFT grids
 remain global to the evaluation. For two-layer MH1, `Pipeline`

@@ -470,8 +470,7 @@ EXPLICIT_STAGE_CELLS: tuple[ExplicitStageCell, ...] = (
             "exactly as `MACE_Nonlinear`'s does, with `sm_120` the "
             "runtime-qualified reference. Retained default is the native "
             "whole-model polar route. Staged S, M and L require one product tree "
-            "per layer. HIP evidence covers M in FP32 and FP64. The three-layer "
-            "reverse requires untiled execution."
+            "per layer. HIP evidence covers M in FP32 and FP64."
         ),
     ),
 )
@@ -1179,10 +1178,10 @@ def render_matrix(entries: Sequence | None = None) -> str:
             "`Pipeline(..., use_tiled_execution=True)` selects the same "
             "MH1 mode. The tile estimate covers both layers' tile buffers. "
             "Full-graph state and lazy host mirrors are accounted separately. "
-            "The Python reference walk refuses the flag. Staged Polar S and M "
+            "The Python reference walk refuses the flag. Staged Polar S, M and L "
             "can tile the native node programs with legacy layer zero. The "
             "graph, retained features and long-range workspace remain global. "
-            "The three-layer reverse requires untiled execution."
+            "The third layer retains a full-graph product adjoint."
         ),
         (
             "`Symmetrix(..., execution_pipeline='staged', "
@@ -1478,10 +1477,9 @@ def render_matrix(entries: Sequence | None = None) -> str:
             "the device stage target derived from the loaded device's "
             "architecture. For `MACE_Polar` (`symmetrix/mace/polar/kk` for "
             "FP64 and `symmetrix/mace/polar/float32/kk` for FP32), staged "
-            "execution mounts the MH-1 backbone stage set on one MPI rank "
-            "while the long-range polar chain stays native; single-layer and "
-            "three-layer Polar models refuse staged by name and keep "
-            "`whole-module`. Development and "
+            "execution mounts 9, 17 or 25 MH-1 stages for S, M or L. The "
+            "long-range chain stays native. Multiple ranks require explicit "
+            "PME and `mpi_message_passing`. Development and "
             "qualification happen on `sm_120`, `sm_80`, and `gfx1151`; those "
             "are the architectures with recorded evidence, not an admission "
             "list. Any other CUDA or HIP architecture is not refused by name — "

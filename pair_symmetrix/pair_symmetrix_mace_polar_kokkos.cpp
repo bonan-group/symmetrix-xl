@@ -255,6 +255,12 @@ void PairSymmetrixMACEPolarKokkos<DeviceType,Precision>::settings(
         error->all(FLERR,"polar_pme_order requires one integer and may appear only once");
       graph_settings_.pme_order=utils::inumeric(FLERR,arg[++i],false,lmp);
       graph_settings_.order_set=true;
+    } else if(token=="use_tiled_execution") {
+      if(i+1>=narg)error->all(FLERR,"use_tiled_execution requires yes or no");
+      stage_settings_.use_tiled_execution=utils::logical(FLERR,arg[++i],false,lmp);
+    } else if(token=="polar_tile_rows") {
+      if(i+1>=narg)error->all(FLERR,"polar_tile_rows requires one integer");
+      stage_settings_.tile_rows=utils::inumeric(FLERR,arg[++i],false,lmp);
     } else if(token=="polar_dipole") {
       if(i+1>=narg)error->all(FLERR,"polar_dipole requires yes or no");
       graph_settings_.report_dipole=utils::logical(FLERR,arg[++i],false,lmp);
@@ -328,6 +334,8 @@ void PairSymmetrixMACEPolarKokkos<DeviceType,Precision>::settings(
   }
   try {
     symmetrix::lammps::validate_polar_graph_settings(graph_settings_);
+    if(distributed_&&stage_settings_.use_tiled_execution)
+      throw std::invalid_argument("Tiled Polar requires single-rank execution");
     if(distributed_&&graph_settings_.electrostatics!="pme")
       throw std::invalid_argument("Polar mpi_message_passing requires polar_electrostatics pme");
     if(distributed_&&!jit_artifact_.empty())
@@ -343,6 +351,8 @@ void PairSymmetrixMACEPolarKokkos<DeviceType,Precision>::settings(
   // keeps the loaded model, so init_style() compares the two.
   settings_key_=prediction_head_+'\n'+jit_target_+'\n'+jit_artifact_
     +'\n'+stage_settings_.execution_stage_pipeline
+    +'\n'+std::to_string(stage_settings_.use_tiled_execution)
+    +'\n'+std::to_string(stage_settings_.tile_rows)
     +'\n'+stage_settings_.stage_compile_policy
     +'\n'+stage_settings_.stage_prepare_request;
   for(const std::string &root:stage_settings_.stage_package_roots)
@@ -408,6 +418,8 @@ void PairSymmetrixMACEPolarKokkos<DeviceType,Precision>::coeff(
       auto staged=prepare_staged_set(std::string(arg[2]));
       load_staged_mh1_set(staged);
       consumer_->set_mh1_pipeline_walk("native");
+      if(stage_settings_.use_tiled_execution)
+        consumer_->configure_mh1_walk_tiling(stage_settings_.tile_rows);
       if(!consumer_->mh1_staged_walk_active())
         throw std::invalid_argument(
           "MACE Polar staged MH1 walk did not activate after loading the stage "

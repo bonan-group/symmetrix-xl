@@ -225,6 +225,8 @@ inline double parse_finite_polar_setting(
 struct PolarStagePipelineSettings {
   std::string execution_stage_pipeline = "whole-module";
   bool execution_stage_pipeline_set = false;
+  bool use_tiled_execution = false;
+  int tile_rows = 0;
   std::string stage_compile_policy = "prepare-on-miss";
   bool stage_compile_on_miss_set = false;
   std::string stage_prepare_request;
@@ -242,6 +244,12 @@ inline void validate_polar_stage_pipeline_settings(
     throw std::invalid_argument(
       "pair_style symmetrix/mace/polar/kk execution_stage_pipeline requires "
       "staged or whole-module");
+  if (staged.use_tiled_execution && staged.execution_stage_pipeline != "staged")
+    throw std::invalid_argument(
+      "Polar use_tiled_execution yes requires execution_stage_pipeline staged");
+  if (staged.tile_rows < 0 || (staged.tile_rows && !staged.use_tiled_execution))
+    throw std::invalid_argument(
+      "polar_tile_rows requires use_tiled_execution yes and a nonnegative row count");
   if ((staged.stage_prepare_request_set || staged.stage_package_roots_set ||
        staged.stage_compile_on_miss_set) &&
       staged.execution_stage_pipeline != "staged")

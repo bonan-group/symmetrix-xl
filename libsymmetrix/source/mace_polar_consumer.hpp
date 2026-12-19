@@ -235,6 +235,10 @@ public:
     {
         evaluator_.set_mh1_pipeline_walk(mode);
     }
+    void configure_mh1_walk_tiling(std::size_t rows)
+    {
+        evaluator_.configure_mh1_walk_tiling(rows,"recompute-v1");
+    }
     std::string mh1_pipeline_walk() const
     {
         return evaluator_.mh1_pipeline_walk();

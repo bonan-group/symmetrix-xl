@@ -3920,7 +3920,7 @@ def test_polar_model_retains_alchemical_rejection(polar_model_path):
 
     with pytest.raises(
         ValueError,
-        match="standard two-interaction compact MACE model",
+        match="Alchemical execution does not support MACE_Polar models",
     ):
         Symmetrix(
             polar_model_path,

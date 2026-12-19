@@ -446,9 +446,12 @@ def test_polar_lammps_staged_matches_whole_module_over_md(
 
 
 @pytest.mark.parametrize("dtype", ("float32", "float64"), ids=("fp32", "fp64"))
-@pytest.mark.parametrize("solver", ["direct_reciprocal", "auto", "pme"])
+@pytest.mark.parametrize(
+    "solver,tiled",
+    [("direct_reciprocal", False), ("auto", False), ("pme", False), ("pme", True)],
+)
 def test_polar_lammps_staged_matches_ase_staged(
-    tmp_path, polar_staged_cache, dtype, solver
+    tmp_path, polar_staged_cache, dtype, solver, tiled
 ):
     """LAMMPS staged Polar agrees with ASE Symmetrix(..., execution_pipeline='staged')."""
 
@@ -503,6 +506,7 @@ def test_polar_lammps_staged_matches_ase_staged(
         style_options=[
             "polar_dipole",
             "yes",
+            *(["use_tiled_execution", "yes", "polar_tile_rows", "2"] if tiled else []),
             *(
                 ["polar_pme_mesh", "56", "60", "64", "polar_pme_order", "5"]
                 if solver == "pme"
@@ -527,6 +531,8 @@ def test_polar_lammps_staged_matches_ase_staged(
     assert rc == 0, output[-2000:]
     assert "Activated MACE Polar staged MH1 backbone" in output
     assert "backbone fallbacks 0" in output
+    if tiled:
+        assert "l0_route=legacy" in output
 
     if solver == "pme":
         assert "MACE Polar solver pme (explicit_pme) mesh 56 60 64 order 5" in output
@@ -704,6 +710,16 @@ def test_polar_lammps_staged_named_refusals(tmp_path):
 
     # 2. Invalid keywords and illegal combinations.
     bad_cases = [
+        (
+            "tiles-without-staged",
+            ["use_tiled_execution", "yes"],
+            "use_tiled_execution yes requires execution_stage_pipeline staged",
+        ),
+        (
+            "rows-without-tiles",
+            ["polar_tile_rows", "2"],
+            "polar_tile_rows requires use_tiled_execution yes",
+        ),
         (
             "mesh-without-pme",
             ["polar_pme_mesh", "8", "8", "8"],
