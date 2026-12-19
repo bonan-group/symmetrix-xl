@@ -467,9 +467,13 @@ PolarParticleMeshWorkspaceT<Precision>::forward_impl(
     neutral_.set_cell(cell_inverse, volume);
     neutral_.prepare_reciprocal_grid();
 
+    // Ownership migration can shrink the active rows while positions_ retains
+    // its high-water capacity. The stencil accepts exactly three values per row.
+    const auto active_positions = Kokkos::subview(
+        positions_, std::make_pair(std::int64_t{0}, coordinates));
     if (resident_positions != nullptr) {
         const auto cartesian = *resident_positions;
-        const auto grid = positions_;
+        const auto grid = active_positions;
         const double inverse_00 = cell_inverse[0];
         const double inverse_01 = cell_inverse[1];
         const double inverse_02 = cell_inverse[2];
@@ -502,7 +506,7 @@ PolarParticleMeshWorkspaceT<Precision>::forward_impl(
                         * (x * inverse_02 + y * inverse_12 + z * inverse_22);
             });
     } else {
-        auto host_positions = Kokkos::create_mirror_view(positions_);
+        auto host_positions = Kokkos::create_mirror_view(active_positions);
         for (std::int64_t node = 0; node < nodes; ++node) {
             for (int axis = 0; axis < 3; ++axis) {
                 if (resident_sources == nullptr) {
@@ -516,7 +520,7 @@ PolarParticleMeshWorkspaceT<Precision>::forward_impl(
                         mesh[static_cast<std::size_t>(axis)]);
             }
         }
-        Kokkos::deep_copy(execution_space_, positions_, host_positions);
+        Kokkos::deep_copy(execution_space_, active_positions, host_positions);
     }
     if (resident_sources != nullptr) {
         const auto sources = *resident_sources;
@@ -548,12 +552,12 @@ PolarParticleMeshWorkspaceT<Precision>::forward_impl(
         Kokkos::deep_copy(execution_space_, transform_weights_, host_weights);
     }
     if (resident_sources != nullptr) {
-        neutral_.prepare_stencil_grid_coordinates_device(positions_);
+        neutral_.prepare_stencil_grid_coordinates_device(active_positions);
         resident_stencil_path_ = resident_positions == nullptr
             ? "device_host_grid_coordinates"
             : "device_resident_grid_coordinates";
     } else {
-        const auto stencil_path = neutral_.prepare_stencil(positions, positions_);
+        const auto stencil_path = neutral_.prepare_stencil(positions, active_positions);
         static_cast<void>(stencil_path);
     }
 
