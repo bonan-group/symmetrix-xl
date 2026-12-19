@@ -573,8 +573,9 @@ Mh1ReducedModel reduce_mh1_model(const nlohmann::json& model)
         reject("model", "must be an object");
     const auto& interactions = array_member(model, "interactions", "model");
     const auto& products = array_member(model, "products", "model");
-    if (interactions.size() != 2)
-        reject("interactions", "must contain exactly two h blocks");
+    const std::size_t depth = interactions.size();
+    if (depth < 1 || depth > 3)
+        reject("interactions", "must contain one to three h blocks");
     if (products.size() != interactions.size())
         reject("products", "must have one product block per interaction");
 
@@ -692,8 +693,8 @@ Mh1ReducedModel reduce_mh1_model(const nlohmann::json& model)
         std::min(residual_output.multiplicity, residual_extent);
 
     const auto& readouts = array_member(model, "readouts", "model");
-    if (readouts.empty())
-        reject("readouts", "must contain at least the layer-0 readout");
+    if (readouts.size() != depth)
+        reject("readouts", "must have one readout per interaction");
     const std::string readout_item = "readouts[0]";
     const auto& readout_linear_json =
         member(readouts.front(), "linear", readout_item);
@@ -825,6 +826,22 @@ Mh1ReducedModel reduce_mh1_model(const nlohmann::json& model)
     // two-dimensional; it takes no extra level index). `sc0` is the layer-0
     // skip row M2.1 exports, so every species bias uses the same table.
     // ------------------------------------------------------------------
+    const auto& product_zero = load_linear(
+        member(products[0], "linear", "products[0]"), "products[0].linear");
+    const auto lin_zero = scalar_block(
+        product_zero, "products[0].linear", scalar_channels, scalar_channels);
+    const auto readout_zero = scalar_block(
+        readout_linear, readout_item + ".linear", scalar_channels, 1);
+    auto q = multiply(lin_zero, readout_zero).values;
+    for (auto& value : q)
+        value *= scale;
+    if (depth == 1) {
+        result.arrays["readout_1_weights_for_M0"] = q;
+        result.arrays["layer_0.readout"] = std::move(q);
+        result.source_sha = source_identity(model);
+        return result;
+    }
+
     const std::string layer_one_item = "interactions[1]";
     const auto& layer_one = interactions[1];
     const auto& composed_up = load_linear(
@@ -833,17 +850,12 @@ Mh1ReducedModel reduce_mh1_model(const nlohmann::json& model)
     const auto& composed_skip = load_linear(
         member(layer_one, "skip_tp", layer_one_item),
         layer_one_item + ".skip_tp");
-    const auto& product_zero = load_linear(
-        member(products[0], "linear", "products[0]"), "products[0].linear");
     const auto& product_one = load_linear(
         member(products[1], "linear", "products[1]"), "products[1].linear");
 
-    if (readouts.size() < 2)
-        reject("readouts",
-            "must contain the layer-0 and layer-1 readouts the composition "
-            "consumes");
-    const std::string readout_one_item = "readouts[1]";
-    const auto& readout_one = readouts[1];
+    const std::string readout_one_item =
+        "readouts[" + std::to_string(depth - 1) + "]";
+    const auto& readout_one = readouts.back();
     if (!readout_one.is_object())
         reject(readout_one_item, "must be an object");
     const bool readout_has_mid = readout_one.contains("linear_mid");
@@ -1014,8 +1026,6 @@ Mh1ReducedModel reduce_mh1_model(const nlohmann::json& model)
     }
 
     // H2 composition: the product-0 linear and the layer-1 skip.
-    const auto lin_zero = scalar_block(
-        product_zero, "products[0].linear", scalar_channels, scalar_channels);
     const auto skip_one = scalar_block(composed_skip,
         layer_one_item + ".skip_tp", scalar_channels, scalar_channels);
     const auto h2_weights_for_m0 = multiply(lin_zero, skip_one);
@@ -1028,21 +1038,45 @@ Mh1ReducedModel reduce_mh1_model(const nlohmann::json& model)
         h2_bias.insert(h2_bias.end(), row.begin(), row.end());
     }
 
-    // Readout composition: `q` and the second readout weight carry `scale`
-    // exactly once; the SiLU constant stays a separate scalar.
-    const auto readout_zero = scalar_block(
-        readout_linear, readout_item + ".linear", scalar_channels, 1);
+    // Carry each source's matrix separately so the reverse can seed all
+    // products directly. H2 = M0 P0 S1 + M1 P1 + sc0 S1. A third interaction
+    // reads the middle linear head on H2 and the nonlinear head on
+    // H3 = H2 S2 + M2 P2. The order of the skip products matters.
+    std::vector<DenseMatrix> sources{h2_weights_for_m0, h2_weights_for_m1};
+    DenseMatrix bias{static_cast<long long>(exported), scalar_channels, h2_bias};
+    if (depth == 3) {
+        const auto middle = load_linear(
+            member(readouts[1], "linear", "readouts[1]"), "readouts[1].linear");
+        const auto head = scalar_block(
+            middle, "readouts[1].linear", scalar_channels, 1);
+        const auto from_zero = multiply(sources[0], head);
+        auto from_one = multiply(sources[1], head).values;
+        const auto from_bias = multiply(bias, head);
+        for (std::size_t i = 0; i < q.size(); ++i) {
+            q[i] += scale * from_zero.values[i];
+            from_one[i] *= scale;
+        }
+        for (std::size_t i = 0; i < exported; ++i)
+            energy_shift[i] += scale * from_bias.values[i];
+        result.arrays["layer_1.readout"] = std::move(from_one);
+        const auto skip = load_linear(
+            member(interactions[2], "skip_tp", "interactions[2]"),
+            "interactions[2].skip_tp");
+        const auto skip_two = scalar_block(
+            skip, "interactions[2].skip_tp", scalar_channels, scalar_channels);
+        for (auto& source : sources)
+            source = multiply(source, skip_two);
+        bias = multiply(bias, skip_two);
+        const auto product_two = load_linear(
+            member(products[2], "linear", "products[2]"), "products[2].linear");
+        sources.push_back(scalar_block(
+            product_two, "products[2].linear", scalar_channels, scalar_channels));
+    }
+
     const auto readout_two_linear = scalar_block(readout_one_linear,
         readout_one_item + ".linear_1", scalar_channels, -1);
     const auto readout_two_linear_2 = scalar_block(readout_one_linear_2,
         readout_one_item + ".linear_2", readout_two_linear.columns, 1);
-    const auto readout_zero_product = multiply(lin_zero, readout_zero);
-    std::vector<double> readout_one_weights(
-        static_cast<std::size_t>(scalar_channels), 0.0);
-    for (long long channel = 0; channel < scalar_channels; ++channel)
-        readout_one_weights[static_cast<std::size_t>(channel)] = scale
-            * readout_zero_product.values[static_cast<std::size_t>(channel)];
-
     DenseMatrix readout_two_weights_1;
     readout_two_weights_1.rows = readout_two_linear.columns;
     readout_two_weights_1.columns = readout_two_linear.rows;
@@ -1063,26 +1097,20 @@ Mh1ReducedModel reduce_mh1_model(const nlohmann::json& model)
         readout_two_weights_2[static_cast<std::size_t>(hidden)] = scale
             * readout_two_linear_2.values[static_cast<std::size_t>(hidden)];
 
-    // Serialized linears act as `out = in @ W`, so the original chain gives
-    // `z = M0 @ H2_M0 @ W1 + M1 @ H2_M1 @ W1 + H2_bias @ W1`. The stored U/V
-    // use the foundation's [hidden][channel] order, hence the TRANSPOSED H2
-    // factors: U = W1^T @ H2_M0^T and V = W1^T @ H2_M1^T. Composing without
-    // the transpose silently evaluates a different, non-original chain for
-    // every non-symmetric H2 block (the composed-readout parity defect).
-    const auto readout_two_u =
-        multiply(readout_two_weights_1, transpose(h2_weights_for_m0));
-    const auto readout_two_v =
-        multiply(readout_two_weights_1, transpose(h2_weights_for_m1));
+    // Each source contributes M_i @ (source_i @ W1) to the same
+    // pre-activation. The diagnostic arrays carry its transpose.
+    for (auto& source : sources)
+        source = multiply(readout_two_weights_1, transpose(source));
     std::vector<double> readout_two_b;
     readout_two_b.reserve(
         exported * static_cast<std::size_t>(readout_two_weights_1.rows));
     for (std::size_t species = 0; species < exported; ++species) {
-        const auto begin = h2_bias.begin()
+        const auto begin = bias.values.begin()
             + static_cast<std::ptrdiff_t>(species
                 * static_cast<std::size_t>(scalar_channels));
-        const std::vector<double> bias(
+        const std::vector<double> species_bias(
             begin, begin + static_cast<std::ptrdiff_t>(scalar_channels));
-        const auto row = apply_column(readout_two_weights_1, bias);
+        const auto row = apply_column(readout_two_weights_1, species_bias);
         readout_two_b.insert(readout_two_b.end(), row.begin(), row.end());
     }
 
@@ -1091,17 +1119,18 @@ Mh1ReducedModel reduce_mh1_model(const nlohmann::json& model)
     result.arrays["H2_weights_for_M0"] = h2_weights_for_m0.values;
     result.arrays["H2_bias"] = std::move(h2_bias);
     result.arrays["H2_weights_for_M1"] = h2_weights_for_m1.values;
-    result.arrays["readout_1_weights_for_M0"] = std::move(readout_one_weights);
+    result.arrays["readout_1_weights_for_M0"] = std::move(q);
     result.arrays["readout_2_weights_1"] = readout_two_weights_1.values;
     result.arrays["readout_2_weights_2"] = std::move(readout_two_weights_2);
     result.arrays["readout_2_scale_factor"] = {readout_constant};
-    result.arrays["U"] = readout_two_u.values;
-    result.arrays["V"] = readout_two_v.values;
+    result.arrays["U"] = sources[0].values;
+    result.arrays["V"] = sources[1].values;
+    if (depth == 3)
+        result.arrays["W"] = sources[2].values;
     result.arrays["B"] = std::move(readout_two_b);
 
-    // Flat per-layer readout arenas (M2.2), exactly the composed renderer
-    // layout the C++ walk's `layer_0.readout` / `layer_1.readout` parameter
-    // fields consume: layer 0 is `q` `[CN]`; layer 1 is the transposed U and V
+    // Each linear head slot holds the accumulated q for that source.
+    // The final nonlinear slot holds one transposed matrix per source
     // (`[CN][H]` each), then `B` `[T][H]`, `w2` `[H]` and the bare SiLU
     // constant `c` `[1]`. The named arrays above stay the Python oracle's
     // inputs; this is the same model data serialized once, at reduction time,
@@ -1112,16 +1141,16 @@ Mh1ReducedModel reduce_mh1_model(const nlohmann::json& model)
         result.arrays.at("readout_1_weights_for_M0");
     std::vector<double> flat_readout;
     flat_readout.reserve(static_cast<std::size_t>(
-        2 * flat_channels * flat_hidden
+        depth * flat_channels * flat_hidden
         + static_cast<long long>(exported) * flat_hidden
         + (readout_has_mid
             ? flat_hidden * flat_hidden + flat_hidden
             : 0LL)
         + flat_hidden + 1));
-    for (const DenseMatrix* table : {&readout_two_u, &readout_two_v})
+    for (const auto& table : sources)
         for (long long channel = 0; channel < flat_channels; ++channel)
             for (long long hidden = 0; hidden < flat_hidden; ++hidden)
-                flat_readout.push_back(table->values[static_cast<std::size_t>(
+                flat_readout.push_back(table.values[static_cast<std::size_t>(
                     hidden * flat_channels + channel)]);
     {
         const auto& values = result.arrays.at("B");
@@ -1138,7 +1167,8 @@ Mh1ReducedModel reduce_mh1_model(const nlohmann::json& model)
         flat_readout.insert(flat_readout.end(), values.begin(), values.end());
     }
     flat_readout.push_back(readout_constant);
-    result.arrays["layer_1.readout"] = std::move(flat_readout);
+    result.arrays["layer_" + std::to_string(depth - 1) + ".readout"] =
+        std::move(flat_readout);
 
     result.source_sha = source_identity(model);
     return result;

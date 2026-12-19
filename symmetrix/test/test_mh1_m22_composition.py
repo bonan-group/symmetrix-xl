@@ -961,3 +961,89 @@ def test_composition_does_not_change_the_m21_or_m24_tables():
         np.testing.assert_array_equal(
             np.asarray(reduced[f"h{layer}.linear_1.weights"]), expected
         )
+
+
+@pytest.mark.parametrize("depth", [1, 2, 3])
+@pytest.mark.parametrize("precision", ["float64", "float32"])
+def test_readout_arenas_match_linear_and_bias_heads_and_product_seeds(depth, precision):
+    from symmetrix.mh1_pipeline_walk import packed_readout_parameters
+
+    model = _composition_model()
+    if depth == 1:
+        for key in ("interactions", "products", "readouts"):
+            model[key].pop()
+    elif depth == 3:
+        signature = "3x0e+3x1o"
+        levels = [(0, 0, 0.5), (1, 1, -0.25)]
+        model["interactions"].append(copy.deepcopy(model["interactions"][1]))
+        model["interactions"][2]["skip_tp"] = _linear(signature, signature, levels, 151)
+        model["products"].append({"linear": _linear(signature, signature, levels, 152)})
+        model["readouts"].insert(
+            1,
+            {
+                "class": "LinearReadoutBlock",
+                "linear": _linear(signature, "1x0e", [(0, 0, 0.25)], 153),
+            },
+        )
+    if depth > 1:
+        final = model["readouts"][-1]
+        final["class"] = "NonLinearBiasReadoutBlock"
+        final["linear_mid"] = _linear("2x0e", "2x0e", [(0, 0, 0.25)], 154)
+        final["linear_mid"]["bias"]["values"] = [0.1, -0.2]
+        final["linear_2"]["bias"]["values"] = [0.4]
+
+    pack, arenas = packed_readout_parameters(model, precision=precision)
+    assert len(arenas) == len(pack["layers"]) == depth
+    assert all(arena.dtype == np.dtype(precision) for arena in arenas)
+    scale = model["scale_shift"]["scale"]["values"][0]
+    shift = model["scale_shift"]["shift"]["values"][0]
+    products = np.random.default_rng(1254).normal(size=(depth, 3, 3))
+    species = _sc0_rows(model, 3)
+
+    # Evaluate the unfused chain on the three species. Complex-step
+    # differentiation checks every product seed without subtractive loss.
+    def raw(values):
+        state = species
+        energy = np.full(3, shift, dtype=values.dtype)
+        for i, head in enumerate(model["readouts"]):
+            if i:
+                state = state @ _block(model["interactions"][i]["skip_tp"], 0, 0)
+            state = state + values[i] @ _block(model["products"][i]["linear"], 0, 0)
+            if "linear" in head:
+                energy += scale * (state @ _block(head["linear"], 0, 0))[:, 0]
+            else:
+                c = head["activation_constants"][0]
+                h = state @ _block(head["linear_1"], 0, 0)
+                h = c * h / (1 + np.exp(-h))
+                h = h @ _block(head["linear_mid"], 0, 0) + [0.1, -0.2]
+                h = c * h / (1 + np.exp(-h))
+                energy += scale * ((h @ _block(head["linear_2"], 0, 0))[:, 0] + 0.4)
+        return energy
+
+    offsets = _reduce(model)["atomic_energy_shift"]
+
+    def composed(values):
+        energy = offsets.astype(values.dtype)
+        for i in range(max(1, depth - 1)):
+            energy += values[i] @ arenas[i]
+        if depth > 1:
+            w, b, mid, mid_bias, w2, c = np.split(
+                arenas[-1], 6 * depth + np.array([0, 6, 10, 12, 14])
+            )
+            h = np.einsum("dnc,dch->nh", values, w.reshape(depth, 3, 2)) + b.reshape(
+                3, 2
+            )
+            h = c * h / (1 + np.exp(-h))
+            h = h @ mid.reshape(2, 2) + mid_bias
+            h = c * h / (1 + np.exp(-h))
+            energy += h @ w2
+        return energy
+
+    tol = 2e-7 if precision == "float32" else 1e-13
+    np.testing.assert_allclose(composed(products), raw(products), atol=tol, rtol=tol)
+    for index in np.ndindex(products.shape):
+        probe = products.astype(complex)
+        probe[index] += 1e-20j
+        np.testing.assert_allclose(
+            composed(probe).imag / 1e-20, raw(probe).imag / 1e-20, atol=tol, rtol=tol
+        )
