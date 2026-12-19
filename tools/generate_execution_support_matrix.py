@@ -282,7 +282,7 @@ STAGE_RECORDS: tuple[StageRecordRow, ...] = (
 #: LAMMPS staged execution spaces. ``host``, ``sm120``, and the qualified HIP
 #: ``gfx1151`` target are implemented and qualified; every other device cell
 #: derives its stage target from the loaded device with no fallback.
-#: Two-layer ``MACE_Polar`` models mount the MH-1 stage set through
+#: ``MACE_Polar`` models mount the MH-1 stage set through
 #: ``symmetrix/mace/polar[/float32]/kk``; ``MACELES`` has no LAMMPS pair-style
 #: route despite its native MH0 bundle recipe.
 LAMMPS_STAGED_CELLS: tuple[LammpsStagedCell, ...] = (
@@ -330,13 +330,13 @@ LAMMPS_STAGED_CELLS: tuple[LammpsStagedCell, ...] = (
         family="MACE_Nonlinear",
         model_types=("MACE_Nonlinear",),
         pipeline="mh1",
-        host="supported on one rank",
-        sm120="supported on one rank",
+        host="supported with explicit MPI halo exchange",
+        sm120="supported, MPI qualification pending",
         hip=(
             "supported: the stage target derives from the loaded device. "
             "Qualification covers one rank on `gfx1151` with legacy L0."
         ),
-        other_cuda="supported: the stage target derives from the loaded device, one rank",
+        other_cuda="supported: the stage target derives from the loaded device",
         default="Whole-module plugin on host and CUDA. HIP uses the explicit staged route.",
     ),
     LammpsStagedCell(
@@ -348,10 +348,9 @@ LAMMPS_STAGED_CELLS: tuple[LammpsStagedCell, ...] = (
         hip="supported: the stage target derives from the loaded device (gfx1151 qualified)",
         other_cuda="supported: the stage target derives from the loaded device",
         default=(
-            "Native whole-model pair style; exactly one MPI rank owns the "
-            "complete system; two-layer models (e.g. MACE-POLAR-1-M) admit "
-            "staged MH-1 backbone opt-in in FP32 and FP64 while single- and "
-            "three-layer models keep whole-module"
+            "Native whole-model pair style by default. Explicit staged FP32 and "
+            "FP64 backbones for one to three interactions. Domain decomposition "
+            "requires explicit PME and `mpi_message_passing`."
         ),
     ),
 )
@@ -470,13 +469,9 @@ EXPLICIT_STAGE_CELLS: tuple[ExplicitStageCell, ...] = (
             "half stays native, so the stage target follows the loaded device "
             "exactly as `MACE_Nonlinear`'s does, with `sm_120` the "
             "runtime-qualified reference. Retained default is the native "
-            "whole-model polar route. The staged bundle requires two layers "
-            "(MACE-POLAR-1-M) with both product trees. On HIP `gfx1151`, "
-            "the two-layer FP32 and FP64 tests compare energy, forces, stress "
-            "and dipole against the native whole-model route, including "
-            "periodic graphs. The MH1 v3 packet "
-            "has two layer slots and one reverse fold. Use whole-module for "
-            "S (one interaction) and L (three interactions)."
+            "whole-model polar route. Staged S, M and L require one product tree "
+            "per layer. HIP evidence covers M in FP32 and FP64. The three-layer "
+            "reverse requires untiled execution."
         ),
     ),
 )
@@ -593,7 +588,7 @@ FAMILY_REQUESTS: Mapping[str, tuple[RequestRow, ...]] = {
             ),
             lammps=(
                 "Compatible MH-1 models use one rank with "
-                "`no_domain_decomposition`. See the staged LAMMPS table "
+                "`no_domain_decomposition` or `mpi_message_passing` with ghost exchange. See the staged LAMMPS table "
                 "for backend coverage."
             ),
         ),
@@ -630,10 +625,11 @@ FAMILY_REQUESTS: Mapping[str, tuple[RequestRow, ...]] = {
                 "`symmetrix/mace/polar/kk` (FP64) and "
                 "`symmetrix/mace/polar/float32/kk` (FP32) default to the "
                 "artifact-free portable `pair_spline_v1` backbone with "
-                "exactly one MPI rank owning the complete system (domain "
-                "decomposition is rejected), and two-layer models admit "
+                "one MPI rank owning the complete system. MPI domain decomposition "
+                "requires `mpi_message_passing` and explicit PME. S/M/L admit "
                 "explicit `execution_stage_pipeline staged` opt-in mounting "
-                "the MH-1 backbone stage set"
+                "the MH-1 backbone stage set. Fully periodic PME accepts "
+                "`polar_pme_mesh` and `polar_pme_order` with an enabled FFT provider"
             ),
         ),
     ),
@@ -1078,7 +1074,7 @@ def render_matrix(entries: Sequence | None = None) -> str:
             "foundation cursor (`foundation-cursor` for `MACE` and "
             "`MACEField`), the in-evaluator MH-0 bundle "
             "(`foundation-in-evaluator` for `MACELES`), or the MH-1 bundle "
-            "(`mh1-bundle` for `MACE_Nonlinear` and two-layer `MACE_Polar`). "
+            "(`mh1-bundle` for `MACE_Nonlinear` and `MACE_Polar`). "
             "`MACEField` batches share the calculator's electric field and "
             "publish `node_energy` plus per-structure `polarization` when "
             "requested; `MACELES` publishes `les_energy`, `mace_les_energy`, "
@@ -1183,8 +1179,10 @@ def render_matrix(entries: Sequence | None = None) -> str:
             "`Pipeline(..., use_tiled_execution=True)` selects the same "
             "MH1 mode. The tile estimate covers both layers' tile buffers. "
             "Full-graph state and lazy host mirrors are accounted separately. "
-            "The Python reference walk and the mounted Polar transaction "
-            "refuse the flag."
+            "The Python reference walk refuses the flag. Staged Polar S and M "
+            "can tile the native node programs with legacy layer zero. The "
+            "graph, retained features and long-range workspace remain global. "
+            "The three-layer reverse requires untiled execution."
         ),
         (
             "`Symmetrix(..., execution_pipeline='staged', "
@@ -1226,7 +1224,7 @@ def render_matrix(entries: Sequence | None = None) -> str:
             "`single_layer_workspace_receiver_limit`; no public calculator "
             "parameter sets it, and the walk refuses a tile size that "
             "differs from it. Refused by name: field "
-            "coupling, MACELES, single-layer alchemical, MH-1, MACE_Polar, "
+            "coupling, MACELES, single-layer alchemical, "
             "execution parameter "
             "gradients, a bound execution observer, adjoint reuse, "
             '`execution_staged={"deterministic": True}`, and a three-interaction '
@@ -1476,7 +1474,7 @@ def render_matrix(entries: Sequence | None = None) -> str:
         "",
         (
             "`execution_stage_pipeline staged` is admitted on host CPU, HIP, "
-            "and CUDA builds for MH0, MH1, and two-layer `MACE_Polar`, with "
+            "and CUDA builds for MH0, MH1, and `MACE_Polar`, with "
             "the device stage target derived from the loaded device's "
             "architecture. For `MACE_Polar` (`symmetrix/mace/polar/kk` for "
             "FP64 and `symmetrix/mace/polar/float32/kk` for FP32), staged "

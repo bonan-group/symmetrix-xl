@@ -103,7 +103,7 @@ already implements: `MACE` (two- and one-layer) and a two-layer `MACEField`
 use the foundation cursor; `MACELES` installs the foundation bundle in the
 evaluator and keeps its LES terms native; `MACE_Nonlinear` uses the MH1 stage
 set, and `MACE_Polar` mounts that same stage set (`polar-mh1-backbone-bundle`,
-two-layer contracts only): the staged target follows the loaded device, so a
+one to three interactions): the staged target follows the loaded device, so a
 polar staged request runs on host, CUDA, and the qualified HIP gfx targets, and
 a HIP architecture outside the qualified set is refused by name, with no
 whole-module fallback. A one-layer `MACEField` is refused too (no single-layer
@@ -256,11 +256,14 @@ MH-0 tiled plan `foundation-pipeline-v3-tiled` on host and device. It
 defaults to `False`, does not force the whole-module planner to select a
 tiled plan, and is refused by name where no tiled plan is served.
 
-On staged `MACE_Nonlinear`, `use_tiled_execution=True` selects the native
+On staged `MACE_Nonlinear` and `MACE_Polar`, `use_tiled_execution=True` selects the native
 MH1 node grid. Pass `execution_staged={"tile_rows": 128}` to pin a row
 count. Zero selects automatically. The forward and reverse share one grid.
-The flag conflicts with an explicit `tile_mode="untiled"`, the Python
-reference walk and the mounted Polar transaction. For MH1, `Pipeline`
+The flag conflicts with an explicit `tile_mode="untiled"` and the Python
+reference walk. The three-layer reverse fold requires untiled execution.
+Polar uses the legacy layer-zero kernels for tiles. Tiling limits node-program
+scratch while the graph, retained features, Polar update state, and FFT grids
+remain global to the evaluation. For two-layer MH1, `Pipeline`
 also accepts the flag with `staged={"tile_rows": 128}`. Foundation cursors
 use the calculator's fixed-workspace plan instead.
 
@@ -496,10 +499,13 @@ energy, free energy, forces, stress, and dipole. Retained features, product
 seeds, electrostatic tables, and adjoints remain native and device-resident.
 Explicit Polar-only options are rejected for other model families.
 
-`polar_electrostatics="auto"` uses exact real space for a fully non-periodic
-single system and direct reciprocal space when any PBC axis is true. Explicit
-`realspace`, `periodic`, and `direct_reciprocal` requests are available for
-validation; `pme` is recognized but rejected because PME/PPPM is deferred. The
+`polar_electrostatics="auto"` uses real space for an isolated system and
+direct reciprocal space for partial periodicity. For full periodicity it can
+select PME at the 40 million atom-mode threshold on a supported build.
+Use `polar_electrostatics="pme"` with `polar_pme_mesh=(64, 64, 64)` and
+`polar_pme_order=6` to pin the mesh and order on OpenMP or CUDA with an
+enabled FFT provider. The calculator reports its selection through
+`polar_electrostatics_diagnostics["resolved_solver"]`. The
 exported JSON carries no solver or reverse-strategy selection. FP32 and FP64 E,
 EF, EFS, and dipole are qualified on CPU and CUDA for the released M
 checkpoint; isolated public stress is exactly zero. Mixed-system batches are
@@ -508,7 +514,7 @@ not supported.
 Checkpoint extraction may require Python and upstream MACE. Evaluating an
 exported MACE Polar JSON is owned by the native family evaluator; the Python
 calculator is only an ASE adapter. The same native transaction is available to
-the compact C++ consumer and the qualified one-rank/full-system LAMMPS pair
+the compact C++ consumer and the LAMMPS pair
 style described in {doc}`/user/lammps`.
 
 With a positive `neighbor_skin`, fully periodic `direct` Kokkos calculations
@@ -884,7 +890,7 @@ with no alias.
   `policy_cell` are admission knobs of the staged bundle and have no
   calculator keyword of their own.
 - `mace_nonlinear` — the MH-1 cursor family declared by `MACE_Nonlinear` and
-  mounted by two-layer `MACE_Polar`: `pipeline_walk`, `node_state_policy`,
+  mounted by `MACE_Polar`: `pipeline_walk`, `node_state_policy`,
   `node_arena_policy`, `tile_mode`, `tile_rows`, `l0_route`,
   `scratch_budget_bytes`.
 

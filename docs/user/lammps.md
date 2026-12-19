@@ -267,12 +267,13 @@ invoke the public ordinary MACE evaluator. The FP32 spelling is
 `symmetrix/mace/polar/float32/kk`; LAMMPS may append `/kk` when launched with
 `-sf kk`.
 
-The qualified deployment is deliberately narrow: exactly one MPI rank must own
-the complete system. Domain decomposition, ghost-owned model atoms,
-`pair_style hybrid`, per-atom energy, and per-atom virial are rejected before
-model evaluation. The distributed Polar LAMMPS path remains a future delivery.
-The pair style returns energy, forces, and the global virial; it does not expose
-the model dipole as a LAMMPS output. The atom-type map must cover every LAMMPS
+By default, exactly one MPI rank owns the complete system. For distributed
+PME, use `mpi_message_passing` on two or more ranks, `newton on`, a fully
+periodic box, and explicit `polar_electrostatics pme`. Every rank must retain
+at least one owned atom. The FFT uses slab and pencil decomposition with
+host-staged MPI. The pair style returns energy, forces, and global virial.
+Use `polar_dipole yes` to log the global dipole. Hybrid use and per-atom
+energy or virial are unsupported. The atom-type map must cover every LAMMPS
 type, the model must be `MACE_Polar`, and the global atom count must fit the
 native flattened-index capacity.
 
@@ -309,12 +310,14 @@ The LAMMPS log reports
 `MACE Polar JIT executed N/N product layers` after a generated evaluation.
 
 Backbone artifact selection is independent of the electrostatic solver. The
-JSON remains solver-neutral: `polar_electrostatics auto` chooses real space
-only when all three PBC flags are false and direct reciprocal space when any
-axis is periodic. Explicit `realspace`, `periodic`, and `direct_reciprocal`
-requests are available for validation. Forced `pme` is available only for fully
-three-dimensional periodic input on qualified CUDA builds with an FFT provider;
-LAMMPS consumers and other backends continue to use direct reciprocal space.
+JSON remains solver-neutral. On one rank, `polar_electrostatics auto` chooses
+real space for isolated systems, direct reciprocal space for partial PBC,
+and PME for fully periodic systems at the 40 million atom-mode threshold
+when the provider and backend support it. Build with `--particle-mesh on`
+for FFTW on OpenMP or cuFFT on CUDA. Explicit PME accepts
+`polar_pme_mesh NX NY NZ` (default 64 on each axis) and
+`polar_pme_order N` (2–6, default 6). Each extent must cover the order.
+Use `execution_stage_pipeline staged` for the MH-1 backbone of S, M or L.
 
 This native Polar electrostatics is independent of LAMMPS `kspace_style`.
 Enabling the `KSPACE` package or selecting LAMMPS PPPM does not provide the

@@ -42,20 +42,13 @@ Polar's staged route mounts the MH-1 stage set unchanged and admits the
 targets the polar evaluator admits (host, CUDA, and HIP today); there is no
 separate staged-target flag on the declaration.
 
-For MACE-POLAR-1, use the staged calculator with a two-interaction M
-export carrying the product trees for both layers. Use
-`execution_pipeline="whole-module"` for S and L. The MH1 v3 packet and stage
-codes reserve exactly two layers. The readout combines a linear first head
-and a nonlinear second head. The reverse walk merges the upper product seed,
-folds once into the lower layer, then merges the lower product seed.
-
-S needs one linear head and no interlayer fold. L needs two linear heads,
-a final nonlinear bias head and two folds. Each fold must finish before
-merging the receiving layer's polar seed or the reverse loses a force and
-stress contribution. Supporting either depth requires a versioned packet
-and sequence with matching renderers, product trees, workspace extents
-and seed checkpoints. Changing the admission count alone would leave the
-stage codes and adjoint storage inconsistent.
+The MACE-POLAR-1 staged calculator selects the backbone packet by depth.
+M keeps sequence v3. S and L use sequence v4 with one and three interactions
+respectively. S has one linear head and no interlayer fold. L has two linear
+heads and a nonlinear bias head. Each reverse fold must finish before the
+receiving layer merges its Polar seed. The calculator drives this native
+transaction directly. The Python lockstep session has no Polar route.
+The three-layer fold currently requires untiled execution.
 
 A released MH1 evaluation export must select head `omat_pbe`, retain all 89
 elements and ZBL, and use 1024 radial spline points. Generalized test models and

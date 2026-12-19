@@ -58,9 +58,12 @@ Convert an old artifact by re-exporting the checkpoint with
 `symmetrix_extract_mace`; compact is the only radial format.
 
 `MACE_Nonlinear` models, including MACE-MH-1, run on
-`pair_style symmetrix/mace/kk` in `no_domain_decomposition` mode (single MPI
-rank). The whole-module monolith is the default execution owner for both
-families; staged execution is an explicit opt-in through
+`pair_style symmetrix/mace/kk` in `no_domain_decomposition` mode on one MPI rank.
+For CPU or CUDA domain decomposition, select `mpi_message_passing` with
+`newton on` and a full neighbor list. Each rank evaluates owned receivers,
+exchanges hidden features after intermediate layers, and returns summed ghost
+adjoints to their owners before reversing the preceding layer. The portable
+whole-module route is the default. Staged execution is an explicit opt-in through
 `execution_stage_pipeline staged`. The pair style derives the stage set
 natively from the model and the high-level target policy and resolves it stage
 by stage, in this order:
@@ -260,7 +263,7 @@ derives its stage target from the loaded device and surfaces any build or run
 failure, and no host, whole-module, or other-device fallback is taken.
 `MACE_Polar` is a separate model family with its own pair style
 (`symmetrix/mace/polar/kk` and `symmetrix/mace/polar/float32/kk`) and native
-whole-model evaluator; two-layer `MACE_Polar` models also admit
+whole-model evaluator; `MACE_Polar` models with one to three interactions also admit
 `execution_stage_pipeline staged` to mount the MH-1 backbone stage set while
 keeping the global polar chain native (see [MACE Polar](#mace-polar)).
 
@@ -308,10 +311,9 @@ instead of summing partial boxes.
 ### MACE Polar
 
 Use `symmetrix/mace/polar/kk` for FP64 or
-`symmetrix/mace/polar/float32/kk` for FP32. The current pair style is qualified
-only when exactly one MPI rank owns the complete system. It rejects domain
-decomposition, hybrid use, per-atom energy, and per-atom virial before model
-evaluation; distributed Polar LAMMPS is not implemented.
+`symmetrix/mace/polar/float32/kk` for FP32. By default, exactly one MPI rank owns the complete system.
+For domain decomposition, select `mpi_message_passing` explicitly.
+Hybrid use, per-atom energy, and per-atom virial remain unsupported.
 The type map must cover every LAMMPS type, the model must be `MACE_Polar`, and
 the complete-system atom count must fit the native flattened-index capacity.
 
@@ -349,11 +351,33 @@ Artifact selection does not change `polar_electrostatics`. The pair style
 returns energy, forces, and global virial. Use `polar_dipole yes` to log the
 three model dipole components per evaluation for validation.
 
+#### Distributed Polar PME
+
+Use a fully periodic box and at least two ranks. Each rank needs at least one
+owned atom throughout the run. The mesh needs at least one x slab and one
+frequency pencil per rank. Leave whole-module JIT artifacts unset.
+
+```text
+newton on
+pair_style symmetrix/mace/polar/float32/kk mpi_message_passing &
+           execution_stage_pipeline staged polar_electrostatics pme &
+           polar_pme_mesh 64 64 64 polar_pme_order 6
+pair_coeff * * /absolute/path/MACE-POLAR-1-M.json H O
+```
+
+Each rank passes only owned rows to the Polar heads. The forward and reverse
+passes reduce charge, spin, and field contributions across the communicator.
+The FFT uses x slabs and frequency pencils with host-staged MPI transposes.
+Spreading and gathering still allocate complete grids per rank. Increasing
+the rank count does not divide those allocations. LAMMPS sums the partial
+energies and virials and returns ghost forces through Newton communication.
+`auto` and direct reciprocal are single-rank choices.
+
 #### Staged MACE Polar backbone
 
 `execution_stage_pipeline whole-module` is the default and preserves the
-whole-model behavior above when omitted. Two-layer `MACE_Polar` models that
-carry `native_tree_stage` (such as `MACE-POLAR-1-M`) also admit explicit staged
+whole-model behavior above when omitted. Polar S, M, and L exports that
+carry `native_tree_stage` for each interaction also admit explicit staged
 backbone execution through `execution_stage_pipeline staged` in both FP64
 (`symmetrix/mace/polar/kk`) and FP32 (`symmetrix/mace/polar/float32/kk`):
 
@@ -365,7 +389,7 @@ pair_style symmetrix/mace/polar/float32/kk &
 pair_coeff * * /absolute/path/MACE-POLAR-1-M.json H O
 ```
 
-The pair style derives and resolves the 17-stage MH-1 backbone set
+The pair style derives and resolves the 9-, 17-, or 25-stage MH-1 backbone set
 (`polar-mh1-backbone-bundle`, matching ASE
 `Symmetrix(..., execution_pipeline="staged")`) natively in the same precision
 and backend target as the pair style (`host` on CPU, `sm_<arch>` on CUDA with
@@ -379,18 +403,13 @@ transaction. It supports `stage_prepare_request <path>`, repeatable
 Unsupported combinations fail closed without falling back to whole-module
 execution:
 
-- Single-layer (`MACE-POLAR-1-S`) and three-layer (`MACE-POLAR-1-L`) models
-  refuse `execution_stage_pipeline staged` by name because the MH-1 v3 stage
-  packet has two layer slots; keep `execution_stage_pipeline whole-module` for
-  those topologies.
 - `execution_stage_pipeline staged` cannot be combined with
   `jit_host_artifact`, `jit_device_artifact`, or `jit_product_artifact`.
 - `stage_prepare_request`, `stage_package_root`, and `stage_compile_on_miss`
   require `execution_stage_pipeline staged`, and a `stage_prepare_request`
   document whose `target` or `precision` disagrees with the pair style is
   refused.
-- Multi-rank MPI domain decomposition remains unsupported for Polar, and a
-  cache/package miss under `stage_compile_on_miss no` or `package-only` aborts
+- A cache/package miss under `stage_compile_on_miss no` or `package-only` aborts
   `pair_coeff` without compiling or falling back.
 
 After the first staged evaluation the log reports
