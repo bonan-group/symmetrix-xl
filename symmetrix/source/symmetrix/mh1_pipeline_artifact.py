@@ -146,8 +146,6 @@ def _hip_device_policy_for_precision(options, precision):
 def _stage_model_identity(model_data: Mapping, spec) -> dict:
     """Return only the model data that this stage's rendered source reads."""
 
-    from .mh1_pipeline_topology import LAYER_COUNT
-
     identity: dict = {}
     model_wide = spec.kind == "readout"
     for key in _STAGE_SOURCE_KEYS[spec.kind]:
@@ -155,7 +153,7 @@ def _stage_model_identity(model_data: Mapping, spec) -> dict:
         # The readout is ONE model-wide artifact covering both layers
         # (Ruling 3): its identity keeps the whole per-layer list instead of
         # slicing to the slot's layer (which is 0 by sequence declaration).
-        if not model_wide and isinstance(value, list) and len(value) == LAYER_COUNT:
+        if not model_wide and isinstance(value, list):
             identity[key] = value[spec.layer]
         else:
             identity[key] = value
@@ -196,7 +194,7 @@ def mh1_stage_fingerprint(
         raise ValueError(
             f"MH1 stage precision must be float32 or float64; got {precision!r}"
         )
-    spec = get_stage_spec(stage)
+    spec = get_stage_spec(stage, len(model_data["interactions"]))
     if variant not in spec.variants:
         raise ValueError(
             f"MH1 stage {stage} does not support variant {variant!r}; "
@@ -309,7 +307,7 @@ def prepare_mh1_pipeline_stage_artifact(
                 f"production cache root {production} (resolved from the "
                 f"request: {resolved}); pass a private cache_root"
             )
-    spec = get_stage_spec(stage)
+    spec = get_stage_spec(stage, len(model_data["interactions"]))
     if variant is None:
         variant = spec.variants[0]
     artifact_id = f"{stage}:{variant}"
@@ -348,6 +346,8 @@ def prepare_mh1_pipeline_stage_artifact(
     native._stage_source_identity(source)
     build = {
         **dict(STAGE_BUILD),
+        "pipeline": spec.abi,
+        "sequence": mh1_pipeline_sequence_version(len(model_data["interactions"])),
         "precision": precision,
         "request": dict(fingerprint["payload"]),
         "jit_generation_version": native._required_jit_generation_version(),
@@ -402,7 +402,7 @@ def prepare_mh1_pipeline_stage_artifact(
         )
         result = prepare_jit_artifact(
             source,
-            abi=dict(STAGE_ABI),
+            abi={"tag": spec.abi, "version": spec.abi_version},
             build=build,
             source_content_sha256=native_digest,
             cache_root=cache_root,
@@ -420,7 +420,7 @@ def prepare_mh1_pipeline_stage_artifact(
         )
         result = prepare_nvrtc_jit_artifact(
             source,
-            abi=dict(STAGE_ABI),
+            abi={"tag": spec.abi, "version": spec.abi_version},
             build=build,
             compute_capability=device_target,
             target=device_target,
@@ -433,7 +433,7 @@ def prepare_mh1_pipeline_stage_artifact(
         device_target = target_environment(evaluator, target)[1]
         result = prepare_hiprtc_jit_artifact(
             source,
-            abi=dict(STAGE_ABI),
+            abi={"tag": spec.abi, "version": spec.abi_version},
             build=build,
             target=device_target,
             hiprtc_options=tuple(_hip_device_policy_for_precision((), precision)),

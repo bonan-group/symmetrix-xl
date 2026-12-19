@@ -2712,6 +2712,15 @@ class Symmetrix(Calculator):
         backend = _policy_backend_key(True)
 
         if family in ("MACE_Nonlinear", "MACE_Polar"):
+            if (
+                family == "MACE_Nonlinear"
+                and self.mh1_pipeline_walk == _MH1_WALK_PYTHON
+                and len(model_data["interactions"]) != 2
+            ):
+                raise PolicyAdmissionError(
+                    "The Python reference walk requires two MH1 interactions. "
+                    "Use the native staged walk for one or three interactions."
+                )
             if family == "MACE_Polar" and self.execution_mh1_tile_mode == "tiled":
                 if self.mh1_pipeline_walk != _MH1_WALK_NATIVE:
                     raise ValueError("Tiled Polar requires the native MH1 walk")
@@ -6527,13 +6536,14 @@ class Symmetrix(Calculator):
             self.staged_recipe,
             len(prepared["stages"]),
         )
-        # A mounted family keeps its own route: the bundle is its backbone's
-        # stage set, and its own native transaction consumes it, so the MH-1
-        # compute dispatch stays off and nothing about its default changes.
-        self._mh1_pipeline_active = (
-            self._native_model_type not in _STAGE_BUNDLE_MOUNTED_FAMILIES
+        # The lockstep cursor exposes two layers. Other depths are owned
+        # directly by the native evaluator, as is the Polar transaction.
+        self._polar_pipeline_active = (
+            self._native_model_type in _STAGE_BUNDLE_MOUNTED_FAMILIES
         )
-        self._polar_pipeline_active = not self._mh1_pipeline_active
+        self._mh1_pipeline_active = (
+            not self._polar_pipeline_active and packet_extents["layers"] == 2
+        )
         self._mh1_pipeline_records = prepared["stages"]
         self._mh1_pipeline_model_data = model_data
         self._mh1_pipeline_target = target
@@ -6553,13 +6563,9 @@ class Symmetrix(Calculator):
         )
         self._mh1_pipeline_packet_extents = packet_extents
         self._retire_mh1_session()
-        if self._native_model_type in _STAGE_BUNDLE_MOUNTED_FAMILIES:
-            # A derived family mounts this bundle as its backbone's stages and
-            # drives the walk from its own native transaction, so no Python
-            # walk preparation or driver belongs on this route: the native
-            # composition derives every width from the loaded bundle. The
-            # selection is still explicit, and a missing bundle has already
-            # failed above.
+        if not self._mh1_pipeline_active:
+            # Native staged execution requires the loaded bundle. No Python
+            # reference walk or cursor session is involved on these paths.
             self.evaluator.set_mh1_pipeline_walk(_MH1_WALK_NATIVE)
             if self.execution_mh1_tile_mode == "tiled":
                 self.evaluator._configure_mh1_walk_tiling(

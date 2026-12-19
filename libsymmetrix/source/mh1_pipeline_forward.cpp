@@ -967,7 +967,9 @@ void execute_mh1_pipeline_forward_layer_probe(
     const std::size_t nodes = graph.num_nodes;
     const std::size_t message_dim = widths.messages;
     const std::size_t up_dim = widths.up;
-    const Scalar* layer_input = payload.layers[layer - 1].node_program.device_data();
+    const Scalar* layer_input = layer == 1
+        ? payload.layers[0].node_program.device_data()
+        : payload.layers[layer].embeddings.device_data();
     // Sized only when the probe actually runs (once per bundle/artifact
     // generation) and released once it passes: the buffer is not part of a
     // steady-state evaluation's retained memory.

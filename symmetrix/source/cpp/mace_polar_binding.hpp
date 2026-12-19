@@ -137,9 +137,6 @@ template<typename Evaluator>
 void bind_polar_graph_inputs(py::class_<Evaluator>& evaluator)
 {
     evaluator
-        .def("_configure_mh1_walk_tiling",
-            &Evaluator::configure_mh1_walk_tiling,
-            py::arg("rows"),py::arg("node_state_policy"))
         .def("set_polar_graph_inputs",
             [] (Evaluator& self,const double total_charge,
                 const double total_spin,const double fermi_level,

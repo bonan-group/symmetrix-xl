@@ -1139,7 +1139,9 @@ extern "C" void symmetrix_mh1_readout(const SymmetrixMh1ReadoutArgsV2* args)
                     z[h] += x[i] * weights[(l*C+i)*H+h];
         }
         for (int h=0; h<H; ++h) {
-            Scalar sig = Scalar(1) / (Scalar(1) + expf(-z[h]));
+            const Scalar exponent = expf(-z[h]);
+            const Scalar sig = exponent <= Scalar(1.0e38f)
+                ? Scalar(1) / (Scalar(1) + exponent) : Scalar(0);
             act[h] = scale * z[h] * sig;
             derivative[h] = scale * sig * (Scalar(1) + z[h] * (Scalar(1)-sig));
             dz[h] = mid ? Scalar(0) : last[h];
@@ -1149,7 +1151,9 @@ extern "C" void symmetrix_mh1_readout(const SymmetrixMh1ReadoutArgsV2* args)
                 Scalar value = bmid[j];
                 for (int h=0; h<H; ++h)
                     value += act[h] * wmid[h*H+j];
-                const Scalar sig = Scalar(1) / (Scalar(1) + expf(-value));
+                const Scalar exponent = expf(-value);
+                const Scalar sig = exponent <= Scalar(1.0e38f)
+                    ? Scalar(1) / (Scalar(1) + exponent) : Scalar(0);
                 energy += last[j] * scale * value * sig;
                 const Scalar g = last[j] * scale * sig * (Scalar(1)+value*(Scalar(1)-sig));
                 for (int h=0; h<H; ++h)

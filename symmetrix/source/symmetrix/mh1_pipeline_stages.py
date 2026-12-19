@@ -714,7 +714,7 @@ def stage_topology(
     """
 
     slot = _slot(stage, (packet_topology or {}).get("layers", 2))
-    family = stage_family(stage)
+    family = slot["kind"] if slot["kind"] in _CPP_RENDERER else None
     if family is None:
         raise ValueError(
             f"MH1 stage {stage!r} has kind {slot['kind']!r}, whose stage "
@@ -902,7 +902,7 @@ def _stage_symbols(
         "layer": spec.layer,
         "direction": spec.direction,
         "stage_code": spec.stage_code,
-        "sequence": mh1_pipeline_sequence_version(),
+        "sequence": mh1_pipeline_sequence_version(topology.get("layers", LAYER_COUNT)),
         "variant": variant,
         "entry_points": list(spec.entry_points),
         "target": target,
@@ -988,7 +988,7 @@ def _interaction_render_payload(model_data: Any, layer: int) -> dict[str, Any]:
         normalize_execution_mh1_v4_contract(contract)
     )
     return {
-        "identity": MH1_PIPELINE_ABI_TAG,
+        "identity": mh1_pipeline_identity(len(model_data["interactions"])),
         "layer": int(layer),
         "interaction": projected["interactions"][layer],
     }
@@ -1123,7 +1123,7 @@ def _node_program_render_payload(
         },
     }
     payload = {
-        "identity": MH1_PIPELINE_ABI_TAG,
+        "identity": mh1_pipeline_identity(len(model_data["interactions"])),
         "layer": int(layer),
         "node_program": {
             "linears": linears,
@@ -1158,7 +1158,7 @@ def _readout_render_payload(model_data: Any) -> dict[str, Any]:
     contract = normalize_execution_mh1_v4_contract(model_execution_contract(model_data))
     layers = contract["node_program"]["layers"]
     return {
-        "identity": MH1_PIPELINE_ABI_TAG,
+        "identity": mh1_pipeline_identity(len(model_data["interactions"])),
         "layer_count": len(layers),
         # M2.2's composed readout tables are indexed by the exported species
         # row (`B[species]`); the payload carries the exported species count
@@ -1291,7 +1291,9 @@ def _stage_source_identity(
                     "abi_version": spec.abi_version,
                     "entry_points": list(spec.entry_points),
                     "topology": topology,
-                    "sequence_version": mh1_pipeline_sequence_version(),
+                    "sequence_version": mh1_pipeline_sequence_version(
+                        topology.get("layers", LAYER_COUNT)
+                    ),
                     "precision": precision,
                 }
             ),

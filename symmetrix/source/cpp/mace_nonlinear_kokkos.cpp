@@ -1696,6 +1696,9 @@ py::class_<Evaluator> bind_mace_nonlinear_kokkos_evaluator(
         .def_property_readonly(
             "mh1_pipeline_module_count",
             &Evaluator::mh1_pipeline_module_count)
+        .def("_configure_mh1_walk_tiling",
+            &Evaluator::configure_mh1_walk_tiling,
+            py::arg("rows"),py::arg("node_state_policy"))
         .def(
             "set_mh1_pipeline_walk",
             &Evaluator::set_mh1_pipeline_walk,

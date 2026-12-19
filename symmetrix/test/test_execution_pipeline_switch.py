@@ -1465,3 +1465,38 @@ def test_execution_deterministic_admits_the_parameter_gradient_replay(model_path
         np.testing.assert_array_equal(samples[1][2], first[2])
     finally:
         staged.evaluator = None
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+@pytest.mark.parametrize("depth", [1, 3])
+def test_variable_depth_mh1_native_calculator(depth, dtype, tmp_path):
+    from test_mh1 import _make_generalized_mh1
+
+    _, model = _make_generalized_mh1(MH1_SHAPE, num_interactions=depth)
+    path = _write_model(tmp_path, "mh1", model)
+    atoms = Atoms(
+        "SiH2",
+        positions=[[0.2, 0.0, 0.0], [1.3, 0.2, 0.1], [0.3, 1.6, 0.4]],
+        cell=[6.0, 6.0, 6.0],
+        pbc=True,
+    )
+    properties = ["energy", "forces", "stress"]
+    options = {"dtype": dtype, "streamed_edges": "direct"}
+    whole = Symmetrix(str(path), **options, execution_pipeline="whole-module")
+    staged = Symmetrix(str(path), **options, execution_pipeline="staged")
+    assert staged.evaluator.mh1_pipeline_bundle_ready
+    assert staged.evaluator.mh1_pipeline_walk == "native"
+    for _ in range(2):
+        staged.calculate(atoms, properties=properties)
+        whole.calculate(atoms, properties=properties)
+        for name in properties:
+            np.testing.assert_allclose(
+                staged.results[name],
+                whole.results[name],
+                atol=5e-4 if dtype == "float32" else 2e-8,
+                rtol=5e-4 if dtype == "float32" else 2e-8,
+                equal_nan=False,
+                err_msg=name,
+            )
+        atoms.positions[1, 0] += 0.02
+    assert staged.evaluator.mh1_walk_evaluation_count == 2

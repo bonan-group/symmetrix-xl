@@ -5188,16 +5188,10 @@ void OperatorModule::launch_mh1_stage(
             || !args.layer_output_adjoint[layer], "readout");
     require_mh1_storage(!args.node_energies, "readout");
     require_mh1_storage(!args.node_species, "readout");
-    // Keep a single block for an empty graph.
-    const std::int64_t readout_blocks =
-        args.num_nodes > 0
-        ? (args.num_nodes + mh1_readout_nodes_per_block - 1)
-            / mh1_readout_nodes_per_block
-        : 1;
-    (void)stream;
+    // Each V2 worker owns a node, including its nonlinear temporary
+    // arrays. Limit block size so the FP64 tail can use a full register file.
     dispatch_mh1_launch<void (*)(const SymmetrixMh1ReadoutArgsV2*)>(
-        *state_, args, args.num_nodes, "readout", stream, mh1_readout_threads,
-        readout_blocks);
+        *state_, args, args.num_nodes, "readout", stream, 128);
 }
 
 void OperatorModule::launch_mh1_up_interlude(

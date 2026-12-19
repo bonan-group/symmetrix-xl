@@ -148,6 +148,15 @@ class Pipeline:
             model, model_data=model_data
         )
         self._route = artifacts.resolve_route(self._model_data)
+        if (
+            self._route.cursor_family == "mh1"
+            and len(self._model_data["interactions"]) != 2
+        ):
+            raise ValueError(
+                "MH1 lockstep Pipeline sessions require two interactions. "
+                "Use Symmetrix(execution_pipeline='staged') for the native "
+                "one- or three-interaction transaction."
+            )
         if mh0_state_policy is not None and self._route.cursor_family == "mh1":
             raise ValueError(
                 "mh0_state_policy applies to the MH-0 foundation routes; the "
