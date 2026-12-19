@@ -905,9 +905,9 @@ std::int64_t plan_spatial_tile_atoms(
     const std::size_t memory_budget_bytes,
     const std::int64_t default_auto_tile_atoms)
 {
-    if (num_layers != 1 && num_layers != 2)
+    if (num_layers < 1 || num_layers > SpatialTileGraph::kMaxLayers)
         throw std::invalid_argument(
-            "tile-v4 tile planner supports 1-layer and 2-layer models only.");
+            "tile-v4 tile planner supports 1-, 2-, and 3-layer models only.");
     if (requested_tile_atoms < 0)
         throw std::invalid_argument(
             "tile-v4 tile_atoms must be non-negative (0 selects automatic planning).");
@@ -926,9 +926,10 @@ std::int64_t plan_spatial_tile_atoms(
     const double r_cut = cell_list.cutoff;
     const auto estimate_tile_bytes = [&](const std::int64_t tile_atoms) -> double {
         double active_nodes = static_cast<double>(tile_atoms);
-        if (num_layers == 2) {
+        if (num_layers > 1) {
             const double side = std::cbrt(active_nodes / rho);
-            const double expanded = side + 2.0 * r_cut;
+            const double expanded =
+                side + 2.0 * static_cast<double>(num_layers - 1) * r_cut;
             const double halo_estimate = rho * expanded * expanded * expanded;
             active_nodes = std::min(
                 static_cast<double>(num_atoms),
@@ -1040,15 +1041,19 @@ void build_spatial_tile_graph(
     const bool record_shifts,
     const bool allow_parallel)
 {
-    if (num_layers != 1 && num_layers != 2)
+    if (num_layers < 1 || num_layers > SpatialTileGraph::kMaxLayers)
         throw std::invalid_argument(
-            "tile-v4 tile builder supports 1-layer and 2-layer models only.");
+            "tile-v4 tile builder supports 1-, 2-, and 3-layer models only.");
+    out.num_layers = num_layers;
     out.num_owned = 0;
     out.num_active = 0;
     out.num_features = 0;
     out.num_owned_edges = 0;
     out.num_total_edges = 0;
     out.has_shifts = record_shifts;
+    out.shell_offsets.fill(0);
+    out.layer_active_nodes.fill(0);
+    out.layer_edge_counts.fill(0);
     out.local_to_global.clear();
     out.node_types.clear();
     out.feature_types.clear();
@@ -1072,28 +1077,41 @@ void build_spatial_tile_graph(
     const std::uint32_t tile_stamp = scratch.next_stamp();
     const int* const atom_types = cell_list.atom_types.data();
 
-    // 1. Owned atoms sorted stably by species so rows [0, num_owned) form
-    //    contiguous species groups and row == local_node.
-    scratch.owned_sorted.assign(owned_atoms.begin(), owned_atoms.end());
-    std::sort(
-        scratch.owned_sorted.begin(), scratch.owned_sorted.end(),
-        [atom_types](const int left, const int right) {
-            const int lt = atom_types[static_cast<std::size_t>(left)];
-            const int rt = atom_types[static_cast<std::size_t>(right)];
-            if (lt != rt)
-                return lt < rt;
-            return left < right;
-        });
+    const auto sort_by_species_then_id = [atom_types](std::vector<int>& atoms) {
+        std::sort(
+            atoms.begin(), atoms.end(),
+            [atom_types](const int left, const int right) {
+                const int lt = atom_types[static_cast<std::size_t>(left)];
+                const int rt = atom_types[static_cast<std::size_t>(right)];
+                if (lt != rt)
+                    return lt < rt;
+                return left < right;
+            });
+    };
 
-    const int num_owned = static_cast<int>(scratch.owned_sorted.size());
+    for (int s = 0; s < SpatialTileGraph::kMaxLayers; ++s) {
+        scratch.shell_globals[static_cast<std::size_t>(s)].clear();
+        scratch.shell_degrees[static_cast<std::size_t>(s)].clear();
+        scratch.shell_edges[static_cast<std::size_t>(s)].clear();
+    }
+
+    // Shell 0: owned atoms sorted stably by (species, global_id).
+    auto& owned_sorted = scratch.shell_globals[0];
+    owned_sorted.assign(owned_atoms.begin(), owned_atoms.end());
+    sort_by_species_then_id(owned_sorted);
+
+    const int num_owned = static_cast<int>(owned_sorted.size());
     const std::size_t num_owned_sz = static_cast<std::size_t>(num_owned);
-    out.local_to_global.reserve(num_owned_sz * (num_layers == 2 ? 4u : 2u));
+    const std::size_t reserve_factor =
+        num_layers == 1 ? 2u : (num_layers == 2 ? 4u : 8u);
+    out.local_to_global.reserve(num_owned_sz * reserve_factor);
     for (int i = 0; i < num_owned; ++i) {
-        const int g = scratch.owned_sorted[static_cast<std::size_t>(i)];
+        const int g = owned_sorted[static_cast<std::size_t>(i)];
         scratch.stamp[static_cast<std::size_t>(g)] = tile_stamp;
         scratch.local_id[static_cast<std::size_t>(g)] = i;
         out.local_to_global.push_back(g);
     }
+    out.shell_offsets[0] = num_owned;
 
     auto& pool = host_pool();
     const std::size_t max_threads = allow_parallel ? pool.num_threads() : 1u;
@@ -1165,60 +1183,78 @@ void build_spatial_tile_graph(
         });
     };
 
-    // 2. Collect 1-hop edges for owned atoms and discover unique 1-hop halo atoms.
-    collect_edges_parallel(
-        scratch.owned_sorted, scratch.owned_degrees, scratch.owned_edges);
-    scratch.halo1_globals.clear();
-    for (const RawEdge& e : scratch.owned_edges) {
-        const std::size_t g = static_cast<std::size_t>(e.source_global);
-        if (scratch.stamp[g] != tile_stamp) {
-            scratch.stamp[g] = tile_stamp;
-            scratch.halo1_globals.push_back(e.source_global);
-        }
-    }
+    // Expand T shells:
+    //   s = 0..T-1 are active receiver shells S_s;
+    //   neighbors of S_s not yet stamped enter shell S_{s+1}.
+    //   Inner shells S_1..S_{T-1} are sorted by (species, global_id) so each
+    //   shell forms exact species-contiguous row groups. The outer shell S_T
+    //   serves as layer-0 feature sources only.
+    std::array<std::size_t, SpatialTileGraph::kMaxLayers> cumulative_shell_edges{};
+    std::size_t running_edges = 0;
+    for (int s = 0; s < num_layers; ++s) {
+        const std::size_t us = static_cast<std::size_t>(s);
+        const auto& current_shell = scratch.shell_globals[us];
+        auto& current_degrees = scratch.shell_degrees[us];
+        auto& current_edges = scratch.shell_edges[us];
+        if (!current_shell.empty())
+            collect_edges_parallel(current_shell, current_degrees, current_edges);
+        running_edges += current_edges.size();
+        cumulative_shell_edges[us] = running_edges;
 
-    // Sort 1-hop halo atoms by species so in 2-layer models rows
-    // [num_owned, num_active) also form contiguous species groups.
-    std::sort(
-        scratch.halo1_globals.begin(), scratch.halo1_globals.end(),
-        [atom_types](const int left, const int right) {
-            const int lt = atom_types[static_cast<std::size_t>(left)];
-            const int rt = atom_types[static_cast<std::size_t>(right)];
-            if (lt != rt)
-                return lt < rt;
-            return left < right;
-        });
-
-    const int num_halo1 = static_cast<int>(scratch.halo1_globals.size());
-    for (int h = 0; h < num_halo1; ++h) {
-        const int g = scratch.halo1_globals[static_cast<std::size_t>(h)];
-        scratch.local_id[static_cast<std::size_t>(g)] = num_owned + h;
-        out.local_to_global.push_back(g);
-    }
-
-    const int num_active = (num_layers == 2) ? (num_owned + num_halo1) : num_owned;
-    scratch.halo1_degrees.clear();
-    scratch.halo1_edges.clear();
-    if (num_layers == 2 && num_halo1 > 0) {
-        // 3. Collect 2-hop edges for inner-halo atoms and discover unique
-        //    outer-halo atoms H_t^(2) (Layer-0 sources only).
-        collect_edges_parallel(
-            scratch.halo1_globals, scratch.halo1_degrees, scratch.halo1_edges);
-        for (const RawEdge& e : scratch.halo1_edges) {
-            const std::size_t g = static_cast<std::size_t>(e.source_global);
-            if (scratch.stamp[g] != tile_stamp) {
-                scratch.stamp[g] = tile_stamp;
-                const int new_local = static_cast<int>(out.local_to_global.size());
-                scratch.local_id[g] = new_local;
-                out.local_to_global.push_back(e.source_global);
+        if (s + 1 < num_layers) {
+            auto& next_shell = scratch.shell_globals[us + 1];
+            next_shell.clear();
+            for (const RawEdge& e : current_edges) {
+                const std::size_t g = static_cast<std::size_t>(e.source_global);
+                if (scratch.stamp[g] != tile_stamp) {
+                    scratch.stamp[g] = tile_stamp;
+                    next_shell.push_back(e.source_global);
+                }
             }
+            sort_by_species_then_id(next_shell);
+            const int base_local = static_cast<int>(out.local_to_global.size());
+            const int next_count = static_cast<int>(next_shell.size());
+            for (int h = 0; h < next_count; ++h) {
+                const int g = next_shell[static_cast<std::size_t>(h)];
+                scratch.local_id[static_cast<std::size_t>(g)] = base_local + h;
+                out.local_to_global.push_back(g);
+            }
+            out.shell_offsets[us + 1] = static_cast<int>(out.local_to_global.size());
+        } else {
+            // Outer feature shell S_T (Layer-0 sources only; no outgoing edges).
+            // Sort deterministically by (species, global_id) for reproducibility.
+            const std::size_t outer_begin = out.local_to_global.size();
+            for (const RawEdge& e : current_edges) {
+                const std::size_t g = static_cast<std::size_t>(e.source_global);
+                if (scratch.stamp[g] != tile_stamp) {
+                    scratch.stamp[g] = tile_stamp;
+                    out.local_to_global.push_back(e.source_global);
+                }
+            }
+            if (out.local_to_global.size() > outer_begin) {
+                std::sort(
+                    out.local_to_global.begin()
+                        + static_cast<std::ptrdiff_t>(outer_begin),
+                    out.local_to_global.end(),
+                    [atom_types](const int left, const int right) {
+                        const int lt = atom_types[static_cast<std::size_t>(left)];
+                        const int rt = atom_types[static_cast<std::size_t>(right)];
+                        if (lt != rt)
+                            return lt < rt;
+                        return left < right;
+                    });
+                for (std::size_t idx = outer_begin; idx < out.local_to_global.size(); ++idx) {
+                    scratch.local_id[static_cast<std::size_t>(out.local_to_global[idx])] =
+                        static_cast<int>(idx);
+                }
+            }
+            out.shell_offsets[us + 1] = static_cast<int>(out.local_to_global.size());
         }
     }
 
-    const int num_features = static_cast<int>(out.local_to_global.size());
-    const std::size_t owned_edge_count = scratch.owned_edges.size();
-    const std::size_t halo1_edge_count = scratch.halo1_edges.size();
-    const std::size_t total_edge_count = owned_edge_count + halo1_edge_count;
+    const int num_active = out.shell_offsets[static_cast<std::size_t>(num_layers - 1)];
+    const int num_features = out.shell_offsets[static_cast<std::size_t>(num_layers)];
+    const std::size_t total_edge_count = running_edges;
     if (total_edge_count > static_cast<std::size_t>(std::numeric_limits<int>::max()))
         throw std::length_error(
             "tile-v4 tile edge count exceeds 32-bit CSR indexing.");
@@ -1226,8 +1262,15 @@ void build_spatial_tile_graph(
     out.num_owned = num_owned;
     out.num_active = num_active;
     out.num_features = num_features;
-    out.num_owned_edges = static_cast<int>(owned_edge_count);
+    out.num_owned_edges = static_cast<int>(cumulative_shell_edges[0]);
     out.num_total_edges = static_cast<int>(total_edge_count);
+    for (int layer = 0; layer < num_layers; ++layer) {
+        const std::size_t max_shell = static_cast<std::size_t>(num_layers - 1 - layer);
+        out.layer_active_nodes[static_cast<std::size_t>(layer)] =
+            out.shell_offsets[max_shell];
+        out.layer_edge_counts[static_cast<std::size_t>(layer)] =
+            static_cast<int>(cumulative_shell_edges[max_shell]);
+    }
 
     out.feature_types.resize(static_cast<std::size_t>(num_features));
     for (int local = 0; local < num_features; ++local)
@@ -1238,26 +1281,25 @@ void build_spatial_tile_graph(
         out.feature_types.begin(),
         out.feature_types.begin() + static_cast<std::ptrdiff_t>(num_active));
 
-    // Build species row groups: owned segment first, then inner-halo segment.
-    append_species_groups(
-        out.node_types, 0, num_owned,
-        out.row_group_offsets, out.row_group_types);
-    if (num_layers == 2) {
+    // Build species row groups independently per active shell so every
+    // shell boundary aligns on an exact species-group boundary.
+    int seg_begin = 0;
+    for (int s = 0; s < num_layers; ++s) {
+        const int seg_end = out.shell_offsets[static_cast<std::size_t>(s)];
         append_species_groups(
-            out.node_types, num_owned, num_active,
+            out.node_types, seg_begin, seg_end,
             out.row_group_offsets, out.row_group_types);
+        seg_begin = seg_end;
     }
     out.row_group_offsets.push_back(num_active);
 
-    // Populate CSR degrees and offsets.
+    // Populate CSR degrees and offsets across all active shells.
     out.num_neigh.resize(static_cast<std::size_t>(num_active));
-    for (int i = 0; i < num_owned; ++i)
-        out.num_neigh[static_cast<std::size_t>(i)] =
-            scratch.owned_degrees[static_cast<std::size_t>(i)];
-    if (num_layers == 2) {
-        for (int h = 0; h < num_halo1; ++h)
-            out.num_neigh[static_cast<std::size_t>(num_owned + h)] =
-                scratch.halo1_degrees[static_cast<std::size_t>(h)];
+    int node_cursor = 0;
+    for (int s = 0; s < num_layers; ++s) {
+        const auto& degs = scratch.shell_degrees[static_cast<std::size_t>(s)];
+        for (const int d : degs)
+            out.num_neigh[static_cast<std::size_t>(node_cursor++)] = d;
     }
     out.first_neigh.resize(static_cast<std::size_t>(num_active));
     int edge_cursor = 0;
@@ -1307,9 +1349,14 @@ void build_spatial_tile_graph(
             }
         });
     };
-    write_edges(scratch.owned_edges, 0);
-    if (num_layers == 2 && halo1_edge_count > 0)
-        write_edges(scratch.halo1_edges, owned_edge_count);
+    std::size_t edge_offset = 0;
+    for (int s = 0; s < num_layers; ++s) {
+        const auto& edges = scratch.shell_edges[static_cast<std::size_t>(s)];
+        if (!edges.empty()) {
+            write_edges(edges, edge_offset);
+            edge_offset += edges.size();
+        }
+    }
 
     if (record_shifts && total_edge_count > 0) {
         int* const out_rec = out.edge_receivers.data();

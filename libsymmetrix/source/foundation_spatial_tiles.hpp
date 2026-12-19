@@ -1,17 +1,18 @@
 #pragma once
 
-// tile-v4-style spatial cell list, Morton-ordered tile partitioning, and
-// self-contained T-shell halo subgraph builder.
+// Spatial cell list, Morton-ordered tile partitioning, and self-contained
+// T-shell halo subgraph builder (T = 1, 2, or 3 interaction layers).
 //
-// Family-agnostic pure C++20 engine reusable across staged MH0 and MH1.
+// Family-agnostic pure C++20 engine shared across staged MH0, MH1, and Polar.
 // Persistent system memory is O(N) (atom coordinates, species, and cell-list
 // indices). Each tile subgraph is constructed on the fly with strictly
 // tile-bounded local nodes and edges:
-//   - 1-layer: owned atoms O_t (receivers) + 1-hop halo H_t^(1) (sources).
-//   - 2-layer: owned atoms O_t + inner 1-hop halo H_t^(1) (Layer-0 receivers,
-//     with O_t placed first in rows [0, n_own) and H_t^(1) in [n_own, n_act),
-//     each segment sorted by species) + outer 2-hop halo H_t^(2) (Layer-0
-//     sources only).
+//   - T = 1: owned atoms S_0 [0, n_own) + 1-hop outer shell S_1 [n_own, n_feat).
+//   - T = 2: S_0 [0, n_own) + inner 1-hop S_1 [n_own, n_act) + outer 2-hop S_2.
+//   - T = 3: S_0 [0, n_own) + S_1 [n_own, n_s1) + S_2 [n_s1, n_act) + outer S_3.
+// Each active shell S_0..S_{T-1} is independently sorted by (species, global)
+// so every layer l in [0, T) operates on exact contiguous prefixes:
+//   receivers [0, layer_active_nodes[l]) and edges [0, layer_edge_counts[l]).
 
 #include <array>
 #include <cstddef>
@@ -32,12 +33,29 @@ struct SpatialTilePartition {
 };
 
 struct SpatialTileGraph {
+    static constexpr int kMaxLayers = 3;
+
+    int num_layers = 0;
     int num_owned = 0;
-    int num_active = 0;   // owned + inner halo (Layer-0 receivers)
-    int num_features = 0; // owned + inner halo + outer halo (all local nodes)
+    int num_active = 0;   // sum of active shells S_0..S_{T-1} (Layer-0 receivers)
+    int num_features = 0; // active shells + outer shell S_T (all local nodes)
     int num_owned_edges = 0;
     int num_total_edges = 0;
     bool has_shifts = false;
+
+    // Cumulative node counts after each shell:
+    //   shell_offsets[0] = |S_0| = num_owned
+    //   shell_offsets[s] = sum_{k=0..s} |S_k| for s <= num_layers
+    //   shell_offsets[num_layers - 1] == num_active
+    //   shell_offsets[num_layers]     == num_features
+    std::array<int, kMaxLayers + 1> shell_offsets{};
+
+    // Per-layer exact active receiver prefix and edge prefix:
+    //   layer l reads sources in [0, shell_offsets[num_layers - l])
+    //   and updates receivers [0, layer_active_nodes[l]) over
+    //   edges [0, layer_edge_counts[l]).
+    std::array<int, kMaxLayers> layer_active_nodes{};
+    std::array<int, kMaxLayers> layer_edge_counts{};
 
     // Local node index -> original global atom index in [0, N).
     // [0, num_owned): owned atoms, sorted by species.
@@ -182,12 +200,9 @@ struct SpatialTileBuilderScratch {
     std::vector<int> local_id;
     std::uint32_t current_stamp = 0;
 
-    std::vector<int> owned_sorted;
-    std::vector<int> owned_degrees;
-    std::vector<int> halo1_globals;
-    std::vector<int> halo1_degrees;
-    std::vector<RawEdge> owned_edges;
-    std::vector<RawEdge> halo1_edges;
+    std::array<std::vector<int>, SpatialTileGraph::kMaxLayers> shell_globals;
+    std::array<std::vector<int>, SpatialTileGraph::kMaxLayers> shell_degrees;
+    std::array<std::vector<RawEdge>, SpatialTileGraph::kMaxLayers> shell_edges;
     std::vector<std::vector<RawEdge>> thread_edges;
     std::vector<std::size_t> thread_offsets;
 
@@ -196,7 +211,7 @@ struct SpatialTileBuilderScratch {
     std::size_t bytes() const noexcept;
 };
 
-// Construct one self-contained T-shell halo tile subgraph (T = 1 or 2).
+// Construct one self-contained T-shell halo tile subgraph (T = 1, 2, or 3).
 // When `record_shifts == true`, populates `out.edge_shifts` and
 // `out.edge_receivers` for exact on-device Verlet-skin geometry refresh.
 // When `allow_parallel == true`, uses the internal C++ worker pool for large

@@ -2878,10 +2878,24 @@ class Symmetrix(Calculator):
                     raise ValueError("Tiled Polar requires the native MH1 walk")
                 self.execution_mh1_l0_route = "legacy"
             if self.execution_tile_mode == "tile-v4":
-                raise PolicyAdmissionError(
-                    f"tile_mode='tile-v4' for {family} is not yet enabled on "
-                    "this revision."
-                )
+                if self.mh1_pipeline_walk != _MH1_WALK_NATIVE:
+                    raise ValueError("tile_mode='tile-v4' requires the native MH1 walk")
+                if self.alchemical is not None:
+                    raise PolicyAdmissionError(
+                        "tile_mode='tile-v4' does not support alchemical "
+                        "weight-mixing evaluations."
+                    )
+                num_interactions = len(model_data.get("interactions", ()))
+                if num_interactions not in (1, 2, 3):
+                    raise PolicyAdmissionError(
+                        f"tile_mode='tile-v4' serves 1-, 2-, and 3-layer "
+                        f"{family} models only."
+                    )
+                if family == "MACE_Polar":
+                    raise PolicyAdmissionError(
+                        "tile_mode='tile-v4' for MACE_Polar is not yet "
+                        "enabled on this revision."
+                    )
             if self.execution_deterministic:
                 # The MH-1 stage set has no deterministic variants, and the
                 # ordered finalize/stress fold is an MH-0 staged selection.
@@ -6757,7 +6771,9 @@ class Symmetrix(Calculator):
             self._native_model_type in _STAGE_BUNDLE_MOUNTED_FAMILIES
         )
         self._mh1_pipeline_active = (
-            not self._polar_pipeline_active and packet_extents["layers"] == 2
+            not self._polar_pipeline_active
+            and packet_extents["layers"] == 2
+            and self.execution_tile_mode != "tile-v4"
         )
         self._mh1_pipeline_records = prepared["stages"]
         self._mh1_pipeline_model_data = model_data
@@ -6785,6 +6801,12 @@ class Symmetrix(Calculator):
             if self.execution_mh1_tile_mode == "tiled":
                 self.evaluator._configure_mh1_walk_tiling(
                     self.execution_mh1_tile_rows, self.execution_mh1_node_state_policy
+                )
+            elif self.execution_tile_mode == "tile-v4":
+                self.evaluator._set_mh1_tile_v4_options(
+                    True,
+                    self.execution_tile_atoms,
+                    self.execution_memory_budget_bytes,
                 )
             if self.evaluator.mh1_pipeline_walk != _MH1_WALK_NATIVE:
                 raise RuntimeError(
@@ -8362,6 +8384,49 @@ class Symmetrix(Calculator):
         self._publish_les_results(atoms)
         return self.results
 
+    def _calculate_staged_tile_v4_mh1(self, atoms, properties):
+        """Evaluate staged MH1 (1L/2L/3L) via tile-v4 spatial-tile streaming."""
+
+        positions, node_types, cell, pbc, eval_volume = self._tile_v4_inputs(
+            atoms, properties
+        )
+        include_forces = "forces" in properties
+        include_stress = "stress" in properties
+        reduced = dict(
+            self.evaluator._compute_mh1_tile_v4_evaluation(
+                positions,
+                node_types,
+                cell,
+                pbc,
+                self.execution_tile_atoms,
+                eval_volume,
+                self.execution_memory_budget_bytes,
+                include_forces,
+                include_stress,
+            )
+        )
+        node_energies = np.asarray(reduced["node_energies"], dtype=np.float64)
+        total_energy = float(np.sum(node_energies, dtype=np.float64))
+        results = {
+            "energy": total_energy,
+            "free_energy": total_energy,
+            "energies": node_energies,
+        }
+        if include_forces:
+            results["forces"] = np.asarray(
+                reduced["atom_forces"], dtype=np.float64
+            ).reshape((-1, 3))
+        if include_stress:
+            stress_tensor = np.asarray(reduced["stress"], dtype=np.float64).reshape(
+                (3, 3)
+            )
+            effective_volume = _mace_stress_volume(atoms, self.cutoff)
+            if eval_volume > 0.0 and effective_volume > 0.0:
+                stress_tensor = stress_tensor * (eval_volume / effective_volume)
+            results["stress"] = full_3x3_to_voigt_6_stress(stress_tensor)
+        self._refresh_diagnostics()
+        return results
+
     def _staged_field_differences(
         self, atoms, field, properties, neighbor_backend, alchemical=None
     ):
@@ -8745,6 +8810,16 @@ class Symmetrix(Calculator):
             and self.execution_tile_mode == "tile-v4"
         ):
             self.results = self._calculate_staged_tile_v4_les(
+                self.atoms, evaluation_properties
+            )
+            self._publish_correction_results(requested_properties)
+            return
+        if (
+            self._native_model_type == "MACE_Nonlinear"
+            and self.execution_pipeline == _EXECUTION_PIPELINE_STAGED
+            and self.execution_tile_mode == "tile-v4"
+        ):
+            self.results = self._calculate_staged_tile_v4_mh1(
                 self.atoms, evaluation_properties
             )
             self._publish_correction_results(requested_properties)

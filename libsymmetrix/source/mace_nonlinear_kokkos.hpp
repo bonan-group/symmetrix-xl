@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <functional>
 #include <limits>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
@@ -48,6 +49,18 @@ template<typename Precision>
 void mh1_l0_project_pre_gate(
     const Precision* phi0, const Precision* q, Precision* pre_gate,
     int num_nodes, int level, int k0, int width);
+
+namespace symmetrix::spatial_tiles {
+struct SpatialTileGraph;
+}
+
+namespace symmetrix::mh1_pipeline {
+struct Mh1TileV4Result {
+    std::vector<double> node_energies;
+    std::vector<double> atom_forces;
+    std::vector<double> stress;
+};
+}
 
 template<typename Precision>
 class MaceBackboneKokkosT {
@@ -719,6 +732,59 @@ public:
         mh1_walk_tile_rows_=rows;
         mh1_walk_tile_policy_=std::move(policy);
     }
+    // Memory-bounded spatial-tile streaming (tile-v4) for staged MH1
+    // (mh1-pipeline-v4-tiled) and staged Polar S/M/L (polar-pipeline-v4-tiled).
+    // Public so NVCC extended __host__ __device__ lambdas compile under CUDA.
+    struct Mh1TileV4RuntimeState;
+    void set_mh1_tile_v4_options(
+        bool enabled, std::int64_t tile_atoms, std::size_t memory_budget_bytes);
+    bool mh1_tile_v4_enabled() const { return mh1_tile_v4_plan_active_; }
+    std::int64_t mh1_tile_v4_tile_atoms() const {
+        return mh1_tile_v4_tile_atoms_request_;
+    }
+    std::size_t mh1_tile_v4_memory_budget() const {
+        return mh1_tile_v4_memory_budget_bytes_;
+    }
+    std::map<std::string, std::string> mh1_tile_v4_report() const;
+    symmetrix::mh1_pipeline::Mh1TileV4Result compute_mh1_tile_v4_evaluation(
+        std::span<const double> positions,
+        std::span<const int> node_types,
+        std::span<const double> cell,
+        std::span<const int> pbc,
+        std::int64_t tile_atoms,
+        double volume,
+        std::size_t memory_budget_bytes,
+        bool include_forces,
+        bool include_stress);
+    Mh1TileV4RuntimeState& ensure_mh1_tile_v4_state();
+    void validate_mh1_tile_v4_admission(
+        double volume, std::span<const int> pbc, bool include_stress) const;
+    std::pair<std::size_t, std::size_t>
+    mh1_tile_v4_per_unit_workspace_bytes() const;
+    bool maybe_reset_mh1_tile_v4_workspace(
+        std::int64_t resolved_tile_atoms, std::size_t memory_budget_bytes);
+    void ensure_mh1_tile_v4_workspace(
+        std::size_t n_active, std::size_t n_edges, std::size_t n_feat);
+    void mh1_tile_v4_execute_tile(
+        const symmetrix::spatial_tiles::SpatialTileGraph& tile,
+        std::size_t staging_slot,
+        bool strict_budget,
+        bool run_reverse,
+        bool scatter_energies,
+        bool scatter_polar_features,
+        bool inject_polar_seed,
+        bool include_forces,
+        bool include_stress,
+        double volume,
+        Kokkos::View<double*> global_energies,
+        Kokkos::View<double*> global_forces,
+        Kokkos::View<double*> global_stress,
+        const std::vector<Kokkos::View<Precision**, Kokkos::LayoutRight>>*
+            polar_global_features,
+        const Kokkos::View<const Precision**, Kokkos::LayoutRight>*
+            polar_global_seed,
+        std::size_t& stage_launches_out,
+        std::size_t& peak_workspace_bytes_out);
     std::string mh1_pipeline_walk() const;
     // Opt-in native stage timing. The construction default follows
     // `SYMMETRIX_MH1_STAGE_TIMING` (any value whose first character is neither
@@ -1492,6 +1558,23 @@ private:
     nlohmann::json mh1_pipeline_packet_extents_;
     Mh1WalkMode mh1_walk_mode_ = Mh1WalkMode::whole_module;
     std::shared_ptr<Mh1PipelineWalkPlan> mh1_walk_plan_;
+    std::shared_ptr<Mh1TileV4RuntimeState> mh1_tile_v4_state_;
+    bool mh1_tile_v4_plan_active_ = false;
+    std::int64_t mh1_tile_v4_tile_atoms_request_ = 0;
+    std::size_t mh1_tile_v4_memory_budget_bytes_ = 0;
+    bool mh1_tile_v4_workspace_owned_ = false;
+    std::int64_t mh1_tile_v4_workspace_tile_atoms_ = 0;
+    std::size_t mh1_tile_v4_workspace_budget_ = 0;
+    std::string mh1_tile_v4_last_plan_id_;
+    std::size_t mh1_tile_v4_last_system_atoms_ = 0;
+    std::int64_t mh1_tile_v4_last_tile_atoms_ = 0;
+    std::size_t mh1_tile_v4_last_tile_count_ = 0;
+    std::size_t mh1_tile_v4_last_max_tile_owned_ = 0;
+    std::size_t mh1_tile_v4_last_max_tile_active_nodes_ = 0;
+    std::size_t mh1_tile_v4_last_max_tile_feature_nodes_ = 0;
+    std::size_t mh1_tile_v4_last_max_tile_edges_ = 0;
+    std::size_t mh1_tile_v4_last_workspace_peak_bytes_ = 0;
+    std::size_t mh1_tile_v4_last_persistent_bytes_ = 0;
     bool mh1_walk_tiled_=false;
     std::size_t mh1_walk_tile_rows_=0;
     std::string mh1_walk_tile_policy_;
