@@ -2,7 +2,7 @@
 
 Covers ``pair_style symmetrix/mace/polar/kk`` (FP64) and
 ``pair_style symmetrix/mace/polar/float32/kk`` (FP32) with
-``execution_stage_pipeline staged`` mounting the two-layer MH-1 backbone stage
+``execution_stage_pipeline staged`` mounting the MH-1 backbone stage
 set (``polar-mh1-backbone-bundle``):
 
 * Periodic and non-periodic staged vs whole-module parity across repeated
@@ -11,7 +11,7 @@ set (``polar-mh1-backbone-bundle``):
   same structure, model, precision, and graph inputs.
 * Warm user-cache reuse, ``stage_prepare_request``, and source-free
   ``stage_package_root`` resolution under ``stage_compile_on_miss package-only``.
-* Explicit named fail-closed refusals for single-layer Polar-S, multi-rank MPI,
+* Explicit named fail-closed refusals for implicit multi-rank MPI,
   cache-only misses, invalid keywords, illegal option combinations, and
   re-issued ``pair_style`` changes without ``pair_coeff``.
 """
@@ -242,6 +242,7 @@ def _run_lmp(
     device: bool,
     extra_env: dict[str, str] | None = None,
     launcher: list[str] | None = None,
+    gpus: int = 1,
 ) -> tuple[int, str]:
     work_dir.mkdir(parents=True, exist_ok=True)
     deck = work_dir / "in.polar"
@@ -261,7 +262,7 @@ def _run_lmp(
         executable,
         "-k",
         "on",
-        *(("g", "1") if device else ("t", "1")),
+        *(("g", str(gpus)) if device else ("t", "1")),
         "-log",
         "none",
         "-in",
@@ -844,33 +845,162 @@ def test_polar_lammps_staged_named_refusals(tmp_path):
         assert "requires exactly one MPI rank" in out, out[-2000:]
 
 
-def test_polar_lammps_staged_refuses_single_layer_polar_s(tmp_path):
-    """Single-layer Polar-S refuses execution_stage_pipeline staged by name."""
-
+@pytest.mark.parametrize("size,depth", [("S", 1), ("L", 3)])
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+def test_polar_lammps_staged_variable_depth(tmp_path, size, depth, dtype):
     executable = _lmp_executable()
-    polar_s = os.environ.get("SYMMETRIX_LAMMPS_POLAR_S_MODEL")
-    if not executable or not polar_s or not Path(polar_s).is_file():
-        pytest.skip(
-            "Set SYMMETRIX_LAMMPS_EXECUTABLE and SYMMETRIX_LAMMPS_POLAR_S_MODEL "
-            "to run the single-layer Polar-S staged refusal test."
+    key = f"SYMMETRIX_LAMMPS_POLAR_{size}_MODEL"
+    model = os.environ.get(key)
+    if not executable or not model or not Path(model).is_file():
+        pytest.skip(f"Set SYMMETRIX_LAMMPS_EXECUTABLE and {key} to test Polar-{size}")
+    snapshots = []
+    for pipeline in ("whole-module", "staged"):
+        deck = _build_deck(
+            model=model,
+            dtype=dtype,
+            species=PERIODIC_WATER_SPECIES,
+            positions=PERIODIC_WATER_POSITIONS,
+            box=PERIODIC_BOX,
+            periodic=True,
+            style_options=["execution_stage_pipeline", pipeline, "polar_dipole", "yes"],
         )
+        rc, out = _run_lmp(
+            executable,
+            deck,
+            tmp_path / pipeline,
+            cache=tmp_path / "cache",
+            device=_is_device_backend(),
+        )
+        assert rc == 0, out[-3000:]
+        if pipeline == "staged":
+            assert f"{8*depth+1} stages" in out
+            assert "backbone fallbacks 0" in out
+        dipole = next(
+            line for line in out.splitlines() if line.startswith("MACE Polar dipole ")
+        )
+        snapshots.append(
+            (
+                _parse_snapshot(out, "POLAR_STAGED_INIT_"),
+                np.asarray(dipole.split()[3:], dtype=float),
+            )
+        )
+    _assert_parity(
+        snapshots[1][0], snapshots[0][0], dtype=dtype, periodic=True, label=size
+    )
+    np.testing.assert_allclose(
+        snapshots[1][1],
+        snapshots[0][1],
+        rtol=0,
+        atol=1e-4 if dtype == "float32" else 1e-9,
+    )
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+@pytest.mark.parametrize("pipeline", ["whole-module", "staged"])
+def test_polar_pme_mpi_ownership_migration(
+    tmp_path, polar_staged_cache, dtype, pipeline
+):
+    """A crossing changes both rank sizes and the hidden-feature halo."""
+    executable, model = _require_polar_lammps_fixture()
+    launcher = shutil.which("mpiexec")
+    if not launcher or os.getenv("SYMMETRIX_LAMMPS_POLAR_PME") != "1":
+        skip_or_fail("requires MPI and SYMMETRIX_LAMMPS_POLAR_PME=1")
     device = _is_device_backend()
-    cache = _private_dir(tmp_path / "polar-s-cache")
-    deck = _build_deck(
-        model=polar_s,
-        dtype="float32",
-        species=ISOLATED_WATER_SPECIES,
-        positions=ISOLATED_WATER_POSITIONS,
-        box=ISOLATED_BOX,
-        periodic=False,
-        style_options=["execution_stage_pipeline", "staged"],
-    )
-    rc, out = _run_lmp(
-        executable, deck, tmp_path / "polar-s-staged", cache=cache, device=device
-    )
-    assert rc != 0, out[-2000:]
-    assert "requires a two-layer MACE_Polar model (got 1 interaction layer)" in out, (
-        out[-2000:]
-    )
-    assert list(cache.rglob("*.so")) == []
-    assert list(cache.rglob("*.cubin")) == []
+    positions = [row.copy() for row in PERIODIC_WATER_POSITIONS]
+    for row in positions[3:]:
+        row[0] += 0.045
+
+    def evaluate(ranks):
+        work = tmp_path / str(ranks)
+        deck = _build_deck(
+            model=model,
+            dtype=dtype,
+            species=PERIODIC_WATER_SPECIES,
+            positions=positions,
+            box=PERIODIC_BOX,
+            periodic=True,
+            solver="pme",
+            style_options=[
+                *(["mpi_message_passing"] if ranks == 2 else []),
+                "execution_stage_pipeline",
+                pipeline,
+                "polar_pme_mesh",
+                "32",
+                "36",
+                "40",
+                "polar_pme_order",
+                "5",
+                "total_spin",
+                "1",
+                "total_charge",
+                "0.2",
+                "electric_field",
+                "0.01",
+                "-0.02",
+                "0.03",
+                "polar_dipole",
+                "yes",
+            ],
+            steps=4,
+            neigh_every=2,
+            neigh_check="no",
+        )
+        deck = deck.replace(
+            "region box", f"newton on\nprocessors {ranks} 1 1\nregion box"
+        )
+        deck = deck.replace(
+            "run 0",
+            """group crossing id 4
+velocity crossing set 20.0 0 0 units box
+dump frames all custom 1 frame-*.dump id proc fx fy fz
+dump_modify frames sort id format float %.17g
+thermo_modify format float %.17g
+run 0""",
+        )
+        code, log = _run_lmp(
+            executable,
+            deck,
+            work,
+            cache=polar_staged_cache,
+            device=device,
+            launcher=[launcher, "-n", str(ranks)],
+            gpus=int(os.getenv("SYMMETRIX_LAMMPS_KOKKOS_GPUS", "1"))
+            if ranks == 2
+            else 1,
+        )
+        assert code == 0, log[-4000:]
+        assert "solver pme (explicit_pme) mesh 32 36 40 order 5" in log
+        assert ("MACE Polar staged walk executed" in log) == (pipeline == "staged")
+        forces = np.stack(
+            [np.loadtxt(work / f"frame-{step}.dump", skiprows=9) for step in range(5)]
+        )
+        if ranks == 2:
+            assert forces[0, 3, 1] != forces[-1, 3, 1]
+        dipoles = np.array(
+            [
+                line.split()[3:]
+                for line in log.splitlines()
+                if line.startswith("MACE Polar dipole ")
+            ],
+            dtype=float,
+        )
+        assert dipoles.shape == (6, 3)
+        thermo = np.array(
+            [
+                line.split()
+                for line in log.splitlines()
+                if re.fullmatch(r"\s*[0-4](?:\s+[-+0-9.eE]+){7}\s*", line)
+            ],
+            dtype=float,
+        )
+        assert thermo.shape == (6, 8)
+        thermo[:, 2:] *= np.prod(PERIODIC_BOX) / NKTV2P
+        return thermo[:, 1:], forces[:, :, 2:], dipoles
+
+    reference = evaluate(1)
+    actual = evaluate(2)
+    tol = 4e-4 if dtype == "float32" else 1e-9
+    for name, got, expected in zip(
+        ("energy and virial", "forces", "dipole"), actual, reference
+    ):
+        np.testing.assert_allclose(got, expected, rtol=tol, atol=tol, err_msg=name)

@@ -195,6 +195,13 @@ public:
             values.size(),sizeof(int),"model atomic-number metadata");
     }
 
+    int mh1_halo_width() const { return evaluator_.mh1_halo_width(); }
+    void set_partition(int owned,int global,
+        std::shared_ptr<particle_mesh::MeshCollective<Precision>> collective,
+        typename Evaluator::HaloExchange exchange)
+    {
+        evaluator_.set_polar_partition(owned,global,std::move(collective),std::move(exchange));
+    }
     double cutoff() const { return evaluator_.polar_cutoff(); }
     int interaction_count() const
     {

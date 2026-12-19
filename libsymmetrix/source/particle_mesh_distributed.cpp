@@ -147,7 +147,7 @@ public:
             KOKKOS_LAMBDA(Index i) {
                 const Index x = i / yz % nx, lane = i / (yz * nx);
                 const Index j = (x * batch + lane) * yz + i % yz;
-                if constexpr (Pack) packed(j) = field.data()[i];
+                if (Pack) packed(j) = field.data()[i];
                 else field.data()[i] = packed(j);
             });
     }
@@ -161,7 +161,7 @@ public:
         Kokkos::parallel_for("Particle-mesh pack yz frequencies", Range(exec_, 0, slab.size()),
             KOKKOS_LAMBDA(Index i) {
                 const Index j = 2 * ((i % frequencies) * rows + i / frequencies);
-                if constexpr (Pack) {
+                if (Pack) {
                     packed(j) = slab.data()[i].real();
                     packed(j + 1) = slab.data()[i].imag();
                 } else {
@@ -184,7 +184,7 @@ public:
                 const Index first = start(owner, nx, ranks);
                 const Index length = start(owner + 1, nx, ranks) - first;
                 const Index j = 2 * ((first * local + p * length + x - first) * batch + lane);
-                if constexpr (Pack) {
+                if (Pack) {
                     packed(j) = pencil.data()[i].real();
                     packed(j + 1) = pencil.data()[i].imag();
                 } else {
@@ -203,7 +203,7 @@ public:
             KOKKOS_LAMBDA(Index i) {
                 const Index x = i % nx, lane = i / nx % batch, p = first + i / (nx * batch);
                 const Index j = (lane * nx + x) * frequencies + p;
-                if constexpr (Publish) spectrum.data()[j] = transformed.data()[i];
+                if (Publish) spectrum.data()[j] = transformed.data()[i];
                 else transformed.data()[i] = spectrum.data()[j];
             });
     }

@@ -8,6 +8,7 @@
 #include "atom.h"
 #include "atom_masks.h"
 #include "comm.h"
+#include "polar_mesh_mpi.hpp"
 #include "device_backend.hpp"
 #include "domain.h"
 #include "error.h"
@@ -146,6 +147,7 @@ PairSymmetrixMACEPolarKokkos(LAMMPS *lmp) : Pair(lmp)
   manybody_flag=1;
   no_virial_fdotr_compute=1;
   kokkosable=1;
+  reverse_comm_device=1;
   atomKK=static_cast<AtomKokkos *>(atom);
   execution_space=ExecutionSpaceFromDevice<DeviceType>::space;
   datamask_read=X_MASK|TYPE_MASK;
@@ -177,17 +179,8 @@ template<class DeviceType,typename Precision>
 void PairSymmetrixMACEPolarKokkos<DeviceType,Precision>::settings(
   int narg,char **arg)
 {
-  try {
-    symmetrix::lammps::PolarAdmissionRequest admission{
-      comm->nprocs,atom->nlocal,static_cast<std::int64_t>(atom->natoms)};
-    admission.hybrid_substyle=polar_hybrid_substyle(lmp);
-    admission.atom_count_fits_native_index=
-      symmetrix::lammps::polar_atom_count_fits_native_index(
-        static_cast<std::int64_t>(atom->natoms));
-    symmetrix::lammps::admit_polar_pair_style(admission);
-  } catch(const std::exception& exception) {
-    error->all(FLERR,"{}",exception.what());
-  }
+  distributed_=false;
+  bool mode_set=false;
   graph_settings_={};
   stage_settings_={};
   prediction_head_.clear();
@@ -225,6 +218,12 @@ void PairSymmetrixMACEPolarKokkos<DeviceType,Precision>::settings(
   symmetrix::lammps::PolarJitArtifactSelection artifact_selection;
   for(int i=0;i<narg;++i) {
     const std::string token(arg[i]);
+    if(token=="mpi_message_passing"||token=="no_domain_decomposition") {
+      if(mode_set)error->all(FLERR,"Specify only one Polar domain decomposition mode");
+      mode_set=true;
+      distributed_=token=="mpi_message_passing";
+      continue;
+    }
     const auto scalar=[&](double& value,const char *name) {
       if(i+1>=narg)error->all(FLERR,"pair_style symmetrix/mace/polar/kk {} requires a value",name);
       try {value=symmetrix::lammps::parse_finite_polar_setting(arg[++i],name);}
@@ -316,7 +315,23 @@ void PairSymmetrixMACEPolarKokkos<DeviceType,Precision>::settings(
     }
   }
   try {
+    symmetrix::lammps::PolarAdmissionRequest admission{
+      comm->nprocs,atom->nlocal,static_cast<std::int64_t>(atom->natoms)};
+    admission.domain_decomposition_requested=distributed_;
+    admission.hybrid_substyle=polar_hybrid_substyle(lmp);
+    admission.atom_count_fits_native_index=
+      symmetrix::lammps::polar_atom_count_fits_native_index(
+        static_cast<std::int64_t>(atom->natoms));
+    symmetrix::lammps::admit_polar_pair_style(admission);
+  } catch(const std::exception& exception) {
+    error->all(FLERR,"{}",exception.what());
+  }
+  try {
     symmetrix::lammps::validate_polar_graph_settings(graph_settings_);
+    if(distributed_&&graph_settings_.electrostatics!="pme")
+      throw std::invalid_argument("Polar mpi_message_passing requires polar_electrostatics pme");
+    if(distributed_&&!jit_artifact_.empty())
+      throw std::invalid_argument("Polar mpi_message_passing does not support whole-module JIT artifacts");
     symmetrix::lammps::validate_polar_jit_artifact_selection(artifact_selection);
     symmetrix::lammps::validate_polar_stage_pipeline_settings(
       stage_settings_,artifact_selection);
@@ -344,6 +359,7 @@ void PairSymmetrixMACEPolarKokkos<DeviceType,Precision>::coeff(
 {
   symmetrix::lammps::PolarAdmissionRequest preflight{
     comm->nprocs,atom->nlocal,static_cast<std::int64_t>(atom->natoms)};
+  preflight.domain_decomposition_requested=distributed_;
   preflight.hybrid_substyle=polar_hybrid_substyle(lmp);
   preflight.atom_count_fits_native_index=
     symmetrix::lammps::polar_atom_count_fits_native_index(
@@ -360,6 +376,7 @@ void PairSymmetrixMACEPolarKokkos<DeviceType,Precision>::coeff(
   const bool model_is_polar=symmetrix_model_type(arg[2])=="MACE_Polar";
   symmetrix::lammps::PolarAdmissionRequest admission{
     comm->nprocs,atom->nlocal,static_cast<std::int64_t>(atom->natoms)};
+  admission.domain_decomposition_requested=distributed_;
   admission.hybrid_substyle=polar_hybrid_substyle(lmp);
   admission.atom_count_fits_native_index=
     symmetrix::lammps::polar_atom_count_fits_native_index(
@@ -439,6 +456,14 @@ void PairSymmetrixMACEPolarKokkos<DeviceType,Precision>::coeff(
   type_metadata_upload_pending_=true;
   for(int i=1;i<=atom->ntypes;++i)
     for(int j=i;j<=atom->ntypes;++j)setflag[i][j]=1;
+  if(distributed_) {
+#ifndef MPI_STUBS
+    collective_=std::make_shared<PolarMeshMPI<Precision>>(world);
+    comm_forward=comm_reverse=consumer_->mh1_halo_width();
+#else
+    error->all(FLERR,"Polar mpi_message_passing requires an MPI build");
+#endif
+  }
   coeff_settings_key_=settings_key_;
 }
 
@@ -457,12 +482,15 @@ void PairSymmetrixMACEPolarKokkos<DeviceType,Precision>::init_style()
     error->all(FLERR,"symmetrix/mace/polar/kk requires 'units metal'");
   symmetrix::lammps::PolarAdmissionRequest admission{
     comm->nprocs,atom->nlocal,static_cast<std::int64_t>(atom->natoms)};
+  admission.domain_decomposition_requested=distributed_;
   admission.hybrid_substyle=polar_hybrid_substyle(lmp);
   try {symmetrix::lammps::admit_polar_pair_style(admission);}
   catch(const std::exception& exception) {error->all(FLERR,"{}",exception.what());}
   if(!consumer_)error->all(FLERR,"Pair coefficients are not set for symmetrix/mace/polar/kk");
   if(coeff_settings_key_!=settings_key_)
     error->all(FLERR,"pair_style symmetrix/mace/polar/kk options changed after pair_coeff; issue pair_coeff again");
+  if(distributed_&&!force->newton_pair)
+    error->all(FLERR,"Polar mpi_message_passing requires newton pair on");
   if(atom->map_style==Atom::MAP_NONE) {
     atom->map_user=Atom::MAP_YES;
     atom->map_style=Atom::MAP_YES;
@@ -485,6 +513,7 @@ void PairSymmetrixMACEPolarKokkos<DeviceType,Precision>::compute(
       comm->nprocs,atom->nlocal,static_cast<std::int64_t>(atom->natoms)};
     admission.per_atom_energy_requested=eflag_atom;
     admission.per_atom_virial_requested=vflag_atom;
+    admission.domain_decomposition_requested=distributed_;
     admission.hybrid_substyle=polar_hybrid_substyle(lmp);
     admission.atom_count_fits_native_index=
       symmetrix::lammps::polar_atom_count_fits_native_index(
@@ -496,7 +525,17 @@ void PairSymmetrixMACEPolarKokkos<DeviceType,Precision>::compute(
   auto *k_list=static_cast<NeighListKokkos<DeviceType> *>(list);
   if(!k_list||list->inum!=atom->nlocal)
     error->all(FLERR,"MACE Polar requires one full neighbor-list entry per owned atom");
-  const int nodes=atom->nlocal;
+  const int owned_nodes=atom->nlocal;
+  const bool distributed=distributed_;
+  if(distributed) {
+    int min_owned=0;
+    MPI_Allreduce(&owned_nodes,&min_owned,1,MPI_INT,MPI_MIN,world);
+    if(min_owned<=0)
+      error->all(FLERR,"Polar mpi_message_passing requires at least one owned atom per rank");
+    if(atom->nghost>std::numeric_limits<int>::max()-owned_nodes)
+      error->one(FLERR,"Polar halo exceeds local index capacity");
+  }
+  const int nodes=owned_nodes+(distributed?atom->nghost:0);
   if(nodes<0||static_cast<std::size_t>(nodes)
       >static_cast<std::size_t>(std::numeric_limits<int>::max()/3))
     error->all(FLERR,"MACE Polar atom count exceeds native index capacity");
@@ -557,8 +596,8 @@ void PairSymmetrixMACEPolarKokkos<DeviceType,Precision>::compute(
   Kokkos::deep_copy(atom_to_node,-1);
   Kokkos::parallel_for("MACE Polar LAMMPS compact inputs",nodes,
     KOKKOS_LAMBDA(const int node) {
-      const int atom_index=d_ilist(node);
-      node_indices(node)=d_ilist(node);
+      const int atom_index=distributed?node:d_ilist(node);
+      node_indices(node)=atom_index;
       atom_to_node(atom_index)=node;
       for(int component=0;component<3;++component)
         positions(std::size_t{3}*static_cast<std::size_t>(node)
@@ -580,7 +619,8 @@ void PairSymmetrixMACEPolarKokkos<DeviceType,Precision>::compute(
     Kokkos::deep_copy(invalid_mapping_,0);
     Kokkos::parallel_for("MACE Polar LAMMPS receiver degrees",nodes,
       KOKKOS_LAMBDA(const int node) {
-        const int receiver=d_ilist(node);
+        if(node>=owned_nodes) {degrees(node)=0;return;}
+        const int receiver=distributed?node:d_ilist(node);
         const int degree=d_numneigh(receiver);
         if(degree<0) {
           Kokkos::atomic_exchange(&invalid(),1);
@@ -612,13 +652,13 @@ void PairSymmetrixMACEPolarKokkos<DeviceType,Precision>::compute(
     const auto sources=sources_;
     const auto source_types=source_types_;
     const auto reference_xyz=reference_xyz_;
-    Kokkos::parallel_for("MACE Polar LAMMPS full neighbor graph",nodes,
+    Kokkos::parallel_for("MACE Polar LAMMPS full neighbor graph",owned_nodes,
       KOKKOS_LAMBDA(const int node) {
-        const int receiver=d_ilist(node);
+        const int receiver=distributed?node:d_ilist(node);
         int edge=offsets(node);
         for(int jj=0;jj<d_numneigh(receiver);++jj,++edge) {
           const int neighbor=d_neighbors(receiver,jj)&NEIGHMASK;
-          const int owned=AtomKokkos::map_kokkos<DeviceType>(
+          const int owned=distributed?neighbor:AtomKokkos::map_kokkos<DeviceType>(
             tag(neighbor),map_style,k_map_array,k_map_hash);
           if(owned<0||owned>=nodes) {
             Kokkos::atomic_exchange(&invalid(),1);
@@ -656,6 +696,9 @@ void PairSymmetrixMACEPolarKokkos<DeviceType,Precision>::compute(
   const bool need_stress=vflag_global;
   symmetrix::mace_polar::ConsumerResult result;
   try {
+    if(distributed)
+      consumer_->set_partition(owned_nodes,static_cast<int>(atom->natoms),collective_,
+        [this](bool reverse,HaloRows rows){exchange_mh1_halo(reverse,rows);});
     result=consumer_->evaluate_prepared_views(
       atomic_numbers_,positions_,cell_,pbc_,num_neigh_,sources_,source_types_,
       reference_xyz_,rebuild_topology,graph_settings_.total_charge,
@@ -664,6 +707,7 @@ void PairSymmetrixMACEPolarKokkos<DeviceType,Precision>::compute(
       graph_settings_.report_dipole,forces_,stress_,dipole_,
       graph_settings_.pme_mesh,graph_settings_.pme_order);
   } catch(const std::exception& exception) {
+    if(distributed)error->one(FLERR,"MACE Polar evaluation failed: {}",exception.what());
     error->all(FLERR,"MACE Polar evaluation failed: {}",exception.what());
   }
   const auto &evaluation=result.diagnostics.evaluation;
@@ -671,14 +715,15 @@ void PairSymmetrixMACEPolarKokkos<DeviceType,Precision>::compute(
       ||evaluation.particle_mesh_shape!=last_mesh_) {
     last_solver_=evaluation.resolved_solver;
     last_mesh_=evaluation.particle_mesh_shape;
-    utils::logmesg(lmp,"MACE Polar solver {} ({}) mesh {} {} {} order {}\n",
+    if(comm->me==0)utils::logmesg(lmp,"MACE Polar solver {} ({}) mesh {} {} {} order {}\n",
       symmetrix::execution::long_range::to_string(last_solver_),
       evaluation.solver_reason,last_mesh_[0],last_mesh_[1],last_mesh_[2],
       evaluation.particle_mesh_volume?graph_settings_.pme_order:0);
   }
   if(graph_settings_.report_dipole) {
     const auto host=Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(),dipole_);
-    utils::logmesg(lmp,"MACE Polar dipole {:.17g} {:.17g} {:.17g}\n",
+    if(distributed)collective_->sum(host.data(),3);
+    if(comm->me==0)utils::logmesg(lmp,"MACE Polar dipole {:.17g} {:.17g} {:.17g}\n",
       host(0),host(1),host(2));
   }
   if(consumer_->mh1_staged_walk_active()&&!staged_execution_reported_) {
@@ -1018,6 +1063,117 @@ void *PairSymmetrixMACEPolarKokkos<DeviceType,Precision>::extract(
   if(std::strcmp(name,"symmetrix_polar_factored_r0_reverse_launches")==0)
     return &mh1_factored_r0_reverse_launches_;
   return nullptr;
+}
+
+
+template<class DeviceType,typename Precision>
+void PairSymmetrixMACEPolarKokkos<DeviceType,Precision>::exchange_mh1_halo(
+    bool reverse,HaloRows rows)
+{
+  if(rows.extent(1)!=1||rows.extent(2)!=static_cast<std::size_t>(comm_forward)
+      ||comm_reverse!=comm_forward)
+    error->one(FLERR,"Polar MH-1 halo width differs from the LAMMPS communication width");
+  halo_rows_=rows;
+  Kokkos::fence("Polar MH-1 before halo exchange");
+  if(reverse)comm->reverse_comm(this);
+  else comm->forward_comm(this);
+  Kokkos::fence("Polar MH-1 after halo exchange");
+  halo_rows_={};
+}
+
+// Forward gathers owners by sendlist and replaces contiguous ghosts. Reverse
+// reads that ghost interval and adds into the same sendlist. Periodic copies
+// can traverse several swaps, so finish each unpack before the next pack.
+template<class DeviceType,typename Precision>
+int PairSymmetrixMACEPolarKokkos<DeviceType,Precision>::halo_packet(
+    int n,int first,const int *list,double *buf,bool pack,bool host)
+{
+  if(!n)return 0;
+  const int width=comm_forward;
+  if(width<=0||n>std::numeric_limits<int>::max()/width)
+    error->one(FLERR,"Polar MH-1 halo exceeds the LAMMPS int-count ABI");
+  const int count=n*width;
+  using HostPacket=Kokkos::View<double*,Kokkos::HostSpace,Kokkos::MemoryUnmanaged>;
+  using HostIndices=Kokkos::View<const int*,Kokkos::HostSpace,Kokkos::MemoryUnmanaged>;
+  Kokkos::View<int*> indices;
+  Kokkos::View<double*> packet;
+  if(host) {
+    if(list) {
+      indices=Kokkos::View<int*>("Polar halo indices",n);
+      Kokkos::deep_copy(indices,HostIndices(list,n));
+      list=indices.data();
+    }
+    packet=Kokkos::View<double*>("Polar halo packet",count);
+    if(!pack)Kokkos::deep_copy(packet,HostPacket(buf,count));
+  }
+  auto values=host?packet.data():buf;
+  const auto rows=halo_rows_;
+  Kokkos::parallel_for("Polar MH-1 halo packet",count,KOKKOS_LAMBDA(int offset) {
+    const int atom=list?list[offset/width]:first+offset/width;
+    auto& feature=rows(atom,0,offset%width);
+    if(pack)values[offset]=feature;
+    else if(list)Kokkos::atomic_add(&feature,static_cast<Precision>(values[offset]));
+    else feature=static_cast<Precision>(values[offset]);
+  });
+  if(host&&pack)Kokkos::deep_copy(HostPacket(buf,count),packet);
+  Kokkos::fence("Polar MH-1 halo swap");
+  return count;
+}
+
+template<class DeviceType,typename Precision>
+int PairSymmetrixMACEPolarKokkos<DeviceType,Precision>::pack_forward_comm(
+    int n,int *list,double *buf,int,int*)
+{
+  return halo_packet(n,0,list,buf,true,true);
+}
+
+template<class DeviceType,typename Precision>
+int PairSymmetrixMACEPolarKokkos<DeviceType,Precision>::pack_forward_comm_kokkos(
+    int n,DAT::tdual_int_1d list,DAT::tdual_double_1d &buf,int,int*)
+{
+  return halo_packet(n,0,list.view<DeviceType>().data(),buf.view<DeviceType>().data(),true,false);
+}
+
+template<class DeviceType,typename Precision>
+void PairSymmetrixMACEPolarKokkos<DeviceType,Precision>::unpack_forward_comm(
+    int n,int first,double *buf)
+{
+  halo_packet(n,first,nullptr,buf,false,true);
+}
+
+template<class DeviceType,typename Precision>
+void PairSymmetrixMACEPolarKokkos<DeviceType,Precision>::unpack_forward_comm_kokkos(
+    int n,int first,DAT::tdual_double_1d &buf)
+{
+  halo_packet(n,first,nullptr,buf.view<DeviceType>().data(),false,false);
+}
+
+template<class DeviceType,typename Precision>
+int PairSymmetrixMACEPolarKokkos<DeviceType,Precision>::pack_reverse_comm(
+    int n,int first,double *buf)
+{
+  return halo_packet(n,first,nullptr,buf,true,true);
+}
+
+template<class DeviceType,typename Precision>
+int PairSymmetrixMACEPolarKokkos<DeviceType,Precision>::pack_reverse_comm_kokkos(
+    int n,int first,DAT::tdual_double_1d &buf)
+{
+  return halo_packet(n,first,nullptr,buf.view<DeviceType>().data(),true,false);
+}
+
+template<class DeviceType,typename Precision>
+void PairSymmetrixMACEPolarKokkos<DeviceType,Precision>::unpack_reverse_comm(
+    int n,int *list,double *buf)
+{
+  halo_packet(n,0,list,buf,false,true);
+}
+
+template<class DeviceType,typename Precision>
+void PairSymmetrixMACEPolarKokkos<DeviceType,Precision>::unpack_reverse_comm_kokkos(
+    int n,DAT::tdual_int_1d list,DAT::tdual_double_1d &buf)
+{
+  halo_packet(n,0,list.view<DeviceType>().data(),buf.view<DeviceType>().data(),false,false);
 }
 
 namespace LAMMPS_NS {

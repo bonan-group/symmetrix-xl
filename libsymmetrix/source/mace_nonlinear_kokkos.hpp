@@ -75,6 +75,10 @@ public:
     // A fixed width lets its communication buffers cover every transition.
     using HaloRows=Kokkos::View<Precision***,Kokkos::LayoutRight>;
     using HaloExchange=std::function<void(bool reverse,HaloRows)>;
+    // NVCC takes the address of the method enclosing each extended lambda.
+    enum class HaloStep { forward, mask_readout, reverse };
+    void mh1_transfer(std::size_t layer,std::size_t nodes,Precision* values,
+        bool level_major,HaloStep step);
     int mh1_halo_width() const {
         int width=0;
         for(std::size_t layer=0;layer+1<mh1_layer_count();++layer)
@@ -977,9 +981,6 @@ private:
     int mh1_owned_=0;
     HaloExchange mh1_exchange_;
     HaloRows mh1_halo_rows_;
-    enum class HaloStep { forward, mask_readout, reverse };
-    void mh1_transfer(std::size_t layer,std::size_t nodes,Precision* values,
-        bool level_major,HaloStep step);
     std::string mh1_fast_path_rejection;
     ExecutionMode streamed_edges=ExecutionMode::direct;
     Kokkos::DefaultExecutionSpace factorized_execution_space;
