@@ -606,7 +606,7 @@ Admitted routes are:
   short-range backbone and latent-charge readouts into one staged pass while
   evaluating each segment's LES monopole term on its own cell and PBC,
   publishing `les_energy`, `mace_les_energy`, and `latent_charges`.
-- `MACE_Polar` (`execution_pipeline="whole-module"` or two-layer
+- `MACE_Polar` (`execution_pipeline="whole-module"` or untiled
   `execution_pipeline="staged"` with `staged_mechanism="mh1-bundle"`): shares
   one joined MH-1 backbone forward and reverse pass across all structures while
   running the polar delta chain per segment, supporting per-structure
