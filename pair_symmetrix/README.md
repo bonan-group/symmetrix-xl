@@ -342,6 +342,11 @@ provider. The default mesh is 64 × 64 × 64. Each dimension must be at least
 the spline order (2–6, default 6). Only explicit PME accepts a mesh override.
 Automatic selection sizes the mesh from the cell and accepts an order override.
 The log reports the resolved solver and effective mesh when they change.
+Compare ranks with identical grids, spline orders and model precision.
+Direct reciprocal evaluation truncates the mode sum at the model cutoff.
+PME uses the frequencies represented on the grid, so refining the grid can
+leave a residual difference from the direct sum.
+
 Other optional settings are `head` and the graph-level values shown
 above. Select at most one prepared backbone artifact with
 `jit_host_artifact` or `jit_device_artifact`. With no artifact, the consumer
