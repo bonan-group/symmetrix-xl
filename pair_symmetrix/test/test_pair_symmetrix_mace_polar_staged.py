@@ -962,26 +962,89 @@ def test_polar_pme_mpi_ownership_migration(
             skip_or_fail(
                 f"Set SYMMETRIX_LAMMPS_EXECUTABLE and {key} to test Polar-{size}"
             )
+    _compare_pme_migration(
+        tmp_path, polar_staged_cache, executable, model, dtype, pipeline, (2, 1, 1)
+    )
+
+
+@pytest.fixture(scope="module")
+def compact_polar_mpi_model(tmp_path_factory):
+    if not _lmp_executable() or os.getenv("SYMMETRIX_LAMMPS_POLAR_PME") != "1":
+        skip_or_fail("requires a mesh-enabled Polar LAMMPS executable")
+    tests = Path(__file__).resolve().parents[2] / "symmetrix" / "test"
+    with pytest.MonkeyPatch.context() as patch:
+        patch.syspath_prepend(str(tests))
+        from test_mace_polar_backbone import _build_polar_shaped_model
+
+    torch = pytest.importorskip("torch")
+    blocks = pytest.importorskip("mace.modules.blocks")
+    from symmetrix.extract_mace_polar import extract_mace_polar_data
+
+    model = _build_polar_shaped_model(
+        num_interactions=2,
+        hidden_irreps="4x0e+4x1o",
+        readout_cls=blocks.NonLinearBiasReadoutBlock,
+    )
+    model.atomic_numbers[1] = 8
+    # Limit the random model's force scale over the forced crossing.
+    with torch.no_grad():
+        for parameter in model.parameters():
+            parameter.mul_(0.45)
+    path = tmp_path_factory.mktemp("polar-mpi-model") / "compact-m.json"
+    path.write_text(json.dumps(extract_mace_polar_data(model)))
+    return str(path)
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+@pytest.mark.parametrize(
+    "grid",
+    [(2, 1, 1), (1, 2, 1), (1, 1, 2), (2, 2, 1)],
+    ids=["2x1x1", "1x2x1", "1x1x2", "2x2x1"],
+)
+def test_polar_pme_mpi_processor_grid_migration(
+    tmp_path, polar_staged_cache, compact_polar_mpi_model, dtype, grid
+):
+    """The atom and spectral decompositions may split different axes."""
+    _compare_pme_migration(
+        tmp_path,
+        polar_staged_cache,
+        _lmp_executable(),
+        compact_polar_mpi_model,
+        dtype,
+        "staged",
+        grid,
+    )
+
+
+def _compare_pme_migration(tmp_path, cache, executable, model, dtype, pipeline, grid):
     launcher = shutil.which("mpiexec")
     if not launcher or os.getenv("SYMMETRIX_LAMMPS_POLAR_PME") != "1":
         skip_or_fail("requires MPI and SYMMETRIX_LAMMPS_POLAR_PME=1")
     device = _is_device_backend()
-    positions = [row.copy() for row in PERIODIC_WATER_POSITIONS]
-    for row in positions[3:]:
-        row[0] += 0.045
+    positions = np.roll(PERIODIC_WATER_POSITIONS, grid.index(2), axis=1)
+    species = PERIODIC_WATER_SPECIES
+    velocity = " ".join("20.0" if extent == 2 else "0" for extent in grid)
+    for axis, extent in enumerate(grid):
+        if extent == 2:
+            positions[3:, axis] += 4.495 - positions[3, axis]
+    if grid == (2, 2, 1):
+        # The fourth rank must own atoms before oxygen 4 crosses both cuts.
+        positions = np.vstack((positions, positions[:3] + [4.6, 4.6, 4.5]))
+        species += PERIODIC_WATER_SPECIES[:3]
 
-    def evaluate(ranks):
+    def evaluate(processors):
+        ranks = int(np.prod(processors))
         work = tmp_path / str(ranks)
         deck = _build_deck(
             model=model,
             dtype=dtype,
-            species=PERIODIC_WATER_SPECIES,
-            positions=positions,
+            species=species,
+            positions=positions.tolist(),
             box=PERIODIC_BOX,
             periodic=True,
             solver="pme",
             style_options=[
-                *(["mpi_message_passing"] if ranks == 2 else []),
+                *(["mpi_message_passing"] if ranks > 1 else []),
                 "execution_stage_pipeline",
                 pipeline,
                 "polar_pme_mesh",
@@ -1005,13 +1068,12 @@ def test_polar_pme_mpi_ownership_migration(
             neigh_every=2,
             neigh_check="no",
         )
-        deck = deck.replace(
-            "region box", f"newton on\nprocessors {ranks} 1 1\nregion box"
-        )
+        split = " ".join(map(str, processors))
+        deck = deck.replace("region box", f"newton on\nprocessors {split}\nregion box")
         deck = deck.replace(
             "run 0",
-            """group crossing id 4
-velocity crossing set 20.0 0 0 units box
+            f"""group crossing id 4
+velocity crossing set {velocity} units box
 dump frames all custom 1 frame-*.dump id proc fx fy fz
 dump_modify frames sort id format float %.17g
 thermo_modify format float %.17g
@@ -1021,11 +1083,11 @@ run 0""",
             executable,
             deck,
             work,
-            cache=polar_staged_cache,
+            cache=cache,
             device=device,
             launcher=[launcher, "-n", str(ranks)],
             gpus=int(os.getenv("SYMMETRIX_LAMMPS_KOKKOS_GPUS", "1"))
-            if ranks == 2
+            if ranks > 1
             else 1,
         )
         assert code == 0, log[-4000:]
@@ -1034,7 +1096,19 @@ run 0""",
         forces = np.stack(
             [np.loadtxt(work / f"frame-{step}.dump", skiprows=9) for step in range(5)]
         )
-        if ranks == 2:
+        if ranks > 1:
+            transport = re.search(r"MACE Polar PME transport (\S+) \(", log)
+            assert transport, log[-4000:]
+            selected = transport.group(1)
+            assert selected in {"nccl", "gpu-aware-mpi", "host-staged-mpi"}
+            request = os.getenv("SYMMETRIX_MPI_TRANSPORT", "auto")
+            if request != "auto":
+                assert selected == request
+            if not device:
+                assert selected == "host-staged-mpi"
+            assert " by ".join(map(str, processors)) + " MPI processor grid" in log
+            for frame in forces:
+                assert set(frame[:, 1]) == set(range(ranks))
             assert forces[0, 3, 1] != forces[-1, 3, 1]
         dipoles = np.array(
             [
@@ -1057,8 +1131,8 @@ run 0""",
         thermo[:, 2:] *= np.prod(PERIODIC_BOX) / NKTV2P
         return thermo[:, 1:], forces[:, :, 2:], dipoles
 
-    reference = evaluate(1)
-    actual = evaluate(2)
+    reference = evaluate((1, 1, 1))
+    actual = evaluate(grid)
     tol = 4e-4 if dtype == "float32" else 1e-9
     for name, got, expected in zip(
         ("energy and virial", "forces", "dipole"), actual, reference
