@@ -975,7 +975,8 @@ run 4
         assert code == 0, log[-4000:]
         assert ("Activated MH1 stage set" in log) == (route == "staged")
         transports = re.findall(r"MH-1 halo transport (\S+) \(", log)
-        if ranks > 1 and depth > 1:
+        # Even depth one resolves source owners for force publication.
+        if ranks > 1:
             assert len(transports) == 1
             assert transports[0] in {"host-staged-mpi", "gpu-aware-mpi", "nccl"}
             requested = os.environ.get("SYMMETRIX_MPI_TRANSPORT", "auto")
@@ -998,6 +999,14 @@ run 4
         assert frames.shape == (5, len(atoms), 5)
         if ranks == 2:
             assert frames[0, 0, 1] != frames[-1, 0, 1]
+            graph = re.search(
+                r"MH-1 graph receivers (\d+) features (\d+) ghosts (\d+)", log
+            )
+            assert graph, log[-4000:]
+            receivers, features, ghosts = map(int, graph.groups())
+            assert receivers == np.count_nonzero(frames[0, :, 1] == 0)
+            assert receivers < features <= len(atoms)
+            assert features < receivers + ghosts
         # Convert the six configurational pressure entries in bar to eV.
         rows[:, 2:] *= atoms.get_volume() / 1.6021765e6
         return rows[:, 1:], frames[:, :, 2:]

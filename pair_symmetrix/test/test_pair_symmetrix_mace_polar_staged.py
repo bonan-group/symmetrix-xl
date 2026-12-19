@@ -1013,20 +1013,32 @@ def test_polar_pme_mpi_processor_grid_migration(
         dtype,
         "staged",
         grid,
+        partial_halo=grid == (2, 1, 1),
     )
 
 
-def _compare_pme_migration(tmp_path, cache, executable, model, dtype, pipeline, grid):
+def _compare_pme_migration(
+    tmp_path, cache, executable, model, dtype, pipeline, grid, *, partial_halo=False
+):
     launcher = shutil.which("mpiexec")
     if not launcher or os.getenv("SYMMETRIX_LAMMPS_POLAR_PME") != "1":
         skip_or_fail("requires MPI and SYMMETRIX_LAMMPS_POLAR_PME=1")
     device = _is_device_backend()
     positions = np.roll(PERIODIC_WATER_POSITIONS, grid.index(2), axis=1)
     species = PERIODIC_WATER_SPECIES
+    box = (36.0, 9.0, 9.0) if partial_halo else PERIODIC_BOX
     velocity = " ".join("20.0" if extent == 2 else "0" for extent in grid)
     for axis, extent in enumerate(grid):
         if extent == 2:
-            positions[3:, axis] += 4.495 - positions[3, axis]
+            positions[3:, axis] += box[axis] / 2 - 0.005 - positions[3, axis]
+    if partial_halo:
+        # Two interior molecules stay outside the opposite rank's halo.
+        # Another interacts across the periodic seam while atom 4 migrates.
+        water = positions[:3]
+        positions = np.vstack(
+            [positions, *(water + [dx, 0, 0] for dx in (7.5, 25.5, 33.0))]
+        )
+        species += 3 * PERIODIC_WATER_SPECIES[:3]
     if grid == (2, 2, 1):
         # The fourth rank must own atoms before oxygen 4 crosses both cuts.
         positions = np.vstack((positions, positions[:3] + [4.6, 4.6, 4.5]))
@@ -1040,7 +1052,7 @@ def _compare_pme_migration(tmp_path, cache, executable, model, dtype, pipeline, 
             dtype=dtype,
             species=species,
             positions=positions.tolist(),
-            box=PERIODIC_BOX,
+            box=box,
             periodic=True,
             solver="pme",
             style_options=[
@@ -1110,6 +1122,16 @@ run 0""",
             for frame in forces:
                 assert set(frame[:, 1]) == set(range(ranks))
             assert forces[0, 3, 1] != forces[-1, 3, 1]
+            graph = re.search(
+                r"MH-1 graph receivers (\d+) features (\d+) ghosts (\d+)", log
+            )
+            assert graph, log[-4000:]
+            receivers, features, ghosts = map(int, graph.groups())
+            assert receivers == np.count_nonzero(forces[0, :, 1] == 0)
+            assert receivers < features <= len(species)
+            assert features < receivers + ghosts
+            if partial_halo:
+                assert features < len(species)
         dipoles = np.array(
             [
                 line.split()[3:]
@@ -1128,7 +1150,7 @@ run 0""",
             dtype=float,
         )
         assert thermo.shape == (6, 8)
-        thermo[:, 2:] *= np.prod(PERIODIC_BOX) / NKTV2P
+        thermo[:, 2:] *= np.prod(box) / NKTV2P
         return thermo[:, 1:], forces[:, :, 2:], dipoles
 
     reference = evaluate((1, 1, 1))
