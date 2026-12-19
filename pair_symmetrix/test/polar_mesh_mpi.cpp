@@ -1,5 +1,5 @@
 // Build target symmetrix_polar_mesh_mpi_test in a mesh-enabled LAMMPS build.
-// Run with mpiexec -n 2 or -n 3 to cover uneven slabs and frequency pencils.
+// Use 2, 3 and 4 ranks to cover uneven pencils and halos crossing several slabs.
 #include "mace_polar_particle_mesh.hpp"
 #include "polar_mesh_mpi.hpp"
 
@@ -103,6 +103,20 @@ void compare_mesh()
             positions, sources, cell, {1, 1, 1}, 1.0, widths, mesh, 6, false, false);
         auto local = distributed.forward_channels(
             owned(positions), owned(sources), cell, {1, 1, 1}, 1.0, widths, mesh, 6, false, false);
+        const auto local_length = [&](std::int64_t extent) {
+            const auto ranks = comm->size();
+            const auto start = [&](int r) { return (r * extent + ranks - 1) / ranks; };
+            return start(comm->rank() + 1) - start(comm->rank());
+        };
+        const auto& workspace = distributed.neutral_workspace();
+        const auto lanes = distributed.layout().transform_lanes;
+        const auto planes = local_length(mesh[0]) + 5;
+        const auto bins = local_length(mesh[1] * (mesh[2] / 2 + 1)) * mesh[0];
+        if (workspace.storage().real_field().size() !=
+                static_cast<std::size_t>(lanes * planes * mesh[1] * mesh[2]) ||
+            workspace.spectrum().size() != static_cast<std::size_t>(lanes * bins) ||
+            workspace.reciprocal_grid().bins != bins)
+            throw std::runtime_error("non-local slab or spectrum allocation");
         comm->sum_double(local.energies.data(), 2);
         check("energy", local.energies, reference.energies);
         check("features", local.features, owned(reference.features));
