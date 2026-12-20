@@ -71,6 +71,17 @@ void validate_mesh_adequacy(
         count[axis] = static_cast<int>(truncated);
         width[axis] = 2 * static_cast<std::size_t>(count[axis]) + 1;
     }
+    // By Cauchy-Schwarz, every active reciprocal vector |k| <= 2*pi/dl has
+    // |n_a| = |a_a . k| / (2*pi) <= ||a_a|| / dl <= count[a] on each axis,
+    // even for skewed triclinic cells. When mesh[a] > 2 * count[a] on all
+    // three axes, no active vector can reach or exceed Nyquist and modular
+    // reduction mod mesh[a] is strictly injective on [-count[a], count[a]],
+    // so adequacy holds unconditionally in O(1) without Miller enumeration.
+    if (mesh[0] > 2 * static_cast<std::int64_t>(count[0])
+        && mesh[1] > 2 * static_cast<std::int64_t>(count[1])
+        && mesh[2] > 2 * static_cast<std::int64_t>(count[2])) {
+        return;
+    }
     std::size_t candidate_count = 1;
     for (const std::size_t axis_width : width) {
         if (candidate_count > std::numeric_limits<std::size_t>::max() / axis_width) {

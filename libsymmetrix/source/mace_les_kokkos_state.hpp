@@ -70,4 +70,5 @@ struct MACELESState {
     std::uint32_t particle_mesh_execution_instance_id = 0;
     std::uint64_t particle_mesh_owner_generation = 0;
     std::uint64_t particle_mesh_owner_fences = 0;
+    std::uint64_t particle_mesh_testing_override_generation = 0;
 };

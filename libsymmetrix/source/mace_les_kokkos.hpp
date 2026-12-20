@@ -21,6 +21,12 @@ public:
         std::span<const std::int64_t> atom_offsets,
         std::span<const double> cells,
         std::span<const int> pbcs);
+    void configure_les_particle_mesh(
+        std::int64_t nx,
+        std::int64_t ny,
+        std::int64_t nz,
+        std::int64_t spline_order);
+    void use_explicit_les_periodic();
     void configure_les_particle_mesh_for_testing(
         std::int64_t nx,
         std::int64_t ny,

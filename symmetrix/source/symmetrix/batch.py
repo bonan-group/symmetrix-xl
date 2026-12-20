@@ -1471,6 +1471,12 @@ class _JoinedBatch:
 
         calculator = self.calculator
         evaluator = calculator.evaluator
+        if calculator.les_electrostatics == "pme":
+            raise ValueError(
+                "les_electrostatics='pme' is not supported for batched MACELES "
+                "evaluation; use 'auto' or 'explicit_sum'."
+            )
+        evaluator.use_explicit_les_periodic()
         compute_stress = "stress" in properties
         arm = "les-staged" if staged else "les-whole-module"
         graph, positions, cells, _changed = self._prepare_segment_graph(
@@ -1532,6 +1538,21 @@ class _JoinedBatch:
             :num_nodes
         ]
         les_energies = np.asarray(evaluator.les_segmented_energies, dtype=np.float64)
+        all_nonperiodic = not any(any(bool(flag) for flag in a.pbc) for a in structures)
+        calculator._les_solver_diagnostics = {
+            "requested_solver": calculator.les_electrostatics,
+            "resolved_solver": "nonperiodic" if all_nonperiodic else "explicit_sum",
+            "solver_reason": (
+                "nonperiodic_input" if all_nonperiodic else "batch_explicit_sum"
+            ),
+            "pme_mesh": None,
+            "pme_order": calculator.les_pme_order,
+            "auto_pme_atom_mode_threshold": calculator._les_solver_diagnostics.get(
+                "auto_pme_atom_mode_threshold", 2_000_000
+            ),
+            "estimated_atom_mode_pairs": 0,
+        }
+        calculator._refresh_diagnostics()
         return self._results(
             node_energies,
             forces.reshape(-1),

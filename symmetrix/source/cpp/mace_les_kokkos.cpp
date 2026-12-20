@@ -32,6 +32,12 @@ void bind_mace_les_kokkos_type(py::module_& module, const char* name)
         .def(py::init<const std::string&, const std::string&>(),
              py::arg("filename"), py::arg("head") = "")
         .def_property_readonly("is_mace_les", &MACELESKokkos<Precision>::is_mace_les)
+        .def("configure_les_particle_mesh",
+            &MACELESKokkos<Precision>::configure_les_particle_mesh,
+            py::arg("nx"), py::arg("ny"), py::arg("nz"),
+            py::arg("spline_order"))
+        .def("use_explicit_les_periodic",
+            &MACELESKokkos<Precision>::use_explicit_les_periodic)
         .def("_configure_les_particle_mesh_for_testing",
             &MACELESKokkos<Precision>::configure_les_particle_mesh_for_testing,
             py::arg("nx"), py::arg("ny"), py::arg("nz"),
@@ -448,6 +454,20 @@ void bind_mace_les_kokkos_type(py::module_& module, const char* name)
                 result["execution_instance_id"] =
                     diagnostics.particle_mesh_execution_instance_id;
                 result["table_rebuilds"] = diagnostics.table_rebuilds;
+                result["testing_override_generation"] =
+                    self.les_.particle_mesh_testing_override_generation;
+                if (diagnostics.periodic_algorithm
+                    == symmetrix::les::LESPeriodicAlgorithm::particle_mesh) {
+                    py::list shape;
+                    shape.append(self.les_.particle_mesh_shape[0]);
+                    shape.append(self.les_.particle_mesh_shape[1]);
+                    shape.append(self.les_.particle_mesh_shape[2]);
+                    result["mesh_shape"] = shape;
+                    result["spline_order"] = self.les_.particle_mesh_spline_order;
+                } else {
+                    result["mesh_shape"] = py::none();
+                    result["spline_order"] = 0;
+                }
                 return result;
             })
         ;

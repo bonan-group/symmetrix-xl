@@ -8,6 +8,7 @@ work for the U. S. Government, and is not subject to copyright.
 import hashlib
 import json
 import logging
+import math
 import operator
 import os
 import sys
@@ -70,6 +71,11 @@ _FIELD_RESPONSE_PROPERTIES = ["polarization", "becs", "polarizability"]
 _FIELD_NOT_SET = object()
 _LOW_MEMORY_UNSET = object()
 _POLAR_OPTION_UNSET = object()
+_LES_OPTION_UNSET = object()
+_LES_ELECTROSTATICS_OPTIONS = frozenset(("auto", "explicit_sum", "pme"))
+_LES_AUTO_PME_ATOM_MODE_THRESHOLD = 2_000_000
+_LES_PME_MIN_ORDER = 2
+_LES_PME_MAX_ORDER = 6
 # The deprecated staged keywords share one sentinel so their default can never
 # be read as an explicit request: only a value the caller actually passed
 # reaches the family's option table, and an unpassed keyword takes the
@@ -100,6 +106,103 @@ def _positive_runtime_integer(value, option):
     if normalized <= 0:
         raise ValueError(f"{option} must be a positive integer")
     return normalized
+
+
+def _validate_les_electrostatics(value):
+    if not isinstance(value, str) or value not in _LES_ELECTROSTATICS_OPTIONS:
+        raise ValueError(
+            "les_electrostatics must be one of 'auto', 'explicit_sum', or 'pme'."
+        )
+    return value
+
+
+def _validate_les_pme_mesh(value):
+    if value is None:
+        return None
+    if isinstance(value, (str, bytes)):
+        raise ValueError("les_pme_mesh must be None or three positive integers")
+    try:
+        mesh = tuple(
+            _positive_runtime_integer(extent, "les_pme_mesh extent") for extent in value
+        )
+    except TypeError as error:
+        raise ValueError(
+            "les_pme_mesh must be None or three positive integers"
+        ) from error
+    if len(mesh) != 3:
+        raise ValueError("les_pme_mesh must be None or three positive integers")
+    return mesh
+
+
+def _validate_les_pme_order(value):
+    order = _positive_runtime_integer(value, "les_pme_order")
+    if order < _LES_PME_MIN_ORDER or order > _LES_PME_MAX_ORDER:
+        raise ValueError(
+            f"les_pme_order must be between {_LES_PME_MIN_ORDER} and "
+            f"{_LES_PME_MAX_ORDER}"
+        )
+    return order
+
+
+def _next_fft_smooth_extent(minimum: int) -> int:
+    """Return the smallest 7-smooth multiple of 8 at least ``max(16, minimum)``."""
+
+    candidate = max(16, int(minimum))
+    candidate = ((candidate + 7) // 8) * 8
+    while True:
+        reduced = candidate
+        for prime in (2, 3, 5, 7):
+            while reduced % prime == 0:
+                reduced //= prime
+        if reduced == 1:
+            return candidate
+        candidate += 8
+
+
+def _auto_les_pme_mesh(cell: np.ndarray, dl: float, order: int) -> tuple[int, int, int]:
+    """Compute an O(1) Nyquist-safe, FFT-friendly LES PME mesh for ``cell``.
+
+    For every lattice vector ``a_axis`` (including skewed triclinic cells),
+    Cauchy-Schwarz bounds every active Miller index ``|n_a| <= floor(||a_a|| / dl)``.
+    Sizing each axis to at least ``max(16, order, ceil(4 * ||a_a|| / dl), 2 * count + 2)``
+    rounded to a 7-smooth multiple of 8 guarantees smooth B-spline accuracy
+    (<= dl / 4 spacing) and unconditionally satisfies the O(1) adequacy fast path.
+    """
+
+    if not (math.isfinite(dl) and dl > 0.0):
+        raise ValueError("LES reciprocal spacing dl must be finite and positive.")
+    extents = []
+    for axis in range(3):
+        norm = float(np.linalg.norm(cell[axis]))
+        if not (math.isfinite(norm) and norm > 0.0):
+            raise ValueError(
+                "LES particle-mesh requires finite positive lattice vector norms."
+            )
+        ratio = norm / dl
+        scaled = 4.0 * ratio
+        if not (math.isfinite(ratio) and math.isfinite(scaled)):
+            raise ValueError(
+                f"LES reciprocal spacing ratio is non-finite on axis {axis}."
+            )
+        count = max(1, int(math.floor(ratio)))
+        raw = max(16, int(order), int(math.ceil(scaled)), 2 * count + 2)
+        extents.append(_next_fft_smooth_extent(raw))
+    return (extents[0], extents[1], extents[2])
+
+
+def _estimate_les_reciprocal_mode_count(cell: np.ndarray, dl: float) -> float:
+    """Estimate active half-space reciprocal vectors in O(1): (2*pi/3) * V / dl^3."""
+
+    if not (math.isfinite(dl) and dl > 0.0):
+        return 0.0
+    volume = abs(float(np.linalg.det(cell)))
+    if not (math.isfinite(volume) and volume > 0.0):
+        return 0.0
+    try:
+        estimate = (2.0 * math.pi / 3.0) * (volume / dl) / (dl * dl)
+    except OverflowError:
+        return float("inf")
+    return estimate if math.isfinite(estimate) else float("inf")
 
 
 # ``streamed_edges`` distinguishes an unset default from an explicit request:
@@ -1298,6 +1401,22 @@ class Symmetrix(Calculator):
         separate from the solver-neutral model artifact.
     polar_pme_order : int, default=6
         Runtime cardinal B-spline interpolation order for forced PME.
+    les_electrostatics : {"auto", "explicit_sum", "pme"}, default="auto"
+        Runtime MACELES periodic electrostatics solver policy. ``"auto"``
+        switches fully periodic systems from ``"explicit_sum"`` to ``"pme"``
+        when a particle-mesh FFT provider is available and the analytic
+        atom-mode cost reaches the crossover threshold; non-periodic systems
+        continue using the non-periodic solver. ``"explicit_sum"`` forces the
+        explicit reciprocal sum on periodic systems. ``"pme"`` forces
+        particle-mesh Ewald and fails closed on non-periodic/mixed-PBC input or
+        builds without an FFT provider. Explicit LES options are rejected on
+        non-MACELES models.
+    les_pme_mesh : sequence of 3 int or None, default=None
+        Optional explicit MACELES PME grid extents ``(nx, ny, nz)``. ``None``
+        sizes the grid automatically per cell from ``||a_axis|| / dl`` with
+        Nyquist-safe, FFT-friendly extents.
+    les_pme_order : int, default=6
+        MACELES PME cardinal B-spline interpolation order (between 2 and 6).
     head : str or None, default=None
         Prediction head selected from a multi-head Symmetrix JSON or MACE
         checkpoint. ``None`` uses the JSON's declared default head.
@@ -1424,6 +1543,9 @@ class Symmetrix(Calculator):
         polar_electrostatics=_POLAR_OPTION_UNSET,
         polar_pme_mesh=_POLAR_OPTION_UNSET,
         polar_pme_order=_POLAR_OPTION_UNSET,
+        les_electrostatics=_LES_OPTION_UNSET,
+        les_pme_mesh=_LES_OPTION_UNSET,
+        les_pme_order=_LES_OPTION_UNSET,
         head=None,
         total_charge=_POLAR_OPTION_UNSET,
         total_spin=_POLAR_OPTION_UNSET,
@@ -1449,6 +1571,15 @@ class Symmetrix(Calculator):
                 ("fermi_level", fermi_level),
             )
             if value is not _POLAR_OPTION_UNSET
+        }
+        explicit_les_options = {
+            name
+            for name, value in (
+                ("les_electrostatics", les_electrostatics),
+                ("les_pme_mesh", les_pme_mesh),
+                ("les_pme_order", les_pme_order),
+            )
+            if value is not _LES_OPTION_UNSET
         }
         if "electric_field" in kwargs:
             explicit_polar_options.add("electric_field")
@@ -1526,6 +1657,15 @@ class Symmetrix(Calculator):
         if len(polar_pme_mesh) != 3:
             raise ValueError("polar_pme_mesh must contain three positive integers")
         polar_pme_order = _positive_runtime_integer(polar_pme_order, "polar_pme_order")
+        if les_electrostatics is _LES_OPTION_UNSET:
+            les_electrostatics = "auto"
+        if les_pme_mesh is _LES_OPTION_UNSET:
+            les_pme_mesh = None
+        if les_pme_order is _LES_OPTION_UNSET:
+            les_pme_order = 6
+        les_electrostatics = _validate_les_electrostatics(les_electrostatics)
+        les_pme_mesh = _validate_les_pme_mesh(les_pme_mesh)
+        les_pme_order = _validate_les_pme_order(les_pme_order)
         # ``use_kokkos`` was the third positional argument and is retired: there
         # is one evaluator stack, and the routing is expressed through
         # ``streamed_edges``.  Both legacy forms are rejected explicitly rather
@@ -1864,6 +2004,21 @@ class Symmetrix(Calculator):
         self._fermi_level = fermi_level
         self._polar_graph_inputs = None
         self._explicit_polar_options = frozenset(explicit_polar_options)
+        self._explicit_les_options = frozenset(explicit_les_options)
+        self._les_testing_override_generation = 0
+        self._les_testing_override_active = False
+        self.les_electrostatics = les_electrostatics
+        self.les_pme_mesh = les_pme_mesh
+        self.les_pme_order = les_pme_order
+        self._les_solver_diagnostics = {
+            "requested_solver": les_electrostatics,
+            "resolved_solver": "unresolved",
+            "solver_reason": "not_evaluated",
+            "pme_mesh": list(les_pme_mesh) if les_pme_mesh is not None else None,
+            "pme_order": les_pme_order,
+            "auto_pme_atom_mode_threshold": _LES_AUTO_PME_ATOM_MODE_THRESHOLD,
+            "estimated_atom_mode_pairs": 0,
+        }
         self.polar_electrostatics = polar_electrostatics
         self.polar_pme_mesh = polar_pme_mesh
         self.polar_pme_order = polar_pme_order
@@ -2199,6 +2354,12 @@ class Symmetrix(Calculator):
             names = ", ".join(sorted(unsupported_family_options))
             raise ValueError(
                 f"Polar-only MACE_Polar option(s) {names} were supplied to "
+                f"model family {self._native_model_type!r}"
+            )
+        if not self._is_mace_les and self._explicit_les_options:
+            names = ", ".join(sorted(self._explicit_les_options))
+            raise ValueError(
+                f"LES-only MACELES option(s) {names} were supplied to "
                 f"model family {self._native_model_type!r}"
             )
         # The selection-policy cell is data. This port reports it and carries
@@ -5270,6 +5431,79 @@ class Symmetrix(Calculator):
             f"Polar-only MACE_Polar option {name} cannot be assigned to "
             f"model family {self._native_model_type!r}"
         )
+
+    def _validate_les_input_mutation(self, name: str):
+        if not hasattr(self, "_is_mace_les"):
+            return
+        if self._is_mace_les:
+            return
+        raise ValueError(
+            f"LES-only MACELES option {name} cannot be assigned to "
+            f"model family {self._native_model_type!r}"
+        )
+
+    def _reset_les_solver_diagnostics_after_mutation(self):
+        self._les_testing_override_active = False
+        if hasattr(self, "evaluator") and getattr(self, "_is_mace_les", False):
+            pm_diag = self.evaluator._les_particle_mesh_diagnostics_for_testing
+            self._les_testing_override_generation = int(
+                pm_diag.get("testing_override_generation", 0)
+            )
+        if hasattr(self, "_les_solver_diagnostics"):
+            self._les_solver_diagnostics = {
+                "requested_solver": self._les_electrostatics,
+                "resolved_solver": "unresolved",
+                "solver_reason": "not_evaluated",
+                "pme_mesh": (
+                    list(self._les_pme_mesh) if self._les_pme_mesh is not None else None
+                ),
+                "pme_order": self._les_pme_order,
+                "auto_pme_atom_mode_threshold": _LES_AUTO_PME_ATOM_MODE_THRESHOLD,
+                "estimated_atom_mode_pairs": 0,
+            }
+        if hasattr(self, "results"):
+            self.results.clear()
+        if hasattr(self, "evaluator") and getattr(self, "_is_mace_les", False):
+            self._refresh_diagnostics()
+
+    @property
+    def les_electrostatics(self):
+        """Runtime periodic electrostatics policy for MACELES."""
+
+        return self._les_electrostatics
+
+    @les_electrostatics.setter
+    def les_electrostatics(self, value):
+        normalized = _validate_les_electrostatics(value)
+        self._validate_les_input_mutation("les_electrostatics")
+        self._les_electrostatics = normalized
+        self._reset_les_solver_diagnostics_after_mutation()
+
+    @property
+    def les_pme_mesh(self):
+        """Runtime PME mesh dimensions for MACELES (or None for automatic sizing)."""
+
+        return self._les_pme_mesh
+
+    @les_pme_mesh.setter
+    def les_pme_mesh(self, value):
+        mesh = _validate_les_pme_mesh(value)
+        self._validate_les_input_mutation("les_pme_mesh")
+        self._les_pme_mesh = mesh
+        self._reset_les_solver_diagnostics_after_mutation()
+
+    @property
+    def les_pme_order(self):
+        """Runtime PME cardinal B-spline interpolation order for MACELES."""
+
+        return self._les_pme_order
+
+    @les_pme_order.setter
+    def les_pme_order(self, value):
+        order = _validate_les_pme_order(value)
+        self._validate_les_input_mutation("les_pme_order")
+        self._les_pme_order = order
+        self._reset_les_solver_diagnostics_after_mutation()
 
     @property
     def polar_electrostatics(self):
@@ -8346,6 +8580,7 @@ class Symmetrix(Calculator):
             raise PolicyAdmissionError(
                 "tile_mode='tile-v4' refuses execution parameter gradients."
             )
+        self._configure_les_electrostatics_for_atoms(atoms)
         positions, node_types, cell, pbc, eval_volume = self._tile_v4_inputs(
             atoms, properties
         )
@@ -8711,14 +8946,166 @@ class Symmetrix(Calculator):
                     "workspace": dict(self.evaluator.les_charge_workspace_diagnostics),
                 }
             )
+            if hasattr(self, "_les_solver_diagnostics"):
+                native_diagnostics.update(dict(self._les_solver_diagnostics))
             self.les_diagnostics = native_diagnostics
         else:
             self.les_diagnostics = None
         self.correction_diagnostics = self._correction_pipeline.diagnostics()
 
+    def _configure_les_electrostatics_for_atoms(self, atoms):
+        if not self._is_mace_les:
+            return
+        pbc = tuple(bool(flag) for flag in atoms.pbc)
+        fully_periodic = all(pbc)
+        fully_nonperiodic = not any(pbc)
+        requested = self._les_electrostatics
+
+        if not fully_periodic and not fully_nonperiodic:
+            if requested == "pme":
+                raise ValueError(
+                    "les_electrostatics='pme' requires fully periodic input "
+                    "(pbc=(True, True, True))."
+                )
+            return
+
+        if fully_nonperiodic:
+            if requested == "pme":
+                raise ValueError(
+                    "les_electrostatics='pme' requires fully periodic input "
+                    "(pbc=(True, True, True))."
+                )
+            self._les_solver_diagnostics = {
+                "requested_solver": requested,
+                "resolved_solver": "nonperiodic",
+                "solver_reason": "nonperiodic_input",
+                "pme_mesh": None,
+                "pme_order": self._les_pme_order,
+                "auto_pme_atom_mode_threshold": _LES_AUTO_PME_ATOM_MODE_THRESHOLD,
+                "estimated_atom_mode_pairs": 0,
+            }
+            return
+
+        # Respect direct native test-hook overrides unless the caller changes
+        # public les_electrostatics / les_pme_mesh / les_pme_order afterward.
+        pm_diag = self.evaluator._les_particle_mesh_diagnostics_for_testing
+        override_gen = int(pm_diag.get("testing_override_generation", 0))
+        if override_gen != self._les_testing_override_generation:
+            self._les_testing_override_generation = override_gen
+            self._les_testing_override_active = True
+
+        cell = np.ascontiguousarray(atoms.cell.array, dtype=np.float64)
+        dl = float(self.evaluator.les_diagnostics["dl"])
+        est_pairs_float = len(atoms) * _estimate_les_reciprocal_mode_count(cell, dl)
+        est_pairs = (
+            int(round(est_pairs_float))
+            if math.isfinite(est_pairs_float)
+            else _LES_AUTO_PME_ATOM_MODE_THRESHOLD
+        )
+
+        if self._les_testing_override_active:
+            algo = pm_diag.get("periodic_algorithm", "explicit_sum")
+            mesh_shape = pm_diag.get("mesh_shape")
+            spline_order = int(pm_diag.get("spline_order", 0))
+            self._les_solver_diagnostics = {
+                "requested_solver": requested,
+                "resolved_solver": (
+                    "pme" if algo == "particle_mesh" else "explicit_sum"
+                ),
+                "solver_reason": "native_override",
+                "pme_mesh": list(mesh_shape) if mesh_shape is not None else None,
+                "pme_order": spline_order if spline_order > 0 else self._les_pme_order,
+                "auto_pme_atom_mode_threshold": _LES_AUTO_PME_ATOM_MODE_THRESHOLD,
+                "estimated_atom_mode_pairs": est_pairs,
+            }
+            return
+
+        pm_capability = symmetrix._particle_mesh_capability()
+        fft_available = bool(pm_capability.get("available", False))
+
+        if requested == "explicit_sum":
+            self.evaluator.use_explicit_les_periodic()
+            self._les_solver_diagnostics = {
+                "requested_solver": requested,
+                "resolved_solver": "explicit_sum",
+                "solver_reason": "explicit_sum_requested",
+                "pme_mesh": None,
+                "pme_order": self._les_pme_order,
+                "auto_pme_atom_mode_threshold": _LES_AUTO_PME_ATOM_MODE_THRESHOLD,
+                "estimated_atom_mode_pairs": est_pairs,
+            }
+            return
+
+        if requested == "pme":
+            if not fft_available:
+                reason = pm_capability.get("reason", "unavailable")
+                raise RuntimeError(
+                    "les_electrostatics='pme' is unavailable because this build "
+                    f"lacks a particle-mesh FFT provider ({reason})."
+                )
+            mesh = (
+                self._les_pme_mesh
+                if self._les_pme_mesh is not None
+                else _auto_les_pme_mesh(cell, dl, self._les_pme_order)
+            )
+            self.evaluator.configure_les_particle_mesh(*mesh, self._les_pme_order)
+            self._les_solver_diagnostics = {
+                "requested_solver": requested,
+                "resolved_solver": "pme",
+                "solver_reason": "explicit_pme",
+                "pme_mesh": list(mesh),
+                "pme_order": self._les_pme_order,
+                "auto_pme_atom_mode_threshold": _LES_AUTO_PME_ATOM_MODE_THRESHOLD,
+                "estimated_atom_mode_pairs": est_pairs,
+            }
+            return
+
+        # requested == "auto"
+        if est_pairs >= _LES_AUTO_PME_ATOM_MODE_THRESHOLD:
+            if fft_available:
+                mesh = (
+                    self._les_pme_mesh
+                    if self._les_pme_mesh is not None
+                    else _auto_les_pme_mesh(cell, dl, self._les_pme_order)
+                )
+                self.evaluator.configure_les_particle_mesh(*mesh, self._les_pme_order)
+                self._les_solver_diagnostics = {
+                    "requested_solver": requested,
+                    "resolved_solver": "pme",
+                    "solver_reason": "auto_above_threshold",
+                    "pme_mesh": list(mesh),
+                    "pme_order": self._les_pme_order,
+                    "auto_pme_atom_mode_threshold": _LES_AUTO_PME_ATOM_MODE_THRESHOLD,
+                    "estimated_atom_mode_pairs": est_pairs,
+                }
+                return
+            self.evaluator.use_explicit_les_periodic()
+            self._les_solver_diagnostics = {
+                "requested_solver": requested,
+                "resolved_solver": "explicit_sum",
+                "solver_reason": "auto_pme_unavailable",
+                "pme_mesh": None,
+                "pme_order": self._les_pme_order,
+                "auto_pme_atom_mode_threshold": _LES_AUTO_PME_ATOM_MODE_THRESHOLD,
+                "estimated_atom_mode_pairs": est_pairs,
+            }
+            return
+
+        self.evaluator.use_explicit_les_periodic()
+        self._les_solver_diagnostics = {
+            "requested_solver": requested,
+            "resolved_solver": "explicit_sum",
+            "solver_reason": "auto_below_threshold",
+            "pme_mesh": None,
+            "pme_order": self._les_pme_order,
+            "auto_pme_atom_mode_threshold": _LES_AUTO_PME_ATOM_MODE_THRESHOLD,
+            "estimated_atom_mode_pairs": est_pairs,
+        }
+
     def _set_current_les_geometry(self, atoms):
         if not self._is_mace_les:
             return
+        self._configure_les_electrostatics_for_atoms(atoms)
         self._les_geometry_setter(
             np.ascontiguousarray(atoms.positions, dtype=np.float64),
             np.ascontiguousarray(atoms.cell.array, dtype=np.float64),

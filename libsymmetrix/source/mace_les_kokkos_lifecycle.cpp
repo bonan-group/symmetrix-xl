@@ -292,7 +292,7 @@ void MACELESKokkos<Precision>::set_les_segmented_geometry(
 }
 
 template <typename Precision>
-void MACELESKokkos<Precision>::configure_les_particle_mesh_for_testing(
+void MACELESKokkos<Precision>::configure_les_particle_mesh(
     const std::int64_t nx,
     const std::int64_t ny,
     const std::int64_t nz,
@@ -320,6 +320,41 @@ void MACELESKokkos<Precision>::configure_les_particle_mesh_for_testing(
 }
 
 template <typename Precision>
+void MACELESKokkos<Precision>::use_explicit_les_periodic()
+{
+    if (!is_mace_les() || !les_.monopole) {
+        throw std::logic_error(
+            "Explicit LES selection requires a MACELES model.");
+    }
+    if (les_.periodic_algorithm
+        == symmetrix::les::LESPeriodicAlgorithm::explicit_sum) {
+        return;
+    }
+    fence_les_particle_mesh_owner("Replace LES particle mesh with explicit sum");
+    if (les_.particle_mesh_owner_valid) {
+        ++les_.particle_mesh_owner_generation;
+    }
+    les_.monopole->use_explicit_periodic_for_testing();
+    les_.periodic_algorithm = symmetrix::les::LESPeriodicAlgorithm::explicit_sum;
+    les_.particle_mesh_shape = {};
+    les_.particle_mesh_spline_order = 0;
+    les_.particle_mesh_owner_valid = false;
+    les_.geometry_ready = false;
+    les_.results_ready = false;
+}
+
+template <typename Precision>
+void MACELESKokkos<Precision>::configure_les_particle_mesh_for_testing(
+    const std::int64_t nx,
+    const std::int64_t ny,
+    const std::int64_t nz,
+    const std::int64_t spline_order)
+{
+    configure_les_particle_mesh(nx, ny, nz, spline_order);
+    ++les_.particle_mesh_testing_override_generation;
+}
+
+template <typename Precision>
 void MACELESKokkos<Precision>::use_explicit_les_periodic_for_testing()
 {
     if (!is_mace_les() || !les_.monopole) {
@@ -333,9 +368,12 @@ void MACELESKokkos<Precision>::use_explicit_les_periodic_for_testing()
     }
     les_.monopole->use_explicit_periodic_for_testing();
     les_.periodic_algorithm = symmetrix::les::LESPeriodicAlgorithm::explicit_sum;
+    les_.particle_mesh_shape = {};
+    les_.particle_mesh_spline_order = 0;
     les_.particle_mesh_owner_valid = false;
     les_.geometry_ready = false;
     les_.results_ready = false;
+    ++les_.particle_mesh_testing_override_generation;
 }
 
 template <typename Precision>
@@ -517,6 +555,12 @@ template void MACELESKokkos<float>::set_les_segmented_geometry(
 template void MACELESKokkos<double>::set_les_segmented_geometry(
     std::span<const double>, std::span<const std::int64_t>,
     std::span<const double>, std::span<const int>);
+template void MACELESKokkos<float>::configure_les_particle_mesh(
+    std::int64_t, std::int64_t, std::int64_t, std::int64_t);
+template void MACELESKokkos<double>::configure_les_particle_mesh(
+    std::int64_t, std::int64_t, std::int64_t, std::int64_t);
+template void MACELESKokkos<float>::use_explicit_les_periodic();
+template void MACELESKokkos<double>::use_explicit_les_periodic();
 template void MACELESKokkos<float>::configure_les_particle_mesh_for_testing(
     std::int64_t, std::int64_t, std::int64_t, std::int64_t);
 template void MACELESKokkos<double>::configure_les_particle_mesh_for_testing(

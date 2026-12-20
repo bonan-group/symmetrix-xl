@@ -31,6 +31,7 @@ Symmetrix(
     head=None, alchemical=None,
     polar_electrostatics="auto", total_charge=None, total_spin=None,
     fermi_level=None, electric_field=None,
+    les_electrostatics="auto", les_pme_mesh=None, les_pme_order=6,
     corrections=None,
     dispersion=False, dispersion_damping="bj", dispersion_xc="pbe",
     dispersion_cutoff=None, dispersion_device=None, metal=False,
@@ -546,11 +547,20 @@ enabled FFT provider. Single-rank Polar PME (whole-module, untiled staged, and
 receiver_components)` lanes with zero-allocation cell-strain reductions), while
 distributed multi-rank PME attaches a monolithic collective workspace. The
 calculator reports its selection through
-`polar_electrostatics_diagnostics["resolved_solver"]`. The
-exported JSON carries no solver or reverse-strategy selection. FP32 and FP64 E,
+`polar_electrostatics_diagnostics["resolved_solver"]`. The exported JSON carries no solver or reverse-strategy selection. FP32 and FP64 E,
 EF, EFS, and dipole are qualified on CPU and CUDA for the released M
 checkpoint; isolated public stress is exactly zero. Mixed-system batches are
 not supported.
+
+For `MACELES`, `les_electrostatics` (`{"auto", "explicit_sum", "pme"}`, default
+`"auto"`), `les_pme_mesh` (`None` for automatic 7-smooth Nyquist-safe sizing or
+a 3-tuple of positive ints), and `les_pme_order` (`2..6`, default `6`) control
+the periodic reciprocal solver across `whole-module`, untiled `staged`, and
+`tile-v4` routes (and are rejected on non-`MACELES` models). `"auto"` switches
+fully periodic cells to `"pme"` at the 2 million analytic atom-mode threshold
+when an FFT provider is compiled in, and `calculator.les_diagnostics` reports
+`requested_solver`, `resolved_solver`, `solver_reason`, `pme_mesh`, and
+`pme_order`. See {doc}`/mace_les` for details.
 
 Checkpoint extraction may require Python and upstream MACE. Evaluating an
 exported MACE Polar JSON is owned by the native family evaluator; the Python
