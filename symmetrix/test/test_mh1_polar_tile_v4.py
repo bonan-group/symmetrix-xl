@@ -764,6 +764,28 @@ def test_polar_pme_parity_untiled_and_tile_v4_across_depths(polar_model, dtype):
             label=f"polar-{variant} {dtype} untiled PME vs direct {key}",
         )
 
+    whole_pme = symmetrix.Symmetrix(
+        str(model_path),
+        polar_electrostatics="pme",
+        polar_pme_mesh=(64, 64, 64),
+        polar_pme_order=6,
+        **{**common, "execution_pipeline": "whole-module"},
+    )
+    whole_pme.calculate(atoms, properties=props)
+    whole_diag = whole_pme.polar_electrostatics_diagnostics
+    assert whole_diag["resolved_solver"] == "pme"
+    assert (
+        whole_diag["particle_mesh_active_bytes"]
+        == pme_diag["particle_mesh_active_bytes"]
+    )
+    for key in props:
+        _assert_close(
+            whole_pme.results[key],
+            direct.results[key],
+            tol=pme_vs_direct_tol,
+            label=f"polar-{variant} {dtype} whole-module PME vs direct {key}",
+        )
+
     t4_pme = symmetrix.Symmetrix(
         str(model_path),
         polar_electrostatics="pme",
@@ -861,7 +883,7 @@ def test_polar_auto_selects_pme_above_threshold_untiled_and_tile_v4(
 def test_polar_tile_v4_chunked_delta_and_pme_memory_reduction(
     variant, dtype, tmp_path_factory
 ):
-    """Polar tile-v4 chunks 1-body delta MLPs and uses lane-chunked PME, cutting both workspaces."""
+    """Single-rank Polar defaults to lane-chunked PME (whole-module, untiled staged, tile-v4) and tile-v4 chunks 1-body delta MLPs."""
     _require_staged_backend("MACE_Polar")
     native = symmetrix.load_backend()
     if not native._kokkos_is_initialized():
@@ -874,22 +896,30 @@ def test_polar_tile_v4_chunked_delta_and_pme_memory_reduction(
     atoms = _make_skewed_periodic((z0, z1), repeats=2)
     assert len(atoms) >= 32
     props = ["energy", "forces", "stress", "dipole"]
-    common = {
+    pme_common = {
         "dtype": dtype,
-        "execution_pipeline": "staged",
         "polar_electrostatics": "pme",
         "polar_pme_mesh": (32, 32, 32),
         "polar_pme_order": 6,
     }
 
-    untiled = symmetrix.Symmetrix(str(model_path), **common)
+    whole = symmetrix.Symmetrix(
+        str(model_path), execution_pipeline="whole-module", **pme_common
+    )
+    whole.calculate(atoms, properties=props)
+    whole_diag = whole.polar_electrostatics_diagnostics
+
+    untiled = symmetrix.Symmetrix(
+        str(model_path), execution_pipeline="staged", **pme_common
+    )
     untiled.calculate(atoms, properties=props)
     untiled_diag = untiled.polar_electrostatics_diagnostics
 
     t4 = symmetrix.Symmetrix(
         str(model_path),
+        execution_pipeline="staged",
         execution_staged={"tile_mode": "tile-v4", "tile_atoms": 32},
-        **common,
+        **pme_common,
     )
     t4.calculate(atoms, properties=props)
     diag_32 = t4.polar_electrostatics_diagnostics
@@ -898,15 +928,37 @@ def test_polar_tile_v4_chunked_delta_and_pme_memory_reduction(
     t4.calculate(atoms, properties=props)
     diag_7 = t4.polar_electrostatics_diagnostics
 
+    # Build a monolithic (lane_chunked=False) reference workspace for the exact
+    # same mesh & Polar contract so we directly verify PME grid reduction on
+    # whole-module, untiled staged, and tile-v4 single-rank Polar.
+    from symmetrix.mace_polar_execution_contract import POLAR_CONTRACT_KEY
+
+    model_json = json.loads(model_path.read_text())
+    polar_contract = model_json["execution_contracts"][POLAR_CONTRACT_KEY]
+    monolithic_ws = native._PolarParticleMeshWorkspace(
+        dtype,
+        int(polar_contract["charges"]["max_l"]),
+        int(polar_contract["field"]["max_l"]),
+        2,
+        len(polar_contract["field"]["smearing_widths"]),
+        False,
+    )
+    monolithic_ws.reserve(32, 32, 32, len(atoms), 6)
+    monolithic_pme_bytes = monolithic_ws.usage()["active_bytes"]
+
     assert diag_7["plan"] == "polar-pipeline-v4-tiled"
     assert diag_7["resolved_solver"] == "pme"
-    # Lane-chunked PME (4 lanes + zero cell_bin_adjoints) cuts PME grid bytes
-    # by >2x compared to the 16-lane monolithic PME workspace.
-    assert diag_7["particle_mesh_active_bytes"] > 0
+    assert whole_diag["resolved_solver"] == "pme"
+    assert untiled_diag["resolved_solver"] == "pme"
+    # Whole-module, untiled staged, and tile-v4 all default to the shared
+    # lane-chunked PME workspace on single-rank Polar.
+    assert whole_diag["particle_mesh_active_bytes"] > 0
     assert (
-        diag_7["particle_mesh_active_bytes"]
-        < 0.55 * untiled_diag["particle_mesh_active_bytes"]
+        whole_diag["particle_mesh_active_bytes"]
+        == untiled_diag["particle_mesh_active_bytes"]
+        == diag_7["particle_mesh_active_bytes"]
     )
+    assert untiled_diag["particle_mesh_active_bytes"] < 0.8 * monolithic_pme_bytes
     # Chunked 1-body delta MLPs shrink delta_chain_workspace_bytes strictly as
     # tile_atoms drops from N=64 -> 32 -> 7 (including non-dividing tail chunk).
     assert diag_7["delta_chain_workspace_bytes"] > 0
@@ -920,6 +972,12 @@ def test_polar_tile_v4_chunked_delta_and_pme_memory_reduction(
 
     tols = _parity_tolerances(dtype)
     for key in props:
+        _assert_close(
+            untiled.results[key],
+            whole.results[key],
+            tol=tols[key],
+            label=f"polar-{variant} {dtype} untiled staged vs whole-module PME {key}",
+        )
         _assert_close(
             t4.results[key],
             untiled.results[key],

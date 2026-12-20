@@ -839,6 +839,19 @@ public:
         if (!particle_mesh_workspace_ || !collective || global_nodes <= 0)
             throw std::invalid_argument(
                 "Distributed Polar requires an FFT provider and a nonempty system.");
+        // Distributed multi-rank PME batches all lanes into one SlabPlan
+        // Alltoallv per FFT; switch from a single-rank lane-chunked workspace
+        // to a monolithic workspace before attaching the collective.
+        if (particle_mesh_workspace_->lane_chunked()) {
+            const auto& lr = contract_.long_range;
+            particle_mesh_workspace_ = std::make_shared<
+                PolarParticleMeshWorkspaceT<Precision>>(
+                    Kokkos::DefaultExecutionSpace{}, lr.density_max_l,
+                    lr.feature_max_l, lr.spin_channel_count,
+                    static_cast<std::int64_t>(
+                        lr.feature_smearing_widths.size()),
+                    /*lane_chunked=*/false);
+        }
         particle_mesh_workspace_->neutral_workspace().set_collective(collective);
         collective_ = std::move(collective);
         global_nodes_ = global_nodes;

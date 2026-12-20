@@ -541,7 +541,11 @@ direct reciprocal space for partial periodicity. For full periodicity it can
 select PME at the 40 million atom-mode threshold on a supported build.
 Use `polar_electrostatics="pme"` with `polar_pme_mesh=(64, 64, 64)` and
 `polar_pme_order=6` to pin the mesh and order on OpenMP, CUDA, or HIP with an
-enabled FFT provider. The calculator reports its selection through
+enabled FFT provider. Single-rank Polar PME (whole-module, untiled staged, and
+`tile-v4`) defaults to lane-chunked transforms (`max(source_components,
+receiver_components)` lanes with zero-allocation cell-strain reductions), while
+distributed multi-rank PME attaches a monolithic collective workspace. The
+calculator reports its selection through
 `polar_electrostatics_diagnostics["resolved_solver"]`. The
 exported JSON carries no solver or reverse-strategy selection. FP32 and FP64 E,
 EF, EFS, and dipole are qualified on CPU and CUDA for the released M

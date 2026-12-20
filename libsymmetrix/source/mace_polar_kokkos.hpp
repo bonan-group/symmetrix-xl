@@ -228,6 +228,22 @@ public:
     {
         if (owned <= 0 || owned > global || !exchange)
             throw std::invalid_argument("Invalid Polar ownership partition.");
+#if defined(SYMMETRIX_PARTICLE_MESH_AVAILABLE) && SYMMETRIX_PARTICLE_MESH_AVAILABLE
+        if (polar_state_.particle_mesh_workspace
+            && polar_state_.particle_mesh_workspace->lane_chunked()
+            && polar_state_.long_range_contract.has_value()) {
+            const auto& contract = *polar_state_.long_range_contract;
+            polar_state_.particle_mesh_workspace = std::make_shared<
+                symmetrix::mace_polar::PolarParticleMeshWorkspaceT<Precision>>(
+                    Kokkos::DefaultExecutionSpace{}, contract.density_max_l,
+                    contract.feature_max_l, contract.spin_channel_count,
+                    static_cast<std::int64_t>(
+                        contract.feature_smearing_widths.size()),
+                    /*lane_chunked=*/false);
+            polar_deltas().set_particle_mesh_workspace(
+                polar_state_.particle_mesh_workspace);
+        }
+#endif
         polar_deltas().set_pme_collective(std::move(collective),global);
         this->set_mh1_halo(owned,std::move(exchange));
         polar_owned_=static_cast<std::size_t>(owned);
@@ -470,11 +486,11 @@ void MacePolarKokkosT<Precision>::set_polar_long_range_contract(
                 Kokkos::DefaultExecutionSpace{},contract.density_max_l,
                 contract.feature_max_l,contract.spin_channel_count,
                 static_cast<std::int64_t>(
-                    contract.feature_smearing_widths.size()));
+                    contract.feature_smearing_widths.size()),
+                /*lane_chunked=*/polar_owned_==0);
     } else {
         polar_state_.particle_mesh_workspace.reset();
     }
-    polar_state_.tile_v4_particle_mesh_workspace.reset();
     if(polar_state_.deltas)
         polar_state_.deltas->set_particle_mesh_workspace(
             polar_state_.particle_mesh_workspace);
@@ -1052,31 +1068,6 @@ MacePolarKokkosT<Precision>::evaluate_tile_v4(
 
     ++whole_model_transaction_count_;
     try {
-#if defined(SYMMETRIX_PARTICLE_MESH_AVAILABLE) && SYMMETRIX_PARTICLE_MESH_AVAILABLE
-        struct RestorePmeWorkspace {
-            symmetrix::mace_polar::PolarDeltaChainKokkosT<Precision>& chain;
-            std::shared_ptr<
-                symmetrix::mace_polar::PolarParticleMeshWorkspaceT<Precision>>
-                previous;
-            ~RestorePmeWorkspace() {
-                chain.set_particle_mesh_workspace(std::move(previous));
-            }
-        } restore_pme{chain, polar_state_.particle_mesh_workspace};
-        if(polar_state_.particle_mesh_workspace) {
-            if(!polar_state_.tile_v4_particle_mesh_workspace) {
-                polar_state_.tile_v4_particle_mesh_workspace=std::make_shared<
-                    symmetrix::mace_polar::PolarParticleMeshWorkspaceT<Precision>>(
-                        Kokkos::DefaultExecutionSpace{},
-                        long_range.density_max_l,long_range.feature_max_l,
-                        long_range.spin_channel_count,
-                        static_cast<std::int64_t>(
-                            long_range.feature_smearing_widths.size()),
-                        /*lane_chunked=*/true);
-            }
-            chain.set_particle_mesh_workspace(
-                polar_state_.tile_v4_particle_mesh_workspace);
-        }
-#endif
         const std::size_t polar_fallback_before=
             chain.e3linear_diagnostics().fallback_count;
         const std::size_t polar_reverse_before=chain.resident_reverse_count();

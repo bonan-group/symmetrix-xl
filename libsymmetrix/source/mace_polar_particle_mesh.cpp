@@ -2161,6 +2161,12 @@ PolarParticleMeshWorkspaceT<Precision>::forward_impl_chunked(
     const std::int64_t nodes,
     const bool compute_features)
 {
+    if (neutral_.has_collective()) {
+        throw std::invalid_argument(
+            "POLAR lane-chunked particle-mesh workspace does not support "
+            "distributed multi-rank collectives; construct with "
+            "lane_chunked=false.");
+    }
     const std::int64_t source_components = layout_.source_components;
     const std::int64_t receiver_components = layout_.receiver_components;
     const std::int64_t widths = layout_.receiver_widths;
@@ -2622,6 +2628,12 @@ PolarParticleMeshWorkspaceT<Precision>::reverse_impl_chunked(
     const bool feature_seed_active,
     const bool energy_seed_active)
 {
+    if (neutral_.has_collective()) {
+        throw std::invalid_argument(
+            "POLAR lane-chunked particle-mesh workspace does not support "
+            "distributed multi-rank collectives; construct with "
+            "lane_chunked=false.");
+    }
     const bool resident = resident_sources != nullptr;
     const std::int64_t nodes = resident_positions != nullptr
         ? static_cast<std::int64_t>(resident_positions->extent(0))
