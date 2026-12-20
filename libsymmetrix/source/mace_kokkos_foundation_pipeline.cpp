@@ -2184,7 +2184,9 @@ void seed_foundation_pipeline_team_scratch_pool(const ExecutionSpace& space)
 } // namespace
 
 template <typename Precision>
-void MACEKokkos<Precision>::refresh_foundation_pipeline_active_tables()
+void MACEKokkos<Precision>::refresh_foundation_pipeline_active_tables(
+    const std::vector<std::vector<std::vector<double>>>& r1_values,
+    const std::vector<std::vector<std::vector<double>>>& r1_derivatives)
 {
     // CUDA bundles refresh through the direct pipeline policy; host-loaded
     // stage modules refresh without it, because they never redirect the
@@ -2199,116 +2201,131 @@ void MACEKokkos<Precision>::refresh_foundation_pipeline_active_tables()
         return;
     factorized_execution_space.fence(
         "Refresh foundation pipeline active species");
-    const std::size_t active_count = active_types.size();
-    const int species_count = static_cast<int>(atomic_numbers_host.size());
-    const std::size_t pair_count = checked_product(
-        {active_count, active_count+1})/2;
-    const int r0_intervals =
-        compact_radial_model->num_spline_points("R0")-1;
-    const bool single_layer = num_interactions == 1;
-    const int r1_intervals = single_layer
-        ? 0 : compact_radial_model->num_spline_points("R1")-1;
-    if (!single_layer && !compact_radial_model->has_R1())
-        throw std::invalid_argument(
-            "Foundation pipeline requires compact projected R1 tables.");
+    const RadialTableSetKey cache_key{RadialTableSetKind::foundation, active_types};
+    auto cached = radial_table_set_cache.find(cache_key);
+    if (!cached) {
+        const std::size_t active_count = active_types.size();
+        const std::size_t pair_count = checked_product(
+            {active_count, active_count+1})/2;
+        const int r0_intervals =
+            compact_radial_model->num_spline_points("R0")-1;
+        const bool single_layer = num_interactions == 1;
+        const int r1_intervals = single_layer
+            ? 0 : compact_radial_model->num_spline_points("R1")-1;
+        if (!single_layer && !compact_radial_model->has_R1())
+            throw std::invalid_argument(
+                "Foundation pipeline requires compact projected R1 tables.");
 
-    std::vector<Precision> r0_coefficients;
-    std::vector<Precision> r1_coefficients;
-    r0_coefficients.reserve(checked_product({pair_count,
-        static_cast<std::size_t>(r0_intervals), 4u, static_cast<std::size_t>(foundation_stage_topology.r0_basis)}));
-    r1_coefficients.reserve(checked_product({pair_count,
-        static_cast<std::size_t>(r1_intervals), 4u, static_cast<std::size_t>(foundation_stage_topology.r1_outputs)}));
-    for (std::size_t lo=0; lo<active_count; ++lo)
-        for (std::size_t hi=lo; hi<active_count; ++hi) {
-            const auto r0 = compact_radial_model->materialize_factorized_r0(
-                active_types[lo], active_types[hi]);
-            if (r0.embedding_width != foundation_stage_topology.r0_basis
-                || r0.penultimate.values.size() != foundation_stage_topology.r0_basis)
-                throw std::invalid_argument(
-                    "Foundation radial tables have unsupported projected widths.");
-            append_cubic_coefficients(r0_coefficients,
-                transpose_spline_rows(r0.penultimate.values, foundation_stage_topology.r0_basis),
-                transpose_spline_rows(
-                    r0.penultimate.derivatives, foundation_stage_topology.r0_basis),
-                foundation_stage_topology.r0_basis,
-                compact_radial_model->spline_h("R0"));
-            if (!single_layer) {
-                const auto projected = compact_radial_model->materialize_projected_pair(
+        std::vector<Precision> r0_coefficients;
+        std::vector<Precision> r1_coefficients;
+        r0_coefficients.reserve(checked_product({pair_count,
+            static_cast<std::size_t>(r0_intervals), 4u, static_cast<std::size_t>(foundation_stage_topology.r0_basis)}));
+        r1_coefficients.reserve(checked_product({pair_count,
+            static_cast<std::size_t>(r1_intervals), 4u, static_cast<std::size_t>(foundation_stage_topology.r1_outputs)}));
+        const bool reuse_r1 = !r1_values.empty() || !r1_derivatives.empty();
+        if (reuse_r1 && (r1_values.size() != pair_count || r1_derivatives.size() != pair_count))
+            throw std::invalid_argument("Foundation R1 species-pair counts disagree.");
+        std::vector<double> projection;
+        std::size_t pair = 0;
+        for (std::size_t lo=0; lo<active_count; ++lo)
+            for (std::size_t hi=lo; hi<active_count; ++hi, ++pair) {
+                const auto r0 = compact_radial_model->cached_factorized_r0(
                     active_types[lo], active_types[hi]);
-                if (projected.R1.values.size() != foundation_stage_topology.r1_outputs)
+                if (r0->embedding_width != foundation_stage_topology.r0_basis
+                    || r0->penultimate.values.size() != foundation_stage_topology.r0_basis)
                     throw std::invalid_argument(
                         "Foundation radial tables have unsupported projected widths.");
-                append_cubic_coefficients(r1_coefficients,
-                    transpose_spline_rows(projected.R1.values, foundation_stage_topology.r1_outputs),
+                append_cubic_coefficients(r0_coefficients,
+                    transpose_spline_rows(r0->penultimate.values, foundation_stage_topology.r0_basis),
                     transpose_spline_rows(
-                        projected.R1.derivatives, foundation_stage_topology.r1_outputs),
-                    foundation_stage_topology.r1_outputs,
-                    compact_radial_model->spline_h("R1"),
-                    /*coefficients_contiguous=*/true);
+                        r0->penultimate.derivatives, foundation_stage_topology.r0_basis),
+                    foundation_stage_topology.r0_basis,
+                    compact_radial_model->spline_h("R0"));
+                // The final R0 layer is a model weight shared by all species pairs.
+                if (pair == 0) {
+                    if (r0->output_width != foundation_stage_topology.edge_orders
+                            *foundation_stage_topology.channels)
+                        throw std::invalid_argument(
+                            "Foundation R0 projection requires (edge l_max + 1) * "
+                            "num_channels outputs.");
+                    projection = r0->final_projection;
+                }
+                if (!single_layer) {
+                    // When a module is attached after active types were prepared,
+                    // the temporary host data from prepare_active_types is gone.
+                    std::shared_ptr<const CompactRadialPairTables> fallback;
+                    if (!reuse_r1)
+                        fallback = compact_radial_model->cached_projected_pair(
+                            active_types[lo], active_types[hi]);
+                    const auto& values = reuse_r1
+                        ? r1_values[pair] : fallback->R1.values;
+                    const auto& derivatives = reuse_r1
+                        ? r1_derivatives[pair] : fallback->R1.derivatives;
+                    if (values.size() != foundation_stage_topology.r1_outputs)
+                        throw std::invalid_argument(
+                            "Foundation radial tables have unsupported projected widths.");
+                    append_cubic_coefficients(r1_coefficients,
+                        transpose_spline_rows(values, foundation_stage_topology.r1_outputs),
+                        transpose_spline_rows(
+                            derivatives, foundation_stage_topology.r1_outputs),
+                        foundation_stage_topology.r1_outputs,
+                        compact_radial_model->spline_h("R1"),
+                        /*coefficients_contiguous=*/true);
+                }
             }
-        }
 
-    const std::size_t q_per_receiver = checked_product({
-        static_cast<std::size_t>(foundation_stage_topology.edge_orders), active_count,
-        static_cast<std::size_t>(foundation_stage_topology.r0_basis), static_cast<std::size_t>(foundation_stage_topology.channels)});
-    const std::size_t q_elements =
-        checked_product({active_count, q_per_receiver});
-    std::vector<Precision> q(q_elements, Precision(0));
-    std::vector<Precision> q_trans(q_elements, Precision(0));
-    for (std::size_t receiver=0; receiver<active_count; ++receiver)
-        for (std::size_t neighbor=0; neighbor<active_count; ++neighbor) {
-            const int receiver_global = active_types[receiver];
-            const int neighbor_global = active_types[neighbor];
-            const auto r0 = compact_radial_model->materialize_factorized_r0(
-                receiver_global, neighbor_global);
-            if (r0.output_width != foundation_stage_topology.edge_orders
-                    *foundation_stage_topology.channels)
-                throw std::invalid_argument(
-                    "Foundation R0 projection requires (edge l_max + 1) * "
-                    "num_channels outputs.");
-            for (int l=0; l<foundation_stage_topology.edge_orders; ++l)
-                for (int basis=0; basis<foundation_stage_topology.r0_basis; ++basis)
-                    for (int out=0; out<foundation_stage_topology.channels; ++out) {
-                        double value = 0.0;
-                        for (int input=0; input<foundation_stage_topology.channels; ++input)
-                            value += A0_weights_host[receiver_global][l][
-                                    static_cast<std::size_t>(input)
-                                        *foundation_stage_topology.channels+out]
-                                * H0_weights_host[
-                                    static_cast<std::size_t>(neighbor_global)
-                                        *foundation_stage_topology.channels+input]
-                                * r0.final_projection[
-                                    (static_cast<std::size_t>(l)
-                                        *foundation_stage_topology.channels+input)
-                                        *foundation_stage_topology.r0_basis+basis];
-                        const std::size_t receiver_offset =
-                            receiver*q_per_receiver;
-                        const std::size_t l_offset =
-                            static_cast<std::size_t>(l)*active_count
-                                *foundation_stage_topology.r0_basis*foundation_stage_topology.channels;
-                        const std::size_t neighbor_offset =
-                            (neighbor*foundation_stage_topology.r0_basis+basis)
-                                *foundation_stage_topology.channels;
-                        const std::size_t transposed_offset =
-                            static_cast<std::size_t>(out)*active_count
-                                *foundation_stage_topology.r0_basis
-                            +neighbor*foundation_stage_topology.r0_basis+basis;
-                        q[receiver_offset+l_offset+neighbor_offset+out] =
-                            static_cast<Precision>(value);
-                        q_trans[
-                            receiver_offset+l_offset+transposed_offset
-                        ] = static_cast<Precision>(value);
+        const std::size_t q_per_receiver = checked_product({
+            static_cast<std::size_t>(foundation_stage_topology.edge_orders), active_count,
+            static_cast<std::size_t>(foundation_stage_topology.r0_basis), static_cast<std::size_t>(foundation_stage_topology.channels)});
+        const std::size_t q_elements =
+            checked_product({active_count, q_per_receiver});
+        std::vector<Precision> q(q_elements, Precision(0));
+        std::vector<Precision> q_trans(q_elements, Precision(0));
+        const std::size_t channels = foundation_stage_topology.channels;
+        const std::size_t basis_width = foundation_stage_topology.r0_basis;
+        std::vector<double> row(channels);
+        for (std::size_t receiver=0; receiver<active_count; ++receiver)
+            for (std::size_t neighbor=0; neighbor<active_count; ++neighbor) {
+                const auto& a0 = A0_weights_host[active_types[receiver]];
+                const auto* h0 = H0_weights_host.data()+active_types[neighbor]*channels;
+                for (int l=0; l<foundation_stage_topology.edge_orders; ++l) {
+                    const auto base = receiver*q_per_receiver
+                        + l*active_count*basis_width*channels;
+                    for (std::size_t basis=0; basis<basis_width; ++basis) {
+                        std::fill(row.begin(), row.end(), 0.0);
+                        for (std::size_t input=0; input<channels; ++input) {
+                            const double weight = projection[(l*channels+input)*basis_width+basis];
+                            const auto* weights = a0[l].data()+input*channels;
+                            for (std::size_t out=0; out<channels; ++out)
+                                row[out] += weights[out]*h0[input]*weight;
+                        }
+                        for (std::size_t out=0; out<channels; ++out) {
+                            const auto value = static_cast<Precision>(row[out]);
+                            q[base+(neighbor*basis_width+basis)*channels+out] = value;
+                            q_trans[base+(out*active_count+neighbor)*basis_width+basis] = value;
+                        }
                     }
-        }
+                }
+            }
 
-    symmetrix::foundation_fp16x3::check_weight_values(
-        q, "foundation_pipeline_q");
-    symmetrix::foundation_fp16x3::check_weight_values(
-        q_trans, "foundation_pipeline_q_trans");
-    upload_vector(foundation_pipeline_r0_basis_coefficients, r0_coefficients);
-    upload_vector(foundation_pipeline_r1_coefficients, r1_coefficients);
-    upload_vector(foundation_pipeline_q, q);
-    upload_vector(foundation_pipeline_q_trans, q_trans);
+        symmetrix::foundation_fp16x3::check_weight_values(
+            q, "foundation_pipeline_q");
+        symmetrix::foundation_fp16x3::check_weight_values(
+            q_trans, "foundation_pipeline_q_trans");
+        FoundationRadialTableSet table;
+        upload_vector(table.r0, r0_coefficients);
+        upload_vector(table.r1, r1_coefficients);
+        upload_vector(table.q, q);
+        upload_vector(table.q_trans, q_trans);
+        const auto bytes = table.bytes();
+        cached = radial_table_set_cache.insert(cache_key,
+            RadialTableSet(std::move(table)), bytes);
+    }
+    const auto& table = std::get<FoundationRadialTableSet>(*cached);
+    foundation_pipeline_r0_basis_coefficients = table.r0;
+    foundation_pipeline_r1_coefficients = table.r1;
+    foundation_pipeline_q = table.q;
+    foundation_pipeline_q_trans = table.q_trans;
     foundation_pipeline_active_types_host = active_types;
     foundation_pipeline_table_generation += 1;
     foundation_pipeline_phi0 = {};
@@ -3621,6 +3638,18 @@ MACEKokkos<Precision>::foundation_pipeline_report() const
             std::to_string(fused.fallback_range.load(std::memory_order_relaxed));
         report["fused_fp16_gemm_fallback_platform"] =
             std::to_string(fused.fallback_platform.load(std::memory_order_relaxed));
+    }
+    for (const auto& [slot, key] : {
+            std::pair{0, "r0_forward_schedule"},
+            std::pair{2, "r1_forward_schedule"},
+            std::pair{6, "r1_reverse_schedule"},
+            std::pair{8, "r0_reverse_schedule"}}) {
+        const auto& module = foundation_pipeline_modules[slot];
+        if (module) {
+            auto schedule = module->foundation_stage_schedule_report();
+            if (!schedule.empty())
+                report[key] = std::move(schedule);
+        }
     }
     return report;
 }
@@ -7920,7 +7949,11 @@ void MACEKokkos<Precision>::execute_foundation_pipeline_impl(
                     foundation_pipeline_source_row_edges.data());
             }
             else
-                module.launch_foundation_stage(packet, stream);
+                module.launch_foundation_stage(packet, stream,
+                    {foundation_pipeline_phi1.extent(0),
+                     foundation_pipeline_h1_adj.extent(0),
+                     foundation_pipeline_directed_forces.extent(0),
+                     foundation_pipeline_phi0.extent(0)});
             ++foundation_pipeline_stage_launch_count;
         };
         const auto transition = [&] (const char* name, auto&& body) {

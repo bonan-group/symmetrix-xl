@@ -1093,8 +1093,18 @@ std::string r1_namespace_head(
     const std::string& gradient_term_count_line,
     const std::string& sn_norm, const std::string& sn_norm_c,
     const std::string& gradient_terms, const std::string& gradient_helpers,
-    long long channels, int edge_harmonics, int source_harmonics)
+    long long channels, int edge_harmonics, int source_harmonics,
+    bool round_squares = false)
 {
+    // NVRTC can contract a square into the r2 sum in just one schedule.
+    // Round before summing so changing ownership preserves phi1 bitwise.
+    const std::string squares = round_squares
+        ? "    const float xx = __fmul_rn(x, x);\n"
+          "    const float yy = __fmul_rn(y, y);\n"
+          "    const float zz = __fmul_rn(z, z);\n"
+        : "    const float xx = x*x;\n"
+          "    const float yy = y*y;\n"
+          "    const float zz = z*z;\n";
     // The staged solid harmonics truncate to the declared edge harmonic
     // count: the caller-side s[] arrays are pipeline_r1_edge_harmonics-sized
     // and shells above the declared l_max must not be written. For 16
@@ -1161,9 +1171,7 @@ std::string r1_namespace_head(
           "__device__ __forceinline__ void pipeline_r1_solid_harmonics(\n"
           "    const float x, const float y, const float z, float* s)\n"
           "{\n"
-          "    const float xx = x*x;\n"
-          "    const float yy = y*y;\n"
-          "    const float zz = z*z;\n"
+        + squares +
           "    const float r2 = xx + yy + zz;\n"
           "    const float f5 = 5.0f*zz - r2;\n"
         + solid_lines + "\n"
@@ -1723,7 +1731,7 @@ void pipeline_r1_forward_group(SymmetrixFoundationPipelineArgsV1 packet, Pipelin
             prefetch_x = staged_x[0];
             @@FORWARD_PREFETCH_FIRST@@
         }
-        for (int slot = 0; slot < tile_count; ++slot) {
+@@SLOT_UNROLL@@        for (int slot = 0; slot < tile_count; ++slot) {
             const int pair = prefetch_pair;
             const int interval = prefetch_interval;
             const float x = prefetch_x;
@@ -1786,7 +1794,7 @@ void pipeline_r1_reverse_group(SymmetrixFoundationPipelineArgsV1 packet, Pipelin
                 @@REVERSE_STAGE_SLOT_POINTER@@);
         }
         @@BARRIER@@
-        for (int slot = 0; slot < tile_count; ++slot) {
+@@SLOT_UNROLL@@        for (int slot = 0; slot < tile_count; ++slot) {
             const int edge = staged_edge[slot];
             const int source_row = staged_source_row[slot];
             const float* edge_harmonics = staged_harmonics
@@ -1934,10 +1942,8 @@ DeferredForceEmission deferred_force_emission(
     std::vector<std::string> dt_lines;
     for (std::size_t index = 0; index < kGradTerms.size(); ++index) {
         const GradTerm& term = kGradTerms[index];
-        if (padded_slots && lm1_set.count(term.lm) == 0)
-            // Shells above the declared slots never accumulate an
-            // angular_ value; the historical 16-edge emission stays
-            // verbatim.
+        // A sparse program can omit an angular component even at l_max=3.
+        if (lm1_set.count(term.lm) == 0)
             continue;
         const char component = "xyz"[deferred_component[term.axis]];
         dt_lines.push_back(
@@ -2143,7 +2149,8 @@ std::string v4_gradient_pointer_text(int edge_harmonics)
 std::string render_r1_source_impl(
     const nlohmann::json& model, long long edge_tile,
     const std::string& reverse_variant, const std::string& forward_variant,
-    bool is_forward, bool allow_warp_rows)
+    bool is_forward, R1RowSchedule schedule,
+    int staging_tile, int unroll)
 {
     if (!model.is_object())
         reject("foundation R1 model data must be a mapping");
@@ -2247,14 +2254,20 @@ std::string render_r1_source_impl(
     const bool cap_deferred_stage_tile = !is_forward && deferred;
     // A warp owns a 32-channel slice of one receiver. Walk all receivers
     // for each slice so nearby warps reuse the same spline coefficients.
-    // Keep the launch descriptor and its logical edge tile unchanged, as
-    // with the smaller physical staging tile in the deferred reverse.
-    const bool warp_rows = allow_warp_rows && program.channels == 128
-        && edge_harmonics == 16 && program.source_harmonics == 4
-        && path_count == 10 && output_count == 40
-        && (is_forward ? (!packed_forward && edge_tile == 64) : packed_reverse);
+    // The registry launches one thread per channel. Every warp owns a
+    // complete slice, including on widths that are not powers of two.
+    const bool warp_rows = schedule == R1RowSchedule::warp;
+    const std::string warps = std::to_string(program.channels / 32);
+    const std::string threads = warp_rows ? std::to_string(program.channels)
+                                          : channel_launch_bound(program.channels);
+    // A block stager fills one slot per live channel. A single warp cannot
+    // fill a 64-edge tile, even when the logical launch tile is larger.
     const std::string stage_tile_expr = warp_rows
         ? "pipeline_r1_warp_tile"
+        : staging_tile > 0
+        ? std::to_string(staging_tile)
+        : program.channels < 64
+        ? "pipeline_r1_channels"
         : cap_deferred_stage_tile
         ? "pipeline_r1_reverse_stage_tile"
         : "pipeline_r1_edge_tile";
@@ -2798,15 +2811,17 @@ std::string render_r1_source_impl(
         stage_struct_fields = "";
     if (warp_rows)
         gradient_term_count_line =
-            is_forward ? "\nconstexpr int pipeline_r1_warp_tile = 4;"
-                       : "\nconstexpr int pipeline_r1_warp_tile = 3;";
+            "\nconstexpr int pipeline_r1_warp_tile = "
+            + std::to_string(staging_tile > 0 ? staging_tile : is_forward ? 4 : 3)
+            + ";";
     const std::string namespace_text = r1_namespace_head(
         path_count, output_count, edge_tile, gradient_term_count_line,
         sn_norm_table(), sn_norm_c_table(), render_gradient_terms(),
         gradient_helpers, program.channels, program.edge_harmonics,
-        program.source_harmonics);
+        program.source_harmonics,
+        is_forward && schedule != R1RowSchedule::generic);
     std::string source = replace_all(
-        kFlatPlaneTemplate, "@@THREADS@@", channel_launch_bound(program.channels));
+        kFlatPlaneTemplate, "@@THREADS@@", threads);
     source = replace_all(source, "@@HEAD@@", namespace_text);
     source = replace_all(
         source, "@@REVERSE_STAGE_PARAM@@", reverse_stage_param);
@@ -2826,10 +2841,11 @@ std::string render_r1_source_impl(
     source = replace_all(
         source, "@@HARMONICS_PAD_ZERO@@", harmonics_pad_zero);
     source = replace_all(source, "@@STAGE_TILE@@", stage_tile_expr);
+    source = replace_all(source, "@@SLOT_UNROLL@@",
+        unroll ? "        #pragma unroll " + std::to_string(unroll) + "\n" : "");
     // Linearize in 64 bits before transposing the row and warp axes.
-    // Even a final block spanning two channel slices has four full warps.
     source = replace_all(source, "@@ROW_CHANNEL@@", warp_rows
-        ? R"SRC(const long long warp = 4LL * blockIdx.x + threadIdx.x / 32;
+        ? "const long long warp = " + warps + R"SRC(LL * blockIdx.x + threadIdx.x / 32;
     const long long receiver = packet.row_begin + warp % gridDim.x;
     const int channel = 32 * (warp / gridDim.x) + threadIdx.x % 32;)SRC"
         : R"SRC(const long long receiver = packet.row_begin
@@ -2840,7 +2856,7 @@ std::string render_r1_source_impl(
     source = replace_all(source, "@@BARRIER@@",
         warp_rows ? "__syncwarp();" : "__syncthreads();");
     source = replace_all(source, "@@STORAGE@@", warp_rows
-        ? R"SRC(__shared__ PipelineR1Stage storage[4];
+        ? "__shared__ PipelineR1Stage storage[" + warps + R"SRC(];
     PipelineR1Stage& staged = storage[threadIdx.x / 32];)SRC"
         : "__shared__ PipelineR1Stage staged;");
     source = replace_all(
@@ -2897,8 +2913,7 @@ std::string render_r1_source_impl(
     source = replace_all(source, "@@FORCE_TAIL@@", force_tail);
     source = replace_all(
         source, "@@REVERSE_LAUNCH_BOUNDS@@",
-        channel_launch_bound(program.channels)
-            + (packed_reverse && program.channels <= 128 ? ", 4" : ""));
+        threads + (packed_reverse && program.channels <= 128 ? ", 4" : ""));
     return source;
 }
 
@@ -2918,13 +2933,14 @@ constexpr const char* kR1ReverseEntryMarker =
 std::string render_r1_stage_kernels_impl(
     const nlohmann::json& model, const std::string& stage, long long edge_tile,
     std::string reverse_variant, const std::string& forward_variant,
-    bool allow_warp_rows)
+    R1RowSchedule schedule,
+    int staging_tile, int unroll)
 {
     if (stage == "r1_forward")
         reverse_variant = "baseline";
     const std::string source = render_r1_source_impl(
         model, edge_tile, reverse_variant, forward_variant,
-        stage == "r1_forward", allow_warp_rows);
+        stage == "r1_forward", schedule, staging_tile, unroll);
     const std::string namespace_close = "} // namespace\n";
     const std::size_t namespace_end =
         source.find(namespace_close) + namespace_close.size();
@@ -4912,7 +4928,8 @@ std::string render_r1_reverse_eb_host_impl(
 // upstream_v03 bakes 128 internally regardless).
 std::string render_r1_stage_source(
     const nlohmann::json& model, const std::string& stage,
-    const std::string& variant, const long long edge_tile, bool allow_warp_rows)
+    const std::string& variant, const long long edge_tile, R1RowSchedule schedule,
+    int staging_tile, int unroll)
 {
     if (stage == "r1_reverse" && variant == "deterministic")
         // The deterministic device reverse is its own emission (the
@@ -4924,7 +4941,8 @@ std::string render_r1_stage_source(
     const std::string forward_variant =
         stage == "r1_forward" ? variant : "baseline";
     return render_r1_stage_kernels_impl(
-        model, stage, edge_tile, reverse_variant, forward_variant, allow_warp_rows);
+        model, stage, edge_tile, reverse_variant, forward_variant, schedule,
+        staging_tile, unroll);
 }
 
 std::string render_r1_forward_host(const nlohmann::json& model)

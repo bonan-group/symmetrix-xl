@@ -37,19 +37,26 @@ void require(bool condition, const std::string& reason)
     if (!condition) unavailable("unsupported_shape: " + reason);
 }
 
-void require_finite_json(const nlohmann::json& value, const std::string& path)
+// The model contains millions of scalar weights. Build a diagnostic path
+// only for the first bad value, retaining the array indices on unwind.
+bool nonfinite_path(const nlohmann::json& value, std::string& path)
 {
-    if (value.is_number_float()
-        && !std::isfinite(value.get<double>()))
-        unavailable("nonfinite_model_value: " + path);
+    if (value.is_number_float())
+        return !std::isfinite(value.get<double>());
     if (value.is_array()) {
         for (std::size_t index = 0; index < value.size(); ++index)
-            require_finite_json(
-                value[index], path + "[" + std::to_string(index) + "]");
+            if (nonfinite_path(value[index], path)) {
+                path = "[" + std::to_string(index) + "]" + path;
+                return true;
+            }
     } else if (value.is_object()) {
         for (auto item = value.begin(); item != value.end(); ++item)
-            require_finite_json(item.value(), path + "." + item.key());
+            if (nonfinite_path(item.value(), path)) {
+                path = "." + item.key() + path;
+                return true;
+            }
     }
+    return false;
 }
 
 Matrix matrix_from_host(const std::vector<double>& values, int rows, int columns)
@@ -156,16 +163,20 @@ void accumulate_residual(
     const std::vector<double>& coefficients, int row_begin, int row_end,
     int columns, int outputs, long double& error, long double& reference)
 {
+    std::vector<double> prediction(outputs);
     for (int row = row_begin; row < row_end; ++row) {
+        std::fill(prediction.begin(), prediction.end(), 0.0);
+        for (int column = 0; column < columns; ++column) {
+            const double x = design[static_cast<std::size_t>(row) * columns + column];
+            const auto* weights = coefficients.data()
+                + static_cast<std::size_t>(column) * outputs;
+            for (int output = 0; output < outputs; ++output)
+                prediction[output] += x * weights[output];
+        }
         for (int output = 0; output < outputs; ++output) {
-            double prediction = 0.0;
-            for (int column = 0; column < columns; ++column)
-                prediction += design[static_cast<std::size_t>(row) * columns
-                    + column] * coefficients[
-                        static_cast<std::size_t>(column) * outputs + output];
             const double expected = targets[static_cast<std::size_t>(row) * outputs
                 + output];
-            const long double difference = prediction - expected;
+            const long double difference = prediction[output] - expected;
             error += difference * difference;
             reference += static_cast<long double>(expected) * expected;
         }
@@ -309,9 +320,12 @@ void build_q(
 }
 
 Mh1L0TablePreparation prepare_impl(
-    const nlohmann::json& model, const std::vector<int>& active)
+    const nlohmann::json& model, const std::vector<int>& active,
+    const Mh1ReducedModel* reduced)
 {
-    require_finite_json(model, "model");
+    std::string path;
+    if (nonfinite_path(model, path))
+        unavailable("nonfinite_model_value: model" + path);
     require(!active.empty(), "active model set must not be empty");
     const auto model_atomic_numbers = model.at("model_atomic_numbers")
         .get<std::vector<int>>();
@@ -662,8 +676,10 @@ Mh1L0TablePreparation prepare_impl(
         if (!std::isfinite(value))
             unavailable("nonfinite_table_value: basis spline coefficient");
 
-    const auto reduced = reduce_mh1_model(model);
-    build_q(model, interaction, reduced, convolution, linear_1, active,
+    std::optional<Mh1ReducedModel> local_reduction;
+    if (!reduced)
+        reduced = &local_reduction.emplace(reduce_mh1_model(model));
+    build_q(model, interaction, *reduced, convolution, linear_1, active,
         final_weight, final_bias, tables.hidden_width, tables.basis_width, tables);
     for (const auto& level : tables.Q)
         for (double value : level)
@@ -674,12 +690,50 @@ Mh1L0TablePreparation prepare_impl(
 
 } // namespace
 
+Mh1L0Source make_mh1_l0_source(nlohmann::json model, Mh1ReducedModel reduced)
+{
+    Mh1L0Source source;
+    // Check the entire input before dropping the unrelated model tensors.
+    std::string path;
+    if (nonfinite_path(model, path)) {
+        source.unavailable_reason = "nonfinite_model_value: model" + path;
+        return source;
+    }
+    for (const auto* name : {"model_atomic_numbers", "atomic_numbers",
+             "model_indices", "radial_embedding"})
+        if (model.contains(name))
+            source.model[name] = std::move(model.at(name));
+    // Both layers need the conditioned radial networks. Only the L0 proof
+    // needs the convolution descriptor and the post-convolution linear map.
+    if (model.contains("interactions") && model.at("interactions").is_array()) {
+        auto& layers = model.at("interactions");
+        for (std::size_t i = 0; i < layers.size(); ++i) {
+            auto& layer = layers.at(i);
+            auto& retained = source.model["interactions"][i];
+            for (const auto* name : {"conv_tp_weights", "density_fn",
+                     "source_embedding", "target_embedding"})
+                if (layer.contains(name))
+                    retained[name] = std::move(layer.at(name));
+            if (i == 0)
+                for (const auto* name : {"conv_tp", "linear_1"})
+                    if (layer.contains(name))
+                        retained[name] = std::move(layer.at(name));
+        }
+    }
+    source.reduced.source_sha = reduced.source_sha;
+    for (const auto* name : {"h0_up", "h0.linear_1.weights"})
+        if (auto entry = reduced.arrays.extract(name); !entry.empty())
+            source.reduced.arrays.insert(std::move(entry));
+    return source;
+}
+
 Mh1L0TablePreparation prepare_mh1_l0_tables(
     const nlohmann::json& model,
-    const std::vector<int>& sorted_active_model_indices)
+    const std::vector<int>& sorted_active_model_indices,
+    const Mh1ReducedModel* reduced)
 {
     try {
-        return prepare_impl(model, sorted_active_model_indices);
+        return prepare_impl(model, sorted_active_model_indices, reduced);
     } catch (const NamedUnavailable& error) {
         return {std::nullopt, error.what()};
     } catch (const std::bad_alloc&) {

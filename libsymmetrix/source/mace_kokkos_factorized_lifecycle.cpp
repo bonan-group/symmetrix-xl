@@ -33,6 +33,7 @@
 #include "sphericart_cuda.hpp"
 #include "spherical_harmonic_device.hpp"
 
+#include "cblas.hpp"
 #include "tools_kokkos.hpp"
 #include "mace_kokkos.hpp"
 #include "neighbor_graph_kokkos.hpp"
@@ -4933,6 +4934,23 @@ bool MACEKokkos<Precision>::reserve_factorized_graph_device_capacity(
 }
 
 template <typename Precision>
+nlohmann::json MACEKokkos<Precision>::radial_table_cache_report() const
+{
+    return {{"pair", compact_radial_model->cache_report()},
+        {"set", radial_table_set_cache.report()}};
+}
+
+template <typename Precision>
+void MACEKokkos<Precision>::set_radial_table_cache_limits(
+    std::size_t max_pair_bytes, std::size_t max_pair_entries,
+    std::size_t max_set_bytes, std::size_t max_set_entries)
+{
+    Kokkos::fence();
+    compact_radial_model->set_cache_limits(max_pair_bytes, max_pair_entries);
+    radial_table_set_cache.set_limits(max_set_bytes, max_set_entries);
+}
+
+template <typename Precision>
 void MACEKokkos<Precision>::prepare_active_types(std::vector<int> node_types)
 {
     std::sort(node_types.begin(), node_types.end());
@@ -4949,161 +4967,168 @@ void MACEKokkos<Precision>::prepare_active_types(std::vector<int> node_types)
     Kokkos::fence();
     const int active_count = node_types.size();
     const int pair_count = active_count*(active_count+1)/2;
-    auto pair_tables = std::vector<CompactRadialPairTables>();
-    pair_tables.reserve(pair_count);
-    auto factorized_pair_tables = std::vector<CompactRadialFactorizedPairTables>();
     const bool prepare_factorized_tables = !direct_foundation_pipeline_enabled
         && uses_prepared_execution(streamed_edges) && !single_layer_readout;
-    if (prepare_factorized_tables)
-        factorized_pair_tables.reserve(pair_count);
-    for (int active_i=0; active_i<active_count; ++active_i)
-        for (int active_j=active_i; active_j<active_count; ++active_j) {
-            pair_tables.push_back(compact_radial_model->materialize_pair(
-                node_types[active_i], node_types[active_j]));
-            if (prepare_factorized_tables)
-                factorized_pair_tables.push_back(
-                    compact_radial_model->materialize_factorized_pair(
-                        node_types[active_i], node_types[active_j]));
-        }
-
     const double h0 = compact_radial_model->spline_h("R0");
     const double h1 = compact_radial_model->spline_h("R1");
     const double x0 = compact_radial_model->spline_min();
-    const int r0_spline_nodes = compact_radial_model->num_spline_points("R0");
-    const int R0_functions = (l_max+1)*num_channels;
-    auto new_R0_coefficients = Kokkos::View<Precision****,Kokkos::LayoutRight>(
-        "R0 compact coefficients", active_count*active_count,
-        r0_spline_nodes-1, 4, R0_functions);
-    auto h_R0_coefficients = Kokkos::create_mirror_view(new_R0_coefficients);
-    for (int active_i=0; active_i<active_count; ++active_i) {
-        for (int active_j=0; active_j<active_count; ++active_j) {
-            const int ordered_pair = active_i*active_count+active_j;
-            const int unordered_pair = (active_i <= active_j)
-                ? active_i*(2*active_count-active_i-1)/2+active_j
-                : active_j*(2*active_count-active_j-1)/2+active_i;
-            const int global_i = node_types[active_i];
-            const int global_j = node_types[active_j];
-            const auto& values = pair_tables[unordered_pair].R0.values;
-            const auto& derivatives = pair_tables[unordered_pair].R0.derivatives;
-            if (values.size() != R0_functions || derivatives.size() != R0_functions)
-                throw std::runtime_error("Compact radial R0 output has an invalid size.");
-            for (int node=0; node<r0_spline_nodes-1; ++node) {
-                for (int lk=0; lk<R0_functions; ++lk) {
-                    const double value = values[lk][node];
-                    const double deriv = derivatives[lk][node];
-                    const double next_value = values[lk][node+1];
-                    const double next_deriv = derivatives[lk][node+1];
-                    h_R0_coefficients(ordered_pair,node,0,lk) = static_cast<Precision>(value);
-                    h_R0_coefficients(ordered_pair,node,1,lk) = static_cast<Precision>(deriv);
-                    h_R0_coefficients(ordered_pair,node,2,lk) = static_cast<Precision>(
-                        (-3*value-2*h0*deriv+3*next_value-h0*next_deriv)/(h0*h0));
-                    h_R0_coefficients(ordered_pair,node,3,lk) = static_cast<Precision>(
-                        (2*value+h0*deriv-2*next_value+h0*next_deriv)/(h0*h0*h0));
-                }
+    std::vector<std::vector<std::vector<double>>> R1_values, R1_derivatives;
 
-                for (int lk=0; lk<R0_functions; ++lk) {
-                    const int channel = lk%num_channels;
-                    const auto H0_weight = static_cast<Precision>(
-                        H0_weights_host[global_j*num_channels+channel]);
-                    for (int coefficient=0; coefficient<4; ++coefficient)
-                        h_R0_coefficients(ordered_pair,node,coefficient,lk) *= H0_weight;
-                }
+    const RadialTableSetKey cache_key{RadialTableSetKind::active, node_types};
+    auto cached = radial_table_set_cache.find(cache_key);
+    if (!cached) {
+        std::vector<std::shared_ptr<const CompactRadialPairTables>> pair_tables;
+        pair_tables.reserve(pair_count);
+        for (int active_i=0; active_i<active_count; ++active_i)
+            for (int active_j=active_i; active_j<active_count; ++active_j)
+                pair_tables.push_back(compact_radial_model->cached_projected_pair(
+                    node_types[active_i], node_types[active_j]));
 
+        const int r0_spline_nodes = compact_radial_model->num_spline_points("R0");
+        const int R0_functions = (l_max+1)*num_channels;
+        auto new_R0_coefficients = Kokkos::View<Precision****,Kokkos::LayoutRight>(
+            "R0 compact coefficients", active_count*active_count,
+            r0_spline_nodes-1, 4, R0_functions);
+        auto h_R0_coefficients = Kokkos::create_mirror_view(new_R0_coefficients);
+        // Each interval contributes four rows to the same channel projection.
+        // Bound the host scratch independently of the number of spline nodes.
+        constexpr int interval_tile = 64;
+        const std::size_t channels = num_channels;
+        std::vector<Precision> weighted(4*interval_tile*channels);
+        std::vector<Precision> projection(channels*channels);
+        for (int active_i=0; active_i<active_count; ++active_i) {
+            for (int active_j=0; active_j<active_count; ++active_j) {
+                const int ordered_pair = active_i*active_count+active_j;
+                const int unordered_pair = (active_i <= active_j)
+                    ? active_i*(2*active_count-active_i-1)/2+active_j
+                    : active_j*(2*active_count-active_j-1)/2+active_i;
+                const int global_i = node_types[active_i];
+                const int global_j = node_types[active_j];
+                const auto& values = pair_tables[unordered_pair]->R0.values;
+                const auto& derivatives = pair_tables[unordered_pair]->R0.derivatives;
+                if (values.size() != R0_functions || derivatives.size() != R0_functions)
+                    throw std::runtime_error("Compact radial R0 output has an invalid size.");
                 for (int l=0; l<=l_max; ++l) {
-                    auto original = std::vector<Precision>(4*num_channels);
-                    for (int coefficient=0; coefficient<4; ++coefficient)
-                        for (int channel=0; channel<num_channels; ++channel)
-                            original[coefficient*num_channels+channel] =
-                                h_R0_coefficients(
-                                    ordered_pair,node,coefficient,l*num_channels+channel);
-                    for (int coefficient=0; coefficient<4; ++coefficient) {
-                        for (int channel=0; channel<num_channels; ++channel) {
-                            Precision fused = 0.0;
-                            for (int input_channel=0; input_channel<num_channels; ++input_channel)
-                                fused += static_cast<Precision>(
-                                    A0_weights_host[global_i][l][input_channel*num_channels+channel])
-                                    * original[coefficient*num_channels+input_channel];
-                            h_R0_coefficients(
-                                ordered_pair,node,coefficient,l*num_channels+channel) = fused;
+                    const auto& weights = A0_weights_host[global_i][l];
+                    std::copy_n(weights.begin(), projection.size(), projection.begin());
+                    const std::size_t offset = l*channels;
+                    for (int first=0; first<r0_spline_nodes-1;) {
+                        const int count = std::min(interval_tile, r0_spline_nodes-1-first);
+                        for (int row=0; row<count; ++row) {
+                            const int node = first+row;
+                            auto* cubic = weighted.data()+4*channels*row;
+                            for (std::size_t channel=0; channel<channels; ++channel) {
+                                const auto& v = values[offset+channel];
+                                const auto& d = derivatives[offset+channel];
+                                const Precision scale = static_cast<Precision>(
+                                    H0_weights_host[global_j*channels+channel]);
+                                // Round each cubic coefficient before scaling, as in
+                                // the stored Precision table consumed by the model.
+                                cubic[channel] = static_cast<Precision>(v[node])*scale;
+                                cubic[channels+channel] = static_cast<Precision>(d[node])*scale;
+                                cubic[2*channels+channel] = static_cast<Precision>(
+                                    (-3*v[node]-2*h0*d[node]+3*v[node+1]-h0*d[node+1])
+                                    /(h0*h0))*scale;
+                                cubic[3*channels+channel] = static_cast<Precision>(
+                                    (2*v[node]+h0*d[node]-2*v[node+1]+h0*d[node+1])
+                                    /(h0*h0*h0))*scale;
+                            }
                         }
+                        // LayoutRight interleaves angular blocks in each output row.
+                        symmetrix_blas_gemm<Precision>(
+                            CblasRowMajor, CblasNoTrans, CblasNoTrans,
+                            4*count, num_channels, num_channels,
+                            1, weighted.data(), num_channels, projection.data(), num_channels,
+                            0, &h_R0_coefficients(ordered_pair,first,0,offset), R0_functions);
+                        first += count;
                     }
                 }
             }
         }
-    }
-    Kokkos::deep_copy(new_R0_coefficients, h_R0_coefficients);
+        Kokkos::deep_copy(new_R0_coefficients, h_R0_coefficients);
 
-    auto R1_values = std::vector<std::vector<std::vector<double>>>();
-    auto R1_derivatives = std::vector<std::vector<std::vector<double>>>();
-    auto A0_values = std::vector<std::vector<std::vector<double>>>();
-    auto A0_derivatives = std::vector<std::vector<std::vector<double>>>();
-    auto A1_values = std::vector<std::vector<std::vector<double>>>();
-    auto A1_derivatives = std::vector<std::vector<std::vector<double>>>();
-    if (!single_layer_readout) {
-        R1_values.reserve(pair_count);
-        R1_derivatives.reserve(pair_count);
-    }
-    for (auto& tables : pair_tables) {
+        auto A0_values = std::vector<std::vector<std::vector<double>>>();
+        auto A0_derivatives = std::vector<std::vector<std::vector<double>>>();
+        auto A1_values = std::vector<std::vector<std::vector<double>>>();
+        auto A1_derivatives = std::vector<std::vector<std::vector<double>>>();
         if (!single_layer_readout) {
-            const auto expected_R1 = static_cast<std::size_t>(
-                Phi1_l.size()*num_channels);
-            if (tables.R1.values.size() != expected_R1
-                || tables.R1.derivatives.size() != expected_R1)
-                throw std::runtime_error(
-                    "Compact radial R1 output has an invalid size.");
-            R1_values.push_back(std::move(tables.R1.values));
-            R1_derivatives.push_back(std::move(tables.R1.derivatives));
+            R1_values.reserve(pair_count);
+            R1_derivatives.reserve(pair_count);
         }
-        if (A0_scaled) {
-            A0_values.push_back(std::move(tables.A0.values));
-            A0_derivatives.push_back(std::move(tables.A0.derivatives));
+        for (const auto& tables : pair_tables) {
+            if (!single_layer_readout) {
+                const auto expected_R1 = static_cast<std::size_t>(
+                    Phi1_l.size()*num_channels);
+                if (tables->R1.values.size() != expected_R1
+                    || tables->R1.derivatives.size() != expected_R1)
+                    throw std::runtime_error(
+                        "Compact radial R1 output has an invalid size.");
+                R1_values.push_back(tables->R1.values);
+                R1_derivatives.push_back(tables->R1.derivatives);
+            }
+            if (A0_scaled) {
+                A0_values.push_back(tables->A0.values);
+                A0_derivatives.push_back(tables->A0.derivatives);
+            }
+            if (A1_scaled) {
+                A1_values.push_back(tables->A1.values);
+                A1_derivatives.push_back(tables->A1.derivatives);
+            }
         }
-        if (A1_scaled) {
-            A1_values.push_back(std::move(tables.A1.values));
-            A1_derivatives.push_back(std::move(tables.A1.derivatives));
-        }
-    }
-    auto new_radial_1 = RadialFunctionSetKokkos<Precision>();
-    if (!single_layer_readout)
-        new_radial_1 = RadialFunctionSetKokkos<Precision>(
-            h1, R1_values, R1_derivatives, x0, r_cut);
-    auto new_A0_splines = RadialFunctionSetKokkos<double>();
-    auto new_A1_splines = RadialFunctionSetKokkos<double>();
-    if (A0_scaled)
-        new_A0_splines =
-            RadialFunctionSetKokkos<double>(h0, A0_values, A0_derivatives, x0);
-    if (A1_scaled)
-        new_A1_splines =
-            RadialFunctionSetKokkos<double>(h1, A1_values, A1_derivatives, x0);
+        auto new_radial_1 = RadialFunctionSetKokkos<Precision>();
+        if (!single_layer_readout)
+            new_radial_1 = RadialFunctionSetKokkos<Precision>(
+                h1, R1_values, R1_derivatives, x0, r_cut);
+        auto new_A0_splines = RadialFunctionSetKokkos<double>();
+        auto new_A1_splines = RadialFunctionSetKokkos<double>();
+        if (A0_scaled)
+            new_A0_splines =
+                RadialFunctionSetKokkos<double>(
+                    h0, A0_values, A0_derivatives, x0);
+        if (A1_scaled)
+            new_A1_splines =
+                RadialFunctionSetKokkos<double>(
+                    h1, A1_values, A1_derivatives, x0);
 
-    auto new_type_to_active = Kokkos::View<int*>("compact type_to_active", atomic_numbers_host.size());
-    auto h_type_to_active = Kokkos::create_mirror_view(new_type_to_active);
-    Kokkos::deep_copy(h_type_to_active, -1);
-    auto new_active_atomic_numbers = std::vector<int>();
-    new_active_atomic_numbers.reserve(active_count);
-    for (int active=0; active<active_count; ++active) {
-        h_type_to_active(node_types[active]) = active;
-        new_active_atomic_numbers.push_back(atomic_numbers_host[node_types[active]]);
-    }
-    Kokkos::deep_copy(new_type_to_active, h_type_to_active);
-    Kokkos::fence();
+        auto new_type_to_active = Kokkos::View<int*>("compact type_to_active", atomic_numbers_host.size());
+        auto h_type_to_active = Kokkos::create_mirror_view(new_type_to_active);
+        Kokkos::deep_copy(h_type_to_active, -1);
+        for (int active=0; active<active_count; ++active)
+            h_type_to_active(node_types[active]) = active;
+        Kokkos::deep_copy(new_type_to_active, h_type_to_active);
+        Kokkos::fence();
 
+        ActiveRadialTableSet table{new_R0_coefficients, std::move(new_radial_1),
+            std::move(new_A0_splines), std::move(new_A1_splines), new_type_to_active};
+        const auto bytes = table.bytes();
+        cached = radial_table_set_cache.insert(cache_key,
+            RadialTableSet(std::move(table)), bytes);
+    }
+    const auto& table = std::get<ActiveRadialTableSet>(*cached);
     R0_spline_h = h0;
     R0_spline_min = x0;
-    R0_spline_coefficients = new_R0_coefficients;
-    radial_1 = std::move(new_radial_1);
+    R0_spline_coefficients = table.r0;
+    radial_1 = table.r1;
     release_metal_tables();
-    if (A0_scaled)
-        A0_splines = std::move(new_A0_splines);
-    if (A1_scaled)
-        A1_splines = std::move(new_A1_splines);
-    if (prepare_factorized_tables)
-        prepare_factorized_model(factorized_pair_tables, h1, x0);
-    else if (uses_prepared_execution(streamed_edges))
+    A0_splines = table.a0;
+    A1_splines = table.a1;
+    if (prepare_factorized_tables) {
+        std::vector<std::shared_ptr<const CompactRadialFactorizedPairTables>> pairs;
+        pairs.reserve(pair_count);
+        for (int active_i=0; active_i<active_count; ++active_i)
+            for (int active_j=active_i; active_j<active_count; ++active_j)
+                pairs.push_back(compact_radial_model->cached_factorized_pair(
+                    node_types[active_i], node_types[active_j]));
+        prepare_factorized_model(pairs, h1, x0);
+    } else if (uses_prepared_execution(streamed_edges)) {
         factorized_ready = true;
-    type_to_active = new_type_to_active;
+    }
+    type_to_active = table.type_map;
     num_active_types = active_count;
-    active_atomic_numbers = std::move(new_active_atomic_numbers);
+    active_atomic_numbers.clear();
+    active_atomic_numbers.reserve(active_count);
+    for (const int type : node_types)
+        active_atomic_numbers.push_back(atomic_numbers_host[type]);
     active_types = std::move(node_types);
     if (direct_foundation_pipeline_enabled) {
         factorized_schedule_dirty = true;
@@ -5113,12 +5138,12 @@ void MACEKokkos<Precision>::prepare_active_types(std::vector<int> node_types)
         foundation_pipeline_row_group_types.clear();
     }
     if (foundation_pipeline_module_ready)
-        refresh_foundation_pipeline_active_tables();
+        refresh_foundation_pipeline_active_tables(R1_values, R1_derivatives);
 }
 
 template <typename Precision>
 void MACEKokkos<Precision>::prepare_factorized_model(
-    const std::vector<CompactRadialFactorizedPairTables>& pair_tables,
+    const std::vector<std::shared_ptr<const CompactRadialFactorizedPairTables>>& pair_tables,
     double h,
     double x0)
 {
@@ -5129,7 +5154,7 @@ void MACEKokkos<Precision>::prepare_factorized_model(
     factorized_schedule_dirty = true;
     invalidate_factorized_prepared_graph();
 
-    const auto& reference = pair_tables.front().R1;
+    const auto& reference = pair_tables.front()->R1;
     const int embedding_width = reference.embedding_width;
     const int num_paths = static_cast<int>(Phi1_l.extent(0));
     const int expected_output_width = num_paths*num_channels;
@@ -5141,7 +5166,7 @@ void MACEKokkos<Precision>::prepare_factorized_model(
     penultimate_values.reserve(pair_tables.size());
     penultimate_derivatives.reserve(pair_tables.size());
     for (const auto& pair : pair_tables) {
-        const auto& factorized = pair.R1;
+        const auto& factorized = pair->R1;
         if (factorized.embedding_width != embedding_width
             || factorized.output_width != expected_output_width
             || factorized.final_projection.size() != reference.final_projection.size())

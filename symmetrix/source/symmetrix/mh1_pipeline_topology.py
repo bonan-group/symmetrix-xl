@@ -831,7 +831,9 @@ def load_mh1_pipeline_bundle(
     bundle: Mapping[str, Any],
     packet_extents: Mapping[str, Any],
     model_extents: Mapping[str, Any],
-) -> dict[str, Any]:
+    *,
+    return_manifest: bool = True,
+) -> dict[str, Any] | None:
     """Load one admitted MH1 stage bundle into an MH1 evaluator (M3 Task 1).
 
     The native loader runs the same three-party admission as the executor and
@@ -846,7 +848,9 @@ def load_mh1_pipeline_bundle(
     mh1_pipeline_sequence_version(packet_extents["layers"])
     mh1_pipeline_identity(packet_extents["layers"])
     evaluator._load_mh1_pipeline_bundle(bundle, packet_extents, model_extents)
-    return dict(evaluator.mh1_pipeline_bundle_manifest)
+    if return_manifest:
+        return dict(evaluator.mh1_pipeline_bundle_manifest)
+    return None
 
 
 def execute_mh1_pipeline(

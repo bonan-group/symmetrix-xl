@@ -253,6 +253,68 @@ def test_native_resolution_admits_the_device_derived_cuda_target(
         assert 'symmetrix_operator_target_v1[] = "sm_120"' in (reference_row["source"])
 
 
+@pytest.mark.parametrize("channels", [32, 96, 160, 256])
+def test_r1_row_schedule_launch_identity(channels):
+    from foundation_stage_test_utils import _pipeline_capture_model
+
+    model = _pipeline_capture_model(channels=channels)
+    registry = load_foundation_stage_registry(None)
+    keys = set()
+    for mode in (None, "warp_rows", "block_rows", "adaptive_rows", "autotune_rows"):
+        variants = dict(DEFAULT_STAGE_VARIANTS)
+        if mode:
+            variants.update(r1_forward=mode, r1_reverse=mode)
+        policy = _policy(model, registry, target="sm_120", variants=variants)
+        resolution = symmetrix._resolve_mh0_stage_set(model, policy)
+        for row in resolution["stages"]:
+            name = row["stage"]
+            if name not in ("r1_forward", "r1_reverse"):
+                continue
+            launch, _, tile = registry.effective_launch_topology(
+                registry.get_stage_spec(name, model),
+                stage=name,
+                variant=variants[name],
+                edge_tile=64,
+                model_data=model,
+            )
+            assert launch == row["launch"]
+            assert launch["threads"] == channels
+            assert tile == (64 if name == "r1_forward" else 128)
+            assert launch["max_receiver_split"] == (1 if name == "r1_forward" else 4)
+            assert row["stage_key"] not in keys
+            keys.add(row["stage_key"])
+            entry = f"symmetrix_foundation_{name}"
+            expected = [entry]
+            if mode in ("adaptive_rows", "autotune_rows"):
+                expected.append(f"{entry}_warp")
+            if mode == "autotune_rows":
+                expected.extend(["r1_b16", "r1_w2", "r1_w8", "r1_wu2", "r1_bu2"])
+            assert row["entry_points"] == expected
+    assert len(keys) == 10
+
+
+def test_r1_autotune_artifact_keys_separate_cuda_architectures(compact_model):
+    registry = load_foundation_stage_registry(None)
+    variants = dict(
+        DEFAULT_STAGE_VARIANTS, r1_forward="autotune_rows", r1_reverse="autotune_rows"
+    )
+    keys = set()
+    for sm in (80, 120):
+        policy = _policy(compact_model, registry, target=f"sm_{sm}", variants=variants)
+        policy["compute_capability"] = {
+            "available": True,
+            "compute_capability": f"{sm // 10}.{sm % 10}",
+            "compute_capability_code": sm,
+        }
+        resolution = symmetrix._resolve_mh0_stage_set(compact_model, policy)
+        for row in resolution["stages"]:
+            if row["stage"] in ("r1_forward", "r1_reverse"):
+                assert row["variant"] == "autotune_rows"
+                assert len(row["entry_points"]) == 7
+                keys.add(row["stage_key"])
+    assert len(keys) == 4
+
+
 @pytest.mark.parametrize("target", ["sm_8", "sm_08", "cuda", "sm_ab"])
 def test_native_resolution_rejects_malformed_cuda_targets(compact_model, target):
     """Only well-formed sm_<major><minor> spellings resolve."""

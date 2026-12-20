@@ -505,6 +505,50 @@ def test_session_evaluate_re_prepares_when_the_geometry_changes(two_layer_path):
         )
 
 
+def test_r0_channel_projection_across_spline_tiles(tmp_path):
+    """Folding the channel map into the final radial layer commutes with the spline."""
+    from foundation_stage_test_utils import _pipeline_capture_model
+
+    from symmetrix import Symmetrix
+
+    model = _pipeline_capture_model(has_zbl=False)
+    channels = model["num_channels"]
+    orders = model["l_max"] + 1
+    model["compact_radial"]["num_spline_points_by_interaction"] = {"0": 98}
+    projection = np.random.default_rng(512).normal(
+        scale=0.1, size=(orders, channels, channels)
+    )
+    model["A0_weights"] = [projection.reshape(orders, -1).tolist()] * 2
+    atoms = _water_atoms()
+    # Exercise both the first block and the final partial block of intervals.
+    atoms.positions[2] = atoms.positions[0] + [0, 0, 0.76 * model["r_cut"]]
+
+    def evaluate(name):
+        path = _write_model(tmp_path, name, model)
+        calc = Symmetrix(str(path), dtype="float64", execution_pipeline="whole-module")
+        try:
+            calc.calculate(atoms, properties=["energy", "forces", "stress"])
+            return {
+                key: np.array(calc.results[key])
+                for key in ("energy", "forces", "stress")
+            }
+        finally:
+            calc.close()
+
+    actual = evaluate("dense")
+    scale = np.asarray(model["H0_weights"]).reshape(2, channels)
+    np.testing.assert_array_equal(scale[0], scale[1])
+    network = model["compact_radial"]["networks"]["R0"]
+    final = np.asarray(network["weights"][-1]).reshape(orders, channels, -1)
+    folded = projection.transpose(0, 2, 1) @ (scale[0, :, None] * final)
+    network["weights"][-1] = folded.ravel().tolist()
+    model["A0_weights"] = [[np.eye(channels).ravel().tolist()] * orders] * 2
+    model["H0_weights"] = [1.0] * (2 * channels)
+    expected = evaluate("folded")
+    for key in actual:
+        np.testing.assert_allclose(actual[key], expected[key], rtol=1e-10, atol=1e-12)
+
+
 def test_session_evaluate_re_prepares_when_the_species_changes(two_layer_path):
     """A species change at identical geometry re-prepares the session.
 
@@ -537,6 +581,91 @@ def test_session_evaluate_re_prepares_when_the_species_changes(two_layer_path):
             atol=1.0e-12,
             err_msg=name,
         )
+
+
+@pytest.mark.parametrize("route", ["whole-module", "staged"])
+def test_radial_cache_reuses_pairs_and_assembled_tables(tmp_path, route):
+    from foundation_stage_test_utils import _pipeline_capture_model
+
+    from symmetrix import Symmetrix
+
+    path = _write_model(
+        tmp_path, "screening", _pipeline_capture_model(atomic_numbers=(1, 8, 11))
+    )
+    atoms = _water_atoms()
+    changed = atoms.copy()
+    changed.numbers[changed.numbers == 1] = 11
+    calc = Symmetrix(str(path), dtype="float32", execution_pipeline=route)
+    properties = ("energy", "forces", "stress")
+    try:
+        evaluator = calc.evaluator
+        representations = 2 if route == "staged" else 1
+        # Give both the assembled whole-module and staged tables room for
+        # each of the two vocabularies.
+        evaluator.set_radial_table_cache_limits(256 * 1024**2, 64, 128 * 1024**2, 4)
+
+        def evaluate(structure):
+            calc.calculate(structure, properties=list(properties))
+            return {name: np.array(calc.results[name]) for name in properties}
+
+        expected = evaluate(atoms)
+        first = evaluator.radial_table_cache_report()
+        assert first["set"]["entries"] == representations
+        assert first["set"]["bytes"] > 0
+        changed_expected = evaluate(changed)
+        second = evaluator.radial_table_cache_report()
+        assert second["set"]["entries"] == 2 * representations
+        assert second["set"]["bytes"] > first["set"]["bytes"]
+        # O-O is shared between the vocabularies, in every representation
+        # required by the selected route.
+        assert second["pair"]["hits"] > first["pair"]["hits"]
+        assert second["pair"]["misses"] > first["pair"]["misses"]
+        actual = evaluate(atoms)
+        third = evaluator.radial_table_cache_report()
+        assert third["pair"]["misses"] == second["pair"]["misses"]
+        assert third["set"]["hits"] == second["set"]["hits"] + representations
+        assert third["set"]["bytes"] == second["set"]["bytes"]
+
+        def check(actual, expected):
+            for name in properties:
+                np.testing.assert_allclose(
+                    actual[name], expected[name], rtol=1e-6, atol=1e-8, err_msg=name
+                )
+
+        check(actual, expected)
+        # Evict, then exercise the same switches with caching disabled.
+        evaluator.set_radial_table_cache_limits(0, 0, 0, 0)
+        disabled = evaluator.radial_table_cache_report()
+        for key in ("pair", "set"):
+            assert disabled[key]["entries"] == disabled[key]["bytes"] == 0
+            assert disabled[key]["evictions"] > 0
+        check(evaluate(changed), changed_expected)
+        check(evaluate(atoms), expected)
+        for key in ("pair", "set"):
+            assert evaluator.radial_table_cache_report()[key]["entries"] == 0
+
+        # Bound the number of entries independently of their byte size, then
+        # switch to both vocabularies and exercise least-recent eviction.
+        evaluator.set_radial_table_cache_limits(
+            256 * 1024**2, 1, 128 * 1024**2, representations
+        )
+        check(evaluate(changed), changed_expected)
+        check(evaluate(atoms), expected)
+        limited = evaluator.radial_table_cache_report()
+        for key in ("pair", "set"):
+            assert limited[key]["entries"] <= limited[key]["max_entries"]
+            assert limited[key]["evictions"] > disabled[key]["evictions"]
+
+        # Oversize sets and pairs must
+        # still execute, and retained entries may never exceed either limit.
+        evaluator.set_radial_table_cache_limits(1024, 1, 1024, 1)
+        check(evaluate(changed), changed_expected)
+        check(evaluate(atoms), expected)
+        for cache in evaluator.radial_table_cache_report().values():
+            assert cache["entries"] <= cache["max_entries"]
+            assert cache["bytes"] <= cache["max_bytes"]
+    finally:
+        calc.close()
 
 
 def test_session_evaluate_re_prepares_when_the_periodicity_changes(two_layer_path):

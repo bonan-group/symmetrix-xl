@@ -120,6 +120,175 @@ def test_invalid_channels(channels):
         )
 
 
+@pytest.mark.parametrize("channels", [32, 96, 256])
+def test_r1_cuda_row_schedules_in_lockstep(tmp_path, channels, monkeypatch):
+    target = _loaded_pipeline_target()
+    if not target.startswith("sm_"):
+        pytest.skip("R1 warp and block row variants require CUDA")
+    path = tmp_path / "rows.json"
+    path.write_text(json.dumps(_shape_model(channels, 2)))
+    # Use enough neighbors to cross a warp tile and a non-power-of-two
+    # receiver count so the last block spans multiple channel slices.
+    atoms = _water_atoms()
+    atoms.set_cell([3.0] * 3)
+    atoms = atoms.repeat((3, 3, 3))
+    del atoms[-1]
+    atoms.rattle(stdev=0.05, seed=17)
+
+    def pipeline(mode):
+        return Pipeline(
+            path, target=target, precision="float32", staged={"r1_schedule": mode}
+        )
+
+    reference = pipeline("block")
+    monkeypatch.setenv("SYMMETRIX_R1_FORWARD_WARP_MIN_ROWS", str(len(atoms)))
+    monkeypatch.setenv("SYMMETRIX_R1_REVERSE_WARP_MIN_ROWS", str(len(atoms) + 1))
+    for mode in ("block", "warp", "adaptive"):
+        with (
+            reference.prepare(atoms) as ref,
+            pipeline(mode).prepare(atoms) as dev,
+            LockstepComparison(ref, dev) as run,
+        ):
+            for stage in ("r1_forward", "r1_reverse"):
+                assert dev.artifact_info(stage)["variant"] == f"{mode}_rows"
+                assert dev.r1_schedule_report()[stage]["selected"] is None
+            if mode == "adaptive":
+                monkeypatch.setenv("SYMMETRIX_R1_REVERSE_WARP_MIN_ROWS", "0")
+            report = run.run().to_dict()
+            assert report["ok"], report["first_failure"]
+            assert report["finished"] and not report["omitted_checkpoints"]
+            for stage in ("r1_forward", "r1_reverse"):
+                record = dev.r1_schedule_report()[stage]
+                assert record["channels"] == record["threads"] == channels
+                assert record["rows"] == record["grid"][0] == len(atoms)
+                assert record["edges"] > 0
+                selected = mode
+                entry = f"symmetrix_foundation_{stage}"
+                if mode == "adaptive":
+                    selected = "warp" if stage == "r1_forward" else "block"
+                    if selected == "warp":
+                        entry += "_warp"
+                    assert record["threshold_source"] == "environment"
+                else:
+                    assert record["threshold_source"] == "explicit"
+                    assert record["warp_min_rows"] is None
+                assert record["entry_point"] == entry
+                assert record["selected"] == selected
+                assert record[f"{selected}_launches"] == 1
+                assert record["block_launches"] + record["warp_launches"] == 1
+
+
+def test_r1_adaptive_calculator_reuses_both_entries(tmp_path, monkeypatch):
+    if not _loaded_pipeline_target().startswith("sm_"):
+        pytest.skip("Adaptive R1 requires CUDA")
+    path = tmp_path / "adaptive.json"
+    path.write_text(json.dumps(_shape_model(96, 2)))
+    atoms = _water_atoms()
+    atoms.set_cell([4.0] * 3)
+    atoms = atoms.repeat((2, 2, 2))
+    atoms.rattle(stdev=0.05, seed=17)
+    for direction in ("FORWARD", "REVERSE"):
+        monkeypatch.setenv(f"SYMMETRIX_R1_{direction}_WARP_MIN_ROWS", str(len(atoms)))
+    calc = Symmetrix(
+        path,
+        dtype="float32",
+        execution_pipeline="staged",
+        execution_staged={"r1_schedule": "adaptive"},
+    )
+    for i, frame in enumerate((atoms[:-1], atoms, atoms[:-1])):
+        calc.calculate(frame, properties=["energy", "forces", "stress"])
+        records = calc.r1_schedule_report()
+        assert set(records) == {"r1_forward", "r1_reverse"}
+        for record in records.values():
+            assert record["selected"] == ("warp" if i == 1 else "block")
+            assert record["rows"] == len(frame)
+            assert record["block_launches"] == (1, 1, 2)[i]
+            assert record["warp_launches"] == (0, 1, 1)[i]
+
+
+def test_r1_adaptive_report_follows_live_swap(tmp_path, monkeypatch):
+    target = _loaded_pipeline_target()
+    if not target.startswith("sm_"):
+        pytest.skip("Adaptive R1 requires CUDA")
+    path = tmp_path / "swap.json"
+    path.write_text(json.dumps(_shape_model(96, 2)))
+    stage = "r1_reverse"
+    key = "SYMMETRIX_R1_REVERSE_WARP_MIN_ROWS"
+    monkeypatch.setenv(key, "4")
+    pipeline = Pipeline(
+        path,
+        target=target,
+        precision="float32",
+        staged={"r1_schedule": "adaptive"},
+        cache_root=tmp_path / "jit",
+    )
+    with pipeline.prepare(_water_atoms()) as session:
+        original = session.artifact_info(stage)
+        source = Path(original["path"]).with_name("module.cu").read_text()
+        assert session.r1_schedule_report()[stage]["warp_min_rows"] == 4
+        broken = source.replace("r1_reverse_warp", "r1_reverse_broken", 1)
+        with pytest.raises((RuntimeError, ValueError), match="entry point"):
+            session.swap_stage(stage, source_text=broken)
+        assert session.artifact_info(stage) == original
+        monkeypatch.setenv(key, "0")
+        session.swap_stage(stage, source_text=source)
+        session.run_until("finalize")
+        report = session.r1_schedule_report()[stage]
+        assert report["warp_min_rows"] == 0
+        assert report["selected"] == "warp"
+        assert report["warp_launches"] == 1
+
+
+def test_r1_adaptive_invalid_threshold_refused_on_load(tmp_path, monkeypatch):
+    target = _loaded_pipeline_target()
+    if not target.startswith("sm_"):
+        pytest.skip("Adaptive R1 requires CUDA")
+    path = tmp_path / "adaptive.json"
+    path.write_text(json.dumps(_shape_model(96, 2)))
+    key = "SYMMETRIX_R1_REVERSE_WARP_MIN_ROWS"
+    monkeypatch.setenv(key, "-1")
+    pipeline = Pipeline(
+        path, target=target, precision="float32", staged={"r1_schedule": "adaptive"}
+    )
+    with pytest.raises((ValueError, RuntimeError), match=key):
+        pipeline.prepare(_water_atoms())
+
+
+def test_r1_adaptive_tile_uses_window_length(tmp_path, monkeypatch):
+    if not _loaded_pipeline_target().startswith("sm_"):
+        pytest.skip("Adaptive R1 requires CUDA")
+    path = tmp_path / "tiled.json"
+    path.write_text(json.dumps(_shape_model(96, 2)))
+    atoms = _water_atoms()
+    atoms.set_cell([4.0] * 3)
+    atoms = atoms.repeat((2, 1, 1))
+    atoms.rattle(stdev=0.05, seed=17)
+    properties = ["energy", "forces", "stress"]
+    options = dict(dtype="float32", execution_pipeline="staged")
+    reference = Symmetrix(path, **options)
+    reference.calculate(atoms, properties=properties)
+    for direction in ("FORWARD", "REVERSE"):
+        monkeypatch.setenv(f"SYMMETRIX_R1_{direction}_WARP_MIN_ROWS", "4")
+    calc = Symmetrix(
+        path,
+        **options,
+        execution_staged={"r1_schedule": "adaptive"},
+        use_tiled_execution=True,
+    )
+    calc.evaluator._set_single_layer_workspace_receiver_limit_for_testing(4)
+    calc.calculate(atoms, properties=properties)
+    for key in properties:
+        np.testing.assert_allclose(
+            calc.results[key], reference.results[key], rtol=2e-4, atol=5e-4
+        )
+    records = calc.r1_schedule_report()
+    assert set(records) == {"r1_forward", "r1_reverse"}
+    for record in records.values():
+        assert record["rows"] == 2
+        assert record["selected"] == "block"
+        assert record["block_launches"] == record["warp_launches"] == 1
+
+
 @pytest.mark.parametrize("channels", [160, 192, 224, 256])
 @pytest.mark.parametrize("precision", ["float32", "float64"])
 def test_wide_staged(tmp_path, channels, precision):
