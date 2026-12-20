@@ -813,6 +813,10 @@ MacePolarKokkosT<Precision>::evaluate_prepared_device(
                 request.external_potential.end());
             inputs.pme_mesh=request.pme_mesh;
             inputs.pme_spline_order=request.pme_spline_order;
+            inputs.chunk_nodes=owned>0
+                ?static_cast<int>(
+                    std::min<std::size_t>(owned,std::size_t{2048}))
+                :0;
 
             const auto composed=chain.forward_composed_energy(
                 inputs,/*materialize_public_state=*/false,
@@ -1383,6 +1387,10 @@ MacePolarKokkosT<Precision>::evaluate_prepared_batch(
                     request.external_potentials.begin()+4*(g+1));
                 inputs.pme_mesh=request.pme_mesh;
                 inputs.pme_spline_order=request.pme_spline_order;
+                inputs.chunk_nodes=seg_nodes>0
+                    ?static_cast<int>(
+                        std::min<std::size_t>(seg_nodes,std::size_t{2048}))
+                    :0;
 
                 const auto composed=chain.forward_composed_energy(
                     inputs,/*materialize_public_state=*/false,

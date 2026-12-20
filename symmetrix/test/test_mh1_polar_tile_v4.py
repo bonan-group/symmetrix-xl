@@ -928,6 +928,10 @@ def test_polar_tile_v4_chunked_delta_and_pme_memory_reduction(
     t4.calculate(atoms, properties=props)
     diag_7 = t4.polar_electrostatics_diagnostics
 
+    t4.execution_tile_atoms = len(atoms)
+    t4.calculate(atoms, properties=props)
+    diag_full = t4.polar_electrostatics_diagnostics
+
     # Build a monolithic (lane_chunked=False) reference workspace for the exact
     # same mesh & Polar contract so we directly verify PME grid reduction on
     # whole-module, untiled staged, and tile-v4 single-rank Polar.
@@ -959,16 +963,23 @@ def test_polar_tile_v4_chunked_delta_and_pme_memory_reduction(
         == diag_7["particle_mesh_active_bytes"]
     )
     assert untiled_diag["particle_mesh_active_bytes"] < 0.8 * monolithic_pme_bytes
-    # Chunked 1-body delta MLPs shrink delta_chain_workspace_bytes strictly as
-    # tile_atoms drops from N=64 -> 32 -> 7 (including non-dividing tail chunk).
+    # Whole-module and untiled staged Polar also use chunked 1-body delta MLPs
+    # with external backbone feature views (matching tile-v4 at tile_atoms=N),
+    # while smaller tile_atoms further shrinks delta_chain_workspace_bytes.
     assert diag_7["delta_chain_workspace_bytes"] > 0
     assert (
-        diag_7["delta_chain_workspace_bytes"]
-        < 0.5 * untiled_diag["delta_chain_workspace_bytes"]
+        whole_diag["delta_chain_workspace_bytes"]
+        == untiled_diag["delta_chain_workspace_bytes"]
+        == diag_full["delta_chain_workspace_bytes"]
     )
     assert (
-        diag_7["delta_chain_workspace_bytes"] < diag_32["delta_chain_workspace_bytes"]
+        diag_7["delta_chain_workspace_bytes"]
+        < diag_32["delta_chain_workspace_bytes"]
+        < untiled_diag["delta_chain_workspace_bytes"]
     )
+
+    t4.execution_tile_atoms = 7
+    t4.calculate(atoms, properties=props)
 
     tols = _parity_tolerances(dtype)
     for key in props:
@@ -995,3 +1006,84 @@ def test_polar_tile_v4_chunked_delta_and_pme_memory_reduction(
         grown_diag["particle_mesh_active_bytes"]
         <= grown_diag["particle_mesh_capacity_bytes"]
     )
+
+
+@pytest.mark.parametrize("dtype", ["float64", "float32"])
+def test_polar_untiled_chunks_delta_chain_past_2048_cap(tmp_path_factory, dtype):
+    """Untiled whole-module and staged Polar cap 1-body delta chunks at 2048."""
+    _require_staged_backend("MACE_Polar")
+    native = symmetrix.load_backend()
+    if not native._kokkos_is_initialized():
+        native._init_kokkos()
+    if not native._particle_mesh_capability()["available"]:
+        pytest.skip("requires a particle-mesh FFT provider")
+
+    model_path = _resolve_polar_model("S", tmp_path_factory)
+    z0, z1 = _model_two_species(model_path)
+    atoms = _make_skewed_periodic((z0, z1), repeats=1).repeat((6, 6, 7))
+    assert len(atoms) == 2268
+    props = ["energy", "forces", "stress", "dipole"]
+    pme_common = {
+        "dtype": dtype,
+        "polar_electrostatics": "pme",
+        "polar_pme_mesh": (48, 48, 48),
+        "polar_pme_order": 6,
+    }
+
+    whole = symmetrix.Symmetrix(
+        str(model_path), execution_pipeline="whole-module", **pme_common
+    )
+    whole.calculate(atoms, properties=props)
+    whole_diag = whole.polar_electrostatics_diagnostics
+
+    untiled = symmetrix.Symmetrix(
+        str(model_path), execution_pipeline="staged", **pme_common
+    )
+    untiled.calculate(atoms, properties=props)
+    untiled_diag = untiled.polar_electrostatics_diagnostics
+
+    t4_cap = symmetrix.Symmetrix(
+        str(model_path),
+        execution_pipeline="staged",
+        execution_staged={"tile_mode": "tile-v4", "tile_atoms": 2048},
+        **pme_common,
+    )
+    t4_cap.calculate(atoms, properties=props)
+    t4_cap_diag = t4_cap.polar_electrostatics_diagnostics
+
+    t4_small = symmetrix.Symmetrix(
+        str(model_path),
+        execution_pipeline="staged",
+        execution_staged={"tile_mode": "tile-v4", "tile_atoms": 512},
+        **pme_common,
+    )
+    t4_small.calculate(atoms, properties=props)
+    t4_small_diag = t4_small.polar_electrostatics_diagnostics
+
+    assert (
+        whole_diag["delta_chain_workspace_bytes"]
+        == untiled_diag["delta_chain_workspace_bytes"]
+        == t4_cap_diag["delta_chain_workspace_bytes"]
+    )
+    assert (
+        0
+        < t4_small_diag["delta_chain_workspace_bytes"]
+        < untiled_diag["delta_chain_workspace_bytes"]
+    )
+    tols = _parity_tolerances(dtype)
+    # 2,268 periodic copies of unrelaxed synthetic weights yield ~1.7e3 eV/A
+    # forces; FP64 still matches to 1e-10 while FP32 reduction order drifts ~1e-3.
+    large_n_tol = 2e-3 if dtype == "float32" else tols["forces"]
+    for key in props:
+        _assert_close(
+            untiled.results[key],
+            whole.results[key],
+            tol=large_n_tol,
+            label=f"polar-S N=2268 {dtype} untiled vs whole {key}",
+        )
+        _assert_close(
+            t4_small.results[key],
+            untiled.results[key],
+            tol=large_n_tol,
+            label=f"polar-S N=2268 {dtype} tile-v4 B=512 vs untiled {key}",
+        )
