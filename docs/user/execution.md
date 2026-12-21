@@ -875,6 +875,63 @@ receivers and grow only by the inverse row map, four bytes per feature node.
 Two-layer staged refuses this shape by name until its hidden-state exchange
 exists.
 
+## Batched fixed-cell relaxation with TorchSim
+
+Use native TorchSim FIRE to relax a queue of independent periodic structures.
+An active batch can contain mixed atom counts and compositions from the
+model's supported species. Converged structures leave the batch and pending
+structures fill the available slots.
+
+Install the optional driver into your Symmetrix-XL environment:
+
+```bash
+uv pip install torch-sim-atomistic==0.7.0
+```
+
+Choose a PyTorch installation that supports your selected device. With the
+matching Symmetrix CUDA backend installed, run the
+{download}`complete example <examples/torchsim_relax.py>` from the repository root:
+
+```bash
+SYMMETRIX_BACKEND=cuda13-sm120 python docs/user/examples/torchsim_relax.py \
+    model.json input.extxyz relaxed.extxyz \
+    --fmax 0.05 --steps 200 --max-active 100 --max-atoms 10000
+```
+
+Use `SYMMETRIX_BACKEND=cpu` for OpenMP. Here `model.json` is a standard
+staged MH0 export (see {doc}`models`), and `input.extxyz` contains fully
+periodic, unconstrained structures with fixed cells. Each system must fit
+the atom budget on its own. Start with smaller active limits if GPU memory
+is limited.
+
+The example uses the public Python interface:
+
+```python
+from ase.io import read, write
+from symmetrix.torchsim import TorchSimModel, relax
+
+cells = read("input.extxyz", index=":")
+with TorchSimModel("model.json", cells, skin=0.5) as model:
+    relaxed = relax(
+        model, cells, fmax=0.05, steps=200, max_active=100, max_atoms=10000
+    )
+write("relaxed.extxyz", relaxed)
+```
+
+Each trajectory retains its own FIRE state and stops when its maximum atomic
+force is below `fmax` or its individual step limit is reached. The output
+file preserves input order, energies and forces, and includes `input_index`,
+`steps`, `max_force` and `converged` metadata. Structures that reach the step
+limit are included so they can be inspected or continued.
+
+CUDA FIRE and the bulk position, energy and force arrays stay on the device.
+Python handles queue management and per-system convergence data. A packing
+change rebuilds active neighbor graphs, while unchanged batches reuse their
+native neighbor cache. The tensor interface synchronizes the PyTorch and
+Kokkos execution before returning. Use `--bridge host` to compare the ASE/NumPy
+staging path. See the {doc}`/reference/python_api` for the precision, ownership
+and tensor interface contracts.
+
 ## Radial stage tuning and table reuse
 
 For two-layer MH0 CUDA FP32 staged execution, opt in to autotuning with the

@@ -679,6 +679,7 @@ visible device as the selected Symmetrix backend. Select
 `symmetrix.torchsim` provides an adapter for standard staged MH-0 models and
 an in-flight scheduler for independent fixed-cell FIRE relaxations. Supply
 nonempty, unconstrained, fully periodic cells and an MH-0 model JSON.
+See {doc}`/user/execution` for the command-line example and installation steps.
 
 ```python
 from ase.io import read, write
