@@ -7,13 +7,13 @@ forces for **every** input frame, including those that reach the step limit.
 
 | Choose | How it runs | How to limit the batch |
 |---|---|---|
-| TorchSim | FIRE advances a packed tensor of positions. Finished systems leave the tensor. | Split a large input file into smaller groups before running. |
+| TorchSim | Native FIRE advances packed device tensors. Finished systems leave and pending systems refill the batch. | Set `--max-active` and optionally `--max-atoms`. |
 | AtomBatch | The scheduler groups force requests from independent ASE FIRE optimizers. | Adjust `max_active` in the example (32 by default). |
 
 Both drivers use the same fixed-cell, unconstrained, fully periodic setup.
-The script is a standalone example for this checkout. It uses the public
-`JoinedBatchEvaluator` API through a TorchSim model or an AtomBatch
-`FunctionBackend`. It does not require a Symmetrix plugin in either package.
+The native TorchSim example uses `symmetrix.torchsim` with the selected
+Symmetrix device. The AtomBatch example uses the public `JoinedBatchEvaluator`
+API through an AtomBatch `FunctionBackend`.
 For evaluation without optimization, see {doc}`batch_evaluation`.
 
 ## Install one driver
@@ -29,6 +29,10 @@ python -m pip install "torch==2.9.1" --index-url https://download.pytorch.org/wh
 python -m pip install "torch-sim-atomistic==0.7.0"
 ```
 
+For CUDA, install a CUDA-enabled PyTorch distribution compatible with
+your device, and the matching Symmetrix CUDA backend (see {doc}`backends`).
+The model selects the native device from the loaded backend.
+
 For AtomBatch, install the following packages.
 
 ```bash
@@ -37,10 +41,11 @@ python -m pip install "ase==3.30.0" "matscipy==1.3.1" "atombatch==0.2.3"
 
 ## Prepare the input
 
-Download {download}`relax_batch.py <examples/relax_batch.py>` or use
-`docs/user/examples/relax_batch.py` in the source tree. The script takes a
-compact two-interaction standard MACE (MH-0) JSON and a multi-frame ASE
-file. The model must cover all input elements and admit staged FP32 evaluation.
+Download {download}`torchsim_relax.py <examples/torchsim_relax.py>` for
+native TorchSim or {download}`relax_batch.py <examples/relax_batch.py>` for
+AtomBatch and the original host-staging example. Both scripts are available
+in `docs/user/examples/` in the source tree. They take a compact
+two-interaction standard MACE (MH-0) JSON and a multi-frame ASE file. The model must cover all input elements and admit staged FP32 evaluation.
 See {doc}`models` for conversion, including {ref}`metatrain-export`.
 
 Use your own `input.extxyz` or try two displaced cells with a model that
@@ -70,8 +75,35 @@ output paths to compare them.
 
 ```bash
 export SYMMETRIX_BACKEND=cpu
-python relax_batch.py torchsim model.json input.extxyz torchsim.extxyz --fmax 0.05 --steps 200
+python torchsim_relax.py model.json input.extxyz torchsim.extxyz --fmax 0.05 --steps 200 --max-active 32
 python relax_batch.py atombatch model.json input.extxyz atombatch.extxyz --fmax 0.05 --steps 200
+```
+
+For example, an RTX 5090 with the `cuda13-sm120` backend can run a queue
+of 100-atom structures with up to 100 active systems and 10,000 active atoms:
+
+```bash
+SYMMETRIX_BACKEND=cuda13-sm120 python torchsim_relax.py \
+    model.json input.extxyz torchsim-cuda.extxyz \
+    --fmax 0.05 --steps 200 --max-active 100 --max-atoms 10000
+```
+
+Each structure must fit the atom budget on its own. Choose the limits for
+your workload and available device memory. Use `--bridge host` to compare the
+ASE/NumPy staging path.
+
+The native example uses the public Python interface:
+
+```python
+from ase.io import read, write
+from symmetrix.torchsim import TorchSimModel, relax
+
+cells = read("input.extxyz", index=":")
+with TorchSimModel("model.json", cells, skin=0.5) as model:
+    relaxed = relax(
+        model, cells, fmax=0.05, steps=200, max_active=100, max_atoms=10000
+    )
+write("relaxed.extxyz", relaxed)
 ```
 
 Each structure stops when its largest atomic force norm is below `--fmax`
@@ -108,9 +140,22 @@ after moving atoms. These fixed-cell runs request energy and forces only.
 
 ## How the adapters work
 
-Both drivers pass groups of two or more structures to
-`JoinedBatchEvaluator`. A single structure can remain after the others
-converge, or arrive alone from the scheduler. That request uses the same
+### Native TorchSim
+
+The default optimizer state is FP64 and the staged potential is FP32.
+On CUDA, FIRE and the bulk positions, energies and forces stay on the
+device. The DLPack bridge synchronizes PyTorch and Kokkos before returning
+independent output tensors. Python handles queue management, trajectory IDs
+and per-system convergence data. A packing change rebuilds active neighbor
+graphs using the resident evaluator. Unchanged batches reuse their native
+neighbor caches. The adapter supplies explicit energies and forces, with
+no PyTorch autograd graph. For the tensor and ownership contracts, see
+{doc}`/reference/python_api`.
+
+### Host-staging examples
+
+AtomBatch and the original CPU TorchSim example pass groups of two or more
+structures to `JoinedBatchEvaluator`; singleton requests use the same
 calculator's single-structure path.
 
 ```{literalinclude} examples/relax_batch.py
@@ -118,20 +163,10 @@ calculator's single-structure path.
 :pyobject: make_evaluator
 ```
 
-### TorchSim
-
-The example keeps the TorchSim optimizer on CPU in FP64 and evaluates the
-potential in FP32. It passes positions through ASE and supplies explicit
-forces. No PyTorch autograd graph connects the energy to the coordinates.
-The trajectory IDs in `system_extras` follow whole systems through
-`state[keep]`. They map each packed position block back to its original
-ASE object and neighbor cache. Slice whole systems only and preserve atom
-order, species and cells.
-
-```{literalinclude} examples/relax_batch.py
-:language: python
-:pyobject: relax_torchsim
-```
+The original TorchSim example is available with
+`python relax_batch.py torchsim ...` for comparison. It keeps the optimizer
+on CPU in FP64 and passes positions through ASE. Whole-system trajectory IDs
+preserve the original atom order, species and cells.
 
 ### AtomBatch
 
