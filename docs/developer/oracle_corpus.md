@@ -27,15 +27,14 @@ Only numerical results and provenance are committed. **No torch checkpoint,
 extracted JSON model, or other model weights are committed to this corpus.**
 
 The generation tool constructs a small deterministic `PolarMACE` test model
-from upstream classes in `~/appdir/mace`, pinned at
-`22f0809735bd4dd1deba80cf8e16f89913a35ff4`, with graph-electrostatics from
-`~/appdir/graph_electrostatics` at
-`e0eb8945c21e203656f4e0bbece5d1da488b6753`. This is a reproducible test model,
-not a pretrained release. It supplies the POLAR/MH1 backbone, charges, dipole,
-charged/triplet inputs, and external-field inputs. Every numerical array comes
-from a real upstream `MACECalculator(model_type="PolarMACE")` run. The checkpoint
-and extracted JSON are development artifacts under `$HOME/tmp`, not package or
-test data.
+from an upstream `mace` checkout pinned at
+`22f0809735bd4dd1deba80cf8e16f89913a35ff4`, with `graph_electrostatics` pinned
+at `e0eb8945c21e203656f4e0bbece5d1da488b6753`. This is a reproducible test
+model, not a pretrained release. It supplies the POLAR/MH1 backbone, charges,
+dipole, charged/triplet inputs, and external-field inputs. Every numerical
+array comes from a real upstream `MACECalculator(model_type="PolarMACE")` run.
+The checkpoint and extracted JSON are development artifacts under `$HOME/tmp`,
+not package or test data.
 
 The compact model is constructed with `torch.manual_seed(20261129)` and these
 exact `PolarMACE` arguments. `pbc_handling` is then set with the existing
@@ -329,14 +328,14 @@ with the MACE-Field checkout first on `PYTHONPATH` and the worktree's installed
 Symmetrix package available for extraction:
 
 ```bash
-PYTHONPATH="$HOME/appdir/mace-field:$PWD/.venv/lib/python3.12/site-packages" \
+PYTHONPATH="<mace-field-checkout>:$PWD/.venv/lib/python3.12/site-packages" \
 TORCH_FORCE_NO_WEIGHTS_ONLY_LOAD=1 OMP_NUM_THREADS=1 \
-  "$HOME/tmp/oracle-corpus-20261129/venv/bin/python" \
+  "<oracle-work-root>/venv/bin/python" \
   tools/generate_macefield_oracle.py \
-  --oracle-mace-field "$HOME/appdir/mace-field" \
-  --checkpoint "$HOME/appdir/mace-field/MACEField-MH-0-omat-dielectric.model" \
-  --model-output "$HOME/tmp/oracle-corpus-20261129/macefield-model.json" \
-  --output-dir "$HOME/tmp/oracle-corpus-20261129/macefield-corpus"
+  --oracle-mace-field "<mace-field-checkout>" \
+  --checkpoint "<mace-field-checkout>/MACEField-MH-0-omat-dielectric.model" \
+  --model-output "<oracle-work-root>/macefield-model.json" \
+  --output-dir "<oracle-work-root>/macefield-corpus"
 ```
 
 This is a separate generation root so existing cases are not re-recorded. After
@@ -358,8 +357,8 @@ checkout:
 
 ```bash
 .venv/bin/python tools/generate_additional_oracles.py \
-  --work-root "$HOME/tmp/oracle-additional-20261129-v6" \
-  --output-dir "$HOME/tmp/oracle-additional-20261129-v6/corpus"
+  --work-root "<oracle-work-root>" \
+  --output-dir "<oracle-work-root>/corpus"
 ```
 
 The `mace` worker uses commit
@@ -556,11 +555,11 @@ Not covered, by design or by nature:
 
 - **MH0 staged `phi0`** — the `r0_forward` output, per node / neighbour species
   / lm / basis lane, `Σ_edges Y_lm(û)·β_cubic(...)`
-  (`libsymmetrix/source/jit_stage_render_r0.cpp:774-791`). Upstream never forms
-  it.
+  (rendered in `libsymmetrix/source/jit_stage_render_r0.cpp`). Upstream never
+  forms it.
 - **MH0 staged `phi1`** — the `r1_forward` output, per receiver
   `Σ_edges h1[src] ⊗ harmonics ⊗ R1 path spline` with the R1 paths retained
-  (`libsymmetrix/source/jit_stage_render_r1.cpp:2489-2498`).
+  (rendered in `libsymmetrix/source/jit_stage_render_r1.cpp`).
 - **All adjoints** on both routes, plus the per-edge `directed_forces`
   accumulator and, for MH-1, `harmonics_gradients`. Adjoints were a declared
   design non-goal.
@@ -575,14 +574,16 @@ Name collisions that would silently compare the wrong tensor:
   `interaction_output` is `linear_2_message_{i}`; the tap
   `interaction_output_{i}` is `reshape_irreps` of the block output. A
   name-matched comparison checks the wrong tensor
-  (`libsymmetrix/source/jit_stage_render_mh1_h.cpp:4109-4114`).
+  (see `interaction_output` emission in
+  `libsymmetrix/source/jit_stage_render_mh1_h.cpp`).
 - **MH-1 `pre_gate`.** Two different taps under one name: layer 0 retains the
   pre-divide row, layer 1 stores the post-divide row plus the residual
   (`= gate_input_{i}`). The pure `normalized_message_{i}` is never stored.
 - **MH0 `m0` / `m1`** are `contraction_{i}`, **not** `product_output_{i}`, which
   has an identical shape — the exporter builds the M-stage payload from
   `symmetric_contractions` only
-  (`symmetrix/source/symmetrix/foundation_pipeline_export.py:377-379`).
+  (see `symmetric_contractions` extraction in
+  `symmetrix/source/symmetrix/foundation_pipeline_export.py`).
 - **MH0 `a0`** is a fused linear/skip tensor with no single tap; for `density`,
   `a0 = skip_tp_0 · (1 + density_0)`, so a reference must be composed from two
   taps.
@@ -693,17 +694,10 @@ file, because a case needs an explicit `input_cell` to rebuild the graph from.
 An element outside the checkpoint's table is refused, naming the element and the
 supported set.
 
-### v1 corpus unchanged
+### Separation from the v1 oracle corpus
 
-The math oracle adds a second root and a second schema; the v1 corpus, its
-`regeneration.json`, its loader behaviour, its tests and its generators are
-untouched. At this branch's head,
-`git diff --name-only 890e43a1..HEAD -- symmetrix/test/data/oracle
-symmetrix/test/test_oracle_corpus.py symmetrix/test/test_oracle_cli.py
-symmetrix/test/test_mh1.py symmetrix/test/test_oracle_generator.py
-tools/generate_oracle_corpus.py tools/generate_additional_oracles.py
-tools/generate_macefield_oracle.py` prints nothing, and
-`git status --porcelain symmetrix/test/data/oracle` is empty. The v1 loader
-validators were not modified: `oracle.py`'s only v1-side edit is its module
-docstring, and the math path reuses the shared primitives while adding
-`_validate_math_structure` and `_validate_math_regeneration`.
+The math oracle adds a second root (`symmetrix/test/data/math_oracle/`) and a
+second schema; the v1 corpus (`symmetrix/test/data/oracle/`), its
+`regeneration.json`, and its loader validators remain separate, with the math
+path reusing shared primitives in `symmetrix/source/symmetrix/oracle.py`
+alongside `_validate_math_structure` and `_validate_math_regeneration`.

@@ -139,6 +139,7 @@ exact version or commit used for reproducibility.
 | [graph_electrostatics](https://github.com/WillBaldwin0/graph_electrostatics) | Frozen MACE-POLAR-1 long-range operator oracle | Repository revision plus the MACE-POLAR-1 paper above |
 | [SpheriCart](https://github.com/lab-cosmo/sphericart) | Bundled spherical-harmonic implementation | F. Bigi, G. Fraux, N. J. Browning, and M. Ceriotti, "Fast evaluation of spherical harmonics with sphericart," *The Journal of Chemical Physics* **159**, 064802 (2023), [DOI](https://doi.org/10.1063/5.0156307) |
 | [matscipy](https://github.com/libAtoms/matscipy) | Optional host neighbor-list provider and validation reference | P. Grigorev *et al.*, "matscipy: materials science at the atomic scale with Python," *Journal of Open Source Software* **9**, 5668 (2024), [DOI](https://doi.org/10.21105/joss.05668) |
+| [metatrain](https://github.com/metatensor/metatrain) / [metatomic](https://github.com/metatensor/metatensor) | Optional converter integration (`symmetrix-xl[metatrain]`) for `.ckpt` / `.pt` MACE exports; not a runtime dependency | Repository revision plus the MACE method paper above |
 
 The exact LES, torch-dftd, FourierD3, and MACE-POLAR-1 oracle revisions are
 recorded with their generated fixtures or developer qualification documents.

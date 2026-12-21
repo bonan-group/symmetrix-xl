@@ -4,6 +4,11 @@ All notable changes to Symmetrix-XL are documented in this file.
 
 ## Unreleased
 
+- Added staged LAMMPS execution for Polar S, M, and L, single-rank Polar
+  node tiling, distributed Polar PME, and multi-GPU MH-1 halo exchange.
+- Added [joined MH-0 examples](benchmarks/README.md#four-way-mh0-molecular-dynamics)
+  for molecular dynamics and fixed-cell FIRE relaxation.
+
 - Added opt-in R0 and R1 stage autotuning for two-layer staged CUDA FP32 MH0
   models, with architecture-specific cached decisions, model-width R1
   specialization, and schedule diagnostics.

@@ -28,8 +28,8 @@ class:
   (`mace_polar_family.py`) → calculator plus `MacePolarFrontendAdapter` →
   `MACEPolarKokkos` (`cpp/mace_polar_binding.hpp`). The calculator staged
   route mounts the MH1 stage set on host, CUDA, and HIP, with the target
-  following the loaded device; the `Pipeline` route registry
-  serves `MACE` and `MACE_Nonlinear` only.
+  following the loaded device. The `Pipeline` route `polar` creates a
+  `PolarPipelineSession` for the whole-model transaction.
 - LES: detected inside `extract_mace_data` → `MACELESKokkos` /
   `MACELESKokkosFloat` (`cpp/mace_les_kokkos.cpp`). Staged LES reuses the MH0
   foundation bundle, explicit-only, and reads the row-sorted staged slabs

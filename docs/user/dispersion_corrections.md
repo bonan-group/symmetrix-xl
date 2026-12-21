@@ -1,10 +1,17 @@
 # Native Dispersion Corrections
 
 Symmetrix-XL can add native DFT-D2, two-body DFT-D3, or reciprocal-space
-FourierD3 to an ASE calculation.
-The implementation is part of the standard `symmetrix-xl` installation and
-does not import PyTorch or `torch-dftd` at runtime. The old `dispersion` package
-extra is retained temporarily as an empty compatibility extra.
+FourierD3 to an ASE calculation (and native two-body D3 directly inside
+LAMMPS `pair_style symmetrix/mace/kk`). The implementation ships in the
+standard `symmetrix-xl` installation and does not import PyTorch or
+`torch-dftd` at runtime. The old `dispersion` package extra is retained
+temporarily as an empty compatibility extra.
+
+| Correction | Class | Damping options | PBC requirement | External FFT required | Integrations |
+|---|---|---|---|---|---|
+| DFT-D2 | `D2Correction` | Fixed zero damping | Any (periodic, partial, non-periodic) | No | ASE |
+| Two-body DFT-D3 | `D3Correction` | `zero`, `bj` (default), `zerom`, `bjm` | Any (periodic, partial, non-periodic) | No | ASE and LAMMPS (`dispersion d3`) |
+| Reciprocal FourierD3 | `FourierD3Correction` | Fixed BJ damping | Fully 3D periodic (`pbc=[True, True, True]`) | Yes (KokkosFFT: FFTW / cuFFT / hipFFT) | ASE |
 
 Published calculations should cite the D2 or D3 method and the damping variant
 actually used. FourierD3 calculations should additionally cite the FourierD3
@@ -49,11 +56,12 @@ calc = Symmetrix(
 
 All public lengths are in Angstrom. Energies are returned in eV, forces in
 eV/Angstrom, and ASE stress in eV/Angstrom\^3 and Voigt order
-`(xx, yy, zz, yz, xz, xy)`. Defaults convert the torch-dftd 0.5.3 cutoff of 40
-Bohr once at configuration construction; callers still pass Angstrom values.
-The correction contributes to `energy`, `free_energy`, per-atom `energies`,
-`forces`, and `stress`. Duplicate dispersion corrections are rejected to avoid
-double counting.
+`(xx, yy, zz, yz, xz, xy)`. Defaults are `functional="pbe"`, `damping="bj"`
+(for D3), `skin=0.5` Å, and `cutoff` / `coordination_cutoff` converted from
+the torch-dftd 0.5.3 default of 40 Bohr once at configuration construction;
+callers still pass Angstrom values. The correction contributes to `energy`,
+`free_energy`, per-atom `energies`, `forces`, and `stress`. Duplicate
+dispersion corrections are rejected to avoid double counting.
 
 ## Configure reciprocal-space FourierD3
 
@@ -98,9 +106,10 @@ Choose exactly one effective mesh policy:
 - `mesh=(nx, ny, nz)` fixes the three dimensions and does not change when the
   cell changes. It is mutually exclusive with `mesh_spacing`.
 
-`spline_order` accepts 2 through 6. `decomposition_tolerance` controls the
-low-rank canonical-table approximation; optional `rank_cap` imposes a hard
-rank ceiling, while `chunk_size` bounds the rank channels processed per pass.
+`spline_order` defaults to `4` (accepts 2 through 6). `decomposition_tolerance`
+defaults to `1e-4` and controls the low-rank canonical-table approximation;
+optional `rank_cap` imposes a hard rank ceiling, `chunk_size` (default `512`)
+bounds the rank channels processed per pass, and `skin` defaults to `0.5` Å.
 Diagnostics report whether the tolerance was met, the retained rank, resolved
 mesh and realized axis spacings. Production settings should be converged for
 the target energy, forces, and stress; a smaller spacing is more accurate and
@@ -176,11 +185,12 @@ correction qualifications: D2, D3, and FourierD3 remain native whole-model
 additions with the backend and architecture boundaries stated above.
 
 After a calculation, `calc.correction_diagnostics` is a tuple with one entry
-per correction. Each entry reports `method`, `graph_backend`,
-`graph_build_count`, `graph_reuse_count`, `geometry_update_count`,
-`backend_fallback_count`, `num_edges`, `pair_cutoff`, `coordination_cutoff`, and
-`skin`. A nonzero fallback count is not expected: native graph failures are
-fail-fast.
+per correction. Each entry reports `method`, `graph_backend`, `graph_nodes`,
+`graph_generation`, `graph_build_cutoff`, `graph_build_count`,
+`graph_reuse_count`, `geometry_update_count`, `backend_fallback_count`,
+`failed_preparation_count`, `failed_compute_count`, `num_edges`, `pair_cutoff`,
+`coordination_cutoff`, and `skin`. A nonzero fallback count is not expected:
+native graph failures are fail-fast.
 
 FourierD3 adds provider/version, requested and resolved mesh, realized
 spacing, decomposition accuracy/rank, graph and cache generations, exactly
@@ -225,5 +235,7 @@ requirements.
 
 The pinned torch-dftd 0.5.3 source and compact reference fixtures are used only
 to regenerate and validate numerical data during development. They are not
-loaded by an installed calculator. LAMMPS calculations can continue to use
-LAMMPS's own `pair_style dispersion/d3`; this native integration targets ASE.
+loaded by an installed calculator. For LAMMPS, `pair_style symmetrix/mace/kk`
+(and `symmetrix/mace/float32/kk`) provides native two-body D3 via the
+`dispersion d3` keyword (see {doc}`lammps`), or users can combine LAMMPS's own
+`pair_style dispersion/d3`; D2 and FourierD3 remain ASE-only.
