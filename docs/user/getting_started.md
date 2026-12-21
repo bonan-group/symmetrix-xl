@@ -109,8 +109,9 @@ target follows the loaded device on supported routes.
 structures across all five model families (`MACE`, `MACE_Nonlinear`,
 `MACEField`, `MACELES`, and `MACE_Polar`) on admitted whole-module and staged
 routes. For repeated trajectory batches, use `symmetrix.JoinedBatchEvaluator`.
-See {doc}`/reference/python_api` and {doc}`/reference/execution_support_matrix`
-for admitted routes, properties, and per-trajectory source tokens.
+Follow {doc}`batch_evaluation` for repeated evaluation and NVE trajectories,
+or {doc}`batch_relaxation` to relax your own ASE structures with TorchSim
+or AtomBatch. See {doc}`/reference/python_api` for per-family restrictions.
 
 ## 5. Run the built-in benchmark
 

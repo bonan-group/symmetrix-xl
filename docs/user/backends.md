@@ -37,8 +37,8 @@ symmetrix version --probe
 symmetrix doctor --json
 ```
 
-- **`symmetrix backend list`** prints installed backends and marks the active
-  selection with `*`.
+- **`symmetrix backend list`** prints installed backends. A `*` marks each
+  `usable` or `fallback` entry. Several entries can have this mark.
 - **`SYMMETRIX_BACKEND=<selector>`** (e.g., `SYMMETRIX_BACKEND=cpu` or
   `SYMMETRIX_BACKEND=cuda13-sm80`) selects an explicit backend before Python
   starts; native backends cannot be switched once loaded in a process.
@@ -48,14 +48,35 @@ symmetrix doctor --json
   and OpenMP runtime compatibility.
 - **`symmetrix version`** reports package and backend version metadata
   (`--probe`, `--metadata-only`, `--json`).
-- **`symmetrix doctor`** runs a fresh-process smoke test: on CPU it checks for
-  a single compatible OpenMP runtime and worker participation; on CUDA/HIP it
-  verifies device selection and runs a sentinel kernel.
+- **`symmetrix doctor`** runs a smoke test in the CLI process. On CPU it checks
+  for a single compatible OpenMP runtime and worker participation. On CUDA
+  and HIP it verifies device selection and runs a sentinel kernel. On CUDA
+  it also probes the cuFFT runtime.
 
 An OpenMP-enabled OpenBLAS build sharing the same OpenMP runtime as Kokkos is
 preferred for CPU deployments. Symmetrix-XL selects compatible OpenMP OpenBLAS
 builds automatically and warns when a pthread-threaded OpenBLAS is loaded (see
 {doc}`installation`).
+
+### Confirm the backend in a Python job
+
+Use this before creating a calculator. `available_backends()` lists installed
+descriptors without loading a native extension. `selected_backend()` returns
+`None` until a backend is bound. Call `load_backend()` to resolve the environment
+setting or automatic choice, or supply a selector such as `"cpu"` explicitly.
+
+```python
+import symmetrix as sx
+
+print("Installed", [item["selector"] for item in sx.available_backends()])
+try:
+    sx.load_backend()
+except sx.BackendError as error:
+    raise SystemExit(f"Cannot load Symmetrix backend: {error}") from error
+print("Loaded", sx.selected_backend()["selector"])
+```
+
+Start a new Python process to change the selection.
 
 ## Build a backend from source
 

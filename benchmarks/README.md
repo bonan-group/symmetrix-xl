@@ -178,6 +178,10 @@ off for shared or reconfigured calculators.
 
 ## Independent FIRE and NVE workflows
 
+To run fixed-cell FIRE on your own ASE files, see the
+[batch relaxation guide](../docs/user/batch_relaxation.md) and its
+[standalone script](../docs/user/examples/relax_batch.py).
+
 `mh0_applications.py` runs fixed-cell periodic SrTiO3 with one staged FP32
 MH0 model, including energy, forces and ASE stress at every evaluation.
 Use the verified environment, thread limits and free core above, plus

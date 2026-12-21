@@ -165,7 +165,9 @@ metatrain (`.ckpt` / `.pt`) checkpoint to compact format-version-4 JSON
 (earlier format-3 MH-1/Polar exports remain accepted on read). Native MACE
 checkpoints require `symmetrix-xl[mace]`; metatrain inputs require
 `symmetrix-xl[metatrain]`, folding metatrain's external energy scaler and
-composition baseline into the compact MACE parameters.
+composition baseline into the compact MACE parameters. See
+{ref}`metatrain-export` for registering Metatomic types before loading a
+training checkpoint and checking the converted predictions.
 
 | Option | Default | Description |
 |---|---|---|

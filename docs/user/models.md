@@ -142,26 +142,70 @@ for FP64 MACE-OMAT-0 stress or `4096` for strict Polar oracle tolerances),
 `--r1-spline-points`, `--spline-grid-min`, `--head`, and `--export-model`. See
 {doc}`/reference/cli` for the complete flag reference.
 
-Metatrain MACE models can be converted from either the training checkpoint or
-the standalone metatomic deployment model. Install the additional integration
-dependencies, then pass the `.ckpt` or `.pt` file to the same command:
+(metatrain-export)=
+### Convert a Metatrain MACE checkpoint or metatomic model
+
+Install `symmetrix-xl[metatrain]` in the conversion environment and choose
+the command for the file you have. Only load checkpoints from a trusted
+source. The resulting JSON can run without Metatrain.
+
+**Exported metatomic model (`.pt`).** Use the deployment file directly.
 
 ```bash
-uv pip install "symmetrix-xl[metatrain]"
-symmetrix_extract_mace --model model.ckpt --output model.json
+python -m pip install "symmetrix-xl[metatrain]"
 symmetrix_extract_mace --model model.pt --output model-from-deployment.json
 ```
 
-For a metatrain model, the converter restores the scalar energy scaling and
-per-element composition baseline that metatrain stores outside its embedded
-MACE backbone. For an exported `.pt`, it reconstructs an eager MACE module from
-the scripted topology and validates the learned state before extraction.
-Standard MACE energy heads are supported; arbitrary metatrain heads, extra
-embedding inputs, and non-composition additive models cannot be represented by
-the compact MACE schema and fail explicitly. Models must use scalar energy
-targets in eV and Angstrom coordinates; empty unit metadata from an imported
-native MACE model is interpreted using those conventional MACE units. Exported
-nonlinear readouts must use the SiLU gate.
+**Training checkpoint (`.ckpt`).** Install the same extra. Import
+`metatomic.torch` in the converter process before PyTorch reads the
+checkpoint. This registers the types needed by checkpoints containing
+`metatomic.ModelMetadata` and avoids a deserialization error in a fresh
+process.
+
+```bash
+python -c 'import metatomic.torch; from symmetrix.cli.extract_mace import main; main()' \
+    --model model.ckpt --output model.json
+```
+
+Both paths restore the energy scale and per-element composition baseline
+stored outside the MACE backbone. The converter expects a standard scalar
+MACE energy head in eV and coordinates in Å. It assumes those units for
+empty metadata on imported native MACE models. Exported nonlinear readouts
+must use SiLU. Custom heads, extra embedding inputs and additive models
+other than composition are unsupported.
+
+#### Check the converted model
+
+If you have the deployment file, compare predictions on a held-out periodic
+frame with the same energy head. Run this in the conversion environment
+with `SYMMETRIX_BACKEND=cpu`. Keep only the JSON paths you produced.
+
+```python
+import numpy as np
+from ase.io import read
+from metatomic_ase import MetatomicCalculator
+from symmetrix import Symmetrix
+
+atoms = read("validation.extxyz", index=0)
+
+def evaluate(calc):
+    frame = atoms.copy()
+    frame.calc = calc
+    return frame.get_potential_energy(), frame.get_forces(), frame.get_stress()
+
+e0, f0, s0 = evaluate(MetatomicCalculator("model.pt", device="cpu"))
+for path in ("model.json", "model-from-deployment.json"):
+    e, f, s = evaluate(Symmetrix(path, dtype="float64"))
+    print(path, abs(e - e0), np.max(abs(f - f0)), np.max(abs(s - s0)))
+```
+
+The columns give the absolute energy difference (eV) and the largest
+absolute component differences in forces (eV/Å) and stress (eV/Å³).
+Check these against your application's tolerances on representative cells.
+Then use your JSON with {doc}`getting_started` or, for eligible MH-0 models,
+{doc}`batch_relaxation`.
+
+### Choose the element domain and export format
 
 Omitting `--chemical-symbols` and `--atomic-numbers` produces the preferred
 universal export and retains the checkpoint's complete element domain. The
@@ -194,6 +238,8 @@ in the calculator. For a GPU LAMMPS run, add
 `mace-torch` and its PyTorch dependencies are optional and can be a large
 download; JSON-only evaluation does not require them.
 
+### Export and evaluate MACELES
+
 An upstream `MACELES` or `FoundationMACELES` checkpoint is converted with the
 same command. The exported JSON has `model_type: "MACELES"` and an intrinsic
 `les` section. Every `Symmetrix` calculation evaluates the complete fitted
@@ -214,6 +260,8 @@ periodicity, fixed-workspace plans, alchemical coefficients, distributed
 evaluation, Metal, and LAMMPS are outside its supported boundary. See
 {doc}`/mace_les` for schema, diagnostics, and qualification details.
 
+### Check standard MACE export restrictions
+
 One-interaction MACE models using the invariant correlation-2 nonlinear
 readout are supported with canonical equal-channel hidden irreps. This includes
 both the `L_max=1` single-v2 layout and the earlier `L_max=2` single-layer
@@ -230,6 +278,8 @@ multi-head model needs the same order in every layer: selecting a head with
 MACE's `remove_pt_head` rebuilds every product with the first one's order, so
 mixed orders are refused there.
 
+### Reuse generated operators
+
 The installed generated-operator catalog covers the verified foundation-model
 contracts, not every valid compact model. Aliases of a verified model share its
 canonical artifact identity. A different channel width, angular cutoff,
@@ -237,6 +287,9 @@ operator structure, exact backend target, or weighted-edge/alchemical contract
 has a different identity and is generated at runtime, then reused from the JIT
 cache. The model remains supported when a local compiler is available; absence
 from the installed catalog is not a request to load a merely similar binary.
+
+(model-committees)=
+### Select a head or evaluate a committee
 
 Multi-head JSON models retain every head. Select one with `head=` and inspect
 `calculator.available_heads`. `SymmetrixEnsemble` provides same-process,
@@ -255,6 +308,53 @@ stress = atoms.get_stress()
 Use `Symmetrix("srtio3-mace.json", dtype="float64")` when higher numerical
 precision is required.
 
+To compare predictions from two compatible model files, request the mean
+and spread for the same structure. The members must agree on model type,
+cutoff, element mapping, precision, neighbor skin and property support.
+
+```python
+import numpy as np
+from ase.io import read
+from symmetrix import SymmetrixEnsemble
+
+atoms = read("input.extxyz", index=0)
+committee = SymmetrixEnsemble(
+    model_files=["member1.json", "member2.json"], execution_pipeline="staged"
+)
+committee.calculate(atoms, properties=["energy", "forces"])
+print(committee.results["energy_comm"])  # one energy per member
+print(committee.results["energy"], np.sqrt(committee.results["energy_var"]))
+print(committee.results["forces"].shape)  # (atoms, 3)
+```
+
+The square root gives the population standard deviation in eV. Committee
+disagreement alone does not establish an error bound.
+
+### Add a finite-field correction to an ASE calculator
+
+Use a field-free ASE calculator for the baseline and a MACEField model
+covering the same atoms for the change induced by a field. For additive
+properties the combined result is the baseline plus the MACEField prediction
+at the requested field minus its zero-field prediction.
+
+```python
+from ase.io import read
+from symmetrix import FieldAwareCalculator, Symmetrix
+
+atoms = read("input.extxyz", index=0)
+base = Symmetrix("model.json")
+field = Symmetrix("macefield.json", dtype="float32")
+atoms.calc = FieldAwareCalculator(base, field, electric_field=[0.0, 0.0, 0.01])
+print(atoms.get_potential_energy(), atoms.get_forces())
+```
+
+Use the field units and convention of the exported model. To obtain just
+the correction, use `FieldContributionCalculator(field, electric_field=...)`.
+Electrical response properties come from the requested-field evaluation.
+Neither wrapper accepts alchemical mixing.
+
+### Mix elements without retraining
+
 Standard two-interaction compact MACE models also support training-free
 alchemical message mixing. The usual element-wide form keeps the input
 structure unchanged and selects every reference atom during evaluation:
@@ -266,8 +366,24 @@ calculator = Symmetrix(
 )
 ```
 
-`ElementMixture` exposes the normalized request for fraction updates, while
-`AlchemicalConfig` remains available for advanced index-based topologies.
+`ElementMixture` exposes the normalized request for fraction updates.
+To mix only the first site, use a zero-based atom index and the atomic
+numbers of the two candidates. Here site 0 is Sr and the model covers
+both Sr (38) and Ba (56).
+
+```python
+from symmetrix import AlchemicalConfig, AlchemicalPair, Symmetrix
+
+site = AlchemicalConfig(
+    groups=[[AlchemicalPair(0, 38)], [AlchemicalPair(0, 56)]],
+    weights=[0.5, 0.5],
+)
+calculator = Symmetrix("mace-omat-0.json", alchemical=site, execution_pipeline="staged")
+```
+
+Each group has one weight. Keep the atom ordering fixed and supply the
+desired coefficients explicitly. `AlchemicalConfig` does not normalize them.
+
 Foundation parameters and concrete virtual species are unchanged. Global
 virtual-copy slots carry finite nonnegative coefficients, with physical-atom
 energy/force reduction and stress support. Alchemical mixing runs on:

@@ -12,6 +12,7 @@ multi-structure batching, alchemical message mixing, and staged fine-tuning.
 - New users: {doc}`user/getting_started` and {doc}`user/installation`
 - Models, export, and properties: {doc}`user/models`, {doc}`mace_les`, and {doc}`user/dispersion_corrections`
 - Whole-module vs. staged execution and fine-tuning: {doc}`user/execution`
+- {doc}`user/batch_evaluation` and {doc}`user/batch_relaxation`
 - LAMMPS integration: {doc}`user/lammps`
 - Exact capabilities and public APIs: {doc}`reference/execution_support_matrix` and {doc}`reference/python_api`
 
