@@ -50,30 +50,16 @@ R0 report intentionally collapses physical loader names to `generic` or
 as independent fields.
 
 The frozen `mace_standard_r0` implementation nevertheless remains as the
-shadow-qualification oracle because the deletion gates have not all passed.
-For an eligible low-memory M0/R0 node, this temporary path tries an exact
-installed artifact when the package supplies a candidate, but an installed
-miss or rejection may bind the frozen built-in before cache lookup or runtime
-generation. If the package mode supplies no candidate for the stage, the
-built-in may bind immediately. Thus installed-to-cache-to-runtime is the normal
-generated resolver order, not a universal claim while the frozen oracle is
-admitted.
-CPU passed 48/48 correctness and route cases and its aggregate performance
-gate, but one case measured `1.054858` generated/frozen against a `1.05`
-per-case ceiling. After porting the frozen CUDA schedules, the kernel-change
-campaign passed all 48 CUDA performance cases with a `0.983760` aggregate ratio
-and a `0.996812` worst case. Two exact-source confirmation campaigns after the
-subsequent identity/catalog-only change both passed the aggregate gate
-(`0.983635` and `0.985595`) but each failed a different single per-case gate
-(`1.184456` and `1.064418`); raw samples show warm-up/timing-transition outliers
-consistent with cold-clock behavior. A later exact-current generation-17 run
-closed the CUDA gate: all 48 cases passed, aggregate generated/frozen was
-`0.982764`, FP32 was `0.956079`, FP64 was `0.991949`, and the worst case was
-`0.996605`. HIP generated artifacts compile and package, but no executable
-device result is accepted because the qualification user could not access
-`/dev/kfd`. These are release blockers, not an invitation to waive the
-threshold. `mace_standard_r0.hpp`, admission, and frozen dispatch stay until
-the CPU and HIP gates also pass stable recorded campaigns.
+shadow-qualification oracle because the CPU and HIP deletion gates have not
+all passed. For an eligible low-memory M0/R0 node, this temporary path tries
+an exact installed artifact when the package supplies a candidate, but an
+installed miss or rejection may bind the frozen built-in before cache lookup
+or runtime generation (and when the package mode supplies no candidate, the
+built-in may bind immediately). Thus installed-to-cache-to-runtime is the
+normal generated resolver order, not a universal claim while the frozen oracle
+is admitted. The CUDA R0 retirement gate has passed; `mace_standard_r0.hpp`,
+admission, and frozen dispatch stay until the CPU and HIP gates also pass
+stable recorded campaigns (see {doc}`jit_and_artifacts`).
 
 Other frozen modules have separate coverage and dependency constraints. In
 particular, `mace_standard_m0.hpp` still owns term data consumed by the neutral
@@ -87,27 +73,15 @@ then requires the artifact those implementations were qualified against.
 Capabilities are declared honestly per backend, and a capability a backend
 cannot serve is reported false instead of silently degraded.
 
-### Generation-19 MH-1 artifact boundary
+### MH-1 artifact boundary (JIT generation 20)
 
-The current generated host contract is **ABI v7**. It is count-agnostic: the
-descriptor carries tables sized to the validated contract's
-`interaction_count`, rather than selecting an ABI from a compiled-in layer
-bound. ABI v7 is also the composed-product boundary. The model-specific plugin
-owns the nonlinear pre/post phases, while common M0/M1 artifacts own the
-contraction coefficients and forward/reverse contractions. Their buffers are
-disjoint in the MH-1 composition. Device M0 uses `table` revision 1, `chunk32`
-revision 2, and experimental `tiled128x4-v1` revision 3 with capability mask
-`0x1b`; device M1 uses revisions 2, 3, and 4 respectively with capability mask
-`0x0b`. Host M1 `chunk32` remains revision 2 with the host-ABI `0x1b` mask. No
-device schedule advertises alias safety: exact input/output or
-input/input-adjoint aliases are rejected before launch.
-
-The current model-specific device module is **ABI v5**, paired with launch-plan
-schema `/6`, plan version 6, and JIT generation 19. Common device M0/M1 modules
-retain their separately versioned operator ABI. Host ABIs v3-v6 are historical
-or private compatibility layouts: the generation-19 public loaders fail closed
-for v5 and v6, and the frontend prepares v7 only. They must not be described as
-alternative live routes or selected from `interaction_count`.
+The current generated host contract is count-agnostic **ABI v7**, and the
+model-specific device module is **ABI v5** paired with launch-plan version 7
+and **JIT generation 20** (`libsymmetrix/source/jit_generation_version.hpp`,
+`symmetrix/source/symmetrix/generated_operator_version.py`). Common M0/M1
+product modules own symmetric contractions with disjoint buffers; loaders fail
+closed on retired ABIs or generations. See {doc}`jit_and_artifacts` for the
+full composition ABI, schedule revisions, and capability masks.
 
 The plan report gained two additive fields, `binding_report_version` and
 `bindings`. Version 1 always accompanies a binding list, and version 0 with an
@@ -175,28 +149,9 @@ identity; the whole-model/native payload identity continues to cover the grid
 minimum, basis, networks, and every other numerical input. No second cache-key
 scheme is introduced.
 
-The best measured experimental recipe is all R0/R1 `upstream_v03` stage
-variants under `v3_segmented_fp32`, with R0=256, R1=1024, and
-`spline_grid_min=0.5`. The independent runtime tables are numerically
-qualified. The nine-stage arm loaded all nine stages, added +9 stage launches
-per evaluation, and recorded zero fallback and no graph replay. On the 40-atom
-SrTiO3 oracle it matches mace-torch FP64 to energy relative `3.0772292e-09`,
-maximum force `1.272009810822372e-05 eV/A`, and maximum stress
-`4.747860106110724e-08`; on the 5000-atom SrTiO3 comparison its deltas against
-fresh upstream v0.3.0 are energy `3.855640170513652e-04 eV`, maximum force
-`1.573912834373914e-05 eV/A`, and maximum stress `2.10958470414635e-08`. These
-are the established FP32 cross-implementation scale, not an admission or
-default claim.
-
-At `X0-Staged-SM120 / T-NativeCompute`, three fresh processes x 200 samples
-after warmup measured **0.7601727732 us/atom** for this arm against
-**0.7193628699 us/atom** for a fresh upstream v0.3.0 eager control, a ratio of
-**1.0567306**. The ratio misses the 1.05 default-promotion gate, so R1=1024 and
-all-`upstream_v03` remain an explicit experimental recipe. A mixed schedule
-with forward `upstream_v03` and reverse `packed_edge` was slower at
-**0.7623688318 us/atom** (ratio **1.0597836**) and is not recommended. A
-shared-1024 grid control (R0 also raised to 1024 points) was benchmark evidence
-only, not the production candidate. CUDA-graph implementation is excluded.
+Experimental staged `upstream_v03` recipes on the R0=256 / R1=1024 grid are
+numerically qualified for independent runtime tables but remain an explicit
+opt-in rather than a promoted default.
 
 ```{toctree}
 :hidden:

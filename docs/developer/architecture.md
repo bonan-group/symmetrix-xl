@@ -20,16 +20,34 @@ both are family-neutral:
   may require a ready generated artifact and fails at graph preparation instead
   of degrading silently.
 
-Execution uses the prepared factorized/streamed-edge path: eligible radial and
-equivariant contractions are specialized for the model contract while graph
-shape and learned weights stay runtime values, and whole-plan candidates are
-family-declared data (`libsymmetrix/source/plan_candidate_space.hpp`). Every
-family declares exactly one routing: `direct`, the generated tier against a
-contract-bound artifact. mace-torch is the reference implementation and the
-comparison path. The retained
-MACE pipeline inside that framework keeps its radial stages R0/R1, message
-stages M0/M1, dense transforms, readouts, and device force/stress reductions,
-with generated artifacts specializing eligible R0/M0/R1 contracts.
+Execution uses two complementary native paths:
+
+- **Whole-module `direct` (default)**: eligible radial and equivariant
+  contractions are specialized for the model contract while graph shape and
+  learned weights stay runtime values, and whole-plan candidates are
+  family-declared data (`libsymmetrix/source/plan_candidate_space.hpp`).
+  Standard MACE/MACEField (`MACEKokkos`) keeps its R0/R1/M0/M1 pipeline,
+  `MACELESKokkos` derives from `MACEKokkos` with native reciprocal monopole
+  LES, `MaceNonlinearKokkosT` runs MH-1 whole-module plugins, and
+  `MacePolarKokkosT` shares `MaceBackboneKokkosT` with a family-owned
+  whole-model electrostatic transaction.
+- **Staged execution (`execution_pipeline="staged"`)**: per-stage rendered
+  artifacts keyed by the semantic generated source — `FoundationPipelineCursor`
+  for MH-0 `MACE`/`MACEField` (5 or 9 stages), foundation-in-evaluator for
+  `MACELES`, and `Mh1PipelineCursorT` for `MACE_Nonlinear` and
+  `MACE_Polar` (9, 17, or 25 stages depending on depth). Shared multi-structure batching (`batch.py`),
+  native batched periodic MD (`simulation.{hpp,cpp}`), and native Kokkos
+  staged E/F/S fine-tuning (`mace_kokkos_staged_training.cpp`, `training.py`)
+  layer on top of these evaluators.
+
+`mace-torch` is the reference implementation and comparison path.
+
+| Family | Native evaluator | Whole-module route | Staged route |
+|---|---|---|---|
+| `MACE` / `MACEField` | `MACEKokkos<Precision>` | Monolith + R1/M0/M1/R0 plugins | `FoundationPipelineCursor` (5 or 9 stages) |
+| `MACELES` (MH-0 family) | `MACELESKokkos<Precision> : MACEKokkos` | Monolith + native LES | MH-0 foundation bundle in evaluator + native LES |
+| `MACE_Nonlinear` (MH-1) | `MaceNonlinearKokkosT<Precision>` | Whole-module MH-1 plugin + M0/M1 | `Mh1PipelineCursorT` (9, 17, or 25 stages on the native walk) |
+| `MACE_Polar` | `MacePolarKokkosT<Precision>` | Shared backbone + native polar chain | Mounted MH-1 bundle (9, 17, or 25 stages) + native polar chain |
 
 Families plug in through their own modules: a Python declaration in a
 `*_family.py` module beside their frontend, plus the family's native evaluator,
@@ -46,26 +64,28 @@ carries a family token.
 ## Additive correction architecture
 
 Dispersion is an additive pipeline beside model execution, not a model family
-or an operator tier. Immutable `D2Correction` and `D3Correction`
-configurations select concrete native runtimes. Each runtime declares a
+or an operator tier. Immutable `D2Correction`, `D3Correction`, and
+`FourierD3Correction` configurations select concrete native runtimes
+(`d2_kokkos*`, `d3_kokkos*`, `fourier_d3_*`). Each runtime declares a
 `GraphRequirement` (pair cutoff, optional coordination cutoff, skin, and
-topology kind; the pair cutoff is absent for a `global` interaction, which
-declares only its short supporting graph), owns its graph cache, computes only
-requested ASE quantities, and returns values to the family-neutral
-`CorrectionPipeline`. The pipeline validates shapes and finiteness and composes
-energy/free energy, per-atom energies, forces, and stress without knowing D3
-coordination equations.
+topology kind; the pair cutoff is absent for a `global` interaction such as
+`FourierD3Correction`, which declares only its short coordination graph), owns
+its graph cache, computes only requested ASE quantities, and returns values to
+the family-neutral `CorrectionPipeline`. The pipeline validates shapes and
+finiteness and composes energy/free energy, per-atom energies, forces, and
+stress without knowing dispersion internals.
 
 The topology requirements of existing and prospective methods are materially
 different:
 
-| Method | Required runtime state |
-|---|---|
-| D2 | pair graph |
-| two-body D3 | pair graph plus coordination-number node state |
-| D3 ATM | triplet topology |
-| D4 | charge solver plus pair/triplet topology |
-| MBD | global coupled-dipole linear algebra |
+| Method | Status | Required runtime state |
+|---|---|---|
+| DFT-D2 (`D2Correction`) | Implemented | pair graph |
+| Two-body DFT-D3 (`D3Correction`) | Implemented | pair graph plus coordination-number node state |
+| Reciprocal FourierD3 (`FourierD3Correction`) | Implemented | fully periodic global reciprocal mesh (KokkosFFT: FFTW / cuFFT / hipFFT) plus short coordination graph |
+| D3 ATM | Unsupported | triplet topology |
+| DFT-D4 | Unsupported | charge solver plus pair/triplet topology |
+| MBD | Unsupported | global coupled-dipole linear algebra |
 
 Adding another correction configuration requires a runtime factory and an
 honest `GraphRequirement`; it does not require a branch in

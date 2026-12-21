@@ -152,7 +152,8 @@ The main layers are:
 | Runtime utilities | initialization, finalization, copies, host conversion, scratch admission | `libsymmetrix/source/tools_kokkos.{hpp,cpp}` |
 | Small numerical components | focused examples of views and kernels | `cubic_spline_kokkos.cpp`, `zbl_kokkos.cpp`, `multilayer_perceptron_kokkos.cpp` |
 | Graph construction | count/scan/fill algorithms and growable topology | `neighbor_graph_kokkos.cpp`, `dispersion_graph_kokkos.cpp` |
-| Model evaluators | retained state, execution streams, reductions, and backend specialization | `mace_kokkos*.{hpp,cpp}`, `mace_nonlinear_kokkos*` |
+| Model evaluators & pipelines | retained state, execution streams, reductions, staged cursors, and backend specialization | `mace_kokkos*.{hpp,cpp}`, `mace_les_kokkos*`, `mace_nonlinear_kokkos*`, `mace_polar_*`, `foundation_pipeline_*`, `mh1_pipeline_*` |
+| Additive corrections & MD | native dispersion kernels and batched periodic MD | `d2_kokkos*`, `d3_kokkos*`, `fourier_d3_*`, `simulation.{hpp,cpp}` |
 | Python boundary | NumPy validation, upload, execution, and result download | `symmetrix/source/cpp/utilities_kokkos.hpp`, `symmetrix/source/cpp/*kokkos.cpp` |
 | LAMMPS integration | dual views, communication, MPI ownership, and device-aware execution | `pair_symmetrix/pair_symmetrix_mace_kokkos.{h,cpp}` |
 

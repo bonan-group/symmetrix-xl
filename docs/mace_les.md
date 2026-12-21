@@ -59,9 +59,27 @@ charges = atoms.calc.results["latent_charges"]
 ```
 
 The calculator declares and publishes `les_energy`, `mace_les_energy`, and
-`latent_charges` for every MACELES evaluation. It accepts one fully periodic
-or one nonperiodic ASE structure. Mixed periodicity is outside the
+`latent_charges` for every MACELES evaluation. It accepts fully periodic or
+nonperiodic ASE structures (single structures or multi-structure batches via
+`evaluate_batch` / `JoinedBatchEvaluator`). Mixed periodicity is outside the
 scalar-monopole geometry contract.
+
+To opt in to staged execution (FP32), set `execution_pipeline="staged"`:
+
+```python
+atoms.calc = Symmetrix(
+    "trained-mace-les.json",
+    dtype="float32",
+    execution_pipeline="staged",
+)
+```
+
+In staged mode, the evaluator installs the MH-0 foundation stage bundle
+(`mh0-les-foundation-bundle`) while the LES charge readouts and reciprocal
+monopole terms stay native and read the row-sorted staged slabs through
+`node_to_row`. First-layer residual checkpoints with the v4 `pre_linear_up`
+basis are also supported on this route. Staged MACELES is FP32 only; FP64
+staged requests fail explicitly by name.
 
 ## Energy and diagnostics
 
@@ -141,27 +159,19 @@ the reference implementation.
 
 | Capability | Support |
 | --- | --- |
-| Model | Two-interaction MACELES with scalar latent charges |
-| Structures | One fully periodic or nonperiodic ASE structure |
-| Precision | FP32 and FP64 |
-| Native backends | CPU/OpenMP, CUDA, or HIP |
-| Routing | Prepared `streamed_edges="direct"` |
-| Additional additive terms | D2 and D3 |
+| Model | Two-interaction MACELES with scalar latent charges (including first-layer residual v4 models in staged mode) |
+| Structures | Fully periodic or nonperiodic ASE structures; single structures and multi-structure batches (`evaluate_batch`, `JoinedBatchEvaluator`) |
+| Precision | FP32 and FP64 (whole-module); FP32 only (staged) |
+| Native backends | CPU/OpenMP, CUDA, or HIP (`gfx1151` runtime-qualified from source builds) |
+| Execution pipelines | Whole-module `direct` (default) and `execution_pipeline="staged"` (FP32) |
+| Additional additive terms | Native D2 and D3 (see {doc}`/user/dispersion_corrections` for `FourierD3Correction`) |
 
 MACELES does not support fixed-workspace/tiled plans, alchemical coefficients,
-distributed evaluation, Metal execution, mixed periodicity, batches, or the
-LAMMPS pair style. Unsupported requests fail with a MACELES capability error.
+distributed evaluation, Metal execution, mixed periodicity, or the LAMMPS pair
+style. Unsupported requests fail with a MACELES capability error.
 
-### v0.2.0 support boundary
-
-Implementation availability covers one fully periodic or nonperiodic ASE
-structure on CPU/OpenMP, CUDA, and HIP in FP32 and FP64. A checkpoint-free
-qualification packet passed on CPU/OpenMP and HIP `gfx1151` for FP32/FP64
-direct routing, periodic and nonperiodic structures, and
-energy, forces, stress, and latent charges. Mixed periodicity, batches, fixed
-workspace, alchemical mixing, Metal, multi-GPU/distributed execution, and
-LAMMPS remain excluded. HIP is experimental and source-build/runtime only;
-HIP wheels and other HIP architectures are outside this release boundary.
+See {doc}`/reference/execution_support_matrix` for the current release
+qualification matrix across CPU/OpenMP, CUDA, and HIP.
 
 ## Reproducible timing
 

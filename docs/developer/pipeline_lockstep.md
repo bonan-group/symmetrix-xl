@@ -11,6 +11,8 @@ The public objects are:
   override cache, and pending stage sources.
 - `PipelineSession` in `symmetrix.pipeline`: one independent evaluator and
   native cursor at a semantic checkpoint.
+- `PolarPipelineSession` in `symmetrix.pipeline` runs the complete Polar
+  transaction and exposes a single `finalize` checkpoint.
 - `compare_state` and `LockstepComparison` in `symmetrix.pipeline_compare`:
   a stateless comparison of two matching checkpoints and a stateful lockstep
   run that advances two sessions together.
@@ -233,8 +235,8 @@ reaching the final checkpoint. A lockstep comparison requires the candidate
 graph identity to match, so sessions with different skins or candidate topology
 cannot be compared. For qualification, record the measured active and
 candidate counts separately; do not infer either from the atom count. The
-Task 9 driver uses a 0.5 A skin over a 6.0 A model cutoff and reports the two
-measured extents.
+lockstep qualification driver (`benchmarks/pipeline_lockstep.py`) uses a 0.5 Å
+skin over a 6.0 Å model cutoff and reports both measured extents.
 
 ## Global electric field input
 
@@ -417,8 +419,13 @@ two element orders — the same values, and the same harmonic components at
 exact zero on a symmetric geometry — so a lockstep comparison of those
 quantities against a whole-module observer compares the sorted values.
 
+### Tile windows and staged tiled walks
+
 The staged launch packet carries a tile window (`row_begin`, `row_count`,
-`edge_begin`, `edge_count`; packet ABI 8). Every rendered stage body derives
+`edge_begin`, `edge_count`; added in packet ABI 7, with slab origin fields
+`slab_row_begin`, `slab_rows`, `slab_edge_begin` added in packet ABI 8 in
+`symmetrix/source/symmetrix/foundation_pipeline_abi.h`). Every rendered stage
+body derives
 its row and edge bounds from the window: a window covering the whole graph
 runs the same arithmetic and launch order as the untiled walk (bitwise), a
 partial window writes only its rows' and edges' elements, and a declared
@@ -853,11 +860,12 @@ Determinism is backend-sensitive:
   explicit nonzero policies; do not present them as bitwise. One OpenMP
   thread, for example `OMP_NUM_THREADS=1 KOKKOS_NUM_THREADS=1` before
   process start, is strict with either body.
-- On SM120 an `atomic` or `atomic_dependent` field must declare a nonzero
-  absolute/relative policy. A missing or zero declaration is a schema error,
-  even when the caller supplies an override. These fields are never forced to
-  bitwise equality.
-- Deterministic SM120 fields may declare a bitwise policy; the scalar fallback
+- On GPU targets (CUDA `sm_<arch>` / HIP `gfx<arch>`, with `sm_120` and
+  `gfx1151` as the qualified references), an `atomic` or `atomic_dependent`
+  field must declare a nonzero absolute/relative policy. A missing or zero
+  declaration is a schema error, even when the caller supplies an override.
+  These fields are never forced to bitwise equality.
+- Deterministic GPU fields may declare a bitwise policy; the scalar fallback
   does not override it.
 - GPU reference/reference repetitions must pass the declared policy and the
   observed reference/reference spread must be recorded. Tolerances are never
@@ -865,40 +873,34 @@ Determinism is backend-sensitive:
   separate repeatability evidence and review.
 
 The default staged device route is not bitwise reproducible, which is the
-measured fact behind the SM120 atomic-field rule: on the CUDA `sm_120` target
+measured fact behind the GPU atomic-field rule: on the CUDA `sm_120` target
 the default variants' forces and stress vary from one evaluation of one graph
 to the next within a recorded bound — forces `2e-7`, stress `1e-10`, ten
 times the largest difference observed over twenty rounds in one process and
 ten fresh processes on the two-layer alchemical staged model — while the
 energy is bitwise and the whole-module route is bitwise. The three unordered
-accumulations, each with the `deterministic` variant that replaces it: the
-two warp leaders that add into one per-edge force with fp32 atomics in the
-rendered `r0_reverse` `baseline` body
-(`libsymmetrix/source/jit_stage_render_r0.cpp:471-475`), whose
-`deterministic` variant stages the warp partials in shared memory and adds
-them in a fixed warp order (`kR0ReverseDeterministicKernel`,
-`libsymmetrix/source/jit_stage_render_r0.cpp:580`); the packed-edge
-`r1_reverse` source-adjoint scatter with fp32 atomics
-(`libsymmetrix/source/jit_stage_render_r1.cpp:2186-2192`), whose
-`deterministic` variant traverses the evaluator's source-row index — one
-owner per row, the row's edges in ascending order, one writer per `h1_adj`
-element — and adds the per-edge force in a fixed warp order
-(`kR1RowDeterministicTemplate`,
-`libsymmetrix/source/jit_stage_render_r1.cpp:2716`); and the finalize
-kernel's fp64 per-atom force scatter
-(`libsymmetrix/source/mace_kokkos_foundation_pipeline.cpp:1021-1023`),
-replaced by the ordered finalize: two stream-ordered launches, a correction
-kernel that corrects each compact edge exactly once by its receiver row's
-warp, then an accumulate kernel where one 32-lane warp owns one
-`atom_forces` feature row and sums that row's incoming and outgoing compact
-edges in ascending edge order (`foundation_pipeline_forces_ordered_kernel`,
-`libsymmetrix/source/mace_kokkos_foundation_pipeline.cpp:1142`). The
-ordered stress fold replaces the default stress kernel's cross-block
-`atomicAdd` the same way, staging per-block partials and folding them in
-block order (`libsymmetrix/source/mace_kokkos_evaluate.cpp:351`); it is
-CUDA-only, so a HIP target keeps the Kokkos stress reduction. Whole-module
-reduces each edge in a fixed order and stores it in fp64. One request
-selects all of them together: the calculator option
+accumulations, each with the `deterministic` variant that replaces it:
+
+1. **`r0_reverse` per-edge force atomics** (`libsymmetrix/source/jit_stage_render_r0.cpp`):
+   the `baseline` body's warp-leader fp32 atomics are replaced by
+   `kR0ReverseDeterministicKernel`, which stages warp partials in shared
+   memory and adds them in fixed warp order.
+2. **`r1_reverse` source-adjoint scatter** (`libsymmetrix/source/jit_stage_render_r1.cpp`):
+   the packed-edge fp32 atomic scatter is replaced by
+   `kR1RowDeterministicTemplate`, which traverses the evaluator's source-row
+   index (one owner per row, edges in ascending order, one writer per `h1_adj`
+   element) and adds per-edge forces in fixed warp order.
+3. **Finalize force scatter and stress fold** (`libsymmetrix/source/mace_kokkos_foundation_pipeline.cpp`
+   and `libsymmetrix/source/mace_kokkos_evaluate.cpp`): the finalize kernel's
+   fp64 atomic force scatter is replaced by the two-phase ordered finalize
+   (`foundation_pipeline_forces_ordered_kernel`, where one 32-lane warp owns
+   each `atom_forces` row and sums incoming/outgoing edges in ascending order),
+   and the stress kernel's cross-block `atomicAdd` is replaced by
+   `foundation_pipeline_stress_ordered_kernel` (CUDA-only; HIP keeps the
+   Kokkos stress reduction).
+
+Whole-module reduces each edge in a fixed order and stores it in fp64. One
+request selects all deterministic stages together: the calculator option
 `Symmetrix(..., execution_pipeline="staged", execution_staged={"deterministic": True})`
 and the LAMMPS pair-style keyword `pair_style symmetrix/mace/kk
 execution_stage_pipeline staged execution_deterministic yes`, both of which
@@ -978,8 +980,10 @@ the process-selected backend.
 Both native cursor families expose `workspace_bytes`, the exact retained
 native pipeline workspace for the prepared graph capacities. Qualification
 tooling reads it from the session's native cursor; it is a positive integer and
-must remain stable across `reset()` and repeated final evaluations. The Task 9
-memory driver samples it for both sessions across repeats and rejects growth.
+must remain stable across `reset()` and repeated final evaluations. The
+lockstep qualification driver (`benchmarks/pipeline_lockstep.py`, covered by
+`benchmarks/tests/test_pipeline_lockstep.py`) samples it for both sessions
+across repeats and rejects growth.
 This is retained-workspace evidence, not process RSS, device free/total
 memory, or per-process CUDA attribution; no per-process attribution is claimed
 for a global device-memory observation.

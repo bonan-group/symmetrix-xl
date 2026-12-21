@@ -1,21 +1,33 @@
 # Models and Properties
 
+| Family (`model_type`) | Core properties | Staged execution | Batches | Alchemical mixing | LAMMPS pair style |
+|---|---|---|---|---|---|
+| **Standard MACE / MH-0** (`MACE`) | Energy, per-atom energies, forces, stress | Yes (1- and 2-layer, FP32/FP64) | Yes (whole-module & staged) | Yes (2-layer, whole-module & staged) | `symmetrix/mace[/float32]/kk` |
+| **MACEField** (`MACEField`) | Above + polarization, Born effective charges, polarizability | Yes (2-layer, FP32) | Yes (whole-module & staged) | Yes (2-layer, staged FP32 v4 `pre_linear_up`) | `symmetrix/mace[/float32]/kk` |
+| **MACELES** (`MACELES`) | Standard MACE + `les_energy`, `mace_les_energy`, `latent_charges` | Yes (FP32) | Yes (whole-module & staged) | No | No |
+| **MACE-MH-1** (`MACE_Nonlinear`) | Energy, per-atom energies, forces, stress | Yes (FP32/FP64) | Yes (whole-module & staged) | No | `symmetrix/mace[/float32]/kk` |
+| **MACE-POLAR-1** (`MACE_Polar`) | Energy, forces, stress, total dipole | Yes (S/M/L, 1–3 layers, FP32/FP64) | Yes (whole-module & staged) | No | `symmetrix/mace/polar[/float32]/kk` (one rank by default, MPI with explicit PME) |
+
+See {doc}`/reference/execution_support_matrix` for backend- and
+precision-specific qualification details.
+
 - **Standard MACE**, including MACE-MH-0, supports energy, free energy,
-  per-atom energies, forces, and stress through the ordinary direct execution
-  planner.
-- **MACEField** adds polarization and qualified analytical response properties.
+  per-atom energies, forces, and stress through both whole-module `direct` and
+  `staged` execution.
+- **MACEField** adds polarization and qualified analytical response properties,
+  plus the `FieldAwareCalculator` and `FieldContributionCalculator` helpers for
+  field-dependent workflows.
 - **MACELES** combines a two-interaction MACE backbone, learned scalar charge
   readouts, and monopole electrostatics in one fitted model. It supports energy,
   free energy, per-atom energies, forces, stress, `les_energy`,
-  `mace_les_energy`, and `latent_charges`.
-- **MACE-MH-1** supports generated direct execution for admitted nonlinear
-  contracts. Each interaction
-  declares and validates its own tied UVU channel multiplicity; the second
-  edge width is not derived from the first. A model trained with
-  `apply_cutoff=True` (mace-torch's default) is refused: its edge functions
-  do not vanish at `r_max`, so only `apply_cutoff=False` models, such as
-  MACE-MH-1, run on the direct route. Use mace-torch for the reference
-  implementation.
+  `mace_les_energy`, and `latent_charges` on whole-module and staged FP32 routes.
+- **MACE-MH-1** supports generated whole-module direct and staged execution for
+  admitted nonlinear contracts. Each interaction declares and validates its own
+  tied UVU channel multiplicity; the second edge width is not derived from the
+  first. A model trained with `apply_cutoff=True` (mace-torch's default) is
+  refused: its edge functions do not vanish at `r_max`, so only
+  `apply_cutoff=False` models, such as MACE-MH-1, run on the direct route. Use
+  `mace-torch` for the reference implementation.
 
 ## MACE-POLAR-1
 
@@ -32,16 +44,16 @@ One solver-neutral JSON serves both boundary conditions. With
 `polar_electrostatics="auto"`, a fully non-periodic system uses exact
 real-space electrostatics. Periodic inputs use direct-reciprocal electrostatics
 unless the backend, FFT provider, multipole order, and fully periodic system
-size admit automatic PME selection. PME implementation and automatic selection
-exist, but PME remains outside the qualified public release contract. Select
+size admit automatic PME selection. OpenMP and CUDA builds
+with an FFT provider can select PME at 40 million atom-modes. Select
 `polar_electrostatics="direct_reciprocal"` explicitly to reproduce the strict
 periodic frozen-oracle configuration. FP32 and FP64 are
 qualified on CPU and CUDA for the released M checkpoint, including E, EF,
 EFS, and dipole; isolated public stress is exactly zero. HIP `gfx1151` is
 runtime-qualified from source builds only for Polar S/M/L in FP32/FP64
 direct execution on single-GPU molecule, slab, and bulk energy, forces, and
-stress workloads. HIP wheels, other HIP architectures,
-multi-GPU/distributed execution, and PME publication remain excluded.
+stress workloads. This HIP qualification excludes wheels, other HIP architectures,
+distributed execution, and PME.
 CUDA real-space reverse automatically uses the bounded-memory
 `pair_atomic` strategy.
 `materialized_forward` is only a forced internal experiment.
@@ -62,24 +74,28 @@ strict frozen bounds (`5e-6 eV/Angstrom` and `1e-6 e Angstrom`). Explicit
 universal convergence guarantee for other models or configurations. Selecting
 FP64 alone does not remove radial interpolation error.
 
-Direct execution loads a matching generated backbone artifact while the Polar
-program remains native. Generated keep-last execution recognizes the single-layer
-scalar-only S topology with a linear energy readout, and the canonical
-`512x0e+512x1o` final product with a scalar-only nonlinear energy readout.
-Unsupported keep-last layouts fail explicitly. Checkpoint extraction may use
-Python and PyTorch; JSON evaluation does not require Python. LAMMPS uses the
-same native evaluator through `symmetrix/mace/polar/kk`, currently only with
-exactly one MPI rank owning the complete system. Distributed Polar LAMMPS is
-a separate future delivery.
+Whole-model direct execution uses the artifact-free portable `pair_spline_v1`
+backbone by default (and can optionally load a contract-matched generated
+backbone artifact) while the Polar electrostatic program remains native;
+Polar S, M, and L exports with a `native_tree_stage` block for each interaction support
+`execution_pipeline="staged"` in ASE, multi-structure batch evaluation
+(`evaluate_batch` / `JoinedBatchEvaluator`), and
+`execution_stage_pipeline staged` in LAMMPS. Generated keep-last execution
+recognizes the single-layer scalar-only S topology with a linear energy
+readout, and the canonical `512x0e+512x1o` final product with a scalar-only
+nonlinear energy readout. Unsupported keep-last layouts fail explicitly.
+Checkpoint extraction may use Python and PyTorch;
+JSON evaluation does not require Python. LAMMPS uses the same native evaluator through
+`symmetrix/mace/polar/kk` (and `symmetrix/mace/polar/float32/kk`), with one rank
+owning the complete system by default. For distributed PME on OpenMP or CUDA,
+see {doc}`lammps`.
 
 The scalar-only, one-interaction S backbone supports specialized generated
 `direct` execution, including its linear
 energy readout, retained features, and the Polar chain's seeded reverse.
 Focused CPU, CUDA sm120, and HIP gfx1151 checks cover FP32/FP64, released-S
 frozen comparisons, and synthetic force/stress derivatives. HIP evidence is
-source-build/runtime evidence only; other HIP architectures, multi-GPU/
-distributed execution, PME publication, and distributed Polar LAMMPS remain
-excluded.
+limited to single-device source builds without PME.
 
 ## MACE model contracts and usage
 
@@ -103,7 +119,8 @@ Artifact provenance is per component: the full MH-1 plugin and every product
 layer M0/M1 module independently report `prebuilt`, `cache`, or `runtime`
 origin. An installed M module can be reused by both model families without
 implying that the full MH-1 program was prebuilt. Device composition uses module
-ABI v5/plan v6/JIT generation 19; the host plugin uses ABI v7.
+ABI v5, plan v7, and JIT generation 20; the host plugin uses ABI v7 (see
+{doc}`/developer/jit_and_artifacts`).
 
 Compact Symmetrix-XL JSON is the preferred interchange format. Loading an
 ordinary MACE checkpoint can require the optional `mace-torch` dependency.
@@ -111,18 +128,19 @@ MACEField checkpoints should be exported to compact JSON because the
 field-aware upstream modules are not yet present in upstream MACE.
 
 Convert a local ordinary MACE checkpoint after installing the optional
-converter dependency:
+converter extra (or `mace-torch` in an isolated environment):
 
 ```bash
-uv pip install mace-torch
+python -m pip install "symmetrix-xl[mace]"
 symmetrix_extract_mace \
     --model mace-omat-0-medium.model \
     --output srtio3-mace.json
 ```
 
-For FP64 MACE-OMAT-0 stress calculations, add `--num-spline-points 512`.
-The ordinary 256-point default is faster to export and remains suitable when
-its larger compact-radial interpolation error is acceptable.
+Useful export options include `--num-spline-points` (default `256`; use `512`
+for FP64 MACE-OMAT-0 stress or `4096` for strict Polar oracle tolerances),
+`--r1-spline-points`, `--spline-grid-min`, `--head`, and `--export-model`. See
+{doc}`/reference/cli` for the complete flag reference.
 
 Metatrain MACE models can be converted from either the training checkpoint or
 the standalone metatomic deployment model. Install the additional integration
@@ -179,21 +197,22 @@ download; JSON-only evaluation does not require them.
 An upstream `MACELES` or `FoundationMACELES` checkpoint is converted with the
 same command. The exported JSON has `model_type: "MACELES"` and an intrinsic
 `les` section. Every `Symmetrix` calculation evaluates the complete fitted
-model:
+model on either the whole-module default (`FP32`/`FP64`) or staged (`FP32`)
+route, including multi-structure batches (`evaluate_batch` and
+`JoinedBatchEvaluator`):
 
 ```python
-calculator = Symmetrix("trained-mace-les.json", streamed_edges="direct")
+calculator = Symmetrix("trained-mace-les.json", execution_pipeline="staged")
 energy = calculator.get_potential_energy(atoms)
 les_energy = calculator.results["les_energy"]
 latent_charges = calculator.results["latent_charges"]
 ```
 
-mace-torch is the reference implementation. MACELES requires exactly two
-interactions and supports fully
-periodic or nonperiodic structures. Mixed periodicity, fixed-workspace plans,
-alchemical coefficients, distributed evaluation, Metal, and LAMMPS are outside
-its supported boundary. See {doc}`/mace_les` for schema, diagnostics, and
-qualification details.
+`mace-torch` is the reference implementation. MACELES requires exactly two
+interactions and supports fully periodic or nonperiodic structures. Mixed
+periodicity, fixed-workspace plans, alchemical coefficients, distributed
+evaluation, Metal, and LAMMPS are outside its supported boundary. See
+{doc}`/mace_les` for schema, diagnostics, and qualification details.
 
 One-interaction MACE models using the invariant correlation-2 nonlinear
 readout are supported with canonical equal-channel hidden irreps. This includes
@@ -251,16 +270,20 @@ calculator = Symmetrix(
 `AlchemicalConfig` remains available for advanced index-based topologies.
 Foundation parameters and concrete virtual species are unchanged. Global
 virtual-copy slots carry finite nonnegative coefficients, with physical-atom
-energy/force reduction and stress support. This requires the prepared
-`streamed_edges="direct"` routing and matching weight-aware artifacts; it does
-not support the optional model features listed in the
-[Alchemical Message Mixing](../reference/python_api.md#alchemical-message-mixing)
-API section.
+energy/force reduction and stress support. Alchemical mixing runs on:
 
-See {doc}`/reference/python_api` for the public calculator and ensemble API.
+- whole-module `direct` two-interaction standard `MACE` (requiring weight-aware
+  artifacts),
+- staged two-layer standard `MACE` (untiled and tiled, FP32 and FP64, including
+  joined batches), and
+- staged two-layer `MACEField` with the v4 `pre_linear_up` basis (untiled FP32,
+  including field responses).
+
+See {doc}`/reference/python_api` (*Alchemical Message Mixing*) for exact
+configuration options and unsupported model features.
 
 For host OpenMP/OpenBLAS setup and runtime checks, see
-{doc}`../developer/build_and_test`.
+{doc}`/developer/build_and_test`.
 
 The generic edge tensor-product evaluator is retained only as a debug oracle
 for contract diagnosis, not as a direct-execution fallback. This is

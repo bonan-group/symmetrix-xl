@@ -2,9 +2,7 @@
 
 _Stable identifiers for ASE, native, CUDA-graph, and LAMMPS performance comparisons._
 
----
-
-## 🧭 Scope and naming
+## Scope and naming
 
 These IDs cover standard MACE (MH0) and nonlinear/foundation MH1 execution. Polar,
 NequIP, MACELES field/LES corrections, and D3 corrections are separate paths and
@@ -17,11 +15,12 @@ A complete benchmark label appends one backend and one timing boundary:
 X0-Staged-SM120 / T-NativeCompute
 ```
 
-Backends are `Host` and `SM120`. Do not compare rates when the family, model,
-structure, precision, properties, execution plan, backend, or timing boundary
-differs.
+Backends include `Host`, `SM120`, `SM80`, `GFX1151`, and other exact
+`SM<cc>` / `GFX<arch>` device targets. Do not compare rates when the family,
+model, structure, precision, properties, execution plan, backend, or timing
+boundary differs.
 
-## ⬆️ Upstream Symmetrix v0.3.0
+## Upstream Symmetrix v0.3.0
 
 `U` denotes the upstream reference implementation. `U0` is standard MACE/MH0;
 `U1` is nonlinear MACE/MH1.
@@ -47,24 +46,24 @@ Upstream source evidence: `symmetrix/experimental.py`,
 `libsymmetrix/source/mace_foundation.hpp`. The nonlinear extractor is
 `symmetrix/extract_mace_nonlinear.py`.
 
-## 🐍 Current `symmetrix-xl` ASE paths
+## Current `symmetrix-xl` ASE paths
 
 `X` denotes the current Python/ASE frontend. No ID on this page implies LAMMPS.
 
 | ID | Public request | Computational path | Artifacts |
 |---|---|---|---|
-| `X0-Direct` | MH0 `streamed_edges=direct`, default execution owner | Native monolith/direct R1 with native M0/R0/readout | Generated R1 plus admitted M0/R0 modules |
-| `X0-Staged` | MH0 direct with explicit foundation staged-pipeline request | Nine ordered stages: R0 forward, M0 forward, R1 forward, M1 forward, readout, M1 reverse, R1 reverse, M0 reverse, R0 reverse | Nine independently keyed host plugins or cubins |
-| `X1-Whole` | MH1 `streamed_edges=direct`, default execution owner | Generated whole-module nonlinear program | One whole-module host plugin or cubin |
-| `X1-Staged` | MH1 direct with explicit staged-pipeline request | Seventeen-stage native nonlinear pipeline | Seventeen independently keyed host plugins or cubins |
+| `X0-Direct` | MH0 `execution_pipeline="whole-module"` (default), `streamed_edges="direct"` | Native monolith/direct R1 with native M0/R0/readout | Generated R1 plus admitted M0/R0 modules |
+| `X0-Staged` | MH0 `execution_pipeline="staged"` | Nine ordered stages for two-layer models (or five stages for admitted single-layer models) | Nine (or five) independently keyed host plugins or device binaries |
+| `X1-Whole` | MH1 `execution_pipeline="whole-module"` (default), `streamed_edges="direct"` | Generated whole-module nonlinear program | One whole-module host plugin or device binary |
+| `X1-Staged` | MH1 `execution_pipeline="staged"` | Seventeen-stage native nonlinear pipeline | Seventeen independently keyed host plugins or device binaries |
 
 Earlier aliases `X-Direct` and `X-Staged` mean their `X0-*` counterparts.
 `direct` alone does not mean staged: `X0-Direct` and `X1-Whole` are the
 retained defaults. The removed `X-Reference` and `X0-Reference`/`X1-Reference`
-paths are not execution routes; use mace-torch for the reference
+paths are not execution routes; use `mace-torch` for the reference
 implementation.
 
-## ⚛️ Current LAMMPS paths
+## Current LAMMPS paths
 
 `L` denotes `pair_symmetrix`. These paths share native kernels and artifacts with
 the ASE paths but have a different caller and timing boundary.
@@ -72,14 +71,15 @@ the ASE paths but have a different caller and timing boundary.
 | ID | Pair-style request | Computational path | Default |
 |---|---|---|---|
 | `L0-Whole` | MH0 without `execution_stage_pipeline staged` | Native monolith/direct R1 corresponding to `X0-Direct` | Yes |
-| `L0-Staged` | MH0 `execution_stage_pipeline staged` | Nine-stage foundation pipeline corresponding to `X0-Staged` | No |
-| `L1-Whole` | MH1 without staged execution, or `mh1_walk whole-module` | Whole-module nonlinear program corresponding to `X1-Whole` | Yes |
-| `L1-Staged` | MH1 `execution_stage_pipeline staged` with native walk | Seventeen-stage pipeline corresponding to `X1-Staged` | No |
+| `L0-Staged` | MH0 `execution_stage_pipeline staged` | Nine-stage (two-layer) or five-stage (single-layer) foundation pipeline corresponding to `X0-Staged` | No |
+| `L1-Whole` | MH1 without `execution_stage_pipeline staged` (or `execution_stage_pipeline staged mh1_walk whole-module`) | Whole-module nonlinear program corresponding to `X1-Whole` | Yes |
+| `L1-Staged` | MH1 `execution_stage_pipeline staged` with native walk (`mh1_walk auto\|native`) | Seventeen-stage pipeline corresponding to `X1-Staged` | No |
 
 Earlier aliases `L-Whole` and `L-Staged` mean `L0-Whole` and `L0-Staged`.
+`mh1_walk` is rejected unless `execution_stage_pipeline staged` is present.
 Explicit staged requests never fall back silently to whole-module execution.
 
-## ⏱️ Timing boundaries
+## Timing boundaries
 
 | ID | Included interval | Exclusions that must be verified |
 |---|---|---|
@@ -93,7 +93,7 @@ Eager and graph results are separate paths even when both use
 `T-NativeCompute`. Do not substitute `T-PairCritical` for `T-NativeCompute` in a
 kernel regression gate.
 
-## ✅ Valid comparisons
+## Valid comparisons
 
 | Comparison | Interpretation |
 |---|---|
@@ -105,5 +105,6 @@ kernel regression gate.
 | Any current path ↔ its same-ID post-migration revision | Migration regression, provided all workload and identity fields match |
 
 A performance record MUST prove the selected owner with loaded artifact IDs and
-launch counters. Zero stage launches or `direct_foundation_pipeline_requested=false`
-invalidates an `X0-Staged` record, regardless of its filename.
+launch counters. Zero stage launches or a false
+`evaluator.direct_foundation_pipeline_requested` property invalidates an
+`X0-Staged` record, regardless of its filename.
