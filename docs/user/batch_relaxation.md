@@ -127,6 +127,13 @@ with TorchSimModel(calculator, cells) as model:
     relaxed = relax(model, cells, fmax=0.05, steps=200, max_active=32)
 ```
 
+For fully periodic Polar structures on CPU/OpenMP or CUDA with an FFT
+provider, use `polar_electrostatics="pme"` and specify the mesh with
+`polar_pme_mesh=(64, 64, 64)` and `polar_pme_order=6` in the same
+calculator constructor. The joined evaluator groups up to four structures
+per FFT batch, retaining their independent cells and long-range fields.
+See {doc}`batch_evaluation` for the PME batch example.
+
 This uses the host-staging bridge with the configured potential, including
 its head, precision, field, charge or alchemical settings when applicable.
 Shared-index alchemical configurations retain the batch route's equal-atom-count

@@ -45,7 +45,7 @@ _CASES = (
     ),
     *(
         (family, pipeline, dtype)
-        for family in ("MACE_Polar", "ElementMixture")
+        for family in ("MACE_Polar", "MACE_Polar_PME", "ElementMixture")
         for pipeline in ("staged", "whole-module")
         for dtype in ("float32", "float64")
     ),
@@ -76,7 +76,7 @@ def _case(request, family):
         molecule = a[:3]
         molecule.pbc = False
         return request.getfixturevalue("staged_maceles_model_path"), [molecule, b], {}
-    if family == "MACE_Polar":
+    if family in ("MACE_Polar", "MACE_Polar_PME"):
         path = request.getfixturevalue("polar_batch_model_path")
         cells = _polar_structures()
         # The random synthetic polar recursion is ill-conditioned at the
@@ -87,6 +87,27 @@ def _case(request, family):
         cells[0].info["electric_field"] = [0.02, -0.01, 0.03]
         cells[1].info["total_charge"] = 1.0
         cells[1].info["total_spin"] = 1.0
+        if family == "MACE_Polar_PME":
+            from symmetrix import load_backend
+
+            native = load_backend()
+            if native._kokkos_default_execution_space() not in ("OpenMP", "Cuda"):
+                pytest.skip("Polar PME requires OpenMP or CUDA")
+            if not native._particle_mesh_capability()["available"]:
+                pytest.skip("requires a particle-mesh FFT provider")
+            cells[1].positions *= 1.6 / 1.2
+            cell = np.array([[12, 0, 0], [0.5, 12.5, 0], [0.2, 0.4, 13]])
+            cells[0].set_cell(cell)
+            cells[1].set_cell(cell * 1.05)
+            return (
+                path,
+                cells,
+                {
+                    "polar_electrostatics": "pme",
+                    "polar_pme_mesh": (24, 26, 28),
+                    "polar_pme_order": 6,
+                },
+            )
         return path, cells, {"polar_electrostatics": "direct_reciprocal"}
     path = request.getfixturevalue("alchemical_staged_model_path")
     a, b = _staged_water(), _staged_water()
@@ -160,7 +181,10 @@ def test_configured_calculator_in_flight_matches_independent(
 
             def track_joined(frames, properties):
                 joined_calls.append(tuple(a.info["label"] for a in frames))
-                return evaluate(frames, properties)
+                rows = evaluate(frames, properties)
+                if family == "MACE_Polar_PME":
+                    assert calc.evaluator.polar_pme_batch_groups == [len(frames)]
+                return rows
 
             monkeypatch.setattr(model._joined, "evaluate", track_joined)
         forward = model.forward
@@ -186,7 +210,7 @@ def test_configured_calculator_in_flight_matches_independent(
     ]
     scale = (
         1024 * np.finfo(np.float32).eps
-        if family == "MACE_Polar" and dtype == "float32"
+        if family in ("MACE_Polar", "MACE_Polar_PME") and dtype == "float32"
         else 0.0
     )
     atol = 5e-5 if dtype == "float32" else 3e-10
