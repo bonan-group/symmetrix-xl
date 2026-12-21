@@ -442,9 +442,25 @@ void run_tiled_foundation_pipeline_evaluation(
     Kokkos::View<const double*> xyz, Kokkos::View<const double*> radii,
     std::int64_t tile_rows, double volume);
 // tile-v4 spatial-tile streaming (foundation-pipeline-v4-tiled):
-// evaluates 1- and 2-layer field-free standard MH0 models using Morton-sorted
-// spatial tiles with self-contained T-shell halos so all neural activations
-// and edge-stream buffers stay bounded by tile size B independent of N.
+// Tile-v4 spatial-tile streaming (Plan 3): bounded-memory execution that
+// evaluates 1- and 2-layer MH0 models (standard, MACEField, and alchemical)
+// using Morton-sorted spatial tiles with self-contained T-shell halos so all
+// neural activations and edge-stream buffers stay bounded by tile size B
+// independent of N.
+struct TileV4EvaluationOptions {
+    std::span<const double> electric_field;
+    double field_volume = 0.0;
+    bool compute_polarizability = false;
+    bool compute_becs = false;
+    double response_field_step = 1.6e-2;
+    double eps0 = 8.8541878128e-12 / 1.602176634e-19 / 1e10;
+    std::span<const int> atom_virtual_offsets;
+    std::span<const int> virtual_types;
+    std::span<const int> virtual_slots;
+    std::span<const double> slot_weights;
+
+    bool alchemical_active() const noexcept { return !atom_virtual_offsets.empty(); }
+};
 void set_tile_v4_options(
     bool enabled, std::int64_t tile_atoms, std::size_t memory_budget_bytes);
 bool tile_v4_enabled() const { return tile_v4_plan_active; }
@@ -458,7 +474,8 @@ compute_tile_v4_foundation_pipeline_evaluation(
     std::span<const int> pbc,
     std::int64_t tile_atoms,
     double volume,
-    std::size_t memory_budget_bytes = 0);
+    std::size_t memory_budget_bytes = 0,
+    const TileV4EvaluationOptions& options = {});
 std::map<std::string, std::string> tile_v4_report() const;
 bool foundation_pipeline_ready() const;
 std::map<std::string, std::string> foundation_pipeline_report() const;
@@ -3100,7 +3117,10 @@ void prepare_tile_v4_active_types(std::span<const int> node_types_in);
 bool maybe_reset_tile_v4_workspace(
     std::int64_t resolved_tile_atoms, std::size_t memory_budget_bytes);
 void validate_tile_v4_admission(
-    bool allow_les, double volume, std::span<const int> pbc) const;
+    bool allow_les,
+    double volume,
+    std::span<const int> pbc,
+    bool alchemical_active = false) const;
 void reset_foundation_workspace_for_tile_v4();
 std::pair<std::size_t, std::size_t> tile_v4_per_unit_workspace_bytes() const;
 std::size_t tile_v4_current_workspace_bytes() const;
@@ -3127,7 +3147,13 @@ void run_tile_v4_tile_transitions(
     bool owned_window,
     int num_owned,
     int num_owned_edges,
-    const std::vector<std::int32_t>& owned_offsets_host);
+    const std::vector<std::int32_t>& owned_offsets_host,
+    Kokkos::View<const double*> electric_field = {});
+void apply_tile_v4_density_coordinate_reverse(
+    int num_owned,
+    int num_active,
+    bool fold_a0,
+    bool fold_a1);
 void fold_tile_v4_tile_outputs(
     int num_owned,
     int num_active,
@@ -3138,6 +3164,16 @@ void fold_tile_v4_tile_outputs(
     Kokkos::View<const int*> tile_local_to_global,
     Kokkos::View<double*> global_forces,
     Kokkos::View<double*> global_stress);
+void fold_tile_v4_tile_becs(
+    int num_owned,
+    int num_active,
+    int num_active_edges,
+    bool fold_a0,
+    bool fold_a1,
+    int field_axis,
+    double scale,
+    Kokkos::View<const int*> tile_local_to_global,
+    Kokkos::View<double*> global_becs);
 
 protected:
 MACEKokkos(

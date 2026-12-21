@@ -93,6 +93,25 @@ struct SpatialTileGraph {
     // enable exact Verlet-skin on-device geometry refresh.
     std::vector<int> edge_shifts;
     std::vector<int> edge_receivers;
+
+    // Optional alchemical weights populated only by
+    // expand_spatial_tile_graph_alchemical; empty for standard evaluations.
+    std::vector<double> node_weights; // [num_active]
+    std::vector<double> edge_weights; // [num_total_edges]
+};
+
+// Compact O(N) physical-atom descriptor for lazy per-tile alchemical
+// expansion: physical atom g in [0, N) owns virtual copies in
+// [atom_virtual_offsets[g], atom_virtual_offsets[g + 1]), each carrying a
+// species index in virtual_types and either -1 (normal) or a slot index in
+// [0, slot_weights.size()) in virtual_slots.
+struct TileAlchemicalDescriptor {
+    std::span<const int> atom_virtual_offsets;
+    std::span<const int> virtual_types;
+    std::span<const int> virtual_slots;
+    std::span<const double> slot_weights;
+
+    bool active() const noexcept { return !atom_virtual_offsets.empty(); }
 };
 
 struct SpatialCellList {
@@ -224,6 +243,16 @@ void build_spatial_tile_graph(
     SpatialTileGraph& out,
     bool record_shifts = false,
     bool allow_parallel = true);
+
+// Lazily expand a physical-atom tile subgraph `phys` into a virtual-node
+// alchemical tile subgraph `out` in O(tile) time and memory, preserving
+// species-sorted active shells, exact AlchemicalTopology edge/weight rules,
+// and mapping every virtual node back to its physical atom via
+// `out.local_to_global`.
+void expand_spatial_tile_graph_alchemical(
+    const SpatialTileGraph& phys,
+    const TileAlchemicalDescriptor& descriptor,
+    SpatialTileGraph& out);
 
 // Recommended host worker count (respects OMP_NUM_THREADS / KOKKOS_NUM_THREADS).
 std::size_t spatial_tile_host_worker_count() noexcept;

@@ -67,7 +67,23 @@ void scatter_tile_v4_node_energies(
         "tile-v4 scatter tile energies",
         Kokkos::RangePolicy<ExecutionSpace>(execution_space, 0, n_own),
         KOKKOS_LAMBDA(const int local) {
-            dst_e(l2g(local)) = src_e(local);
+            Kokkos::atomic_add(&dst_e(l2g(local)), src_e(local));
+        });
+}
+
+template <typename ExecutionSpace, typename SrcView, typename DstView>
+void accumulate_tile_v4_field_adj(
+    const ExecutionSpace& execution_space,
+    const SrcView& src_adj,
+    const DstView& dst_adj,
+    const int slot_index)
+{
+    const std::size_t base = 3u * static_cast<std::size_t>(slot_index);
+    Kokkos::parallel_for(
+        "tile-v4 accumulate field adjoint",
+        Kokkos::RangePolicy<ExecutionSpace>(execution_space, 0, 3),
+        KOKKOS_LAMBDA(const int c) {
+            dst_adj(base + static_cast<std::size_t>(c)) += src_adj(c);
         });
 }
 
@@ -321,6 +337,10 @@ struct MACEKokkos<Precision>::TileV4RuntimeState {
     Kokkos::View<double*> global_node_energies;
     Kokkos::View<double*> global_atom_forces;
     Kokkos::View<double*> global_stress;
+    Kokkos::View<double*> global_field_adj;
+    Kokkos::View<double*> tile_field_adj;
+    Kokkos::View<double*> global_becs;
+    Kokkos::View<double*> device_field_vectors;
     Kokkos::View<double*> global_positions;
     Kokkos::View<double*> global_cell;
 
@@ -339,6 +359,8 @@ struct MACEKokkos<Precision>::TileV4RuntimeState {
     Kokkos::View<int*> storage_local_to_global;
     Kokkos::View<int*> storage_edge_shifts;
     Kokkos::View<int*> storage_edge_receivers;
+    Kokkos::View<double*> storage_alchemical_node_weights;
+    Kokkos::View<double*> storage_alchemical_edge_weights;
     Kokkos::View<double*> tile_les_q1;
     Kokkos::View<double*> tile_les_q2;
 
@@ -354,13 +376,18 @@ struct MACEKokkos<Precision>::TileV4RuntimeState {
     Kokkos::View<double*, Kokkos::SharedHostPinnedSpace> pin_radii[2];
     Kokkos::View<int*, Kokkos::SharedHostPinnedSpace> pin_edge_shifts[2];
     Kokkos::View<int*, Kokkos::SharedHostPinnedSpace> pin_edge_receivers[2];
+    Kokkos::View<double*, Kokkos::SharedHostPinnedSpace> pin_alchemical_node_weights[2];
+    Kokkos::View<double*, Kokkos::SharedHostPinnedSpace> pin_alchemical_edge_weights[2];
     Kokkos::View<double*, Kokkos::SharedHostPinnedSpace> pin_positions[2];
     Kokkos::View<double*, Kokkos::SharedHostPinnedSpace> pin_cell[2];
+    Kokkos::View<double*, Kokkos::SharedHostPinnedSpace> pin_field_vectors;
 
     // Pinned host staging for 1-fence D2H result readback.
     Kokkos::View<double*, Kokkos::SharedHostPinnedSpace> pin_out_energies;
     Kokkos::View<double*, Kokkos::SharedHostPinnedSpace> pin_out_forces;
     Kokkos::View<double*, Kokkos::SharedHostPinnedSpace> pin_out_stress;
+    Kokkos::View<double*, Kokkos::SharedHostPinnedSpace> pin_out_field_adj;
+    Kokkos::View<double*, Kokkos::SharedHostPinnedSpace> pin_out_becs;
 
     // Lightweight GPU events per staging slot so double-buffered H2D reuse
     // synchronizes only on the completed H2D copy of slot (t - 2) rather than
@@ -375,6 +402,7 @@ struct MACEKokkos<Precision>::TileV4RuntimeState {
     // Reusable host cell-list, partition, and double-buffered tile graphs.
     symmetrix::spatial_tiles::SpatialCellList cell_list;
     symmetrix::spatial_tiles::SpatialTilePartition partition;
+    symmetrix::spatial_tiles::SpatialTileGraph phys_tile_buf[2];
     symmetrix::spatial_tiles::SpatialTileGraph tile_buf[2];
     symmetrix::spatial_tiles::SpatialTileBuilderScratch tile_scratch[2];
     std::vector<std::int32_t> owned_offsets_host;
@@ -388,6 +416,7 @@ struct MACEKokkos<Precision>::TileV4RuntimeState {
     // on-device from the newly uploaded global positions.
     struct SingleTileCache {
         bool valid = false;
+        bool alchemical_active = false;
         std::size_t num_atoms = 0;
         int num_interactions = 0;
         double skin = 0.0;
@@ -400,6 +429,10 @@ struct MACEKokkos<Precision>::TileV4RuntimeState {
         std::array<int, 3> ref_pbc{0, 0, 0};
         std::vector<double> ref_positions;
         std::vector<int> ref_types;
+        std::vector<int> ref_atom_virtual_offsets;
+        std::vector<int> ref_virtual_types;
+        std::vector<int> ref_virtual_slots;
+        std::vector<double> ref_slot_weights;
         std::vector<int> row_group_offsets;
         std::vector<int> row_group_types;
         std::vector<int> tile_node_types;
@@ -499,6 +532,12 @@ struct MACEKokkos<Precision>::TileV4RuntimeState {
         storage_local_to_global = {};
         storage_edge_shifts = {};
         storage_edge_receivers = {};
+        storage_alchemical_node_weights = {};
+        storage_alchemical_edge_weights = {};
+        global_field_adj = {};
+        tile_field_adj = {};
+        global_becs = {};
+        device_field_vectors = {};
         tile_les_q1 = {};
         tile_les_q2 = {};
         for (int s = 0; s < 2; ++s) {
@@ -513,7 +552,12 @@ struct MACEKokkos<Precision>::TileV4RuntimeState {
             pin_radii[s] = {};
             pin_edge_shifts[s] = {};
             pin_edge_receivers[s] = {};
+            pin_alchemical_node_weights[s] = {};
+            pin_alchemical_edge_weights[s] = {};
         }
+        pin_field_vectors = {};
+        pin_out_field_adj = {};
+        pin_out_becs = {};
         row_to_node_initialized = 0;
         single_tile_cache.valid = false;
     }
@@ -523,15 +567,45 @@ struct MACEKokkos<Precision>::TileV4RuntimeState {
         const std::span<const int> node_types_in,
         const std::span<const double> cell,
         const std::span<const int> pbc,
-        const int num_interactions) const noexcept
+        const int num_interactions,
+        const symmetrix::spatial_tiles::TileAlchemicalDescriptor& alchemical = {}) const noexcept
     {
         const auto& c = single_tile_cache;
         if (!c.valid || c.num_atoms != node_types_in.size()
             || c.num_interactions != num_interactions
+            || c.alchemical_active != alchemical.active()
             || !(c.skin > 0.0)
             || positions.size() != 3 * c.num_atoms
             || cell.size() != 9 || pbc.size() != 3)
             return false;
+        if (c.alchemical_active) {
+            if (c.ref_atom_virtual_offsets.size() != alchemical.atom_virtual_offsets.size()
+                || c.ref_virtual_types.size() != alchemical.virtual_types.size()
+                || c.ref_virtual_slots.size() != alchemical.virtual_slots.size()
+                || c.ref_slot_weights.size() != alchemical.slot_weights.size())
+                return false;
+            if (!alchemical.atom_virtual_offsets.empty()
+                && std::memcmp(
+                    alchemical.atom_virtual_offsets.data(),
+                    c.ref_atom_virtual_offsets.data(),
+                    alchemical.atom_virtual_offsets.size() * sizeof(int)) != 0)
+                return false;
+            if (!alchemical.virtual_types.empty()
+                && std::memcmp(
+                    alchemical.virtual_types.data(),
+                    c.ref_virtual_types.data(),
+                    alchemical.virtual_types.size() * sizeof(int)) != 0)
+                return false;
+            if (!alchemical.virtual_slots.empty()
+                && std::memcmp(
+                    alchemical.virtual_slots.data(),
+                    c.ref_virtual_slots.data(),
+                    alchemical.virtual_slots.size() * sizeof(int)) != 0)
+                return false;
+            for (std::size_t s = 0; s < alchemical.slot_weights.size(); ++s)
+                if (alchemical.slot_weights[s] != c.ref_slot_weights[s])
+                    return false;
+        }
         for (int i = 0; i < 3; ++i)
             if ((pbc[i] != 0 ? 1 : 0) != c.ref_pbc[i])
                 return false;
@@ -627,13 +701,15 @@ template <typename Precision>
 void MACEKokkos<Precision>::validate_tile_v4_admission(
     const bool allow_les,
     const double volume,
-    const std::span<const int> pbc) const
+    const std::span<const int> pbc,
+    const bool alchemical_active) const
 {
 #if defined(KOKKOS_ENABLE_HIP)
     if constexpr (!std::is_same_v<Precision, float>) {
         (void)allow_les;
         (void)volume;
         (void)pbc;
+        (void)alchemical_active;
         throw std::invalid_argument(
             "tile-v4 staged MH0 execution supports float32 only on HIP targets.");
     }
@@ -645,9 +721,17 @@ void MACEKokkos<Precision>::validate_tile_v4_admission(
     if (num_interactions != 1 && num_interactions != 2)
         throw std::invalid_argument(
             "tile-v4 serves one- and two-layer MH0 models only.");
-    if (has_field_coupling)
-        throw std::invalid_argument(
-            "tile-v4 does not serve field-coupled MACEField models.");
+    if (has_field_coupling) {
+        if (allow_les)
+            throw std::invalid_argument(
+                "tile-v4 MACELES does not support field-coupled models.");
+        if (!std::is_same_v<Precision, float>)
+            throw std::invalid_argument(
+                "tile-v4 staged MACEField supports float32 only.");
+        if (num_interactions != 2 || !h1_affine_pre_linear_up())
+            throw std::invalid_argument(
+                "tile-v4 MACEField requires a two-layer pre-linear-up field-coupled model.");
+    }
     if (has_les_section && !allow_les)
         throw std::invalid_argument(
             "MACELES models require the barrier-partitioned tile-v4 LES entry "
@@ -661,9 +745,24 @@ void MACEKokkos<Precision>::validate_tile_v4_admission(
     if (allow_les && !std::is_same_v<Precision, float>)
         throw std::invalid_argument(
             "tile-v4 staged MACELES supports float32 only.");
-    if (alchemical_weights_active())
+    if (alchemical_active) {
+        if (allow_les || has_les_section)
+            throw std::invalid_argument(
+                "tile-v4 does not support alchemical weight mixing on MACELES models.");
+        if (num_interactions != 2)
+            throw std::invalid_argument(
+                "tile-v4 alchemical weight mixing requires a two-layer MH0 model.");
+        if (first_interaction_residual)
+            throw std::invalid_argument(
+                "tile-v4 alchemical weight mixing does not support first_interaction_residual.");
+        if (!has_field_coupling && h1_affine_pre_linear_up())
+            throw std::invalid_argument(
+                "tile-v4 alchemical weight mixing does not support non-field pre-linear-up H1 models.");
+    } else if (alchemical_weights_active()) {
         throw std::invalid_argument(
-            "tile-v4 does not serve alchemical weight-mixing evaluations.");
+            "tile-v4 requires alchemical descriptors to be supplied via "
+            "TileV4EvaluationOptions rather than pre-bound whole-graph weights.");
+    }
     if (execution_parameter_gradients_enabled)
         throw std::invalid_argument(
             "tile-v4 refuses execution parameter gradients.");
@@ -714,6 +813,14 @@ void MACEKokkos<Precision>::reset_foundation_workspace_for_tile_v4()
     foundation_pipeline_m0_scalar_adj_carry = {};
     foundation_pipeline_h1_pre_linear_up = {};
     foundation_pipeline_h1_pre_adj = {};
+    foundation_pipeline_h1_pre_field = {};
+    foundation_pipeline_h1_pre_product_adj = {};
+    foundation_pipeline_field_z = {};
+    foundation_pipeline_field_adj_z = {};
+    foundation_pipeline_field_adjoint_partial = {};
+    foundation_pipeline_field_row_adj = {};
+    foundation_pipeline_node_weights = {};
+    foundation_pipeline_edge_weights = {};
     foundation_pipeline_density_dot0 = {};
     foundation_pipeline_density_dot1 = {};
     foundation_pipeline_inverse_density0 = {};
@@ -816,6 +923,17 @@ MACEKokkos<Precision>::tile_v4_per_unit_workspace_bytes() const
         floats_per_node = checked_tile_v4_add(floats_per_node,
             checked_tile_v4_mul(2u, checked_tile_v4_mul(hidden, ch)));
     }
+    if (has_field_coupling) {
+        floats_per_node = checked_tile_v4_add(floats_per_node,
+            checked_tile_v4_mul(2u, checked_tile_v4_mul(hidden, ch)));
+        const std::size_t field_paths =
+            static_cast<std::size_t>(std::max(num_field_paths, 0));
+        const std::size_t field_comp =
+            static_cast<std::size_t>(std::max(2 * L_max + 1, 1));
+        floats_per_node = checked_tile_v4_add(floats_per_node,
+            checked_tile_v4_mul(
+                2u, checked_tile_v4_mul(field_paths, checked_tile_v4_mul(field_comp, ch))));
+    }
     floats_per_node = checked_tile_v4_add(floats_per_node, 4u); // density dots & inverses
     std::size_t bytes_per_node = checked_tile_v4_mul(floats_per_node, scalar);
     bytes_per_node = checked_tile_v4_add(bytes_per_node,
@@ -839,7 +957,7 @@ std::size_t MACEKokkos<Precision>::tile_v4_current_workspace_bytes() const
 {
     // Deduplicate aliased view pointers so reuse-adjoints-v1 reports true
     // allocated VRAM rather than double-counting aliased primal/adjoint pairs.
-    const void* seen[64];
+    const void* seen[96];
     std::size_t seen_count = 0;
     std::size_t total = 0;
     auto add_view = [&](const auto& v, const std::size_t elem_size) {
@@ -850,7 +968,7 @@ std::size_t MACEKokkos<Precision>::tile_v4_current_workspace_bytes() const
         for (std::size_t i = 0; i < seen_count; ++i)
             if (seen[i] == ptr)
                 return;
-        if (seen_count < 64)
+        if (seen_count < 96)
             seen[seen_count++] = ptr;
         total = checked_tile_v4_add(total, checked_tile_v4_mul(n, elem_size));
     };
@@ -872,6 +990,14 @@ std::size_t MACEKokkos<Precision>::tile_v4_current_workspace_bytes() const
     add_view(foundation_pipeline_m0_scalar_adj_carry, sizeof(Precision));
     add_view(foundation_pipeline_h1_pre_linear_up, sizeof(Precision));
     add_view(foundation_pipeline_h1_pre_adj, sizeof(Precision));
+    add_view(foundation_pipeline_h1_pre_field, sizeof(Precision));
+    add_view(foundation_pipeline_h1_pre_product_adj, sizeof(Precision));
+    add_view(foundation_pipeline_field_z, sizeof(Precision));
+    add_view(foundation_pipeline_field_adj_z, sizeof(Precision));
+    add_view(foundation_pipeline_field_adjoint_partial, sizeof(double));
+    add_view(foundation_pipeline_field_row_adj, sizeof(double));
+    add_view(foundation_pipeline_node_weights, sizeof(double));
+    add_view(foundation_pipeline_edge_weights, sizeof(double));
     add_view(foundation_pipeline_density_dot0, sizeof(Precision));
     add_view(foundation_pipeline_density_dot1, sizeof(Precision));
     add_view(foundation_pipeline_inverse_density0, sizeof(Precision));
@@ -971,6 +1097,24 @@ void MACEKokkos<Precision>::load_tile_v4_tile_graph(
             recs_sub, tile.edge_receivers.data(), tile.edge_receivers.size(),
             strict_budget, "tile_v4 tile edge receivers", "tile_v4 pin edge receivers");
     }
+    const bool tile_alchemical = !tile.node_weights.empty();
+    if (tile_alchemical) {
+        upload_pinned_to_subview(
+            execution_space, state.storage_alchemical_node_weights,
+            state.pin_alchemical_node_weights[slot], alchemical_node_weights,
+            tile.node_weights.data(), tile.node_weights.size(),
+            strict_budget, "tile_v4 tile alchemical node weights",
+            "tile_v4 pin alchemical node weights");
+        upload_pinned_to_subview(
+            execution_space, state.storage_alchemical_edge_weights,
+            state.pin_alchemical_edge_weights[slot], alchemical_edge_weights,
+            tile.edge_weights.data(), tile.edge_weights.size(),
+            strict_budget, "tile_v4 tile alchemical edge weights",
+            "tile_v4 pin alchemical edge weights");
+    } else {
+        alchemical_node_weights = {};
+        alchemical_edge_weights = {};
+    }
     state.record_staging_slot(execution_space, slot);
 
     // Maintain device-side identity indices [0, n_act) with zero H2D transfer.
@@ -1018,6 +1162,7 @@ void MACEKokkos<Precision>::load_tile_v4_tile_graph(
         factorized_graph_generation_counter = 1;
     factorized_prepared_graph_generation =
         factorized_graph_generation_counter;
+    factorized_schedule_dirty = false;
     foundation_pipeline_graph_generation = factorized_prepared_graph_generation;
 
     // Pre-size and populate 2-segment row maps BEFORE ensure_foundation_pipeline_workspace
@@ -1208,7 +1353,22 @@ void MACEKokkos<Precision>::refresh_tile_v4_single_tile_geometry(
         factorized_graph_generation_counter = 1;
     factorized_prepared_graph_generation =
         factorized_graph_generation_counter;
+    factorized_schedule_dirty = false;
     foundation_pipeline_graph_generation = factorized_prepared_graph_generation;
+    if (cache.alchemical_active) {
+        alchemical_node_weights = Kokkos::subview(
+            state.storage_alchemical_node_weights,
+            Kokkos::make_pair(std::size_t(0), n_act_sz));
+        if (n_edges_sz > 0)
+            alchemical_edge_weights = Kokkos::subview(
+                state.storage_alchemical_edge_weights,
+                Kokkos::make_pair(std::size_t(0), n_edges_sz));
+        else
+            alchemical_edge_weights = {};
+    } else {
+        alchemical_node_weights = {};
+        alchemical_edge_weights = {};
+    }
 
     foundation_pipeline_row_group_offsets = cache.row_group_offsets;
     foundation_pipeline_row_group_types = cache.row_group_types;
@@ -1234,19 +1394,37 @@ void MACEKokkos<Precision>::run_tile_v4_tile_zbl(
     }
     if (num_owned <= 0)
         return;
-    zbl.template compute_ZBL_foundation<Precision>(
-        execution_space,
-        num_owned,
-        foundation_pipeline_row_to_node,
-        execution_prepared_node_types,
-        execution_prepared_feature_types,
-        atomic_numbers,
-        foundation_pipeline_receiver_offsets,
-        foundation_pipeline_active_neigh_indices,
-        foundation_pipeline_geometry,
-        foundation_pipeline_directed_forces,
-        node_energies,
-        has_zbl);
+    if (alchemical_weights_active()) {
+        zbl.template compute_ZBL_foundation_weighted<Precision>(
+            execution_space,
+            num_owned,
+            foundation_pipeline_row_to_node,
+            execution_prepared_node_types,
+            execution_prepared_feature_types,
+            atomic_numbers,
+            foundation_pipeline_receiver_offsets,
+            foundation_pipeline_active_neigh_indices,
+            foundation_pipeline_geometry,
+            foundation_pipeline_edge_weights,
+            foundation_pipeline_node_weights,
+            foundation_pipeline_directed_forces,
+            node_energies,
+            has_zbl);
+    } else {
+        zbl.template compute_ZBL_foundation<Precision>(
+            execution_space,
+            num_owned,
+            foundation_pipeline_row_to_node,
+            execution_prepared_node_types,
+            execution_prepared_feature_types,
+            atomic_numbers,
+            foundation_pipeline_receiver_offsets,
+            foundation_pipeline_active_neigh_indices,
+            foundation_pipeline_geometry,
+            foundation_pipeline_directed_forces,
+            node_energies,
+            has_zbl);
+    }
 }
 
 template <typename Precision>
@@ -1267,7 +1445,8 @@ void MACEKokkos<Precision>::run_tile_v4_tile_transitions(
     const bool owned_window,
     const int num_owned,
     const int num_owned_edges,
-    const std::vector<std::int32_t>& owned_offsets_host)
+    const std::vector<std::int32_t>& owned_offsets_host,
+    const Kokkos::View<const double*> electric_field)
 {
     if (owned_window) {
         foundation_pipeline_tile_row_begin = 0;
@@ -1283,7 +1462,6 @@ void MACEKokkos<Precision>::run_tile_v4_tile_transitions(
         foundation_pipeline_tile_offsets_host.clear();
     }
     const std::vector<std::string>& checkpoints = cursor.checkpoints();
-    const Kokkos::View<const double*> no_field;
     for (const std::string_view named : transitions) {
         const auto found = std::find_if(
             checkpoints.begin(), checkpoints.end(),
@@ -1295,9 +1473,116 @@ void MACEKokkos<Precision>::run_tile_v4_tile_transitions(
                 "tile-v4 transition is not on the route: " + std::string(named));
         cursor.position_ = static_cast<std::size_t>(found - checkpoints.begin());
         cursor.transition_consumed_ = false;
-        execute_foundation_pipeline_impl(cursor.num_nodes_, no_field, &cursor);
+        execute_foundation_pipeline_impl(cursor.num_nodes_, electric_field, &cursor);
         ++foundation_pipeline_launch_count;
     }
+}
+
+template <typename Precision>
+void MACEKokkos<Precision>::apply_tile_v4_density_coordinate_reverse(
+    const int num_owned,
+    const int num_active,
+    const bool fold_a0,
+    const bool fold_a1)
+{
+    if ((!fold_a0 && !fold_a1) || num_active <= 0)
+        return;
+    const auto execution_space = factorized_execution_space;
+    using execution_space_type = std::remove_cv_t<decltype(execution_space)>;
+    using team_policy_type = Kokkos::TeamPolicy<execution_space_type>;
+    using team_member_type = typename team_policy_type::member_type;
+    const int gpu_team_size =
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
+        std::min<int>(64, execution_space.concurrency());
+#else
+        1;
+#endif
+    const auto row_to_node = foundation_pipeline_row_to_node;
+    const auto receiver_offsets = foundation_pipeline_receiver_offsets;
+    const auto pair_types = foundation_pipeline_pair_types;
+    const auto geometry = foundation_pipeline_geometry;
+    const auto compact_forces = foundation_pipeline_directed_forces;
+    const auto r0_intervals = foundation_pipeline_r0_spline_intervals;
+    const auto r0_coordinates = foundation_pipeline_r0_spline_coordinates;
+    const auto r1_intervals = foundation_pipeline_r1_spline_intervals;
+    const auto r1_coordinates = foundation_pipeline_r1_spline_coordinates;
+    const auto spline0 = A0_splines;
+    const auto spline1 = A1_splines;
+    const auto dot0 = foundation_pipeline_density_dot0;
+    const auto dot1 = foundation_pipeline_density_dot1;
+    const auto inverse0 = foundation_pipeline_inverse_density0;
+    const auto inverse1 = foundation_pipeline_inverse_density1;
+    const bool weighted = alchemical_weights_active();
+    const auto scale_edge_weights = foundation_pipeline_edge_weights;
+    Kokkos::parallel_for(
+        "tile-v4 tile density coordinate reverse",
+        team_policy_type(execution_space, num_active, gpu_team_size),
+        KOKKOS_LAMBDA(const team_member_type& team) {
+            const int row = team.league_rank();
+            const int node = row_to_node(row);
+            const bool do_a1 = fold_a1 && (row < num_owned);
+            Precision inverse_scale0 = Precision(0);
+            Precision density_scale0 = Precision(0);
+            Precision inverse_scale1 = Precision(0);
+            Precision density_scale1 = Precision(0);
+            if (fold_a0) {
+                const Precision inv = inverse0(node);
+                inverse_scale0 = inv * inv;
+                density_scale0 = dot0(node);
+            }
+            if (do_a1) {
+                const Precision inv = inverse1(node);
+                inverse_scale1 = inv * inv;
+                density_scale1 = dot1(node);
+            }
+            const int begin = receiver_offsets(row);
+            const int end = receiver_offsets(row + 1);
+            Kokkos::parallel_for(
+                Kokkos::TeamThreadRange(team, end - begin),
+                [=](const int offset) {
+                    const int edge = begin + offset;
+                    const int pair = pair_types(edge);
+                    const Precision edge_weight = weighted
+                        ? static_cast<Precision>(scale_edge_weights(edge))
+                        : Precision(1);
+                    if (fold_a0) {
+                        const auto point0 = spline0.cached_evaluation_point(
+                            r0_intervals(edge),
+                            static_cast<double>(r0_coordinates(edge)));
+                        Precision value = Precision(0);
+                        Precision derivative = Precision(0);
+                        if constexpr (std::is_same_v<Precision, float>)
+                            spline0.evaluate_function_float(
+                                pair, point0, 0, value, derivative);
+                        else
+                            spline0.evaluate_function(
+                                pair, point0, 0, value, derivative);
+                        const Precision scale =
+                            density_scale0 * inverse_scale0 * derivative * edge_weight;
+                        compact_forces(3 * edge) += scale * geometry(4 * edge);
+                        compact_forces(3 * edge + 1) += scale * geometry(4 * edge + 1);
+                        compact_forces(3 * edge + 2) += scale * geometry(4 * edge + 2);
+                    }
+                    if (do_a1) {
+                        const auto point1 = spline1.cached_evaluation_point(
+                            r1_intervals(edge),
+                            static_cast<double>(r1_coordinates(edge)));
+                        Precision value = Precision(0);
+                        Precision derivative = Precision(0);
+                        if constexpr (std::is_same_v<Precision, float>)
+                            spline1.evaluate_function_float(
+                                pair, point1, 0, value, derivative);
+                        else
+                            spline1.evaluate_function(
+                                pair, point1, 0, value, derivative);
+                        const Precision scale =
+                            density_scale1 * inverse_scale1 * derivative * edge_weight;
+                        compact_forces(3 * edge) += scale * geometry(4 * edge);
+                        compact_forces(3 * edge + 1) += scale * geometry(4 * edge + 1);
+                        compact_forces(3 * edge + 2) += scale * geometry(4 * edge + 2);
+                    }
+                });
+        });
 }
 
 template <typename Precision>
@@ -1326,89 +1611,8 @@ void MACEKokkos<Precision>::fold_tile_v4_tile_outputs(
     // 1. Density coordinate reverse:
     //    - A0 on all active rows [0, num_active)
     //    - A1 on owned rows [0, num_owned) only
-    if ((fold_a0 || fold_a1) && num_active > 0) {
-        const auto row_to_node = foundation_pipeline_row_to_node;
-        const auto receiver_offsets = foundation_pipeline_receiver_offsets;
-        const auto pair_types = foundation_pipeline_pair_types;
-        const auto geometry = foundation_pipeline_geometry;
-        const auto compact_forces = foundation_pipeline_directed_forces;
-        const auto r0_intervals = foundation_pipeline_r0_spline_intervals;
-        const auto r0_coordinates = foundation_pipeline_r0_spline_coordinates;
-        const auto r1_intervals = foundation_pipeline_r1_spline_intervals;
-        const auto r1_coordinates = foundation_pipeline_r1_spline_coordinates;
-        const auto spline0 = A0_splines;
-        const auto spline1 = A1_splines;
-        const auto dot0 = foundation_pipeline_density_dot0;
-        const auto dot1 = foundation_pipeline_density_dot1;
-        const auto inverse0 = foundation_pipeline_inverse_density0;
-        const auto inverse1 = foundation_pipeline_inverse_density1;
-        Kokkos::parallel_for(
-            "tile-v4 tile density coordinate reverse",
-            team_policy_type(execution_space, num_active, gpu_team_size),
-            KOKKOS_LAMBDA(const team_member_type& team) {
-                const int row = team.league_rank();
-                const int node = row_to_node(row);
-                const bool do_a1 = fold_a1 && (row < num_owned);
-                Precision inverse_scale0 = Precision(0);
-                Precision density_scale0 = Precision(0);
-                Precision inverse_scale1 = Precision(0);
-                Precision density_scale1 = Precision(0);
-                if (fold_a0) {
-                    const Precision inv = inverse0(node);
-                    inverse_scale0 = inv * inv;
-                    density_scale0 = dot0(node);
-                }
-                if (do_a1) {
-                    const Precision inv = inverse1(node);
-                    inverse_scale1 = inv * inv;
-                    density_scale1 = dot1(node);
-                }
-                const int begin = receiver_offsets(row);
-                const int end = receiver_offsets(row + 1);
-                Kokkos::parallel_for(
-                    Kokkos::TeamThreadRange(team, end - begin),
-                    [=](const int offset) {
-                        const int edge = begin + offset;
-                        const int pair = pair_types(edge);
-                        if (fold_a0) {
-                            const auto point0 = spline0.cached_evaluation_point(
-                                r0_intervals(edge),
-                                static_cast<double>(r0_coordinates(edge)));
-                            Precision value = Precision(0);
-                            Precision derivative = Precision(0);
-                            if constexpr (std::is_same_v<Precision, float>)
-                                spline0.evaluate_function_float(
-                                    pair, point0, 0, value, derivative);
-                            else
-                                spline0.evaluate_function(
-                                    pair, point0, 0, value, derivative);
-                            const Precision scale =
-                                density_scale0 * inverse_scale0 * derivative;
-                            compact_forces(3 * edge) += scale * geometry(4 * edge);
-                            compact_forces(3 * edge + 1) += scale * geometry(4 * edge + 1);
-                            compact_forces(3 * edge + 2) += scale * geometry(4 * edge + 2);
-                        }
-                        if (do_a1) {
-                            const auto point1 = spline1.cached_evaluation_point(
-                                r1_intervals(edge),
-                                static_cast<double>(r1_coordinates(edge)));
-                            Precision value = Precision(0);
-                            Precision derivative = Precision(0);
-                            if constexpr (std::is_same_v<Precision, float>)
-                                spline1.evaluate_function_float(
-                                    pair, point1, 0, value, derivative);
-                            else
-                                spline1.evaluate_function(
-                                    pair, point1, 0, value, derivative);
-                            const Precision scale =
-                                density_scale1 * inverse_scale1 * derivative;
-                            compact_forces(3 * edge) += scale * geometry(4 * edge);
-                            compact_forces(3 * edge + 1) += scale * geometry(4 * edge + 1);
-                            compact_forces(3 * edge + 2) += scale * geometry(4 * edge + 2);
-                        }
-                    });
-            });
-    }
+    apply_tile_v4_density_coordinate_reverse(
+        num_owned, num_active, fold_a0, fold_a1);
 
     // 2. Team-parallel scatter of tile directed forces into global FP64 atom_forces.
     if (num_active > 0 && num_active_edges > 0) {
@@ -1526,6 +1730,105 @@ void MACEKokkos<Precision>::fold_tile_v4_tile_outputs(
 }
 
 template <typename Precision>
+void MACEKokkos<Precision>::fold_tile_v4_tile_becs(
+    const int num_owned,
+    const int num_active,
+    const int num_active_edges,
+    const bool fold_a0,
+    const bool fold_a1,
+    const int field_axis,
+    const double scale,
+    Kokkos::View<const int*> tile_local_to_global,
+    Kokkos::View<double*> global_becs)
+{
+    apply_tile_v4_density_coordinate_reverse(
+        num_owned, num_active, fold_a0, fold_a1);
+    if (num_active <= 0 || num_active_edges <= 0)
+        return;
+
+    const auto execution_space = factorized_execution_space;
+    using execution_space_type = std::remove_cv_t<decltype(execution_space)>;
+    const auto row_to_node = foundation_pipeline_row_to_node;
+    const auto receiver_offsets = foundation_pipeline_receiver_offsets;
+    const auto neigh_indices = foundation_pipeline_active_neigh_indices;
+    const auto compact_forces = foundation_pipeline_directed_forces;
+    const std::size_t axis_offset = 3u * static_cast<std::size_t>(field_axis);
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
+    using team_policy_type = Kokkos::TeamPolicy<execution_space_type>;
+    using team_member_type = typename team_policy_type::member_type;
+    const int gpu_team_size = std::min<int>(64, execution_space.concurrency());
+    Kokkos::parallel_for(
+        "tile-v4 tile becs scatter",
+        team_policy_type(execution_space, num_active, gpu_team_size),
+        KOKKOS_LAMBDA(const team_member_type& team) {
+            const int row = team.league_rank();
+            const int local_rec = row_to_node(row);
+            const int global_rec = tile_local_to_global(local_rec);
+            const int begin = receiver_offsets(row);
+            const int end = receiver_offsets(row + 1);
+            double sx = 0.0;
+            double sy = 0.0;
+            double sz = 0.0;
+            for (int edge = begin + team.team_rank();
+                 edge < end;
+                 edge += team.team_size()) {
+                const int local_src = neigh_indices(edge);
+                const int global_src = tile_local_to_global(local_src);
+                const double fx = scale * static_cast<double>(compact_forces(3 * edge));
+                const double fy = scale * static_cast<double>(compact_forces(3 * edge + 1));
+                const double fz = scale * static_cast<double>(compact_forces(3 * edge + 2));
+                const std::size_t g9 =
+                    9u * static_cast<std::size_t>(global_src) + axis_offset;
+                Kokkos::atomic_add(&global_becs(g9), fx);
+                Kokkos::atomic_add(&global_becs(g9 + 1u), fy);
+                Kokkos::atomic_add(&global_becs(g9 + 2u), fz);
+                sx += fx;
+                sy += fy;
+                sz += fz;
+            }
+            team.team_reduce(Kokkos::Sum<double>(sx));
+            team.team_reduce(Kokkos::Sum<double>(sy));
+            team.team_reduce(Kokkos::Sum<double>(sz));
+            Kokkos::single(Kokkos::PerTeam(team), [=]() {
+                const std::size_t r9 =
+                    9u * static_cast<std::size_t>(global_rec) + axis_offset;
+                Kokkos::atomic_add(&global_becs(r9), -sx);
+                Kokkos::atomic_add(&global_becs(r9 + 1u), -sy);
+                Kokkos::atomic_add(&global_becs(r9 + 2u), -sz);
+            });
+        });
+#else
+    Kokkos::parallel_for(
+        "tile-v4 tile becs scatter",
+        Kokkos::RangePolicy<execution_space_type>(
+            execution_space, 0, num_active),
+        KOKKOS_LAMBDA(const int row) {
+            const int local_rec = row_to_node(row);
+            const int global_rec = tile_local_to_global(local_rec);
+            double sum[3] = {0.0, 0.0, 0.0};
+            const int begin = receiver_offsets(row);
+            const int end = receiver_offsets(row + 1);
+            for (int edge = begin; edge < end; ++edge) {
+                const int local_src = neigh_indices(edge);
+                const int global_src = tile_local_to_global(local_src);
+                const std::size_t g9 =
+                    9u * static_cast<std::size_t>(global_src) + axis_offset;
+                for (int c = 0; c < 3; ++c) {
+                    const double f = scale * static_cast<double>(
+                        compact_forces(3 * edge + c));
+                    Kokkos::atomic_add(&global_becs(g9 + static_cast<std::size_t>(c)), f);
+                    sum[c] += f;
+                }
+            }
+            const std::size_t r9 =
+                9u * static_cast<std::size_t>(global_rec) + axis_offset;
+            for (int c = 0; c < 3; ++c)
+                Kokkos::atomic_add(&global_becs(r9 + static_cast<std::size_t>(c)), -sum[c]);
+        });
+#endif
+}
+
+template <typename Precision>
 std::map<std::string, std::string>
 MACEKokkos<Precision>::tile_v4_report() const
 {
@@ -1557,17 +1860,98 @@ MACEKokkos<Precision>::compute_tile_v4_foundation_pipeline_evaluation(
     const std::span<const int> pbc,
     const std::int64_t tile_atoms,
     const double volume,
-    const std::size_t memory_budget_bytes)
+    const std::size_t memory_budget_bytes,
+    const TileV4EvaluationOptions& options)
 {
     using namespace symmetrix::foundation_pipeline;
     using namespace symmetrix::spatial_tiles;
-    validate_tile_v4_admission(false, volume, pbc);
+    const bool alchemical_active = options.alchemical_active();
+    validate_tile_v4_admission(false, volume, pbc, alchemical_active);
+
+    const bool field_coupling = has_field_coupling;
+    const bool compute_polarizability = options.compute_polarizability;
+    const bool compute_becs = options.compute_becs;
+    const bool compute_responses = compute_polarizability || compute_becs;
+    double resolved_field_volume = 1.0;
+    if (field_coupling) {
+        if (options.electric_field.size() != 3)
+            throw std::invalid_argument(
+                "tile-v4 MACEField evaluation requires a 3-element electric_field.");
+        for (int c = 0; c < 3; ++c) {
+            if (!std::isfinite(options.electric_field[static_cast<std::size_t>(c)]))
+                throw std::invalid_argument(
+                    "tile-v4 MACEField electric_field entries must be finite.");
+        }
+        if (!std::isfinite(options.field_volume) || options.field_volume < 0.0)
+            throw std::invalid_argument(
+                "tile-v4 MACEField field_volume must be finite and non-negative.");
+        resolved_field_volume = (options.field_volume > 0.0)
+            ? options.field_volume
+            : ((volume > 0.0) ? volume : 1.0);
+        if (compute_responses
+            && (!std::isfinite(options.response_field_step)
+                || !(options.response_field_step > 0.0)))
+            throw std::invalid_argument(
+                "tile-v4 MACEField response_field_step must be positive and finite.");
+        if (compute_polarizability
+            && (!std::isfinite(options.eps0) || !(options.eps0 > 0.0)))
+            throw std::invalid_argument(
+                "tile-v4 MACEField eps0 must be positive and finite.");
+    } else {
+        if (!options.electric_field.empty() || compute_responses)
+            throw std::invalid_argument(
+                "tile-v4 field inputs and response requests require a MACEField model.");
+    }
 
     auto& state = ensure_tile_v4_state();
     const std::size_t num_atoms = node_types_in.size();
     const int num_species = static_cast<int>(atomic_numbers_host.size());
     const auto execution_space = factorized_execution_space;
-    using execution_space_type = std::remove_cv_t<decltype(execution_space)>;
+
+    TileAlchemicalDescriptor alchemical_desc{};
+    if (alchemical_active) {
+        if (options.atom_virtual_offsets.size() != num_atoms + 1u)
+            throw std::invalid_argument(
+                "tile-v4 alchemical atom_virtual_offsets must have length N + 1.");
+        if (options.virtual_types.size() != options.virtual_slots.size())
+            throw std::invalid_argument(
+                "tile-v4 alchemical virtual_types and virtual_slots must match in length.");
+        if (options.atom_virtual_offsets[0] != 0)
+            throw std::invalid_argument(
+                "tile-v4 alchemical atom_virtual_offsets must start at 0.");
+        for (std::size_t g = 0; g < num_atoms; ++g) {
+            if (options.atom_virtual_offsets[g + 1u] <= options.atom_virtual_offsets[g])
+                throw std::invalid_argument(
+                    "tile-v4 alchemical atom_virtual_offsets must be strictly increasing "
+                    "(every physical atom must own at least one virtual copy).");
+        }
+        const std::size_t n_virt = options.virtual_types.size();
+        if (static_cast<std::size_t>(options.atom_virtual_offsets[num_atoms]) != n_virt)
+            throw std::invalid_argument(
+                "tile-v4 alchemical atom_virtual_offsets.back() must equal virtual_types.size().");
+        const int num_slots = static_cast<int>(options.slot_weights.size());
+        for (std::size_t v = 0; v < n_virt; ++v) {
+            const int sp = options.virtual_types[v];
+            if (sp < 0 || sp >= num_species)
+                throw std::invalid_argument(
+                    "tile-v4 alchemical virtual_types contains an out-of-range species.");
+            const int sl = options.virtual_slots[v];
+            if (sl < -1 || sl >= num_slots)
+                throw std::invalid_argument(
+                    "tile-v4 alchemical virtual_slots contains an out-of-range slot index.");
+        }
+        for (std::size_t s = 0; s < options.slot_weights.size(); ++s) {
+            if (!std::isfinite(options.slot_weights[s]))
+                throw std::invalid_argument(
+                    "tile-v4 alchemical slot_weights must be finite.");
+        }
+        alchemical_desc = TileAlchemicalDescriptor{
+            options.atom_virtual_offsets,
+            options.virtual_types,
+            options.virtual_slots,
+            options.slot_weights,
+        };
+    }
 
     if (num_atoms == 0) {
         symmetrix::spatial_tiles::build_spatial_cell_list_into(
@@ -1575,6 +1959,12 @@ MACEKokkos<Precision>::compute_tile_v4_foundation_pipeline_evaluation(
             state.cell_list);
         FoundationPipelineReducedResult empty;
         empty.stress.assign(9, 0.0);
+        if (field_coupling) {
+            empty.electric_field_adj.assign(3, 0.0);
+            empty.polarization.assign(3, 0.0);
+            if (compute_polarizability)
+                empty.polarizability.assign(9, 0.0);
+        }
         tile_v4_last_system_atoms = 0;
         tile_v4_last_tile_count = 0;
         tile_v4_last_tile_atoms = 0;
@@ -1589,7 +1979,8 @@ MACEKokkos<Precision>::compute_tile_v4_foundation_pipeline_evaluation(
 
     // Initialize system-wide active species tables ONCE so every tile shares
     // identical R0/R1/Q tables regardless of which species appear in a tile.
-    prepare_tile_v4_active_types(node_types_in);
+    prepare_tile_v4_active_types(
+        alchemical_active ? options.virtual_types : node_types_in);
 
     // Activate tile-v4 guard BEFORE policy/cache/workspace checks so
     // foundation_pipeline_ghost_feature_graph() sees foundation_tile_v4_active
@@ -1597,6 +1988,10 @@ MACEKokkos<Precision>::compute_tile_v4_foundation_pipeline_evaluation(
     struct TileV4StateGuard {
         MACEKokkos& eval;
         Kokkos::View<double*> saved_node_energies;
+        Kokkos::View<double*> saved_electric_field_adj;
+        Kokkos::View<double*> saved_alchemical_node_weights;
+        Kokkos::View<double*> saved_alchemical_edge_weights;
+        bool saved_geometry_segmented = false;
         bool committed = false;
         ~TileV4StateGuard()
         {
@@ -1609,20 +2004,36 @@ MACEKokkos<Precision>::compute_tile_v4_foundation_pipeline_evaluation(
             eval.foundation_pipeline_tiled_walk_folds = false;
             eval.foundation_tile_v4_active = false;
             eval.foundation_tile_v4_tile_has_skin = false;
+            eval.alchemical_node_weights = {};
+            eval.alchemical_edge_weights = {};
             // Invalidate the prepared whole-graph token so a subsequent untiled
             // call on the same evaluator never mistakes tile-v4's tile-local
             // execution_prepared_* views for a previously prepared full graph.
             eval.invalidate_factorized_prepared_graph();
+            eval.factorized_prepared_geometry_segmented = saved_geometry_segmented;
+            eval.alchemical_node_weights = saved_alchemical_node_weights;
+            eval.alchemical_edge_weights = saved_alchemical_edge_weights;
             eval.factorized_schedule_dirty = true;
             eval.foundation_pipeline_graph_generation = 0;
             eval.foundation_pipeline_active_stream_valid = false;
-            if (!committed)
+            if (!committed) {
                 eval.node_energies = saved_node_energies;
+                eval.electric_field_adj = saved_electric_field_adj;
+            }
         }
-    } guard{*this, node_energies, false};
+    } guard{
+        *this,
+        node_energies,
+        electric_field_adj,
+        alchemical_node_weights,
+        alchemical_edge_weights,
+        factorized_prepared_geometry_segmented,
+        false,
+    };
 
     foundation_tile_v4_active = true;
     foundation_pipeline_tiled_walk_folds = true;
+    factorized_prepared_geometry_segmented = false;
     foundation_pipeline_plan_id = "foundation-pipeline-v4-tiled";
 
     // Check whether this call targets the single-tile (B >= N, unbudgeted)
@@ -1635,7 +2046,7 @@ MACEKokkos<Precision>::compute_tile_v4_foundation_pipeline_evaluation(
         && tile_v4_workspace_owned
         && tile_v4_workspace_reuse_adjoints == use_foundation_adjoint_reuse()
         && state.single_tile_cache_matches(
-            positions, node_types_in, cell, pbc, num_interactions);
+            positions, node_types_in, cell, pbc, num_interactions, alchemical_desc);
 
     std::int64_t resolved_tile_atoms = num_atoms_i64;
     if (!cache_hit) {
@@ -1651,8 +2062,15 @@ MACEKokkos<Precision>::compute_tile_v4_foundation_pipeline_evaluation(
             symmetrix::spatial_tiles::build_spatial_cell_list_into(
                 positions, node_types_in, cell, pbc, r_cut, num_species,
                 state.cell_list);
-            const auto [per_node_bytes, per_edge_bytes] =
+            auto [per_node_bytes, per_edge_bytes] =
                 tile_v4_per_unit_workspace_bytes();
+            if (alchemical_active) {
+                const std::size_t virt_mult = std::max<std::size_t>(
+                    1u, (options.virtual_types.size() + num_atoms - 1u) / num_atoms);
+                per_node_bytes = checked_tile_v4_mul(per_node_bytes, virt_mult);
+                per_edge_bytes = checked_tile_v4_mul(
+                    per_edge_bytes, checked_tile_v4_mul(virt_mult, virt_mult));
+            }
             resolved_tile_atoms = symmetrix::spatial_tiles::plan_spatial_tile_atoms(
                 state.cell_list, num_interactions, per_node_bytes,
                 per_edge_bytes, tile_atoms, memory_budget_bytes,
@@ -1684,6 +2102,58 @@ MACEKokkos<Precision>::compute_tile_v4_foundation_pipeline_evaluation(
     Kokkos::deep_copy(execution_space, global_atom_forces, 0.0);
     Kokkos::deep_copy(execution_space, global_stress, 0.0);
 
+    Kokkos::View<double*> device_fields;
+    Kokkos::View<double*> global_field_adj;
+    Kokkos::View<double*> tile_field_adj;
+    Kokkos::View<double*> global_becs;
+    Kokkos::View<const double*> base_field_view;
+    if (field_coupling) {
+        std::array<double, 21> host_fields{};
+        for (int c = 0; c < 3; ++c)
+            host_fields[static_cast<std::size_t>(c)] =
+                options.electric_field[static_cast<std::size_t>(c)];
+        for (int axis = 0; axis < 3; ++axis) {
+            for (int s_idx = 0; s_idx < 2; ++s_idx) {
+                const int slot = 1 + 2 * axis + s_idx;
+                const double sign = (s_idx == 0) ? 1.0 : -1.0;
+                for (int c = 0; c < 3; ++c) {
+                    host_fields[3u * static_cast<std::size_t>(slot)
+                                + static_cast<std::size_t>(c)] =
+                        options.electric_field[static_cast<std::size_t>(c)]
+                        + (c == axis ? sign * options.response_field_step : 0.0);
+                }
+            }
+        }
+        upload_pinned_to_subview(
+            execution_space, state.device_field_vectors, state.pin_field_vectors,
+            device_fields, host_fields.data(), host_fields.size(), false,
+            "tile_v4 field vectors", "tile_v4 pin field vectors");
+        base_field_view = Kokkos::subview(
+            device_fields, Kokkos::make_pair(std::size_t(0), std::size_t(3)));
+        ensure_dev_storage(
+            execution_space, state.global_field_adj, 21, false,
+            "tile_v4 global field adj");
+        global_field_adj = Kokkos::subview(
+            state.global_field_adj, Kokkos::make_pair(std::size_t(0), std::size_t(21)));
+        Kokkos::deep_copy(execution_space, global_field_adj, 0.0);
+        // Keep per-tile electric_field_adj distinct from state.global_field_adj
+        // so tile execution and repeated calls never alias the global accumulator.
+        ensure_dev_storage(
+            execution_space, state.tile_field_adj, 3, false,
+            "tile_v4 tile field adj");
+        electric_field_adj = Kokkos::subview(
+            state.tile_field_adj, Kokkos::make_pair(std::size_t(0), std::size_t(3)));
+        Kokkos::deep_copy(execution_space, electric_field_adj, 0.0);
+        if (compute_becs) {
+            ensure_dev_storage(
+                execution_space, state.global_becs, 9 * num_atoms, false,
+                "tile_v4 global becs");
+            global_becs = Kokkos::subview(
+                state.global_becs, Kokkos::make_pair(std::size_t(0), 9 * num_atoms));
+            Kokkos::deep_copy(execution_space, global_becs, 0.0);
+        }
+    }
+
     Kokkos::View<double*> tile_xyz;
     Kokkos::View<double*> tile_radii;
     Kokkos::View<int*> tile_local_to_global;
@@ -1711,7 +2181,8 @@ MACEKokkos<Precision>::compute_tile_v4_foundation_pipeline_evaluation(
             *this,
             Kokkos::View<const double*>(tile_xyz),
             Kokkos::View<const double*>(tile_radii),
-            {});
+            base_field_view,
+            false);
         begin_tile_v4_tile_cursor(cursor, n_act);
 
         const int active_edges = static_cast<int>(foundation_pipeline_active_compact_edges);
@@ -1748,63 +2219,133 @@ MACEKokkos<Precision>::compute_tile_v4_foundation_pipeline_evaluation(
             }
         }
 
-        run_tile_v4_tile_zbl(n_own, active_edges);
+        auto run_one_pass = [&](
+            const Kokkos::View<const double*>& pass_field,
+            const bool run_full_reverse) {
+            run_tile_v4_tile_zbl(n_own, active_edges);
 
-        if (num_interactions == 1) {
-            run_tile_v4_tile_transitions(
-                cursor,
-                {"r0_forward", "gemm_r0_forward", "m0_forward", "gemm_h1_forward",
-                 "readout", "gemm_h1_reverse", "m0_reverse", "gemm_r0_reverse",
-                 "r0_reverse"},
-                false, n_own, active_edges, empty_offsets);
-        } else {
-            const bool split_window = (n_own < n_act);
-            run_tile_v4_tile_transitions(
-                cursor,
-                {"r0_forward", "gemm_r0_forward", "m0_forward", "gemm_h1_forward"},
-                false, n_act, active_edges, empty_offsets);
+            if (num_interactions == 1) {
+                run_tile_v4_tile_transitions(
+                    cursor,
+                    {"r0_forward", "gemm_r0_forward", "m0_forward", "gemm_h1_forward",
+                     "readout", "gemm_h1_reverse", "m0_reverse", "gemm_r0_reverse",
+                     "r0_reverse"},
+                    false, n_own, active_edges, empty_offsets, pass_field);
+            } else if (field_coupling) {
+                const bool split_window = (n_own < n_act);
+                run_tile_v4_tile_transitions(
+                    cursor,
+                    {"r0_forward", "gemm_r0_forward", "m0_forward",
+                     "gemm_h1_product_forward", "field_composition",
+                     "gemm_h1_linear_up_forward", "readout_scalar_forward"},
+                    false, n_act, active_edges, empty_offsets, pass_field);
 
-            Kokkos::deep_copy(
-                execution_space,
-                Kokkos::subview(
-                    foundation_pipeline_m0_scalar_adj,
-                    Kokkos::make_pair(
-                        std::size_t(0),
-                        static_cast<std::size_t>(n_act) * channels)),
-                Precision(0));
+                Kokkos::deep_copy(
+                    execution_space,
+                    Kokkos::subview(
+                        foundation_pipeline_m0_scalar_adj,
+                        Kokkos::make_pair(
+                            std::size_t(0),
+                            static_cast<std::size_t>(n_act) * channels)),
+                    Precision(0));
 
-            run_tile_v4_tile_transitions(
-                cursor,
-                {"r1_forward", "gemm_a1_forward", "m1_forward", "readout"},
-                split_window, n_own, actual_owned_edges, state.owned_offsets_host);
+                run_tile_v4_tile_transitions(
+                    cursor,
+                    {"r1_forward", "gemm_a1_forward", "m1_forward", "readout"},
+                    split_window, n_own, actual_owned_edges,
+                    state.owned_offsets_host, pass_field);
 
-            Kokkos::deep_copy(
-                execution_space,
-                Kokkos::subview(
-                    foundation_pipeline_h1_adj,
-                    Kokkos::make_pair(
-                        std::size_t(0),
-                        static_cast<std::size_t>(n_act) * hidden * channels)),
-                Precision(0));
-            Kokkos::deep_copy(
-                execution_space,
-                Kokkos::subview(
-                    foundation_pipeline_density_dot1,
-                    Kokkos::make_pair(
-                        std::size_t(0),
-                        static_cast<std::size_t>(n_act))),
-                Precision(0));
+                Kokkos::deep_copy(
+                    execution_space,
+                    Kokkos::subview(
+                        foundation_pipeline_h1_adj,
+                        Kokkos::make_pair(
+                            std::size_t(0),
+                            static_cast<std::size_t>(n_act) * hidden * channels)),
+                    Precision(0));
+                Kokkos::deep_copy(
+                    execution_space,
+                    Kokkos::subview(
+                        foundation_pipeline_density_dot1,
+                        Kokkos::make_pair(
+                            std::size_t(0),
+                            static_cast<std::size_t>(n_act))),
+                    Precision(0));
 
-            run_tile_v4_tile_transitions(
-                cursor,
-                {"m1_reverse", "gemm_a1_reverse", "r1_reverse"},
-                split_window, n_own, actual_owned_edges, state.owned_offsets_host);
+                run_tile_v4_tile_transitions(
+                    cursor,
+                    {"m1_reverse", "gemm_a1_reverse", "r1_reverse"},
+                    split_window, n_own, actual_owned_edges,
+                    state.owned_offsets_host, pass_field);
 
-            run_tile_v4_tile_transitions(
-                cursor,
-                {"gemm_h1_reverse", "m0_reverse", "gemm_r0_reverse", "r0_reverse"},
-                false, n_act, active_edges, empty_offsets);
-        }
+                run_tile_v4_tile_transitions(
+                    cursor,
+                    {"gemm_h1_linear_up_reverse",
+                     "readout_scalar_adjoint_injection",
+                     "field_reverse"},
+                    false, n_act, active_edges, empty_offsets, pass_field);
+
+                if (run_full_reverse) {
+                    run_tile_v4_tile_transitions(
+                        cursor,
+                        {"gemm_h1_product_reverse", "m0_reverse",
+                         "gemm_r0_reverse", "r0_reverse"},
+                        false, n_act, active_edges, empty_offsets, pass_field);
+                }
+            } else {
+                const bool split_window = (n_own < n_act);
+                run_tile_v4_tile_transitions(
+                    cursor,
+                    {"r0_forward", "gemm_r0_forward", "m0_forward", "gemm_h1_forward"},
+                    false, n_act, active_edges, empty_offsets, pass_field);
+
+                Kokkos::deep_copy(
+                    execution_space,
+                    Kokkos::subview(
+                        foundation_pipeline_m0_scalar_adj,
+                        Kokkos::make_pair(
+                            std::size_t(0),
+                            static_cast<std::size_t>(n_act) * channels)),
+                    Precision(0));
+
+                run_tile_v4_tile_transitions(
+                    cursor,
+                    {"r1_forward", "gemm_a1_forward", "m1_forward", "readout"},
+                    split_window, n_own, actual_owned_edges,
+                    state.owned_offsets_host, pass_field);
+
+                Kokkos::deep_copy(
+                    execution_space,
+                    Kokkos::subview(
+                        foundation_pipeline_h1_adj,
+                        Kokkos::make_pair(
+                            std::size_t(0),
+                            static_cast<std::size_t>(n_act) * hidden * channels)),
+                    Precision(0));
+                Kokkos::deep_copy(
+                    execution_space,
+                    Kokkos::subview(
+                        foundation_pipeline_density_dot1,
+                        Kokkos::make_pair(
+                            std::size_t(0),
+                            static_cast<std::size_t>(n_act))),
+                    Precision(0));
+
+                run_tile_v4_tile_transitions(
+                    cursor,
+                    {"m1_reverse", "gemm_a1_reverse", "r1_reverse"},
+                    split_window, n_own, actual_owned_edges,
+                    state.owned_offsets_host, pass_field);
+
+                run_tile_v4_tile_transitions(
+                    cursor,
+                    {"gemm_h1_reverse", "m0_reverse", "gemm_r0_reverse", "r0_reverse"},
+                    false, n_act, active_edges, empty_offsets, pass_field);
+            }
+        };
+
+        // Base-field pass: energy, forces, stress, and base field adjoint.
+        run_one_pass(base_field_view, /*run_full_reverse=*/true);
 
         // Scatter owned tile site energies into global_node_energies via
         // NVCC-safe free helper (no KOKKOS_LAMBDA inside a host lambda).
@@ -1822,6 +2363,45 @@ MACEKokkos<Precision>::compute_tile_v4_foundation_pipeline_evaluation(
             tile_local_to_global,
             global_atom_forces,
             global_stress);
+
+        if (field_coupling) {
+            accumulate_tile_v4_field_adj(
+                execution_space, electric_field_adj, global_field_adj, 0);
+            if (compute_responses) {
+                const double inv_two_step =
+                    1.0 / (2.0 * options.response_field_step);
+                for (int axis = 0; axis < 3; ++axis) {
+                    for (int s_idx = 0; s_idx < 2; ++s_idx) {
+                        const int slot = 1 + 2 * axis + s_idx;
+                        const double sign = (s_idx == 0) ? 1.0 : -1.0;
+                        const Kokkos::View<const double*> probe_field =
+                            Kokkos::subview(
+                                device_fields,
+                                Kokkos::make_pair(
+                                    3u * static_cast<std::size_t>(slot),
+                                    3u * static_cast<std::size_t>(slot) + 3u));
+                        run_one_pass(probe_field, compute_becs);
+                        if (compute_polarizability) {
+                            accumulate_tile_v4_field_adj(
+                                execution_space, electric_field_adj,
+                                global_field_adj, slot);
+                        }
+                        if (compute_becs) {
+                            fold_tile_v4_tile_becs(
+                                n_own,
+                                n_act,
+                                active_edges,
+                                A0_scaled,
+                                A1_scaled,
+                                axis,
+                                sign * inv_two_step,
+                                tile_local_to_global,
+                                global_becs);
+                        }
+                    }
+                }
+            }
+        }
 
         peak_workspace = std::max(peak_workspace, tile_v4_current_workspace_bytes());
     };
@@ -1847,10 +2427,19 @@ MACEKokkos<Precision>::compute_tile_v4_foundation_pipeline_evaluation(
             state.partition.ordered_atoms.data(), num_atoms);
         auto& tile = state.tile_buf[0];
         state.tile_scratch[0].prepare(num_atoms);
-        symmetrix::spatial_tiles::build_spatial_tile_graph(
-            state.cell_list, owned_slice, num_interactions,
-            state.tile_scratch[0], tile, /*record_shifts=*/true,
-            /*allow_parallel=*/true);
+        if (alchemical_active) {
+            symmetrix::spatial_tiles::build_spatial_tile_graph(
+                state.cell_list, owned_slice, num_interactions,
+                state.tile_scratch[0], state.phys_tile_buf[0],
+                /*record_shifts=*/true, /*allow_parallel=*/true);
+            symmetrix::spatial_tiles::expand_spatial_tile_graph_alchemical(
+                state.phys_tile_buf[0], alchemical_desc, tile);
+        } else {
+            symmetrix::spatial_tiles::build_spatial_tile_graph(
+                state.cell_list, owned_slice, num_interactions,
+                state.tile_scratch[0], tile, /*record_shifts=*/true,
+                /*allow_parallel=*/true);
+        }
 
         max_owned = static_cast<std::size_t>(tile.num_owned);
         max_active = static_cast<std::size_t>(tile.num_active);
@@ -1875,6 +2464,7 @@ MACEKokkos<Precision>::compute_tile_v4_foundation_pipeline_evaluation(
         // Commit exact Verlet-skin cache metadata.
         auto& c = state.single_tile_cache;
         c.valid = true;
+        c.alchemical_active = alchemical_active;
         c.num_atoms = num_atoms;
         c.num_interactions = num_interactions;
         c.skin = skin;
@@ -1888,6 +2478,22 @@ MACEKokkos<Precision>::compute_tile_v4_foundation_pipeline_evaluation(
             c.ref_pbc[i] = (pbc[i] != 0) ? 1 : 0;
         c.ref_positions.assign(positions.begin(), positions.end());
         c.ref_types.assign(node_types_in.begin(), node_types_in.end());
+        if (alchemical_active) {
+            c.ref_atom_virtual_offsets.assign(
+                options.atom_virtual_offsets.begin(),
+                options.atom_virtual_offsets.end());
+            c.ref_virtual_types.assign(
+                options.virtual_types.begin(), options.virtual_types.end());
+            c.ref_virtual_slots.assign(
+                options.virtual_slots.begin(), options.virtual_slots.end());
+            c.ref_slot_weights.assign(
+                options.slot_weights.begin(), options.slot_weights.end());
+        } else {
+            c.ref_atom_virtual_offsets.clear();
+            c.ref_virtual_types.clear();
+            c.ref_virtual_slots.clear();
+            c.ref_slot_weights.clear();
+        }
         c.row_group_offsets = tile.row_group_offsets;
         c.row_group_types = tile.row_group_types;
         c.tile_node_types = tile.node_types;
@@ -1909,10 +2515,20 @@ MACEKokkos<Precision>::compute_tile_v4_foundation_pipeline_evaluation(
             const std::span<const int> owned_slice(
                 state.partition.ordered_atoms.data() + begin, end - begin);
             const std::size_t buf_slot = idx & 1u;
-            symmetrix::spatial_tiles::build_spatial_tile_graph(
-                state.cell_list, owned_slice, num_interactions,
-                state.tile_scratch[buf_slot], state.tile_buf[buf_slot],
-                /*record_shifts=*/false, allow_par);
+            if (alchemical_active) {
+                symmetrix::spatial_tiles::build_spatial_tile_graph(
+                    state.cell_list, owned_slice, num_interactions,
+                    state.tile_scratch[buf_slot], state.phys_tile_buf[buf_slot],
+                    /*record_shifts=*/false, allow_par);
+                symmetrix::spatial_tiles::expand_spatial_tile_graph_alchemical(
+                    state.phys_tile_buf[buf_slot], alchemical_desc,
+                    state.tile_buf[buf_slot]);
+            } else {
+                symmetrix::spatial_tiles::build_spatial_tile_graph(
+                    state.cell_list, owned_slice, num_interactions,
+                    state.tile_scratch[buf_slot], state.tile_buf[buf_slot],
+                    /*record_shifts=*/false, allow_par);
+            }
         };
 
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
@@ -1973,7 +2589,7 @@ MACEKokkos<Precision>::compute_tile_v4_foundation_pipeline_evaluation(
 #endif
     }
 
-    // Single-fence pinned D2H readback of all three outputs.
+    // Single-fence pinned D2H readback of all outputs.
     ensure_pinned_storage(
         state.pin_out_energies, num_atoms, false, "tile_v4 pin out energies");
     ensure_pinned_storage(
@@ -1989,6 +2605,29 @@ MACEKokkos<Precision>::compute_tile_v4_foundation_pipeline_evaluation(
     Kokkos::deep_copy(execution_space, out_e_host, global_node_energies);
     Kokkos::deep_copy(execution_space, out_f_host, global_atom_forces);
     Kokkos::deep_copy(execution_space, out_s_host, global_stress);
+    Kokkos::View<double*, Kokkos::SharedHostPinnedSpace> out_field_host;
+    Kokkos::View<double*, Kokkos::SharedHostPinnedSpace> out_becs_host;
+    if (field_coupling) {
+        ensure_pinned_storage(
+            state.pin_out_field_adj, 21, false, "tile_v4 pin out field adj");
+        out_field_host = Kokkos::subview(
+            state.pin_out_field_adj, Kokkos::make_pair(std::size_t(0), std::size_t(21)));
+        Kokkos::deep_copy(execution_space, out_field_host, global_field_adj);
+        // Publish the completed global base field adjoint into the non-aliasing
+        // electric_field_adj view before the single completion fence.
+        Kokkos::deep_copy(
+            execution_space,
+            electric_field_adj,
+            Kokkos::subview(
+                global_field_adj, Kokkos::make_pair(std::size_t(0), std::size_t(3))));
+        if (compute_becs) {
+            ensure_pinned_storage(
+                state.pin_out_becs, 9 * num_atoms, false, "tile_v4 pin out becs");
+            out_becs_host = Kokkos::subview(
+                state.pin_out_becs, Kokkos::make_pair(std::size_t(0), 9 * num_atoms));
+            Kokkos::deep_copy(execution_space, out_becs_host, global_becs);
+        }
+    }
     execution_space.fence("tile-v4 evaluation complete");
     state.clear_pending_events();
 
@@ -2005,17 +2644,57 @@ MACEKokkos<Precision>::compute_tile_v4_foundation_pipeline_evaluation(
     tile_v4_last_max_tile_feature_nodes = max_features;
     tile_v4_last_max_tile_edges = max_edges;
     tile_v4_last_workspace_peak_bytes = peak_workspace;
+    std::size_t extra_persistent_doubles = 0;
+    if (field_coupling) {
+        extra_persistent_doubles += 42u;
+        if (compute_becs)
+            extra_persistent_doubles += 9u * num_atoms;
+    }
     tile_v4_last_persistent_bytes = checked_tile_v4_add(
         checked_tile_v4_add(
             state.cell_list.persistent_bytes(),
             state.tile_scratch[0].bytes()),
-        checked_tile_v4_mul(4u * num_atoms + 9u, sizeof(double)));
+        checked_tile_v4_mul(
+            4u * num_atoms + 9u + extra_persistent_doubles, sizeof(double)));
     foundation_pipeline_workspace_bytes = peak_workspace;
 
     FoundationPipelineReducedResult result;
     result.node_energies.assign(out_e_host.data(), out_e_host.data() + num_atoms);
     result.atom_forces.assign(out_f_host.data(), out_f_host.data() + 3 * num_atoms);
     result.stress.assign(out_s_host.data(), out_s_host.data() + 9);
+    if (field_coupling) {
+        result.electric_field_adj.assign(
+            out_field_host.data(), out_field_host.data() + 3);
+        result.polarization.resize(3);
+        for (int c = 0; c < 3; ++c) {
+            result.polarization[static_cast<std::size_t>(c)] =
+                -result.electric_field_adj[static_cast<std::size_t>(c)]
+                / resolved_field_volume;
+        }
+        if (compute_polarizability) {
+            result.polarizability.resize(9);
+            const double denom =
+                2.0 * options.response_field_step * options.eps0 * resolved_field_volume;
+            for (int axis = 0; axis < 3; ++axis) {
+                const std::size_t plus_base =
+                    3u * static_cast<std::size_t>(1 + 2 * axis);
+                const std::size_t minus_base =
+                    3u * static_cast<std::size_t>(2 + 2 * axis);
+                for (int comp = 0; comp < 3; ++comp) {
+                    const double adj_plus =
+                        out_field_host(plus_base + static_cast<std::size_t>(comp));
+                    const double adj_minus =
+                        out_field_host(minus_base + static_cast<std::size_t>(comp));
+                    result.polarizability[static_cast<std::size_t>(3 * comp + axis)] =
+                        -(adj_plus - adj_minus) / denom;
+                }
+            }
+        }
+        if (compute_becs) {
+            result.becs.assign(
+                out_becs_host.data(), out_becs_host.data() + 9 * num_atoms);
+        }
+    }
     return result;
 }
 
@@ -2832,9 +3511,9 @@ template bool MACEKokkos<double>::maybe_reset_tile_v4_workspace(std::int64_t, st
 template void MACEKokkos<float>::set_tile_v4_options(bool, std::int64_t, std::size_t);
 template void MACEKokkos<double>::set_tile_v4_options(bool, std::int64_t, std::size_t);
 template void MACEKokkos<float>::validate_tile_v4_admission(
-    bool, double, std::span<const int>) const;
+    bool, double, std::span<const int>, bool) const;
 template void MACEKokkos<double>::validate_tile_v4_admission(
-    bool, double, std::span<const int>) const;
+    bool, double, std::span<const int>, bool) const;
 template void MACEKokkos<float>::reset_foundation_workspace_for_tile_v4();
 template void MACEKokkos<double>::reset_foundation_workspace_for_tile_v4();
 template std::pair<std::size_t, std::size_t>
@@ -2866,17 +3545,27 @@ template void MACEKokkos<double>::begin_tile_v4_tile_cursor(
 template void MACEKokkos<float>::run_tile_v4_tile_transitions(
     symmetrix::foundation_pipeline::FoundationPipelineCursor<float>&,
     std::initializer_list<std::string_view>, bool, int, int,
-    const std::vector<std::int32_t>&);
+    const std::vector<std::int32_t>&, Kokkos::View<const double*>);
 template void MACEKokkos<double>::run_tile_v4_tile_transitions(
     symmetrix::foundation_pipeline::FoundationPipelineCursor<double>&,
     std::initializer_list<std::string_view>, bool, int, int,
-    const std::vector<std::int32_t>&);
+    const std::vector<std::int32_t>&, Kokkos::View<const double*>);
+template void MACEKokkos<float>::apply_tile_v4_density_coordinate_reverse(
+    int, int, bool, bool);
+template void MACEKokkos<double>::apply_tile_v4_density_coordinate_reverse(
+    int, int, bool, bool);
 template void MACEKokkos<float>::fold_tile_v4_tile_outputs(
     int, int, int, bool, bool, double, Kokkos::View<const int*>,
     Kokkos::View<double*>, Kokkos::View<double*>);
 template void MACEKokkos<double>::fold_tile_v4_tile_outputs(
     int, int, int, bool, bool, double, Kokkos::View<const int*>,
     Kokkos::View<double*>, Kokkos::View<double*>);
+template void MACEKokkos<float>::fold_tile_v4_tile_becs(
+    int, int, int, bool, bool, int, double, Kokkos::View<const int*>,
+    Kokkos::View<double*>);
+template void MACEKokkos<double>::fold_tile_v4_tile_becs(
+    int, int, int, bool, bool, int, double, Kokkos::View<const int*>,
+    Kokkos::View<double*>);
 template std::map<std::string, std::string>
 MACEKokkos<float>::tile_v4_report() const;
 template std::map<std::string, std::string>
@@ -2884,11 +3573,13 @@ MACEKokkos<double>::tile_v4_report() const;
 template symmetrix::foundation_pipeline::FoundationPipelineReducedResult
 MACEKokkos<float>::compute_tile_v4_foundation_pipeline_evaluation(
     std::span<const double>, std::span<const int>, std::span<const double>,
-    std::span<const int>, std::int64_t, double, std::size_t);
+    std::span<const int>, std::int64_t, double, std::size_t,
+    const MACEKokkos<float>::TileV4EvaluationOptions&);
 template symmetrix::foundation_pipeline::FoundationPipelineReducedResult
 MACEKokkos<double>::compute_tile_v4_foundation_pipeline_evaluation(
     std::span<const double>, std::span<const int>, std::span<const double>,
-    std::span<const int>, std::int64_t, double, std::size_t);
+    std::span<const int>, std::int64_t, double, std::size_t,
+    const MACEKokkos<double>::TileV4EvaluationOptions&);
 template symmetrix::foundation_pipeline::FoundationPipelineReducedResult
 MACELESKokkos<float>::compute_tile_v4_les_evaluation(
     std::span<const double>, std::span<const int>, std::span<const double>,

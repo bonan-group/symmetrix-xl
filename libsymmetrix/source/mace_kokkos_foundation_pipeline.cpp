@@ -4615,7 +4615,9 @@ void MACEKokkos<Precision>::run_foundation_pipeline_zbl_tile(
                     static_cast<std::size_t>(tile.row_begin),
                     static_cast<std::size_t>(
                         tile.row_begin+tile.row_count))),
-            execution_prepared_node_types, atomic_numbers,
+            execution_prepared_node_types,
+            execution_prepared_feature_types,
+            atomic_numbers,
             tile_offsets,
             Kokkos::subview(foundation_pipeline_active_neigh_indices,
                 Kokkos::make_pair(

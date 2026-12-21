@@ -280,13 +280,18 @@ execution engine:
   Kokkos staged bundles (host `.so`, CUDA NVRTC, HIP hipRTC) with segmented
   species-sorted prefix windowing, single-pass short-range forward+reverse
   tiles with intra-tile adjoint reuse (`reuse-adjoints-v1` on standard
-  `MACE`), persistent high-water tile workspaces with pinned H2D overlap, and
-  single-tile Verlet-skin geometry refresh. Pairwise Born effective charge
+  `MACE`, `MACEField`, and two-layer alchemical), in-tile central field
+  differences for `MACEField` `polarizability` and `becs`, lazy per-tile
+  virtual expansion for two-layer alchemical message mixing
+  (`AlchemicalConfig` and `ElementMixture`, including `MACEField` +
+  alchemical), persistent high-water tile workspaces with pinned H2D overlap,
+  and single-tile Verlet-skin geometry refresh. Pairwise Born effective charge
   ($\mathbf{Z}^*_{\text{pair}}$) contractions and multi-GPU NCCL tile
   distribution are not part of `tile-v4`.
-- **Plan IDs**: `foundation-pipeline-v4-tiled` (MH-0 `MACE` 1L/2L and
-  `MACELES` 2L), `mh1-pipeline-v4-tiled` (`MACE_Nonlinear`), and
-  `polar-pipeline-v4-tiled` (`MACE_Polar` S/M/L).
+- **Plan IDs**: `foundation-pipeline-v4-tiled` (MH-0 `MACE` 1L/2L,
+  `MACEField` 2L, two-layer alchemical `MACE`/`MACEField`, and `MACELES` 2L),
+  `mh1-pipeline-v4-tiled` (`MACE_Nonlinear`), and `polar-pipeline-v4-tiled`
+  (`MACE_Polar` S/M/L).
 
 On staged `MACE_Nonlinear` and `MACE_Polar`, `use_tiled_execution=True` selects the native
 MH1 node grid (`tile_mode="tiled"`). Pass `execution_staged={"tile_rows": 128}` to pin a row

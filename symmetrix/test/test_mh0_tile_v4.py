@@ -836,11 +836,11 @@ def test_tile_v4_then_untiled_on_same_evaluator_keeps_parity(two_layer_model_pat
 def test_tile_v4_fail_closed_refusals(
     two_layer_model_path, two_layer_les_model_path, two_layer_field_model_path
 ):
-    # MACEField refuses tile_mode='tile-v4'
-    with pytest.raises((ValueError, PolicyAdmissionError), match="tile-v4"):
+    # MACEField refuses FP64 on tile_mode='tile-v4'
+    with pytest.raises((ValueError, PolicyAdmissionError)):
         Symmetrix(
             str(two_layer_field_model_path),
-            dtype="float32",
+            dtype="float64",
             execution_pipeline="staged",
             execution_staged={"tile_mode": "tile-v4"},
         )

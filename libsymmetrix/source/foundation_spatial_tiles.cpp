@@ -1366,6 +1366,264 @@ void build_spatial_tile_graph(
             std::fill(out_rec + begin, out_rec + end, r);
         }
     }
+    out.node_weights.clear();
+    out.edge_weights.clear();
+}
+
+void expand_spatial_tile_graph_alchemical(
+    const SpatialTileGraph& phys,
+    const TileAlchemicalDescriptor& descriptor,
+    SpatialTileGraph& out)
+{
+    if (!descriptor.active())
+        throw std::invalid_argument(
+            "expand_spatial_tile_graph_alchemical requires an active descriptor.");
+
+    const int num_layers = phys.num_layers;
+    out.num_layers = num_layers;
+    out.num_owned = 0;
+    out.num_active = 0;
+    out.num_features = 0;
+    out.num_owned_edges = 0;
+    out.num_total_edges = 0;
+    out.has_shifts = phys.has_shifts;
+    out.shell_offsets.fill(0);
+    out.layer_active_nodes.fill(0);
+    out.layer_edge_counts.fill(0);
+    out.local_to_global.clear();
+    out.node_types.clear();
+    out.feature_types.clear();
+    out.row_group_offsets.clear();
+    out.row_group_types.clear();
+    out.num_neigh.clear();
+    out.first_neigh.clear();
+    out.neigh_indices.clear();
+    out.neigh_types.clear();
+    out.xyz.clear();
+    out.radii.clear();
+    out.edge_shifts.clear();
+    out.edge_receivers.clear();
+    out.node_weights.clear();
+    out.edge_weights.clear();
+
+    if (phys.num_features == 0 || num_layers <= 0)
+        return;
+
+    const int* const atom_offsets = descriptor.atom_virtual_offsets.data();
+    const int* const virt_types = descriptor.virtual_types.data();
+    const int* const virt_slots = descriptor.virtual_slots.data();
+    const double* const slot_weights = descriptor.slot_weights.data();
+
+    struct VirtualNodeEntry {
+        int phys_local;
+        int global_atom;
+        int species;
+        int slot;
+        int virtual_index;
+    };
+
+    std::vector<VirtualNodeEntry> entries;
+    entries.reserve(static_cast<std::size_t>(phys.num_features) * 2u);
+
+    int shell_begin = 0;
+    for (int s = 0; s <= num_layers; ++s) {
+        const int shell_end = phys.shell_offsets[static_cast<std::size_t>(s)];
+        const std::size_t entry_begin = entries.size();
+        for (int p = shell_begin; p < shell_end; ++p) {
+            const int g = phys.local_to_global[static_cast<std::size_t>(p)];
+            const int v_begin = atom_offsets[static_cast<std::size_t>(g)];
+            const int v_end = atom_offsets[static_cast<std::size_t>(g + 1)];
+            for (int v = v_begin; v < v_end; ++v) {
+                entries.push_back(VirtualNodeEntry{
+                    p,
+                    g,
+                    virt_types[static_cast<std::size_t>(v)],
+                    virt_slots[static_cast<std::size_t>(v)],
+                    v,
+                });
+            }
+        }
+        std::sort(
+            entries.begin() + static_cast<std::ptrdiff_t>(entry_begin),
+            entries.end(),
+            [](const VirtualNodeEntry& a, const VirtualNodeEntry& b) {
+                if (a.species != b.species)
+                    return a.species < b.species;
+                if (a.global_atom != b.global_atom)
+                    return a.global_atom < b.global_atom;
+                return a.virtual_index < b.virtual_index;
+            });
+        out.shell_offsets[static_cast<std::size_t>(s)] =
+            static_cast<int>(entries.size());
+        shell_begin = shell_end;
+    }
+
+    const int num_owned = out.shell_offsets[0];
+    const int num_active = out.shell_offsets[static_cast<std::size_t>(num_layers - 1)];
+    const int num_features = out.shell_offsets[static_cast<std::size_t>(num_layers)];
+    out.num_owned = num_owned;
+    out.num_active = num_active;
+    out.num_features = num_features;
+
+    out.local_to_global.resize(static_cast<std::size_t>(num_features));
+    out.feature_types.resize(static_cast<std::size_t>(num_features));
+    out.node_types.resize(static_cast<std::size_t>(num_active));
+    out.node_weights.resize(static_cast<std::size_t>(num_active));
+
+    // Build O(1) CSR lookup from physical local node p -> its virtual copies in out.
+    const std::size_t n_phys_feat = static_cast<std::size_t>(phys.num_features);
+    std::vector<int> phys_virt_counts(n_phys_feat, 0);
+    for (int v = 0; v < num_features; ++v) {
+        const auto& e = entries[static_cast<std::size_t>(v)];
+        out.local_to_global[static_cast<std::size_t>(v)] = e.global_atom;
+        out.feature_types[static_cast<std::size_t>(v)] = e.species;
+        if (v < num_active) {
+            out.node_types[static_cast<std::size_t>(v)] = e.species;
+            out.node_weights[static_cast<std::size_t>(v)] =
+                (e.slot < 0) ? 1.0 : slot_weights[static_cast<std::size_t>(e.slot)];
+        }
+        ++phys_virt_counts[static_cast<std::size_t>(e.phys_local)];
+    }
+    std::vector<int> phys_virt_offsets(n_phys_feat + 1u, 0);
+    for (std::size_t p = 0; p < n_phys_feat; ++p)
+        phys_virt_offsets[p + 1u] = phys_virt_offsets[p] + phys_virt_counts[p];
+    std::vector<int> phys_virt_cursors = phys_virt_offsets;
+    std::vector<int> phys_virt_local(static_cast<std::size_t>(num_features));
+    for (int v = 0; v < num_features; ++v) {
+        const int p = entries[static_cast<std::size_t>(v)].phys_local;
+        const int pos = phys_virt_cursors[static_cast<std::size_t>(p)]++;
+        phys_virt_local[static_cast<std::size_t>(pos)] = v;
+    }
+
+    // Build species row groups independently per active shell.
+    int seg_begin = 0;
+    for (int s = 0; s < num_layers; ++s) {
+        const int seg_end = out.shell_offsets[static_cast<std::size_t>(s)];
+        append_species_groups(
+            out.node_types, seg_begin, seg_end,
+            out.row_group_offsets, out.row_group_types);
+        seg_begin = seg_end;
+    }
+    out.row_group_offsets.push_back(num_active);
+
+    // Count virtual edges per active virtual receiver first so all output
+    // vectors allocate once at exact size.
+    out.num_neigh.resize(static_cast<std::size_t>(num_active), 0);
+    out.first_neigh.resize(static_cast<std::size_t>(num_active), 0);
+    std::size_t total_edges = 0;
+    std::array<std::size_t, SpatialTileGraph::kMaxLayers> cumulative_shell_edges{};
+    int cur_shell = 0;
+    for (int rec = 0; rec < num_active; ++rec) {
+        while (cur_shell < num_layers
+               && rec >= out.shell_offsets[static_cast<std::size_t>(cur_shell)]) {
+            cumulative_shell_edges[static_cast<std::size_t>(cur_shell)] = total_edges;
+            ++cur_shell;
+        }
+        const auto& rec_entry = entries[static_cast<std::size_t>(rec)];
+        const int p_rec = rec_entry.phys_local;
+        const int rec_slot = rec_entry.slot;
+        const int pe_begin = phys.first_neigh[static_cast<std::size_t>(p_rec)];
+        const int pe_end = pe_begin + phys.num_neigh[static_cast<std::size_t>(p_rec)];
+        int deg = 0;
+        for (int pe = pe_begin; pe < pe_end; ++pe) {
+            const int p_src = phys.neigh_indices[static_cast<std::size_t>(pe)];
+            const int sv_begin = phys_virt_offsets[static_cast<std::size_t>(p_src)];
+            const int sv_end = phys_virt_offsets[static_cast<std::size_t>(p_src) + 1u];
+            if (rec_slot < 0) {
+                deg += (sv_end - sv_begin);
+            } else {
+                for (int sv = sv_begin; sv < sv_end; ++sv) {
+                    const int out_src = phys_virt_local[static_cast<std::size_t>(sv)];
+                    const int src_slot = entries[static_cast<std::size_t>(out_src)].slot;
+                    if (src_slot < 0 || src_slot == rec_slot)
+                        ++deg;
+                }
+            }
+        }
+        out.first_neigh[static_cast<std::size_t>(rec)] = static_cast<int>(total_edges);
+        out.num_neigh[static_cast<std::size_t>(rec)] = deg;
+        total_edges += static_cast<std::size_t>(deg);
+    }
+    while (cur_shell < num_layers) {
+        cumulative_shell_edges[static_cast<std::size_t>(cur_shell)] = total_edges;
+        ++cur_shell;
+    }
+
+    if (total_edges > static_cast<std::size_t>(std::numeric_limits<int>::max()))
+        throw std::length_error(
+            "tile-v4 alchemical tile edge count exceeds 32-bit CSR indexing.");
+
+    out.num_owned_edges = static_cast<int>(cumulative_shell_edges[0]);
+    out.num_total_edges = static_cast<int>(total_edges);
+    for (int layer = 0; layer < num_layers; ++layer) {
+        const std::size_t max_shell = static_cast<std::size_t>(num_layers - 1 - layer);
+        out.layer_active_nodes[static_cast<std::size_t>(layer)] =
+            out.shell_offsets[max_shell];
+        out.layer_edge_counts[static_cast<std::size_t>(layer)] =
+            static_cast<int>(cumulative_shell_edges[max_shell]);
+    }
+
+    out.neigh_indices.resize(total_edges);
+    out.neigh_types.resize(total_edges);
+    out.xyz.resize(3 * total_edges);
+    out.radii.resize(total_edges);
+    out.edge_weights.resize(total_edges);
+    if (phys.has_shifts) {
+        out.edge_shifts.resize(3 * total_edges);
+        out.edge_receivers.resize(total_edges);
+    }
+
+    std::size_t edge_cursor = 0;
+    for (int rec = 0; rec < num_active; ++rec) {
+        const auto& rec_entry = entries[static_cast<std::size_t>(rec)];
+        const int p_rec = rec_entry.phys_local;
+        const int rec_slot = rec_entry.slot;
+        const int pe_begin = phys.first_neigh[static_cast<std::size_t>(p_rec)];
+        const int pe_end = pe_begin + phys.num_neigh[static_cast<std::size_t>(p_rec)];
+        for (int pe = pe_begin; pe < pe_end; ++pe) {
+            const int p_src = phys.neigh_indices[static_cast<std::size_t>(pe)];
+            const double dx = phys.xyz[3 * static_cast<std::size_t>(pe)];
+            const double dy = phys.xyz[3 * static_cast<std::size_t>(pe) + 1u];
+            const double dz = phys.xyz[3 * static_cast<std::size_t>(pe) + 2u];
+            const double r = phys.radii[static_cast<std::size_t>(pe)];
+            const int sx = phys.has_shifts
+                ? phys.edge_shifts[3 * static_cast<std::size_t>(pe)] : 0;
+            const int sy = phys.has_shifts
+                ? phys.edge_shifts[3 * static_cast<std::size_t>(pe) + 1u] : 0;
+            const int sz = phys.has_shifts
+                ? phys.edge_shifts[3 * static_cast<std::size_t>(pe) + 2u] : 0;
+
+            const int sv_begin = phys_virt_offsets[static_cast<std::size_t>(p_src)];
+            const int sv_end = phys_virt_offsets[static_cast<std::size_t>(p_src) + 1u];
+            for (int sv = sv_begin; sv < sv_end; ++sv) {
+                const int out_src = phys_virt_local[static_cast<std::size_t>(sv)];
+                const auto& src_entry = entries[static_cast<std::size_t>(out_src)];
+                const int src_slot = src_entry.slot;
+                double ew = 1.0;
+                if (rec_slot < 0) {
+                    if (src_slot >= 0)
+                        ew = slot_weights[static_cast<std::size_t>(src_slot)];
+                } else {
+                    if (src_slot >= 0 && src_slot != rec_slot)
+                        continue;
+                }
+                out.neigh_indices[edge_cursor] = out_src;
+                out.neigh_types[edge_cursor] = src_entry.species;
+                out.xyz[3 * edge_cursor] = dx;
+                out.xyz[3 * edge_cursor + 1u] = dy;
+                out.xyz[3 * edge_cursor + 2u] = dz;
+                out.radii[edge_cursor] = r;
+                out.edge_weights[edge_cursor] = ew;
+                if (phys.has_shifts) {
+                    out.edge_shifts[3 * edge_cursor] = sx;
+                    out.edge_shifts[3 * edge_cursor + 1u] = sy;
+                    out.edge_shifts[3 * edge_cursor + 2u] = sz;
+                    out.edge_receivers[edge_cursor] = rec;
+                }
+                ++edge_cursor;
+            }
+        }
+    }
 }
 
 } // namespace symmetrix::spatial_tiles

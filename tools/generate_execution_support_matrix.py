@@ -1259,7 +1259,9 @@ def render_matrix(entries: Sequence | None = None) -> str:
             '`execution_staged={"tile_mode": "tile-v4"}` (optionally with '
             "`tile_atoms` or `memory_budget_bytes`) selects memory-bounded "
             "spatial-tile streaming (`foundation-pipeline-v4-tiled` for "
-            "1L/2L field-free standard `MACE` and 2L `MACELES`, "
+            "1L/2L `MACE`, 2L `MACEField` with in-tile response differences, "
+            "2L alchemical `MACE`/`MACEField` with lazy per-tile virtual "
+            "expansion, and 2L `MACELES`, "
             "`mh1-pipeline-v4-tiled` for `MACE_Nonlinear`, and "
             "`polar-pipeline-v4-tiled` for `MACE_Polar` S/M/L). `tile-v4` "
             "adapts the Morton-ordered T-shell halo tiling and "

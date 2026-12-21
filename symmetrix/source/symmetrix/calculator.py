@@ -48,6 +48,7 @@ from .staged_options import (
 )
 from .staged_session import StagedSession
 from .mace_alchemical import (
+    build_alchemical_tile_descriptors,
     expand_alchemical_topology,
     normalize_alchemical,
     resolve_alchemical_config,
@@ -3186,19 +3187,23 @@ class Symmetrix(Calculator):
                     "tile_mode='tile-v4': tile force folds accumulate "
                     "through atomics."
                 )
-            if self.alchemical is not None:
+            has_field = bool(model_data.get("has_field_coupling", False))
+            num_interactions = model_data.get("num_interactions", 2)
+            if family not in ("MACE", "MACEField", "MACELES"):
                 raise PolicyAdmissionError(
-                    "tile_mode='tile-v4' does not support alchemical "
-                    "weight-mixing evaluations."
+                    "tile_mode='tile-v4' serves MACE (1- or 2-layer), "
+                    "MACEField (2-layer), and MACELES (2-layer) models only."
                 )
-            if family not in ("MACE", "MACELES") or model_data.get(
-                "has_field_coupling", False
+            if (has_field or family == "MACEField") and (
+                not has_field
+                or family not in ("MACE", "MACEField")
+                or num_interactions != 2
+                or model_data.get("h1_affine_mode") != "pre_linear_up"
             ):
                 raise PolicyAdmissionError(
-                    "tile_mode='tile-v4' serves field-free MACE "
-                    "(1- or 2-layer) and MACELES (2-layer) models only."
+                    "tile_mode='tile-v4' MACEField requires a two-layer "
+                    "pre-linear-up field-coupled model."
                 )
-            num_interactions = model_data.get("num_interactions", 2)
             if family == "MACE" and num_interactions not in (1, 2):
                 raise PolicyAdmissionError(
                     "tile_mode='tile-v4' serves one- and two-layer MACE " "models only."
@@ -3207,6 +3212,21 @@ class Symmetrix(Calculator):
                 raise PolicyAdmissionError(
                     "tile_mode='tile-v4' requires a two-layer MACELES model."
                 )
+            if self.alchemical is not None:
+                if (
+                    family not in ("MACE", "MACEField")
+                    or num_interactions != 2
+                    or model_data.get("single_layer_readout", False)
+                    or model_data.get("first_interaction_residual", False)
+                    or (
+                        not has_field
+                        and model_data.get("h1_affine_mode") == "pre_linear_up"
+                    )
+                ):
+                    raise PolicyAdmissionError(
+                        "tile_mode='tile-v4' alchemical weight mixing serves "
+                        "two-layer MACE and MACEField models only."
+                    )
             if family == "MACELES":
                 if self._execution_mh0_state_policy_explicit and (
                     self.execution_mh0_state_policy != "full-retention-v1"
@@ -8530,11 +8550,69 @@ class Symmetrix(Calculator):
         return positions, node_types, cell, pbc, eval_volume
 
     def _calculate_staged_tile_v4(self, atoms, properties):
-        """Evaluate 1- or 2-layer standard MACE via tile-v4 spatial-tile streaming."""
+        """Evaluate MH0 (standard MACE, MACEField, alchemical) via tile-v4."""
 
-        positions, node_types, cell, pbc, eval_volume = self._tile_v4_inputs(
-            atoms, properties
-        )
+        alchemical_kwargs = {}
+        alchemical_desc = None
+        if self.alchemical is not None:
+            (
+                atom_virtual_offsets,
+                virtual_types,
+                virtual_slots,
+                slot_weights,
+            ) = build_alchemical_tile_descriptors(
+                atoms, self.alchemical, self.evaluator.atomic_numbers
+            )
+            alchemical_desc = (
+                atom_virtual_offsets,
+                virtual_types,
+                virtual_slots,
+                slot_weights,
+            )
+            alchemical_kwargs = {
+                "atom_virtual_offsets": atom_virtual_offsets,
+                "virtual_types": virtual_types,
+                "virtual_slots": virtual_slots,
+                "slot_weights": slot_weights,
+            }
+            positions = np.ascontiguousarray(atoms.positions, dtype=np.float64).reshape(
+                -1
+            )
+            cell = np.ascontiguousarray(atoms.cell.array, dtype=np.float64).reshape(-1)
+            pbc = np.ascontiguousarray(atoms.pbc, dtype=np.int32).reshape(-1)
+            if atoms.cell.rank == 3:
+                eval_volume = float(atoms.get_volume())
+            elif "stress" in properties:
+                eval_volume = float(_mace_stress_volume(atoms, self.cutoff))
+            else:
+                eval_volume = 0.0
+            if len(atoms) == 0:
+                node_types = np.empty(0, dtype=np.int32)
+            else:
+                node_types = np.ascontiguousarray(
+                    virtual_types[atom_virtual_offsets[:-1]], dtype=np.int32
+                )
+        else:
+            positions, node_types, cell, pbc, eval_volume = self._tile_v4_inputs(
+                atoms, properties
+            )
+        field_coupling = self._has_native_field_coupling()
+        electric_field = None
+        field_volume = 0.0
+        compute_polarizability = False
+        compute_becs = False
+        if field_coupling:
+            electric_field = np.ascontiguousarray(
+                self._resolve_electric_field(atoms), dtype=np.float64
+            ).reshape(3)
+            if atoms.cell.rank == 3:
+                raw_volume = float(atoms.get_volume())
+                field_volume = raw_volume if raw_volume > 0.0 else 1.0
+            else:
+                field_volume = 1.0
+            compute_polarizability = "polarizability" in properties
+            compute_becs = "becs" in properties
+
         reduced = dict(
             symmetrix.compute_tile_v4_foundation_pipeline_evaluation(
                 self.evaluator,
@@ -8545,6 +8623,13 @@ class Symmetrix(Calculator):
                 self.execution_tile_atoms,
                 eval_volume,
                 self.execution_memory_budget_bytes,
+                electric_field=electric_field,
+                field_volume=field_volume,
+                compute_polarizability=compute_polarizability,
+                compute_becs=compute_becs,
+                response_field_step=float(_STAGED_RESPONSE_FIELD_STEP),
+                eps0=float(self._macefield_eps0),
+                **alchemical_kwargs,
             )
         )
         node_energies = np.asarray(reduced["node_energies"], dtype=np.float64)
@@ -8558,6 +8643,49 @@ class Symmetrix(Calculator):
             "energies": node_energies,
             "forces": atom_forces,
         }
+        if field_coupling:
+            atomic_energies = np.asarray(self.evaluator.atomic_energies, dtype=float)
+            if alchemical_desc is not None:
+                (
+                    atom_virtual_offsets,
+                    virtual_types,
+                    virtual_slots,
+                    slot_weights,
+                ) = alchemical_desc
+                if len(atoms) == 0:
+                    reference_energies = np.empty(0, dtype=np.float64)
+                else:
+                    if slot_weights.size > 0:
+                        safe_slots = np.maximum(virtual_slots, 0)
+                        node_weights_virt = np.where(
+                            virtual_slots < 0, 1.0, slot_weights[safe_slots]
+                        )
+                    else:
+                        node_weights_virt = np.ones(
+                            virtual_types.size, dtype=np.float64
+                        )
+                    reference_energies = np.add.reduceat(
+                        node_weights_virt * atomic_energies[virtual_types],
+                        atom_virtual_offsets[:-1],
+                    )
+            else:
+                reference_energies = atomic_energies[node_types]
+            results["node_energy"] = node_energies - reference_energies
+            if "polarization" in properties:
+                results["polarization"] = np.asarray(
+                    reduced["polarization"], dtype=np.float64
+                ).reshape(3)
+            if compute_polarizability:
+                results["polarizability"] = np.asarray(
+                    reduced["polarizability"], dtype=np.float64
+                ).reshape(9)
+            if compute_becs:
+                results["becs"] = np.asarray(reduced["becs"], dtype=np.float64).reshape(
+                    (len(atoms), 9)
+                )
+            self._macefield_electric_field = np.array(electric_field, copy=True)
+        if self.alchemical is not None:
+            self._alchemical_evaluated_version = self.alchemical.version
         if "stress" in properties:
             stress_tensor = np.asarray(reduced["stress"], dtype=np.float64).reshape(
                 (3, 3)

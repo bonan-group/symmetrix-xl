@@ -44,6 +44,8 @@ struct FoundationPipelineReducedResult {
     std::vector<double> stress;
     std::vector<double> electric_field_adj;
     std::vector<double> polarization;
+    std::vector<double> polarizability;
+    std::vector<double> becs;
 };
 
 struct FoundationPipelineSegmentedResult {
