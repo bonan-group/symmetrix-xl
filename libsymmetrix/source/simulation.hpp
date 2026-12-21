@@ -34,15 +34,23 @@ class Session {
     int systems, nodes;
     Real reference, basis;
     Int owner, dirty, builds, counts, starts;
+    bool evaluated = false;
+    bool failed = false;
+    void set_geometry(const Values &, const Values &);
 
   public:
     void rebuild();
     Session(MACEKokkos<float> &, const std::vector<int> &types,
             const std::vector<std::int64_t> &offsets, const std::vector<std::int64_t> &ids,
-            const Snapshot &, double skin);
+            const Snapshot &, double skin, bool evaluate_initial = true);
     ~Session();
     void evaluate();
     void geometry(const Values &, const Values &);
+    std::pair<int, int> dlpack_device() const;
+    template <typename T>
+    void evaluate_positions(const T *positions, T *energies, T *forces);
+    int num_nodes() const { return nodes; }
+    int num_systems() const { return systems; }
     Snapshot snapshot() const;
     void advance(Protocol, int steps, bool begin);
 };

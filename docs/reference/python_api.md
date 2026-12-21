@@ -668,6 +668,87 @@ declares no plan candidate space reports the single implementation it selected
 as its one implicit candidate, so the report is never an empty plan.
 
 
+### In-flight fixed-cell relaxation with TorchSim
+
+Install the optional `torch-sim-atomistic==0.7.0` package alongside
+Symmetrix-XL. On CUDA, use a CUDA-enabled PyTorch installation with the same
+visible device as the selected Symmetrix backend. Select
+`SYMMETRIX_BACKEND=cuda13-sm120` (for example, on an RTX 5090) or
+`SYMMETRIX_BACKEND=cpu` before starting Python.
+
+`symmetrix.torchsim` provides an adapter for standard staged MH-0 models and
+an in-flight scheduler for independent fixed-cell FIRE relaxations. Supply
+nonempty, unconstrained, fully periodic cells and an MH-0 model JSON.
+
+```python
+from ase.io import read, write
+from symmetrix.torchsim import TorchSimModel, relax
+
+cells = read("input.extxyz", index=":")
+with TorchSimModel("model.json", cells, skin=0.5) as model:
+    relaxed = relax(
+        model, cells, fmax=0.05, steps=200, max_active=32, max_atoms=3200
+    )
+write("relaxed.extxyz", relaxed)
+```
+
+The scheduler initializes an active batch, completes trajectories whose
+maximum atomic force is below `fmax` (eV/Å) or whose individual `steps` limit
+has been reached, and refills vacancies from the queue. Surviving trajectories
+retain their FIRE velocities, adaptive timestep and mixing state when the
+batch membership changes. `max_active` bounds the number of systems and
+`max_atoms` optionally bounds their combined atom count. Choose these limits
+for your workload and available memory. Systems may have different atom
+counts, compositions and fixed cells. Each system must fit the atom budget
+on its own. A final singleton can run through the same interface. The result
+is a list of ASE snapshots in input order with single-point energies and forces, plus the `input_index`, `steps`,
+`max_force` and `converged` fields in `Atoms.info`. `steps=0` evaluates initial
+configurations only.
+
+By default the adapter uses the native fixed-cell simulation evaluator and
+the same device for TorchSim. On CPU or CUDA, the tensor bridge copies
+packed positions and energy/force results between PyTorch-owned tensors and
+the native evaluator in their shared memory space. The CUDA path keeps FIRE
+state and those arrays on the device, with a full-device PyTorch
+synchronization before native work and a native execution-space fence before
+returning results.
+TorchSim uses FP64 optimizer state by default, while the staged MH-0
+potential evaluates in FP32. Set `bridge="host"` for the ASE/NumPy staging
+route if you need to compare the two bridges.
+
+Python manages the queue, reads trajectory identities, layout-validation
+status and per-system convergence data, and creates the final ASE snapshots.
+Initial structures and fixed-cell metadata come from the host. A change in
+batch membership prepares a fresh native packing with the retained model
+evaluator and stable trajectory IDs, rebuilding the active neighbor graphs.
+Within an unchanged packing, native
+skin checks and neighbor-list rebuilds follow the evolving positions, with
+synchronized scalar status and edge-count reductions. The optimizer supplies current coordinates on the device after a repack. The
+host bridge uses ASE/NumPy copies for each potential call (and the ordinary
+calculator for singleton calls). The current adapter provides energy
+and forces for fixed-cell FIRE. The native evaluator also computes stress
+internally. Stress-dependent optimization and variable cell filters require
+a TorchSim model that returns stress.
+
+The underlying `symmetrix.simulation.SimulationBatch` also exposes a
+synchronous tensor interface for custom fixed-cell drivers:
+
+- `tensor_device` gives the native device string for creating tensors.
+- `evaluate_tensors(positions)` accepts a contiguous floating-point PyTorch
+  tensor of shape `(total_atoms, 3)` in the declared system and atom order.
+  Use `torch.float32` or `torch.float64`, on the exact native device, with
+  gradients disabled. It returns independent PyTorch energy and force
+  tensors of shapes `(systems,)` and `(total_atoms, 3)` in the input dtype.
+  DLPack exchanges ownership-safe tensor descriptors during the synchronized
+  native call. The returned arrays can outlive subsequent batch evaluations.
+- `repack(structures, ids=ids)` changes the packing and invalidates the graph,
+  retaining the loaded evaluator. Supply unique nonnegative integer IDs and
+  pass the current coordinates to the next tensor evaluation. After a failed
+  native graph preparation or stage, repack before retrying.
+
+Use a model or batch instance exclusively within one driver at a time, on
+the thread that created it.
+
 ### Radial table caching
 
 MH0 compact radial and MH1 pair-spline evaluators retain prepared element-pair
