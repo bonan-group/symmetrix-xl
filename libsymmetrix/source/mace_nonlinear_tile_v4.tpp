@@ -1441,7 +1441,9 @@ MaceBackboneKokkosT<Precision>::compute_mh1_tile_v4_evaluation(
         mh1_walk_plan_ = std::make_shared<Mh1PipelineWalkPlan>();
     mh1_walk_plan_->topology_reused = false;
     mh1_walk_plan_->derived_graph_valid = false;
-    prepare_mh1_pipeline_walk_plan(global_types_view, global_types_view);
+    nlohmann::json walk_plan_scratch;
+    prepare_mh1_pipeline_walk_plan(
+        global_types_view, global_types_view, walk_plan_scratch);
 
     // 2. Build O(N) spatial cell list & plan tile size B.
     build_spatial_cell_list_into(
@@ -1706,7 +1708,9 @@ MaceBackboneKokkosT<Precision>::compute_mh1_tile_v4_with_barrier(
         mh1_walk_plan_ = std::make_shared<Mh1PipelineWalkPlan>();
     mh1_walk_plan_->topology_reused = false;
     mh1_walk_plan_->derived_graph_valid = false;
-    prepare_mh1_pipeline_walk_plan(global_types_view, global_types_view);
+    nlohmann::json walk_plan_scratch;
+    prepare_mh1_pipeline_walk_plan(
+        global_types_view, global_types_view, walk_plan_scratch);
 
     // 2. Build O(N) spatial cell list & plan tile size B.
     build_spatial_cell_list_into(
@@ -1755,7 +1759,9 @@ MaceBackboneKokkosT<Precision>::compute_mh1_tile_v4_with_barrier(
         }
         global_feature_views[l] = Kokkos::subview(
             storage, Kokkos::make_pair(std::size_t(0), num_owned), Kokkos::ALL);
-        const_feature_views[l] = global_feature_views[l];
+        const_feature_views[l] =
+            Kokkos::View<const Precision**, Kokkos::LayoutRight>(
+                global_feature_views[l]);
     }
 
     Kokkos::View<double*> global_atom_forces;

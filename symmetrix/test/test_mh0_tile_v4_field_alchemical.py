@@ -427,7 +427,8 @@ def test_macefield_tile_v4_field_mutation_and_cache(
         act2 = _eval_calc(v4_calc, atoms, FIELD_PROPERTIES)
         _assert_field_match(act2, ref2, label=f"field-mut-2-B{tile_atoms}")
         np.testing.assert_allclose(v4_calc._macefield_electric_field, field2)
-        assert not np.array_equal(act1["polarization"], act2["polarization"])
+        assert not np.array_equal(act1["forces"], act2["forces"])
+        assert act1["energy"] != act2["energy"]
 
         # Small coordinate displacement within Verlet skin -> single-tile cache hit.
         atoms_moved = atoms.copy()
