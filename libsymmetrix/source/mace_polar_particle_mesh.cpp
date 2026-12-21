@@ -891,7 +891,7 @@ PolarParticleMeshWorkspaceT<Precision>::forward_impl(
                         output_features(node, feature_offset + width) -=
                             static_cast<Precision>(scalar_self)
                             * sources(node, source_offset);
-                        if (receiver_components == 4) {
+                        if (receiver_components == 4 && source_components == 4) {
                             for (int component = 0; component < 3; ++component) {
                                 const std::int64_t feature = widths
                                     + width * 3 + component;
@@ -1014,7 +1014,7 @@ PolarParticleMeshWorkspaceT<Precision>::forward_impl(
                         double vector = static_cast<double>(host_features(
                             node * layout_.transform_lanes
                             + feature_offset + feature));
-                        if (!include_feature_self_interaction) {
+                        if (!include_feature_self_interaction && source_components == 4) {
                             vector -= feature_self_l1[
                                 static_cast<std::size_t>(width)]
                                 * source_multipoles[static_cast<std::size_t>(
@@ -2052,7 +2052,7 @@ PolarParticleMeshWorkspaceT<Precision>::reverse_impl(
                             scalar_self * feature_seeds[
                                 static_cast<std::size_t>(node * feature_lanes
                                     + feature_offset + width)];
-                        if (source_components == 4) {
+                        if (source_components == 4 && receiver_components == 4) {
                             for (int component = 0; component < 3; ++component) {
                                 const std::int64_t feature = widths
                                     + width * 3 + component;
@@ -2084,7 +2084,7 @@ PolarParticleMeshWorkspaceT<Precision>::reverse_impl(
                         output_source(node, source_offset) -=
                             static_cast<Precision>(scalar_self)
                             * seed_view(node, feature_offset + width);
-                        if (source_components == 4) {
+                        if (source_components == 4 && receiver_components == 4) {
                             for (int component = 0; component < 3; ++component) {
                                 const std::int64_t feature = widths
                                     + width * 3 + component;
