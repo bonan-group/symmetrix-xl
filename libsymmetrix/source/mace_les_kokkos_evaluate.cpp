@@ -717,14 +717,18 @@ void MACELESKokkos<Precision>::accumulate_les_charge_readout_adjoints(
 template <typename Precision>
 std::size_t MACELESKokkos<Precision>::les_charge_workspace_active_bytes() const
 {
-    return sizeof(double)*static_cast<std::size_t>(les_.charge_active_nodes)
-            *static_cast<std::size_t>(4+this->num_channels)
-        +(this->direct_foundation_pipeline_enabled
-            ? sizeof(double)*static_cast<std::size_t>(les_.charge_active_nodes)
-                *static_cast<std::size_t>(this->num_channels)
+    const std::size_t active_nodes =
+        static_cast<std::size_t>(les_.charge_active_nodes);
+    const std::size_t slab_nodes = this->tile_v4_workspace_owned
+        ? std::min<std::size_t>(active_nodes, les_.staged_h2.extent(0))
+        : active_nodes;
+    const std::size_t channels = static_cast<std::size_t>(this->num_channels);
+    return sizeof(double) * active_nodes * 4u
+        + sizeof(double) * slab_nodes * channels
+        + (this->direct_foundation_pipeline_enabled
+            ? sizeof(double) * slab_nodes * channels
             : 0)
-        +les_.readout_2.estimated_workspace_bytes(
-            static_cast<std::size_t>(les_.charge_active_nodes), true);
+        + les_.readout_2.estimated_workspace_bytes(slab_nodes, true);
 }
 
 template <typename Precision>

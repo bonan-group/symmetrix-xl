@@ -54,9 +54,18 @@ Upstream source evidence: `symmetrix/experimental.py`,
 | ID | Public request | Computational path | Artifacts |
 |---|---|---|---|
 | `X0-Direct` | MH0 `streamed_edges=direct`, default execution owner | Native monolith/direct R1 with native M0/R0/readout | Generated R1 plus admitted M0/R0 modules |
-| `X0-Staged` | MH0 direct with explicit foundation staged-pipeline request | Nine ordered stages: R0 forward, M0 forward, R1 forward, M1 forward, readout, M1 reverse, R1 reverse, M0 reverse, R0 reverse | Nine independently keyed host plugins or cubins |
+| `X0-Staged` | MH0 direct with explicit foundation staged-pipeline request | Nine ordered stages: R0 forward, M0 forward, R1 forward, M1 forward, readout, M1 reverse, R1 reverse, M0 reverse, R0 reverse (untiled `foundation-pipeline-v2-active-csr`, row-tiled `foundation-pipeline-v3-tiled`, or spatial-tile streaming `foundation-pipeline-v4-tiled` via `execution_staged={"tile_mode": "tile-v4"}`) | Nine independently keyed host plugins or cubins |
 | `X1-Whole` | MH1 `streamed_edges=direct`, default execution owner | Generated whole-module nonlinear program | One whole-module host plugin or cubin |
-| `X1-Staged` | MH1 direct with explicit staged-pipeline request | Seventeen-stage native nonlinear pipeline | Seventeen independently keyed host plugins or cubins |
+| `X1-Staged` | MH1 direct with explicit staged-pipeline request | Seventeen-stage native nonlinear pipeline (untiled, node-grid `tile_mode="tiled"`, or spatial-tile streaming `mh1-pipeline-v4-tiled` via `execution_staged={"tile_mode": "tile-v4"}`) | Seventeen independently keyed host plugins or cubins |
+
+Spatial-tile streaming (`tile-v4`: `foundation-pipeline-v4-tiled`,
+`mh1-pipeline-v4-tiled`, and for `MACE_Polar` `polar-pipeline-v4-tiled`) adapts
+the Morton-ordered $T$-shell halo tiling and barrier-partitioned
+rematerialization strategy of ERStream — Xiaoyun Yu, Yicheng Chen, and Peichen
+Zhong, *"Scaling charge-aware machine learning molecular dynamics through
+memory-bounded GPU streaming"*, arXiv:2611.37665 — onto Symmetrix-XL's native
+Kokkos staged execution engine. Always record the active `tile_mode` and
+`tile_atoms` alongside the path ID when comparing tiled and untiled records.
 
 Earlier aliases `X-Direct` and `X-Staged` mean their `X0-*` counterparts.
 `direct` alone does not mean staged: `X0-Direct` and `X1-Whole` are the

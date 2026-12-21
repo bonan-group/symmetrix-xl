@@ -247,6 +247,12 @@ def _admit_route(calculator) -> str:
             "plan: a tiled plan is not served by the joined path. Evaluate the "
             "structures one at a time with calculate()."
         )
+    if getattr(calculator, "execution_tile_mode", None) == "tile-v4":
+        raise ValueError(
+            "evaluate_batch does not support tile_mode='tile-v4': "
+            "tile-v4 spatial-tile streaming is not served by the joined path. "
+            "Evaluate the structures one at a time with calculate()."
+        )
 
     is_polar = getattr(calculator, "_family_frontend_adapter", None) is not None
     is_les = bool(getattr(calculator, "_is_mace_les", False))

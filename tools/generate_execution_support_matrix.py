@@ -1254,6 +1254,22 @@ def render_matrix(entries: Sequence | None = None) -> str:
             "acceptance (largest difference 1.4e-08 of 0.33 at nine tile "
             "limits on `cuda13-sm120`)."
         ),
+        (
+            "Under `execution_pipeline='staged'`, "
+            '`execution_staged={"tile_mode": "tile-v4"}` (optionally with '
+            "`tile_atoms` or `memory_budget_bytes`) selects memory-bounded "
+            "spatial-tile streaming (`foundation-pipeline-v4-tiled` for "
+            "1L/2L field-free standard `MACE` and 2L `MACELES`, "
+            "`mh1-pipeline-v4-tiled` for `MACE_Nonlinear`, and "
+            "`polar-pipeline-v4-tiled` for `MACE_Polar` S/M/L). `tile-v4` "
+            "adapts the Morton-ordered T-shell halo tiling and "
+            "barrier-partitioned rematerialization strategy of ERStream "
+            '(Xiaoyun Yu, Yicheng Chen, and Peichen Zhong, *"Scaling '
+            "charge-aware machine learning molecular dynamics through "
+            'memory-bounded GPU streaming"*, arXiv:2611.37665) onto '
+            "Symmetrix-XL's native Kokkos staged execution engine so heavy "
+            "neural activations remain O(B) independent of atom count N."
+        ),
         "",
         *(_explicit_stage_table()),
         "",

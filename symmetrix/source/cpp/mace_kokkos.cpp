@@ -12,6 +12,7 @@
 #include <cstring>
 #include <memory>
 #include <numeric>
+#include <span>
 #include <stdexcept>
 
 #include "utilities_kokkos.hpp"
@@ -901,6 +902,19 @@ void bind_mace_kokkos(py::module_ &m, const char* class_name)
             &MACEKokkos<Precision>::set_use_tiled_execution)
         .def_property_readonly("use_tiled_execution",
             &MACEKokkos<Precision>::use_tiled_execution)
+        .def("_set_tile_v4_options",
+            &MACEKokkos<Precision>::set_tile_v4_options,
+            py::arg("enabled"),
+            py::arg("tile_atoms") = 0,
+            py::arg("memory_budget_bytes") = 0)
+        .def_property_readonly("tile_v4_enabled",
+            &MACEKokkos<Precision>::tile_v4_enabled)
+        .def_property_readonly("tile_v4_tile_atoms",
+            &MACEKokkos<Precision>::tile_v4_tile_atoms)
+        .def_property_readonly("tile_v4_memory_budget",
+            &MACEKokkos<Precision>::tile_v4_memory_budget)
+        .def_property_readonly("tile_v4_report",
+            &MACEKokkos<Precision>::tile_v4_report)
         .def_property_readonly("single_layer_workspace_receiver_limit",
             [] (const MACEKokkos<Precision>& self) {
                 return self.single_layer_workspace_receiver_limit;
@@ -4030,6 +4044,80 @@ void bind_mace_kokkos(py::module_ &m)
         "one- and two-layer field-free standard MACE (including two-layer "
         "alchemical weights); field, LES, single-layer alchemical, parameter "
         "gradients, and adjoint reuse are refused by name.");
+    m.def("compute_tile_v4_foundation_pipeline_evaluation",
+        [] (py::object evaluator_object,
+            ContiguousDoubleArray positions,
+            ContiguousIntArray node_types,
+            ContiguousDoubleArray cell,
+            ContiguousIntArray pbc,
+            const std::int64_t tile_atoms,
+            const double volume,
+            const std::size_t memory_budget_bytes) {
+            const std::span<const double> pos_span(
+                positions.data(), static_cast<std::size_t>(positions.size()));
+            const std::span<const int> types_span(
+                node_types.data(), static_cast<std::size_t>(node_types.size()));
+            const std::span<const double> cell_span(
+                cell.data(), static_cast<std::size_t>(cell.size()));
+            const std::span<const int> pbc_span(
+                pbc.data(), static_cast<std::size_t>(pbc.size()));
+            using symmetrix::foundation_pipeline::
+                FoundationPipelineReducedResult;
+            const auto to_numpy = [] (const std::vector<double>& values) {
+                py::array_t<double> arr(
+                    static_cast<py::ssize_t>(values.size()));
+                if (!values.empty())
+                    std::memcpy(
+                        arr.mutable_data(), values.data(),
+                        values.size() * sizeof(double));
+                return arr;
+            };
+            const auto reduced_result_dict =
+                [&] (const FoundationPipelineReducedResult& result) {
+                    py::dict output;
+                    output["node_energies"] = to_numpy(result.node_energies);
+                    output["atom_forces"] = to_numpy(result.atom_forces);
+                    output["stress"] = to_numpy(result.stress);
+                    output["electric_field_adj"] =
+                        to_numpy(result.electric_field_adj);
+                    output["polarization"] = to_numpy(result.polarization);
+                    return output;
+                };
+            if (py::isinstance<MACEKokkos<double>>(evaluator_object)) {
+                auto& native =
+                    evaluator_object.cast<MACEKokkos<double>&>();
+                FoundationPipelineReducedResult result;
+                {
+                    py::gil_scoped_release release;
+                    result = native
+                        .compute_tile_v4_foundation_pipeline_evaluation(
+                            pos_span, types_span, cell_span, pbc_span,
+                            tile_atoms, volume, memory_budget_bytes);
+                }
+                return reduced_result_dict(result);
+            }
+            if (py::isinstance<MACEKokkos<float>>(evaluator_object)) {
+                auto& native =
+                    evaluator_object.cast<MACEKokkos<float>&>();
+                FoundationPipelineReducedResult result;
+                {
+                    py::gil_scoped_release release;
+                    result = native
+                        .compute_tile_v4_foundation_pipeline_evaluation(
+                            pos_span, types_span, cell_span, pbc_span,
+                            tile_atoms, volume, memory_budget_bytes);
+                }
+                return reduced_result_dict(result);
+            }
+            throw py::type_error(
+                "compute_tile_v4_foundation_pipeline_evaluation requires an "
+                "MH0 evaluator");
+        },
+        py::arg("evaluator"), py::arg("positions"), py::arg("node_types"),
+        py::arg("cell"), py::arg("pbc"), py::arg("tile_atoms"),
+        py::arg("volume"), py::arg("memory_budget_bytes") = 0,
+        "Run tile-v4 memory-bounded spatial-tile streaming over the MH0 "
+        "staged foundation pipeline using self-contained T-shell halo tiles.");
     // Device-view testing entries: the run stages the array-likes into
     // views in the evaluator's execution space and leaves the walk's
     // results on the device; the reader fences and copies those views

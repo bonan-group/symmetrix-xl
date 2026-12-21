@@ -2088,6 +2088,15 @@ class Symmetrix(Calculator):
             raise ValueError(
                 f"Unsupported Symmetrix model_type {self._native_model_type!r}."
             )
+        if (
+            self._family_entry.key == "MACE"
+            and "execution_mh1_tile_mode" in staged_aliases
+        ):
+            raise ValueError(
+                "family 'mace' declares no deprecated staged option "
+                "'execution_mh1_tile_mode'; pass 'tile_mode' through "
+                "execution_staged instead."
+            )
         staged_options = {}
         for staged_entry in family_registry.declared_entries():
             if staged_entry.staged is None:
@@ -2113,9 +2122,12 @@ class Symmetrix(Calculator):
         for staged_entry, declared_aliases in alias_declarations:
             if staged_entry is self._family_entry:
                 continue
-            staged_options.update(
-                resolve_staged_options(staged_entry, None, aliases=declared_aliases)
+            other_resolved = resolve_staged_options(
+                staged_entry, None, aliases=declared_aliases
             )
+            for option in staged_entry.staged.options:
+                if option.alias in declared_aliases:
+                    staged_options[option.name] = other_resolved[option.name]
         # The keys the caller explicitly supplied: ``execution_staged``
         # membership plus the deprecated aliases, never a default the table
         # filled in.  The admission knobs above are derived from the model's
@@ -2141,7 +2153,12 @@ class Symmetrix(Calculator):
         self._stage_autotune = staged_options["autotune"]
         self.execution_mh1_node_state_policy = staged_options["node_state_policy"]
         self.execution_mh1_node_arena_policy = staged_options["node_arena_policy"]
-        self.execution_mh1_tile_mode = staged_options["tile_mode"]
+        self.execution_tile_mode = staged_options["tile_mode"]
+        self.execution_mh1_tile_mode = (
+            staged_options["tile_mode"]
+            if self._native_model_type in ("MACE_Nonlinear", "MACE_Polar")
+            else "untiled"
+        )
         self.execution_mh1_tile_rows = staged_options["tile_rows"]
         self.execution_mh1_l0_route = staged_options["l0_route"]
         self._execution_mh0_state_policy_explicit = (
@@ -2152,6 +2169,28 @@ class Symmetrix(Calculator):
             if staged_options["state_policy"] is not None
             else "full-retention-v1"
         )
+        self.execution_tile_atoms = int(staged_options["tile_atoms"])
+        self.execution_memory_budget_bytes = int(staged_options["memory_budget_bytes"])
+        self._supplied_staged_keys = frozenset(supplied_staged_keys)
+        if self.execution_tile_mode != "tile-v4" and (
+            self.execution_tile_atoms != 0 or self.execution_memory_budget_bytes != 0
+        ):
+            raise ValueError(
+                "execution_staged options 'tile_atoms' and 'memory_budget_bytes' "
+                "require tile_mode='tile-v4'."
+            )
+        if (
+            self._native_model_type in ("MACE_Nonlinear", "MACE_Polar")
+            and self.execution_tile_mode == "tile-v4"
+            and (
+                self.execution_mh1_tile_rows != 0 or "tile_rows" in supplied_staged_keys
+            )
+        ):
+            raise ValueError(
+                "execution_staged option 'tile_rows' conflicts with "
+                "tile_mode='tile-v4'; use 'tile_atoms' or "
+                "'memory_budget_bytes' instead."
+            )
         unsupported_family_options = set(self._explicit_polar_options)
         if self._has_native_field_coupling():
             unsupported_family_options.discard("electric_field")
@@ -2245,9 +2284,30 @@ class Symmetrix(Calculator):
                 and self.execution_mh1_tile_mode != "tiled"
             ):
                 raise ValueError(
-                    "use_tiled_execution=True conflicts with tile_mode='untiled'"
+                    "use_tiled_execution=True conflicts with "
+                    f"tile_mode={self.execution_mh1_tile_mode!r}"
                 )
             self.execution_mh1_tile_mode = "tiled"
+            self.execution_tile_mode = "tiled"
+        mh0_staged_v3_request = (
+            self.execution_pipeline == _EXECUTION_PIPELINE_STAGED
+            and self._native_model_type in ("MACE", "MACELES", "MACEField")
+            and (self.use_tiled_execution or self.execution_tile_mode == "tile-v3")
+        )
+        if mh0_staged_v3_request:
+            if (
+                self.use_tiled_execution
+                and "tile_mode" in supplied_staged_keys
+                and self.execution_tile_mode != "tile-v3"
+            ):
+                raise ValueError(
+                    "use_tiled_execution=True conflicts with "
+                    f"tile_mode={self.execution_tile_mode!r}; pass "
+                    "tile_mode='tile-v3' or omit tile_mode for "
+                    "foundation-pipeline-v3-tiled."
+                )
+            self.execution_tile_mode = "tile-v3"
+            self.use_tiled_execution = True
         self._configure_staged_pipeline_selection(jit_model_data)
         if (
             self._native_model_type == "MACE_Nonlinear"
@@ -2478,6 +2538,24 @@ class Symmetrix(Calculator):
             fixed_workspace_setter(True)
         elif callable(fixed_workspace_setter):
             fixed_workspace_setter(False)
+        tile_v4_setter = getattr(self.evaluator, "_set_tile_v4_options", None)
+        if self.execution_tile_mode == "tile-v4":
+            if self.execution_pipeline != _EXECUTION_PIPELINE_STAGED:
+                raise ValueError(
+                    "tile_mode='tile-v4' requires execution_pipeline='staged'."
+                )
+            if self._native_model_type in ("MACE", "MACELES", "MACEField"):
+                if not callable(tile_v4_setter):
+                    raise RuntimeError(
+                        "tile_mode='tile-v4' requires a compatible MH0 Kokkos evaluator."
+                    )
+                tile_v4_setter(
+                    True,
+                    self.execution_tile_atoms,
+                    self.execution_memory_budget_bytes,
+                )
+        elif callable(tile_v4_setter):
+            tile_v4_setter(False, 0, 0)
         native_plan_request = getattr(
             self.evaluator, "_set_execution_plan_request", None
         )
@@ -2765,6 +2843,14 @@ class Symmetrix(Calculator):
                     "execution_pipeline='staged' or leave "
                     "execution_deterministic unset."
                 )
+            if (
+                self._native_model_type in ("MACE", "MACELES", "MACEField")
+                and self.execution_tile_mode != "untiled"
+            ) or self.execution_tile_mode == "tile-v4":
+                raise ValueError(
+                    f"tile_mode={self.execution_tile_mode!r} requires "
+                    "execution_pipeline='staged'."
+                )
             return
         family = self._native_model_type
         model_data = jit_model_data
@@ -2791,6 +2877,11 @@ class Symmetrix(Calculator):
                 if self.mh1_pipeline_walk != _MH1_WALK_NATIVE:
                     raise ValueError("Tiled Polar requires the native MH1 walk")
                 self.execution_mh1_l0_route = "legacy"
+            if self.execution_tile_mode == "tile-v4":
+                raise PolicyAdmissionError(
+                    f"tile_mode='tile-v4' for {family} is not yet enabled on "
+                    "this revision."
+                )
             if self.execution_deterministic:
                 # The MH-1 stage set has no deterministic variants, and the
                 # ordered finalize/stress fold is an MH-0 staged selection.
@@ -2910,6 +3001,50 @@ class Symmetrix(Calculator):
             # layout over the staged route's implied reuse default.
             self.execution_mh0_state_policy = "full-retention-v1"
             self._execution_mh0_state_policy_explicit = True
+        if self.execution_tile_mode == "tile-v4":
+            if tiled_request:
+                raise ValueError(
+                    "tile_mode='tile-v4' conflicts with "
+                    "use_tiled_execution=True / foundation-pipeline-v3-tiled."
+                )
+            if self.execution_deterministic:
+                raise ValueError(
+                    "execution_deterministic=True does not support "
+                    "tile_mode='tile-v4': tile force folds accumulate "
+                    "through atomics."
+                )
+            if self.alchemical is not None:
+                raise PolicyAdmissionError(
+                    "tile_mode='tile-v4' does not support alchemical "
+                    "weight-mixing evaluations."
+                )
+            if family not in ("MACE", "MACELES") or model_data.get(
+                "has_field_coupling", False
+            ):
+                raise PolicyAdmissionError(
+                    "tile_mode='tile-v4' serves field-free MACE "
+                    "(1- or 2-layer) and MACELES (2-layer) models only."
+                )
+            num_interactions = model_data.get("num_interactions", 2)
+            if family == "MACE" and num_interactions not in (1, 2):
+                raise PolicyAdmissionError(
+                    "tile_mode='tile-v4' serves one- and two-layer MACE " "models only."
+                )
+            if family == "MACELES" and num_interactions != 2:
+                raise PolicyAdmissionError(
+                    "tile_mode='tile-v4' requires a two-layer MACELES model."
+                )
+            if family == "MACELES":
+                if self._execution_mh0_state_policy_explicit and (
+                    self.execution_mh0_state_policy != "full-retention-v1"
+                ):
+                    raise PolicyAdmissionError(
+                        "tile_mode='tile-v4' on MACELES requires "
+                        "full-retention-v1; leave execution_mh0_state_policy "
+                        "unset or pass 'full-retention-v1'."
+                    )
+                self.execution_mh0_state_policy = "full-retention-v1"
+                self._execution_mh0_state_policy_explicit = True
         if family == "MACELES":
             from .pipeline_artifacts import RouteInfo
 
@@ -7955,6 +8090,16 @@ class Symmetrix(Calculator):
 
         if self._mh0_staged_pipeline is None:
             raise RuntimeError("no staged foundation route is admitted")
+        if self.execution_tile_mode == "tile-v4":
+            if getattr(self.evaluator, "factorized_observer_enabled", False):
+                raise PolicyAdmissionError(
+                    "tile_mode='tile-v4' refuses execution observers."
+                )
+            if getattr(self.evaluator, "execution_parameter_gradients_enabled", False):
+                raise PolicyAdmissionError(
+                    "tile_mode='tile-v4' refuses execution parameter gradients."
+                )
+            return self._calculate_staged_tile_v4(atoms, properties)
         if (
             self.use_tiled_execution
             or self._debug_execution_plan == "foundation-pipeline-v3-tiled"
@@ -8092,6 +8237,130 @@ class Symmetrix(Calculator):
             results["factorized_observer"] = observer
         self._refresh_diagnostics()
         return results
+
+    def _tile_v4_inputs(self, atoms, properties):
+        """Extract system coordinates, species indices, cell, PBC, and volume."""
+
+        lut = getattr(self, "_tile_v4_species_lut", None)
+        if lut is None:
+            atomic_numbers = [int(z) for z in self.evaluator.atomic_numbers]
+            max_z = max(atomic_numbers) if atomic_numbers else 0
+            lut = np.full(max(max_z + 1, 128), -1, dtype=np.int32)
+            for idx, z in enumerate(atomic_numbers):
+                if 0 <= z < lut.shape[0]:
+                    lut[z] = idx
+            self._tile_v4_species_lut = lut
+        numbers = np.asarray(atoms.numbers, dtype=np.int64)
+        if numbers.size == 0:
+            node_types = np.empty(0, dtype=np.int32)
+        else:
+            if np.any(numbers < 0) or np.any(numbers >= lut.shape[0]):
+                bad = int(numbers[(numbers < 0) | (numbers >= lut.shape[0])][0])
+                raise ValueError(f"Atomic number {bad} is not supported by this model.")
+            node_types = lut[numbers]
+            if np.any(node_types < 0):
+                bad = int(numbers[node_types < 0][0])
+                raise ValueError(f"Atomic number {bad} is not supported by this model.")
+            node_types = np.ascontiguousarray(node_types, dtype=np.int32)
+        positions = np.ascontiguousarray(atoms.positions, dtype=np.float64).reshape(-1)
+        cell = np.ascontiguousarray(atoms.cell.array, dtype=np.float64).reshape(-1)
+        pbc = np.ascontiguousarray(atoms.pbc, dtype=np.int32).reshape(-1)
+        if atoms.cell.rank == 3:
+            eval_volume = float(atoms.get_volume())
+        elif "stress" in properties:
+            eval_volume = float(_mace_stress_volume(atoms, self.cutoff))
+        else:
+            eval_volume = 0.0
+        return positions, node_types, cell, pbc, eval_volume
+
+    def _calculate_staged_tile_v4(self, atoms, properties):
+        """Evaluate 1- or 2-layer standard MACE via tile-v4 spatial-tile streaming."""
+
+        positions, node_types, cell, pbc, eval_volume = self._tile_v4_inputs(
+            atoms, properties
+        )
+        reduced = dict(
+            symmetrix.compute_tile_v4_foundation_pipeline_evaluation(
+                self.evaluator,
+                positions,
+                node_types,
+                cell,
+                pbc,
+                self.execution_tile_atoms,
+                eval_volume,
+                self.execution_memory_budget_bytes,
+            )
+        )
+        node_energies = np.asarray(reduced["node_energies"], dtype=np.float64)
+        atom_forces = np.asarray(reduced["atom_forces"], dtype=np.float64).reshape(
+            (-1, 3)
+        )
+        total_energy = float(np.sum(node_energies, dtype=np.float64))
+        results = {
+            "energy": total_energy,
+            "free_energy": total_energy,
+            "energies": node_energies,
+            "forces": atom_forces,
+        }
+        if "stress" in properties:
+            stress_tensor = np.asarray(reduced["stress"], dtype=np.float64).reshape(
+                (3, 3)
+            )
+            effective_volume = _mace_stress_volume(atoms, self.cutoff)
+            if eval_volume > 0.0 and effective_volume > 0.0:
+                stress_tensor = stress_tensor * (eval_volume / effective_volume)
+            results["stress"] = full_3x3_to_voigt_6_stress(stress_tensor)
+        self._refresh_diagnostics()
+        return results
+
+    def _calculate_staged_tile_v4_les(self, atoms, properties):
+        """Evaluate staged MACELES via barrier-partitioned rematerialized tile-v4."""
+
+        if getattr(self.evaluator, "factorized_observer_enabled", False):
+            raise PolicyAdmissionError(
+                "tile_mode='tile-v4' refuses execution observers."
+            )
+        if getattr(self.evaluator, "execution_parameter_gradients_enabled", False):
+            raise PolicyAdmissionError(
+                "tile_mode='tile-v4' refuses execution parameter gradients."
+            )
+        positions, node_types, cell, pbc, eval_volume = self._tile_v4_inputs(
+            atoms, properties
+        )
+        reduced = dict(
+            symmetrix.compute_tile_v4_les_evaluation(
+                self.evaluator,
+                positions,
+                node_types,
+                cell,
+                pbc,
+                self.execution_tile_atoms,
+                eval_volume,
+                self.execution_memory_budget_bytes,
+            )
+        )
+        node_energies = np.asarray(reduced["node_energies"], dtype=np.float64)
+        atom_forces = np.asarray(reduced["atom_forces"], dtype=np.float64).reshape(
+            (-1, 3)
+        )
+        total_energy = float(np.sum(node_energies, dtype=np.float64))
+        results = {
+            "energy": total_energy,
+            "free_energy": total_energy,
+            "energies": node_energies,
+            "forces": atom_forces,
+        }
+        if "stress" in properties:
+            stress_tensor = np.asarray(reduced["stress"], dtype=np.float64).reshape(
+                (3, 3)
+            )
+            effective_volume = _mace_stress_volume(atoms, self.cutoff)
+            if eval_volume > 0.0 and effective_volume > 0.0:
+                stress_tensor = stress_tensor * (eval_volume / effective_volume)
+            results["stress"] = full_3x3_to_voigt_6_stress(stress_tensor)
+        self.results = results
+        self._publish_les_results(atoms)
+        return self.results
 
     def _staged_field_differences(
         self, atoms, field, properties, neighbor_backend, alchemical=None
@@ -8467,6 +8736,16 @@ class Symmetrix(Calculator):
                 self.atoms,
                 evaluation_properties,
                 neighbor_graph.neighbor_backend_request(),
+            )
+            self._publish_correction_results(requested_properties)
+            return
+        if (
+            self._is_mace_les
+            and self.execution_pipeline == _EXECUTION_PIPELINE_STAGED
+            and self.execution_tile_mode == "tile-v4"
+        ):
+            self.results = self._calculate_staged_tile_v4_les(
+                self.atoms, evaluation_properties
             )
             self._publish_correction_results(requested_properties)
             return

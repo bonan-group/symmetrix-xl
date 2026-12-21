@@ -252,19 +252,55 @@ comparison and is never selected as a fallback.
 `use_tiled_execution=True` separately permits bounded tiled workspace plans
 for qualified CUDA FP32 direct capacity execution, and under
 `execution_pipeline='staged'` it is the explicit request for the staged
-MH-0 tiled plan `foundation-pipeline-v3-tiled` on host and device. It
-defaults to `False`, does not force the whole-module planner to select a
-tiled plan, and is refused by name where no tiled plan is served.
+MH-0 tiled plan `foundation-pipeline-v3-tiled` on host and device (equivalent
+to `execution_staged={"tile_mode": "tile-v3"}`). It defaults to `False`, does
+not force the whole-module planner to select a tiled plan, and is refused by
+name where no tiled plan is served; passing `use_tiled_execution=True` beside
+an explicit `tile_mode="untiled"` or `tile_mode="tile-v4"` raises `ValueError`.
+
+For memory-bounded spatial-tile streaming whose neural activations stay
+$O(B)$ independent of total atom count $N$, pass
+`execution_staged={"tile_mode": "tile-v4"}` (optionally with `"tile_atoms": B`
+or `"memory_budget_bytes": M`) under `execution_pipeline="staged"`. `tile-v4`
+adapts the spatial-tile halo and barrier-partitioned rematerialization
+strategy of ERStream — Xiaoyun Yu, Yicheng Chen, and Peichen Zhong, *"Scaling
+charge-aware machine learning molecular dynamics through memory-bounded GPU
+streaming"*, arXiv:2611.37665 — onto Symmetrix-XL's native Kokkos staged
+execution engine:
+
+- **Shared algorithmic foundation with ERStream (arXiv:2611.37665)**:
+  Morton-ordered spatial partitioning of owned atoms into compact tiles of $B$
+  atoms, self-contained $T$-shell periodic halo subgraphs ($T \in \{1, 2, 3\}$)
+  with exact lattice translations so site energies, forces, and virial/stress
+  match whole-graph evaluation without truncating interactions, and
+  barrier-partitioned two-pass rematerialization across global electrostatic
+  solves (`MACELES`, `MACE_Polar`).
+- **Symmetrix-XL native differences**: executes over Symmetrix-XL's native
+  Kokkos staged bundles (host `.so`, CUDA NVRTC, HIP hipRTC) with segmented
+  species-sorted prefix windowing, single-pass short-range forward+reverse
+  tiles with intra-tile adjoint reuse (`reuse-adjoints-v1` on standard
+  `MACE`), persistent high-water tile workspaces with pinned H2D overlap, and
+  single-tile Verlet-skin geometry refresh. Pairwise Born effective charge
+  ($\mathbf{Z}^*_{\text{pair}}$) contractions and multi-GPU NCCL tile
+  distribution are not part of `tile-v4`.
+- **Plan IDs**: `foundation-pipeline-v4-tiled` (MH-0 `MACE` 1L/2L and
+  `MACELES` 2L), `mh1-pipeline-v4-tiled` (`MACE_Nonlinear`), and
+  `polar-pipeline-v4-tiled` (`MACE_Polar` S/M/L).
 
 On staged `MACE_Nonlinear` and `MACE_Polar`, `use_tiled_execution=True` selects the native
-MH1 node grid. Pass `execution_staged={"tile_rows": 128}` to pin a row
+MH1 node grid (`tile_mode="tiled"`). Pass `execution_staged={"tile_rows": 128}` to pin a row
 count. Zero selects automatically. The forward and reverse share one grid.
-The flag conflicts with an explicit `tile_mode="untiled"` and the Python
-reference walk. The third layer retains its interlayer product adjoint
+The flag conflicts with an explicit `tile_mode="untiled"` or
+`tile_mode="tile-v4"` and the Python reference walk. Combining `tile_rows`
+with `tile_mode="tile-v4"`, or `tile_atoms`/`memory_budget_bytes` with
+`tile_mode="untiled"` or `tile_mode="tiled"`, raises `ValueError`. The third
+layer retains its interlayer product adjoint
 across tiles until the second layer has consumed it.
-Polar uses the legacy layer-zero kernels for tiles. Tiling limits node-program
-scratch while the graph, retained features, Polar update state, and FFT grids
-remain global to the evaluation. For two-layer MH1, `Pipeline`
+Polar uses the legacy layer-zero kernels for tiles. Node-grid tiling limits
+node-program scratch while the graph, retained features, Polar update state,
+and FFT grids remain global to the evaluation; `tile_mode="tile-v4"` instead
+streams self-contained $T$-shell spatial tiles so heavy backbone state stays
+$O(B)$. For two-layer MH1, `Pipeline`
 also accepts the flag with `staged={"tile_rows": 128}`. Foundation cursors
 use the calculator's fixed-workspace plan instead.
 
@@ -919,28 +955,33 @@ with no alias.
 
 - `mace` — the foundation cursor family declared by `MACE`, `MACEField`, and
   `MACELES`: `state_policy`, `stage_variants`, `compile_policy`,
-  `policy_cell`, `deterministic`, `r1_schedule`, `autotune`.
-  `stage_variants`, `compile_policy`, and `policy_cell` are admission knobs
-  of the staged bundle and have no calculator keyword of their own.
+  `policy_cell`, `deterministic`, `r1_schedule`, `autotune`, `tile_mode`
+  (`"untiled"`, `"tile-v3"`, or `"tile-v4"`), `tile_atoms`,
+  `memory_budget_bytes`. `stage_variants`, `compile_policy`, and `policy_cell`
+  are admission knobs of the staged bundle and have no calculator keyword of
+  their own.
 - `mace_nonlinear` — the MH-1 cursor family declared by `MACE_Nonlinear` and
   mounted by `MACE_Polar`: `pipeline_walk`, `node_state_policy`,
-  `node_arena_policy`, `tile_mode`, `tile_rows`, `l0_route`,
+  `node_arena_policy`, `tile_mode` (`"untiled"`, `"tiled"`, or `"tile-v4"`),
+  `tile_rows`, `tile_atoms`, `memory_budget_bytes`, `l0_route`,
   `scratch_budget_bytes`.
 
 Each surface consumes only the keys it honors. `Symmetrix` honors
 `state_policy`, `deterministic`, `r1_schedule`, `autotune`, `pipeline_walk`,
-`node_state_policy`, `node_arena_policy`, `tile_mode`, `tile_rows`, `l0_route`, and
-`scratch_budget_bytes`.
+`node_state_policy`, `node_arena_policy`, `tile_mode`, `tile_rows`,
+`tile_atoms`, `memory_budget_bytes`, `l0_route`, and `scratch_budget_bytes`.
 It derives `stage_variants`, `compile_policy`, and `policy_cell` from the
 model's artifact recipe, so an explicitly supplied one of those three is a
 `ValueError` naming the key and `Pipeline`'s `staged` mapping, the surface
 that honors them. `Pipeline` honors `state_policy`, `node_state_policy`,
-`tile_mode`, `tile_rows`, `l0_route`, `stage_variants`, `compile_policy`,
-`policy_cell`, `r1_schedule`, `autotune`, and `deterministic`, threading them
-into every session it prepares; it never consumes `pipeline_walk`,
-`node_arena_policy`, or `scratch_budget_bytes`, so an explicitly supplied one of those three is a
-`ValueError` naming the key and the calculator's `execution_staged` mapping,
-the surface that honors them. No staged key is accepted and ignored.
+`tile_mode` (`"untiled"` and MH-1 `"tiled"` only), `tile_rows`, `l0_route`,
+`stage_variants`, `compile_policy`, `policy_cell`, `r1_schedule`, `autotune`,
+and `deterministic`, threading them into every session it prepares; it never
+consumes `pipeline_walk`, `node_arena_policy`, `scratch_budget_bytes`,
+`tile_atoms`, `memory_budget_bytes`, or `"tile-v3"`/`"tile-v4"`, so an
+explicitly supplied one is a `ValueError` naming the key and the calculator's
+`execution_staged` mapping, the surface that honors them. No staged key is
+accepted and ignored.
 
 The prefixed keywords that configured staged execution before this surface
 remain deprecated aliases: each explicit value resolves through the same
@@ -1200,11 +1241,10 @@ Pipeline(model, *, target, precision, cache_root=None, neighbor_skin=0.0,
 foundation routes; MH1 and polar routes raise `ValueError` for a non-`None`
 value. The deprecated `mh0_state_policy`, `mh1_node_state_policy`,
 `mh1_tile_mode`, `mh1_tile_rows`, and `mh1_l0_route` keywords resolve to the
-same entries on a route whose family declares the canonical entry, each with
-one `DeprecationWarning`; a keyword belonging to another cursor family is
+same entries on a route whose family declares that legacy alias, each with
+one `DeprecationWarning`; a legacy keyword belonging to another cursor family is
 refused by name rather than silently stored — `mh1_tile_mode` on a foundation
-route raises the `mace` family's `ValueError` naming `tile_mode` and its
-accepted options.
+route raises the `mace` family's `ValueError` naming `mh1_tile_mode`.
 
 `model` is an evaluation model JSON path. The released MACEField checkpoint is
 a native `.model` file; extract it to JSON with the maintained checkpoint

@@ -44,6 +44,15 @@ public:
     void add_les_segmented_explicit_stress(std::span<const double> volumes);
     std::size_t les_charge_workspace_active_bytes() const;
     std::size_t les_charge_workspace_capacity_bytes() const;
+    symmetrix::foundation_pipeline::FoundationPipelineReducedResult
+    compute_tile_v4_les_evaluation(
+        std::span<const double> positions,
+        std::span<const int> node_types,
+        std::span<const double> cell,
+        std::span<const int> pbc,
+        std::int64_t tile_atoms,
+        double volume,
+        std::size_t memory_budget_bytes = 0);
 
     MACELESState<Precision> les_;
 
