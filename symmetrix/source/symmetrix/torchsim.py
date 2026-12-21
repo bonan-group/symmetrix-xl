@@ -1,8 +1,9 @@
-"""Optional TorchSim fixed-cell FIRE driver for staged MH0 models.
+"""Optional TorchSim fixed-cell FIRE driver for Symmetrix joined batches.
 
 Import this module explicitly with torch-sim-atomistic 0.7.0 installed.
 """
 
+import threading
 from operator import index
 
 import numpy as np
@@ -15,7 +16,14 @@ from torch_sim.optimizers.fire import fire_init, fire_step
 from torch_sim.state import concatenate_states
 
 from . import load_backend
-from .batch import SOURCE_KEY, JoinedBatchEvaluator, Source, _admit_route
+from .batch import (
+    SOURCE_KEY,
+    JoinedBatchEvaluator,
+    Source,
+    _admit_route,
+    _admit_structures,
+    _check_alchemical_structures,
+)
 from .calculator import Symmetrix
 from .simulation import SimulationBatch
 
@@ -23,87 +31,186 @@ from .simulation import SimulationBatch
 def _structures(structures):
     cells = [structures] if isinstance(structures, Atoms) else list(structures)
     if not cells or any(
-        not len(a)
+        not isinstance(a, Atoms)
+        or not len(a)
         or a.constraints
-        or not a.pbc.all()
         or not np.isfinite(a.positions).all()
         or not np.isfinite(a.cell.array).all()
-        or np.linalg.det(a.cell.array) <= 1e-8
+        or (a.pbc.any() and np.linalg.matrix_rank(a.cell.array[a.pbc]) != a.pbc.sum())
         for a in cells
     ):
-        raise ValueError("Expected nonempty, finite, unconstrained bulk structures")
+        raise ValueError(
+            "Expected nonempty, finite, unconstrained structures with valid periodic lattice vectors"
+        )
     return cells
 
 
+def _native_bridge_device(calc, route, frames, device, execution_space):
+    reason = SimulationBatch._calculator_rejection_reason(calc, route=route)
+    if reason is not None:
+        return None, reason
+    if any(not a.pbc.all() or np.linalg.det(a.cell.array) <= 1e-8 for a in frames):
+        return None, "native simulation requires fully periodic positive-volume cells"
+    if not 0 <= calc.joined_neighbor_skin < 100:
+        return None, "native simulation requires a joined skin below 100 angstrom"
+    if execution_space in ("Serial", "OpenMP", "Threads"):
+        native_device = torch.device("cpu")
+    elif execution_space == "Cuda":
+        if torch.version.cuda is None or not torch.cuda.is_available():
+            return (
+                None,
+                "native CUDA bridge requires CUDA-enabled PyTorch and an available device",
+            )
+        environment = calc.evaluator.device_cuda_environment
+        if (
+            not environment["available"]
+            or environment["device_ordinal"] >= torch.cuda.device_count()
+        ):
+            return None, "native CUDA device is unavailable to PyTorch"
+        native_device = torch.device("cuda", environment["device_ordinal"])
+    else:
+        return None, f"native tensor bridge does not serve {execution_space}"
+    if device is not None:
+        selected = torch.device(device)
+        if selected.type == "cuda" and selected.index is None:
+            selected = torch.device("cuda", native_device.index)
+        elif selected.type == "cpu":
+            selected = torch.device("cpu")
+        if selected != native_device:
+            return (
+                None,
+                f"native tensor bridge requires TorchSim device {native_device}",
+            )
+    return native_device, None
+
+
 class TorchSimModel(ModelInterface):
-    """Fixed-cell, ordered trajectories evaluated by one staged MH0 evaluator.
+    """Fixed-cell, ordered trajectories with one exclusively used calculator.
+
+    ``model`` is a model path (staged float32 by default) or a configured
+    ``Symmetrix`` calculator. Pass a calculator to select a different potential
+    precision, execution route, head, or other calculator options. Do not use
+    that calculator elsewhere while this adapter is active. Operations must
+    be confined to the creating thread.
 
     Set ``state.system_extras['trajectory']`` to the corresponding input
     indices for every state. Whole systems may be reordered, removed or added.
-    ``bridge='native'`` uses native tensor evaluation on the selected Kokkos
-    device. ``bridge='host'`` uses the public joined ASE evaluator, with an
-    explicit host transfer when TorchSim is on CUDA.
+    ``bridge='auto'`` selects native tensor evaluation for eligible standard
+    staged FP32 MH0 on its exact CPU or CUDA device. Other admitted joined
+    routes use the host bridge. Explicit ``bridge='native'`` requires native
+    eligibility. ``bridge='host'`` selects public joined ASE evaluation, with
+    host staging when TorchSim is on CUDA. The resolved bridge is reported by
+    ``model.bridge``.
+
+    ``skin`` defaults to 0.5 angstrom for a model path. A configured calculator
+    retains its neighbor skins; an explicit skin must match its joined skin.
     """
 
     def __init__(
-        self, model, structures, *, device=None, dtype=None, skin=0.5, bridge="native"
+        self, model, structures, *, device=None, dtype=None, skin=None, bridge="auto"
     ):
         super().__init__()
-        if bridge not in ("native", "host"):
-            raise ValueError("bridge must be 'native' or 'host'")
+        if bridge not in ("auto", "native", "host"):
+            raise ValueError("bridge must be 'auto', 'native', or 'host'")
         self._dtype = torch.float64 if dtype is None else dtype
         if self.dtype not in (torch.float32, torch.float64):
             raise ValueError("TorchSimModel requires torch.float32 or torch.float64")
         self._compute_forces = True
         self._compute_stress = False
         self._frames = [a.copy() for a in _structures(structures)]
-        self.bridge = bridge
+        self._owner_thread = threading.get_ident()
         self._active_ids = None
         self._expected = None
         self._simulation = None
         self._joined = None
+        self._calculator = None
         self._closed = False
-        if bridge == "native":
-            self._simulation = SimulationBatch(
-                model, self._frames[:1], ids=[0], skin=skin, _defer_evaluation=True
-            )
-            native_device = torch.device(self._simulation.tensor_device)
-            selected = native_device if device is None else torch.device(device)
-            if selected.type == "cuda" and selected.index is None:
-                selected = native_device if native_device.type == "cuda" else selected
-            if selected != native_device:
-                self.close()
+        if isinstance(model, Symmetrix):
+            calc = model
+            if skin is not None and skin != calc.joined_neighbor_skin:
                 raise ValueError(
-                    f"Native bridge requires TorchSim device {native_device}"
+                    "For a configured calculator, skin must match joined_neighbor_skin"
                 )
-            self._active_ids = (0,)
         else:
-            if device is None:
-                execution_space = load_backend()._kokkos_default_execution_space()
-                device = "cuda" if execution_space in ("Cuda", "HIP") else "cpu"
-            selected = torch.device(device)
-            for a in self._frames:
-                a.info[SOURCE_KEY] = Source()
+            skin = 0.5 if skin is None else skin
             calc = Symmetrix(
                 str(model),
                 dtype="float32",
+                streamed_edges="direct",
                 execution_pipeline="staged",
                 neighbor_skin=skin,
                 joined_neighbor_skin=skin,
             )
-            if _admit_route(calc) != "staged" or calc._native_model_type != "MACE":
-                raise ValueError("TorchSimModel requires staged MH0")
+        route = _admit_route(calc)
+        if calc.alchemical is None:
+            _admit_structures(
+                calc, route, self._frames, ("energy", "forces"), allow_single=True
+            )
+            for i, frame in enumerate(self._frames):
+                if "head" in frame.info and frame.info["head"] != calc.head:
+                    raise ValueError(
+                        f"Structure {i} requests a different calculator head"
+                    )
+        else:
+            _check_alchemical_structures(calc, self._frames)
+        execution_space = load_backend()._kokkos_default_execution_space()
+        native_device = None
+        if bridge != "host":
+            native_device, reason = _native_bridge_device(
+                calc, route, self._frames, device, execution_space
+            )
+            if bridge == "native" and reason is not None:
+                raise ValueError(reason)
+        self._calculator = calc
+        if native_device is not None:
+            self.bridge = "native"
+            self._simulation = SimulationBatch._from_calculator(
+                calc,
+                self._frames[:1],
+                ids=[0],
+                skin=calc.joined_neighbor_skin,
+                _defer_evaluation=True,
+            )
+            selected = torch.device(self._simulation.tensor_device)
+            if selected != native_device:
+                self.close()
+                raise RuntimeError("Native tensor device changed during construction")
+            self._active_ids = (0,)
+        else:
+            self.bridge = "host"
+            calc.close()
+            calc.reset()
+            if device is None:
+                device = (
+                    "cuda"
+                    if execution_space in ("Cuda", "HIP") and torch.cuda.is_available()
+                    else "cpu"
+                )
+            selected = torch.device(device)
+            for a in self._frames:
+                a.info[SOURCE_KEY] = Source()
             self._joined = JoinedBatchEvaluator(calc)
         if selected.type == "cuda" and selected.index is None:
             selected = torch.device("cuda", torch.cuda.current_device())
+        elif selected.type == "cpu":
+            selected = torch.device("cpu")
         self._device = selected
 
+    def _check_thread(self):
+        if threading.get_ident() != self._owner_thread:
+            raise RuntimeError("TorchSimModel operations require the creating thread")
+
     def close(self):
-        """Release the owned evaluator and native simulation state."""
+        """Release the native session and joined graph state."""
+        self._check_thread()
         if self._simulation is not None:
             self._simulation.close()
             self._simulation = None
         self._joined = None
+        if self._calculator is not None:
+            self._calculator.close()
+            self._calculator.reset()
+            self._calculator = None
         self._expected = None
         self._closed = True
 
@@ -129,24 +236,26 @@ class TorchSimModel(ModelInterface):
                 device=self.device,
                 dtype=self.dtype,
             )
-            expected = numbers, systems, cells
+            pbc = torch.as_tensor(np.stack([a.pbc for a in frames]), device=self.device)
+            expected = numbers, systems, cells, pbc
         else:
             expected = self._expected
-        numbers, systems, cells = expected
+        numbers, systems, cells, pbc = expected
         if (
             state.positions.shape != (len(numbers), 3)
             or state.atomic_numbers.shape != numbers.shape
             or state.system_idx.shape != systems.shape
             or state.cell.shape != cells.shape
+            or state.pbc.shape != pbc.shape
             or not bool(
                 (state.atomic_numbers == numbers).all()
                 & (state.system_idx == systems).all()
                 & (state.cell == cells).all()
-                & state.pbc.all()
+                & (state.pbc == pbc).all()
             )
         ):
             raise ValueError(
-                "Expected the original atom ordering and fixed periodic cells"
+                "Expected the original atom ordering, fixed cells and periodicity"
             )
         if self._simulation is not None and ids != self._active_ids:
             self._simulation.repack(frames, ids=ids)
@@ -155,6 +264,7 @@ class TorchSimModel(ModelInterface):
 
     @torch.no_grad()
     def forward(self, state, **kwargs):
+        self._check_thread()
         if self._closed:
             raise RuntimeError("TorchSimModel is closed")
         trajectory = state.system_extras.get("trajectory")
@@ -165,8 +275,10 @@ class TorchSimModel(ModelInterface):
         ):
             raise ValueError("Expected one int64 trajectory index per system")
         ids = tuple(trajectory.tolist())
-        if len(set(ids)) != len(ids) or any(
-            not 0 <= i < len(self._frames) for i in ids
+        if (
+            not ids
+            or len(set(ids)) != len(ids)
+            or any(not 0 <= i < len(self._frames) for i in ids)
         ):
             raise ValueError("Expected distinct original trajectory indices")
         frames = [self._frames[i] for i in ids]

@@ -40,14 +40,50 @@ class SimulationBatch:
             streamed_edges="direct",
             execution_pipeline="staged",
         )
-        if _admit_route(calc) != "staged" or calc._native_model_type != "MACE":
-            raise ValueError("Simulation requires staged MH0")
+        self._initialize(calc, structures, ids, skin, _defer_evaluation)
+
+    @staticmethod
+    def _calculator_rejection_reason(calc, *, route=None):
+        if route is None:
+            route = _admit_route(calc)
+        if route != "staged" or calc._native_model_type != "MACE":
+            return "native simulation requires standard staged MH0"
+        if calc.alchemical is not None:
+            return "native simulation does not support alchemical weights"
+        evaluator = calc.evaluator
+        if not isinstance(evaluator, native.MACEKokkosFloat):
+            return "native simulation requires float32 potential precision"
+        if evaluator.factorized_observer_enabled:
+            return "native simulation does not support execution observers"
+        if evaluator.execution_parameter_gradients_enabled:
+            return "native simulation does not support parameter gradients"
+        if evaluator.edge_geometry_policy != "unit-f32-radius-f64-v1":
+            return "native simulation requires unit-f32-radius-f64-v1 edge geometry"
+        return None
+
+    @classmethod
+    def _from_calculator(
+        cls, calc, structures, *, ids=None, skin=0.5, _defer_evaluation=False
+    ):
+        """Transfer an admitted calculator to exclusive native simulation use."""
+        batch = cls.__new__(cls)
+        batch._initialize(calc, structures, ids, skin, _defer_evaluation)
+        return batch
+
+    def _initialize(self, calc, structures, ids, skin, defer_evaluation):
+        reason = self._calculator_rejection_reason(calc)
+        if reason is not None:
+            raise ValueError(reason)
+        # The supplied calculator may already own a staged cursor over this
+        # evaluator. Retire it before changing the native prepared graph.
+        calc.close()
+        calc.reset()
         self._owner_thread = threading.get_ident()
         self._calculator = calc
         self.cutoff = calc.cutoff
         self.skin = skin
         self._session = None
-        self._pack(structures, ids, evaluate_initial=not _defer_evaluation)
+        self._pack(structures, ids, evaluate_initial=not defer_evaluation)
 
     def _check_thread(self):
         if threading.get_ident() != self._owner_thread:

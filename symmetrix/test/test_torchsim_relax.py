@@ -50,7 +50,10 @@ def _serial_fire(model, atoms, index, fmax, steps):
     raise AssertionError("FIRE step limit not respected")
 
 
-def _assert_matches(output, cells, reference, atol):
+def _assert_matches(output, cells, reference, atol, *, result_scale=0.0):
+    def tolerance(value):
+        return max(atol, result_scale * np.max(np.abs(value)))
+
     assert len(output) == len(cells) == len(reference)
     for index, (frame, original, expected) in enumerate(
         zip(output, cells, reference, strict=True)
@@ -58,7 +61,9 @@ def _assert_matches(output, cells, reference, atol):
         assert frame.info["input_index"] == index
         assert frame.info["steps"] == expected["steps"]
         assert frame.info["converged"] == expected["converged"]
-        assert frame.info["max_force"] == pytest.approx(expected["max_force"], abs=atol)
+        assert frame.info["max_force"] == pytest.approx(
+            expected["max_force"], abs=tolerance(expected["max_force"])
+        )
         assert frame.info["label"] == original.info["label"]
         np.testing.assert_array_equal(frame.numbers, original.numbers)
         np.testing.assert_array_equal(frame.cell.array, original.cell.array)
@@ -68,10 +73,13 @@ def _assert_matches(output, cells, reference, atol):
             frame.positions, expected["positions"], atol=atol, rtol=0
         )
         np.testing.assert_allclose(
-            frame.get_forces(), expected["forces"], atol=atol, rtol=0
+            frame.get_forces(),
+            expected["forces"],
+            atol=tolerance(expected["forces"]),
+            rtol=0,
         )
         assert frame.get_potential_energy() == pytest.approx(
-            expected["energy"], abs=atol
+            expected["energy"], abs=tolerance(expected["energy"])
         )
 
 
@@ -183,10 +191,9 @@ def _real_cells():
     return cells
 
 
-def _ase_model(staged_mh0, torchsim, cells, *, dtype):
+def _ase_model(calculator, torchsim, cells, *, dtype):
     """Serial ASE calculator reference that does not use a native batch session."""
     torch, device = torchsim
-    from symmetrix import Symmetrix
     from torch_sim.models.interface import ModelInterface
 
     class Serial(ModelInterface):
@@ -197,13 +204,7 @@ def _ase_model(staged_mh0, torchsim, cells, *, dtype):
 
         def __init__(self):
             super().__init__()
-            self.calc = Symmetrix(
-                str(staged_mh0),
-                dtype="float32",
-                streamed_edges="direct",
-                execution_pipeline="staged",
-                neighbor_skin=0.0,
-            )
+            self.calc = calculator
 
         @torch.no_grad()
         def forward(self, state, **kwargs):
@@ -242,7 +243,16 @@ def test_staged_mh0_relaxation_matches_serial(torchsim, staged_mh0, bridge, dtyp
     ):
         output = relax(model, cells, fmax=1e-3, steps=4, max_active=2, max_atoms=5)
         dtype = model.dtype
-    serial = _ase_model(staged_mh0, torchsim, originals, dtype=dtype)
+    from symmetrix import Symmetrix
+
+    calculator = Symmetrix(
+        str(staged_mh0),
+        dtype="float32",
+        streamed_edges="direct",
+        execution_pipeline="staged",
+        neighbor_skin=0.0,
+    )
+    serial = _ase_model(calculator, torchsim, originals, dtype=dtype)
     reference = [
         _serial_fire(serial, atoms, i, 1e-3, 4) for i, atoms in enumerate(originals)
     ]
@@ -272,6 +282,7 @@ def test_model_reorders_identical_atom_shapes_by_trajectory(torchsim, staged_mh0
         return state
 
     with TorchSimModel(staged_mh0, cells, device=device) as model:
+        assert model.bridge == "native"
         initial = model(packed([0, 1]))
         saved = {key: value.clone() for key, value in initial.items()}
         assert all(
@@ -281,7 +292,7 @@ def test_model_reorders_identical_atom_shapes_by_trajectory(torchsim, staged_mh0
         malformed = packed([1, 0])
         malformed.system_extras["trajectory"] = torch.tensor([0, 1], device=device)
         with pytest.raises(
-            ValueError, match="original atom ordering and fixed periodic cells"
+            ValueError, match="original atom ordering, fixed cells and periodicity"
         ):
             model(malformed)
         valid = packed([1, 0])
