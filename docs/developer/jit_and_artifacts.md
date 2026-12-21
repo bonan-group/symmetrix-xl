@@ -21,15 +21,17 @@ execution.
 
 ## MACE-MH-1 composition boundary
 
-Generation 19 projects every admitted MH-1 product layer onto the same
-canonical M0 contract used by ordinary MACE, except that the final scalar layer
-uses canonical M1. The projected module has type count one and receives an
-explicit zero-filled type-index view; physical element indices never address
-its agnostic coefficient table. Coefficient order, logical output-component
-groups, forward contraction, and reverse contraction belong to that common
-module. Density normalization, gates, conditioned interaction/message work,
-product output linear, skip, readout, tensor product, and the rest of nonlinear
-reverse remain in the model-specific MH-1 plugin.
+Current JIT generation 20 (`JIT_GENERATION_VERSION = 20`,
+`required_jit_generation_version = 20`) projects every admitted MH-1 product
+layer onto the same canonical M0 contract used by ordinary MACE, except that
+the final scalar layer uses canonical M1. The projected module has type count
+one and receives an explicit zero-filled type-index view; physical element
+indices never address its agnostic coefficient table. Coefficient order,
+logical output-component groups, forward contraction, and reverse contraction
+belong to that common module. Density normalization, gates, conditioned
+interaction/message work, product output linear, skip, readout, tensor
+product, and the rest of nonlinear reverse remain in the model-specific MH-1
+plugin.
 
 The two artifact classes resolve independently. Each product layer reports its
 own `prebuilt`, `cache`, or `runtime` origin, identity, schedule, target, and
@@ -41,26 +43,23 @@ product contract follows the normal cache/runtime path.
 Current device product modules use common operator ABI v3 and production
 schedule `chunk32`. The experimental `tiled128x4-v1` schedule is disabled and
 unqualified. The nonlinear device module uses version 5 and launch plan version
-6; the current host plugin ABI is v7; generated artifacts are JIT generation
-19. Loaders fail closed on a retired
+7 (`MH1_LAUNCH_PLAN_VERSION = 7`); the current host plugin ABI is v7;
+generated artifacts are JIT generation 20. Loaders fail closed on a retired
 generation, ABI, module or plan version, wrong layer/stage, precision, target,
-schedule, topology, or partial module set. The generation-18 monolithic MH-1
-product artifact is historical benchmark evidence only and cannot be rendered
-or loaded as a generation-19 oracle.
+schedule, topology, or partial module set.
 
-Common M0/M1 product buffers are disjoint. Device M0 uses `table` revision 1,
-`chunk32` revision 2, and `tiled128x4-v1` revision 3 with capability mask
+Common M0/M1 product buffers are disjoint. Device M0 uses `table` revision 2,
+`chunk32` revision 3, and `tiled128x4-v1` revision 3 with capability mask
 `0x1b`. Device M1 uses revisions 2, 3, and 4 respectively with capability mask
 `0x0b`. Host M1 `chunk32` remains revision 2 with the host-ABI `0x1b` mask.
 No device schedule advertises alias safety; loaders reject exact input/output
 or input/input-adjoint aliases before launch.
 
 Release records are generation-strict rather than compatibility records: they
-must identify launch-plan schema `/6` and version 6, device module ABI 5, JIT
-generation 19, and `split_phase_composition=true`. The retired generation-18
-`external_product` flag is not accepted as a substitute. Each product record
-also binds `coefficient_count = term_count * channels`; absent manifest fields
-or incomplete component identities invalidate the record.
+must identify launch-plan schema `/7` and version 7, device module ABI 5, JIT
+generation 20, and `split_phase_composition=true`. Each product record also
+binds `coefficient_count = term_count * channels`; absent manifest fields or
+incomplete component identities invalidate the record.
 
 External product timing evidence uses two explicit benchmark commands. The
 `profiled_command` is the command run under the profiler and must equal the
@@ -201,35 +200,22 @@ compiler-free launch.
 | Mode | Installed generated operators | Unique artifacts per target | Intended use |
 |---|---|---:|---|
 | `off` | none | 0 | minimal/debug build; required stages resolve through cache/runtime |
-| `r0` | verified unity-weight R0 | 6 | normal development and published-package default |
-| `full` | exact R1, R0, M0, and M1 foundation bundles | 32 | opt-in deployment experiment |
+| `r0` | verified unity-weight R0 | 6 | source-build default, `cpu-avx512`, and non-`cuda13-sm120` CUDA release wheels |
+| `full` | exact R1, R0, M0, and M1 foundation bundles | 32 | portable CPU (`x86-64-v3`) and `cuda13-sm120` release wheels (via `MH0_AOT_MODEL`, alongside the 9-stage FP32 MH0 package) |
 
 The six R0 artifacts are three deduplicated channel shapes (96, 128, and 224)
 in FP32 and FP64 at angular cutoff 3. Full mode adds five exact R1 and five
 exact M0 bundle identities plus three scalar M1 profiles per precision. Model
 aliases share identities and do not create binaries. Uncommon channel/angular
-shapes, contracts outside the
-verified manifest, and weighted-edge R0 use runtime generation and then the
-normal cache path.
+shapes, contracts outside the verified manifest, and weighted-edge R0 use
+runtime generation and then the normal cache path.
 
-The following CPU `x86-64-v3` measurements predate the six M1 additions and
-must not be used as size or build-time evidence for the current 32-artifact
-full bundle:
-
-| Metric | `r0` | `full` | Full-mode increment |
-|---|---:|---:|---:|
-| Installed catalog/artifact bytes | 138,014 | 1,336,832 | 1,198,818 |
-| Compressed wheel bytes | 10,489,473 | 10,926,363 | 436,890 |
-| Fresh wheel build wall time | 118.66 s | 123.41 s | 4.75 s |
-
-On the five verified bundles in both precisions, full mode removed runtime
-R1/M0 compilation and reduced cold calculator setup from roughly 0.7--14.2 s
-to 0.04--0.33 s. The subsequent first energy/forces/stress call remained
-comparable and was more than 5% slower in several larger-model observations.
-No explicit release budget or per-case first-call threshold has therefore been
-accepted. Publication scripts pin `r0`; changing them to `full` requires a
-separate policy decision with recorded CPU, CUDA, and HIP size, build-time,
-and first-call evidence.
+Release workflows (`release-cpu-wheels.yaml` for portable `x86-64-v3` and
+`release-cuda-wheels.yaml` for `cuda13-sm120`) set
+`MH0_AOT_MODEL=canonical-model-json/mace-mpa-0-medium.json`, which builds with
+`--prebuilt-operator-artifacts full` and bundles the nine FP32 MH0 stage
+artifacts; `release-backend-wheels.yaml` (`cpu-avx512`) and other CUDA release
+targets keep `r0`.
 
 ## Integrity and cache security
 
@@ -284,9 +270,11 @@ fields.
 Host artifacts are model-, precision-, ABI-, generation-, and target-specific.
 Automatic CUDA and HIP specialization uses NVRTC and hipRTC. Deprecated
 explicit NVCC and hipcc selections remain only for compatible standard R1
-artifacts. LAMMPS consumes prepared artifacts, and an explicit staged request
-may compile missing stages during setup on the supported host and `sm_120`
-paths when compile-on-miss is enabled; disabling it never invokes a compiler.
+artifacts. LAMMPS consumes prepared whole-module artifacts; an explicit staged
+request (`execution_stage_pipeline staged`) may compile missing stages during
+setup on host, CUDA (`sm_<arch>`), and HIP (`gfx<arch>`) builds when
+compile-on-miss is enabled (`stage_compile_on_miss no` and `package-only`
+never invoke a compiler).
 
 Use a task- and backend-specific cache and require specialization when
 qualifying it:
@@ -321,21 +309,10 @@ cache concurrency and execution invariants are in
 
 ## R0 retirement status
 
-The generated artifact pipeline is complete, but frozen R0 retirement is not.
-The final shadow campaign passed all 48 CPU correctness/route cases and the CPU
-aggregate performance gate (`0.979538` generated/frozen), but one FP64 weighted
-small-graph stress case was `1.054858`, above the 1.05 per-case limit. CUDA
-schedule parity subsequently passed all 48 performance cases at the kernel
-commit, with a `0.983760` aggregate ratio and `0.996812` worst case. Two fresh
-exact-source confirmation runs after an identity/catalog-only change retained
-aggregate wins (`0.983635` and `0.985595`) but each had a different isolated
-warm-up/timing-transition outlier that exceeded the per-case ceiling. That
-pattern is consistent with cold-clock behavior, leaving both runs at 47/48. A
-later exact-current generation-17 campaign passed all 48 cases with aggregate
-`0.982764`, FP32 `0.956079`, FP64 `0.991949`, and worst case `0.996605`, closing
-the CUDA gate. HIP is compiler/package-qualified only because the qualification
-user could not open `/dev/kfd`, so its execution gates are unmeasured.
-Consequently `mace_standard_r0.hpp` and frozen dispatch remain as the
-qualification oracle. Do not describe the numerical implementation as retired
-or the broader R0 migration as complete until the CPU and HIP gates also pass
-stable campaigns and the removal is separately reviewed.
+The generated artifact pipeline is complete, but frozen R0 retirement is still
+gated: CUDA passed its 48-case retirement gate, while CPU had one small-graph
+FP64 stress outlier above the 1.05 per-case ceiling and HIP R0 retirement
+requires a recorded execution campaign on qualified AMD hardware.
+Consequently, `mace_standard_r0.hpp` and frozen dispatch remain as the
+qualification oracle until the CPU and HIP gates pass stable campaigns and
+removal is separately reviewed.

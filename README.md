@@ -66,9 +66,12 @@ OFF23 medium uses a 5.0 Å cutoff. Polar-M uses a 6.0 Å cutoff and
 direct reciprocal-space electrostatics. Both use a 0.5 Å neighbor skin.
 <!-- END GENERATED WATER SPEED TABLE -->
 
-OFF23 small has scalar-only hidden features, and the tested MACELES-OFF small
-checkpoint has a first-layer residual. Those checkpoints use whole-module
-execution in v0.3.0.
+In the v0.3.0 release benchmark run (`ea530d31`), OFF23 small (scalar-only
+hidden features) and the tested MACELES-OFF small checkpoint (first-layer
+residual) used whole-module execution. Current `main` admits both scalar-only
+`L_max=0` models and field-free first-layer residual models (including
+`MACELES`) on the staged route; see the
+[execution support matrix](docs/reference/execution_support_matrix.md).
 
 ## Demonstrated scale
 
@@ -96,7 +99,9 @@ python -m pip install symmetrix-xl
 ```
 
 The base package requires AVX2, FMA, and the other x86-64-v3 CPU features.
-It also serves as the required frontend for GPU add-ons.
+It also serves as the required frontend for GPU add-ons. For faster host
+neighbor-list construction, install the optional `neighbors` extra
+(`python -m pip install "symmetrix-xl[neighbors]"`).
 
 Install a CUDA wheel alongside the base package for the device's compute
 capability and CUDA toolkit major version.
@@ -150,11 +155,12 @@ wheel and cache. See the
 
 ### Convert a checkpoint
 
-Use the optional `mace-torch` dependency to export a MACE checkpoint to compact
-JSON. Evaluation uses the exported file.
+Install the optional converter extra (or `mace-torch` in an isolated
+environment) to export a MACE checkpoint to compact JSON. Evaluation uses the
+exported file and does not require PyTorch.
 
 ```bash
-python -m pip install mace-torch
+python -m pip install "symmetrix-xl[mace]"
 symmetrix_extract_mace \
     --model mace-omat-0-medium.model \
     --output mace-omat-0-medium.json

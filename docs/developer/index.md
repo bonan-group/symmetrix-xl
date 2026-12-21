@@ -9,10 +9,9 @@ for the current public contract. Reproduce qualification with the maintained
 benchmark drivers and record the exact source, model, toolchain, hardware, and
 workload before making support or performance claims.
 
-Stateful development sessions, stage source overrides, transactional live
-swaps, and lockstep comparison are documented in
-{doc}`pipeline_lockstep`. The corresponding reference entries are in
-{doc}`/reference/python_api`.
+- **Onboarding & builds**: {doc}`contributing`, {doc}`build_and_test`, {doc}`release`
+- **Architecture & execution**: {doc}`architecture`, {doc}`execution_planner`, {doc}`adding_a_family`, {doc}`jit_and_artifacts`
+- **Kernels, profiling & debugging**: {doc}`kokkos_programming_guide`, {doc}`openmp_simd`, {doc}`runtime_and_profiling`, {doc}`pipeline_lockstep`, {doc}`oracle_corpus`
 
 ```{toctree}
 :maxdepth: 1

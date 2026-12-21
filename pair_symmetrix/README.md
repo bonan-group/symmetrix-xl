@@ -57,6 +57,8 @@ a format-1 model with a re-export message instead of warning and falling back.
 Convert an old artifact by re-exporting the checkpoint with
 `symmetrix_extract_mace`; compact is the only radial format.
 
+### Staged execution (`execution_stage_pipeline staged`)
+
 `MACE_Nonlinear` models, including MACE-MH-1, run on
 `pair_style symmetrix/mace/kk` in `no_domain_decomposition` mode on one MPI rank.
 For CPU or CUDA domain decomposition, select `mpi_message_passing` with
@@ -104,7 +106,23 @@ the worker count is never an identity input.
 Host stage keys are key-bearing on the CPU tier. `automatic` tries native then
 portable (x86-64-v3) candidates; a package built for a declared tier must be
 consumed with `SYMMETRIX_JIT_HOST_TARGET` set to the same tier, or its keys do
-not match. CUDA `sm_120` is fixed and has no portability fallback.
+not match. Device stage keys are derived from the loaded CUDA (`sm_<arch>`) or
+HIP (`gfx<arch>`) architecture and have no cross-architecture portability
+fallback.
+
+The following keywords apply to `symmetrix/mace/kk` and
+`symmetrix/mace/float32/kk`. See [MACE Polar](#mace-polar) for the separate
+Polar pair style and its tiling options.
+
+| Keyword | Values | Purpose |
+|---|---|---|
+| `execution_stage_pipeline` | `whole-module` (default) \| `staged` | Select whole-module or staged execution. |
+| `execution_deterministic` | `no` (default) \| `yes` | Enable bitwise-repeatable reverse stages and ordered reductions on single-rank staged standard MACE (refused for whole-module, multi-rank, MH-1, Polar, MACEField, MACELES, and tiled plans). |
+| `use_tiled_execution` | `no` (default) \| `yes` | Enable bounded tiled workspace (`foundation-pipeline-v3-tiled` on CUDA FP32 staged, or whole-module tiled under `mpi_message_passing`). |
+| `stage_prepare_request` | `<path>` | High-level JSON policy (`target`, `precision`, `profile`, `edge_tile`, `stage_jobs`, `variants`). |
+| `stage_package_root` | `<dir>` (repeatable) | Source-free hash-addressed stage package roots. Also settable through `SYMMETRIX_LAMMPS_STAGE_PACKAGE_ROOTS`. |
+| `stage_compile_on_miss` | `yes` (default) \| `no` \| `package-only` | Control runtime compilation of missing stages during `pair_coeff`. Also settable through `SYMMETRIX_LAMMPS_STAGE_COMPILE_ON_MISS`. |
+| `mh1_walk` | `auto` (default) \| `native` \| `whole-module` | Select the staged MH-1 walk driver. |
 
 The smallest staged MH1 run:
 
@@ -117,8 +135,8 @@ Foundation (MH0) staged execution additionally needs the FP32 evaluator, an
 explicit `streamed_edges direct`, the generated whole-model direct artifact
 that admits the direct graph, and the state-free M0/R0 modules the capacity
 direct plan executes. On a host build these are the generated host plugins;
-on an SM120 or gfx1151 build they are the device modules. Prepare the
-complete fragment
+on a CUDA (`sm_<arch>`, `SM120` qualified) or HIP (`gfx<arch>`, `gfx1151`
+qualified) build they are the device modules. Prepare the complete fragment
 in one step (it names R1, M0, the M0 schedule, and R0 from the prepared
 operator records, never from a path heuristic):
 
@@ -200,11 +218,12 @@ no R1 or M1 interaction stage. `--path-only` refuses a single-layer model by
 name, because it prepares no R1 artifact path. The operator-only route is a
 host route; the device adapter still requires an R1 contract. Single-layer
 staged execution runs under `no_domain_decomposition` on one rank and, on host
-CPU, under `mpi_message_passing` on one rank and on two: a rank evaluates its
-owned atoms as receivers with its local ghosts as feature sources, the ZBL
-stage types a ghost source by feature index, and the pair style publishes the
-ghost force rows for LAMMPS's own reverse communication. The staged
-adjoint-reuse default resolves to `full-retention-v1` on such a graph.
+CPU, under `mpi_message_passing` on one, two, and four ranks (`2x1x1`,
+`1x2x1`, `2x2x1`): a rank evaluates its owned atoms as receivers with its local
+ghosts as feature sources, the ZBL stage types a ghost source by feature index,
+and the pair style publishes the ghost force rows for LAMMPS's own reverse
+communication. The staged adjoint-reuse default resolves to
+`full-retention-v1` on such a graph.
 
 An optional source-free stage package can be generated only after a native
 build produced the prepare executable:
@@ -224,13 +243,13 @@ is no CMake stage-prebuild target and no configure/build dependency.
 Without `execution_stage_pipeline staged` the pair style loads no stage set and
 evaluates the native monolith; the two owners never fall back to each other.
 `mh1_walk auto` (the default on a staged MH1 run) selects the native staged
-walk on host, SM120, and gfx1151 builds; `mh1_walk native|whole-module` makes
-the choice
-explicit. The native walk receives every LAMMPS skin candidate with its raw
-current geometry and compacts on the device, where `0 < r < r_cut` (strict) is
-the only active test; a pair that enters the cutoff between neighbor rebuilds
-is therefore evaluated without a rebuild. The whole-module evaluator keeps the
-strict cutoff prefilter in the pair style.
+walk on host, CUDA (`SM120` qualified), and HIP (`gfx1151` qualified) builds;
+`mh1_walk native|whole-module` makes the choice explicit. The native walk
+receives every LAMMPS skin candidate with its raw current geometry and compacts
+on the device, where `0 < r < r_cut` (strict) is the only active test; a pair
+that enters the cutoff between neighbor rebuilds is therefore evaluated without
+a rebuild. The whole-module evaluator keeps the strict cutoff prefilter in the
+pair style.
 
 `stage_prepare_request <path>` supplies high-level policy as data — only
 `target`, `precision`, `profile`, `edge_tile`, `stage_jobs`, and `variants`.
@@ -248,15 +267,15 @@ source-free and read-only; compilation never writes into a package root.
 Each stage module's embedded identity is verified at `pair_coeff` through the
 kind-5 loader; an identity mismatch, a malformed entry, or a load failure
 aborts setup instead of falling back to another execution path. Host CPU,
-CUDA `sm_120`, and HIP `gfx1151` builds implement staged MH0 and MH1, and the
-maintained suite checks numerical parity over repeated steps in single-rank
-execution. On host CPU, a staged model is also served under
-`mpi_message_passing`: a single-layer model on one and two ranks, and a
-two-layer model on one rank (the serial path) and on two ranks (the staged
-distributed entries), where the two-rank run matches one staged rank and the
-whole-module two-rank route in energy, forces, and virials over repeated steps
-with re-neighboring. CUDA `sm_120` qualification covers two ranks on one GPU
-on a 2×1×1 processor grid. Four ranks on one GPU remain unqualified.
+CUDA, and HIP builds implement staged MH0 and MH1 (with `sm_120`, `sm_80`, and
+`gfx1151` as the development/qualification targets), and the maintained suite
+checks numerical parity over repeated steps in single-rank execution. On host
+CPU, a staged model is also served under `mpi_message_passing`: single-layer
+and two-layer models on one, two, and four ranks (`2x1x1`, `1x2x1`, `2x2x1`),
+where multi-rank runs match one staged rank and the whole-module route on the
+same rank grid in energy, forces, and virials over repeated steps with
+re-neighboring. CUDA `sm_120` qualification covers two ranks on one GPU on a
+2×1×1 processor grid. Four ranks on one GPU remain unqualified.
 A staged MACEField model is refused by name at `pair_coeff`
 under `mpi_message_passing` at every rank count, and the native distributed
 entries refuse alchemical weights and a non-identity receiver map by name.
@@ -506,9 +525,9 @@ each file in its JIT cache entry:
 
 ```text
 pair_style symmetrix/mace/polar/float32/kk polar_electrostatics auto &
-           jit_host_artifact "/path/to/jit-cache/artifacts/<backbone entry>/jit_mh1_host_plugin_gen19_src<hash>.so" &
-           jit_product_artifact 0 "/path/to/jit-cache/artifacts/<layer 0 entry>/execution_m0_host_module_gen19_src<hash>.so" 8 &
-           jit_product_artifact 1 "/path/to/jit-cache/artifacts/<layer 1 entry>/execution_m0_host_module_gen19_src<hash>.so" 8
+           jit_host_artifact "/path/to/jit-cache/artifacts/<backbone entry>/jit_mh1_host_plugin_gen20_src<hash>.so" &
+           jit_product_artifact 0 "/path/to/jit-cache/artifacts/<layer 0 entry>/execution_m0_host_module_gen20_src<hash>.so" 8 &
+           jit_product_artifact 1 "/path/to/jit-cache/artifacts/<layer 1 entry>/execution_m0_host_module_gen20_src<hash>.so" 8
 pair_coeff * * /absolute/path/MACE-POLAR-1-M.json H O
 ```
 
@@ -525,6 +544,8 @@ Polar artifacts. Prepare the backbone and all product modules explicitly for
 the model, precision, and backend of the LAMMPS build. Use the
 `pair_style` settings above to point LAMMPS at those cache entries.
 Use `-k on g 1` for a CUDA or HIP build.
+
+### MACEField, whole-module direct execution, and MPI
 
 For MACEField JSON models, use the Kokkos pair style with an explicit
 uniform electric field:
@@ -589,16 +610,19 @@ preparation. Exactly one R1 host or device artifact is accepted. Models whose
 M0 or R0 topology does not match a built-in module additionally use
 `jit_m0_device_artifact` and/or `jit_r0_device_artifact`; M0 also records its
 validated `chunk32` or `table` schedule through `jit_m0_device_schedule`.
-These operator modules are device-only and are loaded after R1 but before
+On host builds, those same historical keyword names load host M0/R0 plugins
+(including operator-only staged single-layer models without an R1 artifact);
+on device builds, they load device operator modules after R1 and before
 low-memory admission. Explicit `direct` requires a matching R1 artifact for
 two-interaction models and never falls back. Single-layer models have no R1
 stage and use the built-in direct executor.
 The removed `receiver_factorized` selector is rejected by every retained
 evaluator, including the LAMMPS pair style.
-The pair style loads prepared artifacts. Only an explicit staged request may
-compile missing stages during setup on the supported host, `sm_120`, and
-gfx1151 paths;
-`stage_compile_on_miss no` and `package-only` never invoke a compiler.
+The pair style loads prepared whole-module artifacts; only an explicit staged
+request (`execution_stage_pipeline staged`) may compile missing stages during
+setup on host, CUDA (`sm_<arch>`), and HIP (`gfx<arch>`) builds when
+`stage_compile_on_miss yes` is active. `stage_compile_on_miss no` and
+`package-only` never invoke a compiler.
 
 `profile capacity` is the default and activates the same qualified M1
 recomputation and MH-0 adjoint-reuse bundle as the Python API. Use `profile
@@ -608,15 +632,22 @@ geometry. Direct dual-layer execution requires a validated host or device
 artifact; single-layer models have no R1 contract and use the built-in direct
 executor without an R1 artifact. Incompatible configurations fail during
 `pair_coeff` rather than falling back.
-Optional M0/R0 device modules require both a device R1 artifact and `profile
-capacity`. `low_memory yes|no` remains a deprecated alias for `profile
+Under whole-module execution, optional M0/R0 operator modules require the
+matching R1 artifact for that execution space (`jit_host_artifact` on host or
+`jit_device_artifact` on device); under `execution_stage_pipeline staged`,
+`settings()` also enforces `profile capacity` when M0/R0 operator modules are
+supplied. `low_memory yes|no` remains a deprecated alias for `profile
 capacity|speed` and never enables fixed workspace.
 Bounded fixed-workspace plans are disabled by default. Add
 `use_tiled_execution yes` alongside `profile capacity` to permit their
 selection when the planner determines that they reduce the graph memory
 requirement. The option permits selection and does not force a tiled plan.
-Fixed-workspace plans run under `mpi_message_passing`;
-`no_domain_decomposition` refuses them during `pair_style`.
+Whole-module fixed-workspace plans run under `mpi_message_passing`
+(`no_domain_decomposition` refuses whole-module `use_tiled_execution yes`),
+whereas CUDA FP32 staged tiled execution (`execution_stage_pipeline staged`
+with `use_tiled_execution yes`) runs on one rank under
+`no_domain_decomposition` and on two ranks on one GPU under
+`mpi_message_passing`.
 
 Single-layer direct MPI evaluates owned receivers and local-plus-ghost sources
 without communicating H1 or H1 adjoints. Retained single-layer plans are
@@ -723,8 +754,12 @@ performance measurement; use one query at the end of a warmed measurement
 block. A `run ... every ...` command remains one measurement window. A full new
 run setup starts a new window.
 
-LAMMPS does not run the JIT compiler. Prepare a host artifact in the same
-Symmetrix-XL CPU environment before launching CPU LAMMPS:
+### Preparing whole-module artifacts and GPU-aware MPI
+
+LAMMPS does not compile whole-module direct artifacts (unlike staged
+execution, which can compile missing stages during `pair_coeff` when
+`stage_compile_on_miss yes` is active). Prepare a host artifact in the same
+Symmetrix-XL CPU environment before launching whole-module CPU LAMMPS:
 
 ```bash
 jit_artifact=$(symmetrix_prepare_jit_host_artifact \
@@ -770,7 +805,7 @@ symmetrix_extract_mace --model mace-omat-0-medium.model \
     --prepare-jit-device-artifact
 ```
 
-This produces the preferred universal format-v2 JSON. Its compact radial model
+This produces the preferred universal format-v4 JSON. Its compact radial model
 is shared across the checkpoint's element domain rather than expanded into
 pair-specific spline tables, so the same file can be mapped to different LAMMPS
 type compositions without quadratic pair-table growth. The file still contains
@@ -893,7 +928,9 @@ by `symmetrix_build.py detect --output target.json` can be replayed with
 `--target-manifest target.json`. The tool validates LAMMPS 10 Dec 2025 or
 newer, installs the pair sources, creates a fingerprinted build directory,
 uses LAMMPS's own Kokkos runtime, and checks that the installed executable
-reports both Symmetrix-XL pair styles. The build identity includes Symmetrix-XL and
+reports both MACE precision pair styles (`symmetrix/mace/kk` and
+`symmetrix/mace/float32/kk`; `symmetrix/mace/polar/kk` and
+`symmetrix/mace/polar/float32/kk` are also registered). The build identity includes Symmetrix-XL and
 LAMMPS source identities, the install prefix, and the selected MPI wrapper and
 provider. A matching qualified executable is verified and reused without
 reconfiguring its CMake cache. Failed or stale attempts retain their logs and

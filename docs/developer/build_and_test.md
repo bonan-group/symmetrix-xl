@@ -5,49 +5,83 @@ commands. Read the repository root `AGENTS.md` for universal policy and the
 nearest directory-local `AGENTS.md` for subsystem rules; other contributor
 guides link here instead of prescribing competing installation routes.
 
-## Check CUDA before declaring it unavailable
+## Editable worktree development (quickstart)
 
-CUDA checks have two independent parts: the compiler/toolkit and the runtime
-GPU. Run device checks from an unsandboxed shell; a restricted shell can hide a
-working GPU from both `nvidia-smi` and PyTorch. Check the toolkit explicitly
-before concluding that a CUDA build cannot start:
+In a Git worktree, initialize submodules (`git submodule update --init
+--recursive`) before your first build, and check imports rather than assuming
+`.venv` is populated. The default CPU developer loop uses the worktree-local
+`.venv` (Python 3.12) and shared `symmetrix/build`; pass the current source
+fingerprint as `cmake.define.SYMMETRIX_BUILD_SOURCE_CONTENT_SHA256` and force
+reinstall `symmetrix-xl` on every source iteration:
 
 ```bash
-nvidia-smi
-for cuda_root in /usr/local/cuda-13.3 /usr/local/cuda-12.9 /usr/local/cuda; do
-  if test -x "$cuda_root/bin/nvcc"; then
-    echo "CUDA toolkit: $cuda_root"
-    "$cuda_root/bin/nvcc" --version
-  fi
-done
+test -x .venv/bin/python || uv venv --python 3.12 .venv
+source .venv/bin/activate
+uv pip install scikit-build-core pybind11 ninja
+source_fingerprint=$(python -c 'from pathlib import Path; from tools._symmetrix_build.source_provenance import symmetrix_source_fingerprint; print(symmetrix_source_fingerprint(Path.cwd()))')
+uv pip install --no-build-isolation --reinstall-package symmetrix-xl -e './symmetrix[test]' \
+  --config-setting="cmake.define.SYMMETRIX_BUILD_SOURCE_CONTENT_SHA256=$source_fingerprint"
 ```
 
-Report the result as one of these states:
+Use `./symmetrix[test,docs]` when documentation dependencies are needed.
+Isolated qualification uses `tools/symmetrix_build.py install` in a separate
+task environment instead; do not alternate installation routes within one
+result series.
 
-- toolkit and GPU available;
-- toolkit available, GPU unavailable (compile-only CUDA work is still possible);
-- GPU available, toolkit unavailable (runtime probing is possible, but a native
-  CUDA build cannot start).
+## Parallel default test profile
 
-Do not report “CUDA is not installed” solely because `nvcc` is absent from
-`PATH`, or because a sandboxed `nvidia-smi` call failed. On the standard local
-host, check `/usr/local/cuda-13.3/bin/nvcc` before using a generic PATH lookup.
+The default profile runs test files in parallel with `pytest-xdist` (included
+in the `test` extra). Cap host thread pools first so `KOKKOS_NUM_THREADS` /
+`OMP_NUM_THREADS` stay within the machine, and pass `--dist loadscope` to keep
+module- and session-scoped fixtures on one worker:
 
-Keep CPU, CUDA, HIP, and LAMMPS configurations in separate fresh build
-directories. The CPU frontend and architecture-qualified accelerator add-ons
-may coexist in one virtual environment because they are separate distributions.
-Do not reconfigure an editable installation to qualify a different backend.
-Set `SYMMETRIX_BACKEND` before import and use a fresh process for each backend.
-Reserve separate environments for comparison packages or conflicting
-toolchains. The maintained build frontend records the resolved toolchain and
-package identity; `AGENTS.md` records the backend selection rules. See
-{doc}`/reference/build_frontend` for its command surface.
+```bash
+source .venv/bin/activate
+OMP_NUM_THREADS=2 KOKKOS_NUM_THREADS=2 MKL_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 \
+pytest -m "not extended" -n "$(( $(nproc) / 2 ))" --dist loadscope symmetrix/test
+```
 
-For ordinary development, one task virtual environment may contain the CPU
-frontend and one or more architecture-qualified accelerator add-ons. Build each
-backend in its own build root and start a fresh Python process after switching
-`SYMMETRIX_BACKEND`. Reserve separate environments for release qualification,
-comparison packages, or experiments that require conflicting toolchains.
+Each worker holds roughly 1–3 GB of resident memory, so lower `-n` when RAM is
+tight. Workers safely share one JIT cache root (`flock`-protected). Run
+sequentially (`-n 0`) for `SYMMETRIX_REQUIRED_TEST_MANIFEST` qualification
+(pass accounting is verified only in a single process) and on accelerator
+backends (where each `pytest-xdist` worker creates its own GPU context) until
+concurrent execution is qualified on that target.
+
+## Environment preflight (`verify`)
+
+`install` copies the frontend and `develop` replaces only the extension, so
+`git merge`, `git checkout`, a rebase, and any edit under a hashed root can
+leave an environment that still imports and reports plausible numbers. Run the
+binding check before citing a result or attributing a failure to code:
+
+```bash
+python tools/symmetrix_build.py verify         # exit 0 when bound to this tree
+python tools/symmetrix_build.py verify --json  # same check, machine-readable
+```
+
+| Verdict | Meaning | Action |
+|---|---|---|
+| `ok` | Imported package was built from this tree on the selected backend. | Proceed. |
+| `stale`, source mismatch | Packaged Python, or `tools/_symmetrix_build` (hashed), changed since the install. | Rerun `install`; `develop` cannot fix it. |
+| `stale`, native mismatch only | Native sources changed since the extension was built. | Rerun `develop` against the same build root. |
+| `unbound`, foreign worktree | The interpreter imports another checkout's copy. | Use that checkout's interpreter, or install this tree into it. |
+| `unbound`, no provenance | The install records no source hash, so it cannot be bound. | Reinstall with `install`. |
+| Uninitialized-submodule warning | Nested submodules are absent, so this worktree's fingerprint is not comparable with another's. | `git submodule update --init --recursive`, then recompute. |
+
+Do not reinstall an environment another live session is using; build
+qualification evidence in a fresh task environment under `$HOME/tmp`.
+
+## Isolated builds and incremental native edits
+
+Keep CPU, CUDA, HIP, and LAMMPS configurations in separate build roots. Do not
+reconfigure an editable installation to qualify a different backend. For
+ordinary development, one task virtual environment may hold the CPU frontend
+and one or more architecture-qualified accelerator add-ons; set
+`SYMMETRIX_BACKEND` before import and start a fresh Python process for each
+backend. Reserve separate environments for release qualification, comparison
+packages, or conflicting toolchains. See {doc}`/reference/build_frontend` for
+the full command surface.
 
 For an isolated OpenMP build:
 
@@ -63,23 +97,8 @@ python tools/symmetrix_build.py install \
 symmetrix doctor --json
 ```
 
-Run focused tests while iterating, then the full applicable suite. Accelerator
-tests must use an isolated backend build and matching hardware. LAMMPS requires
-a rebuild after changes to the native library.
-
-## Incremental source experiments
-
-Create one task virtual environment with `uv venv`, install the CPU frontend
-into it, and add an accelerator backend only when required. Reuse one build
-root per fixed Python/backend/toolchain configuration during source iteration.
-The maintained installer bootstraps its build backend and Ninja once, then uses
-no-build-isolation and a forced reinstall of the selected distribution,
-records a content hash of the source inputs in `invocation.json` and
-`qualification.json`, and embeds that hash in the native extension. This keeps
-incremental compilation fast while making a same-version rebuild observable.
-
-For the shortest native-only edit loop, perform the ordinary install once,
-then rerun the same target with `develop`:
+For the shortest native-only edit loop after one ordinary `install`, stop any
+processes that imported Symmetrix and rerun the same target with `develop`:
 
 ```bash
 python tools/symmetrix_build.py develop \
@@ -87,101 +106,42 @@ python tools/symmetrix_build.py develop \
   --build-root "$build_root/build" --generator "Unix Makefiles"
 ```
 
-This directly reconfigures CMake with the current source hashes, builds only
+`develop` reconfigures CMake with current source hashes, rebuilds only
 `symmetrix_bindings`, replaces only the extension and backend descriptor, and
-validates exact provenance from a fresh process. It intentionally does not
-install Python sources, dependencies, distribution metadata, or entry points,
-so the matching frontend and accelerator distribution (when applicable) must
-already be normally installed in the selected interpreter.
+validates provenance in a fresh process. Its result is marked
+`development_only` and must not be used as final qualification — use a full
+`install` in a fresh environment for release or performance evidence.
 
-After a relevant edit, stop processes that imported Symmetrix, rerun `develop`
-against the same build root, and let its fresh-process validation verify the
-new extension.
-The `source_content_sha256` in `_backend_build_info()` must match the current
-`symmetrix_source_fingerprint(...)`. JIT artifact keys, manifests, and basenames
-include that content hash, so one task/backend cache root can be reused safely
-across source edits as described in {doc}`/developer/jit_and_artifacts`.
+Direct CMake configuration is a diagnostic path. If needed, use a fresh build
+directory and pin both `Python_EXECUTABLE` and `PYTHON_EXECUTABLE` on first
+configure so bundled pybind11 selects the intended interpreter.
 
-### Environment preflight
+## Check CUDA before declaring it unavailable
 
-`install` copies the frontend and `develop` replaces only the extension, so
-`git merge`, `git checkout`, a rebase, and any edit under a hashed root all
-leave an environment that still imports and still reports plausible numbers.
-Run the binding check before citing a result and before blaming code:
+CUDA checks have two independent parts: the compiler/toolkit and the runtime
+GPU. Run device checks from an unsandboxed shell (do not inherit an empty
+`CUDA_VISIBLE_DEVICES`), and check configured toolkit locations explicitly
+before concluding CUDA is unavailable:
 
 ```bash
-python tools/symmetrix_build.py verify         # exit 0 when bound to this tree
-python tools/symmetrix_build.py verify --json  # same check, machine-readable
+nvidia-smi
+for cuda_root in /usr/local/cuda /usr/local/cuda-*; do
+  if test -x "$cuda_root/bin/nvcc"; then
+    echo "CUDA toolkit: $cuda_root"
+    "$cuda_root/bin/nvcc" --version
+  fi
+done
 ```
 
-It reports `ok`, `stale`, or `unbound`, and names the remedy:
+Report the probe result as one of:
 
-| Verdict | Meaning | Action |
-|---|---|---|
-| `ok` | Imported package was built from this tree on the selected backend. | Proceed. |
-| `stale`, source mismatch | Packaged Python, or `tools/_symmetrix_build` (hashed), changed since the install. | Rerun `install`; `develop` cannot fix it. |
-| `stale`, native mismatch only | Native sources changed since the extension was built. | Rerun `develop` against the same build root. |
-| `unbound`, foreign worktree | The interpreter imports another checkout's copy. | Use that checkout's interpreter, or install this tree into it. |
-| `unbound`, no provenance | The install records no source hash, so it cannot be bound. | Reinstall with `install`. |
-| Uninitialized-submodule warning | Nested submodules are absent, so this worktree's fingerprint is not comparable with another's. | `git submodule update --init --recursive`, then recompute. |
+- toolkit and GPU available;
+- toolkit available, GPU unavailable (compile-only CUDA work is possible);
+- GPU available, toolkit unavailable (runtime probing is possible, native CUDA
+  builds cannot start).
 
-Do not reinstall an environment another live session is using; build the
-evidence in a task environment under `$HOME/tmp` instead.
-
-### Editable worktree development
-
-In a Git worktree, a `.venv` directory can contain only the interpreter. Check
-imports rather than directory existence. The default CPU developer loop uses
-the worktree-local `.venv` and editable `symmetrix/build`; pass the current
-source fingerprint as `cmake.define.SYMMETRIX_BUILD_SOURCE_CONTENT_SHA256` and
-force reinstall of `symmetrix-xl` on every source iteration:
-
-```bash
-test -x .venv/bin/python || uv venv --python 3.12 .venv
-source .venv/bin/activate
-uv pip install scikit-build-core pybind11 ninja
-source_fingerprint=$(python -c 'from pathlib import Path; from tools._symmetrix_build.source_provenance import symmetrix_source_fingerprint; print(symmetrix_source_fingerprint(Path.cwd()))')
-uv pip install --no-build-isolation --reinstall-package symmetrix-xl -e './symmetrix[test]' \
-  --config-setting="cmake.define.SYMMETRIX_BUILD_SOURCE_CONTENT_SHA256=$source_fingerprint"
-```
-
-Use `./symmetrix[test,docs]` instead when documentation dependencies are
-needed. Isolated qualification uses the maintained build frontend and its
-separate task environment instead. Do not alternate between these installation
-routes within one result series.
-
-The `develop` result is marked `development_only` and must not be used as final
-qualification. Before reporting release or performance evidence, build with
-the ordinary full `install` workflow in a fresh exact build environment.
-
-Direct CMake configuration is a diagnostic path. If it is needed, use a fresh
-build directory and pin both `Python_EXECUTABLE` and `PYTHON_EXECUTABLE` during
-the first configure so bundled pybind11 cannot select another interpreter.
-
-### Parallel default test profile
-
-The default profile runs its test files as independent worker processes with
-`pytest-xdist`, which the `test` extra installs. Cap the host thread pools
-first: Kokkos sizes itself from `KOKKOS_NUM_THREADS`/`OMP_NUM_THREADS`, so two
-threads per worker times half the logical cores stays within the machine, and
-`--dist loadscope` keeps module- and session-scoped fixtures on one worker.
-
-```bash
-source .venv/bin/activate
-OMP_NUM_THREADS=2 KOKKOS_NUM_THREADS=2 MKL_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 \
-pytest -m "not extended" -n "$(( $(nproc) / 2 ))" --dist loadscope symmetrix/test
-```
-
-Each worker loads its own native backend and holds roughly 1-3 GB of resident
-memory, so lower `-n` when memory rather than cores is the limit. Workers can
-share one JIT cache root because its writes are `flock`-protected, and test
-model downloads publish atomically into the model cache. On a 32-core host
-the default profile finishes in minutes instead of about half an hour.
-
-Run with `-n 0` for `SYMMETRIX_REQUIRED_TEST_MANIFEST` qualification, whose
-pass accounting is verified only in a single process. Accelerator backends
-additionally bound `-n` by device memory because every worker owns a CUDA
-context; qualify that route on the target GPU before relying on it.
+Do not report "CUDA is not installed" solely because `nvcc` is absent from
+`PATH` or because a sandboxed `nvidia-smi` call failed.
 
 
 ## HIP staged-pipeline qualification
@@ -204,7 +164,7 @@ failure. Malformed `gfx<arch>` targets, backend mismatches, and unavailable
 rocBLAS kind-2/3 stages fail by name; no staged request falls back to host,
 whole-module, or another device. The staged HIP routes cover the MH0 foundation
 bundle (`MACE` and `MACEField`), the MACELES monopole bundle, MH1
-(`MACE_Nonlinear`), two-layer Polar and LAMMPS staged pair styles.
+(`MACE_Nonlinear`), Polar S/M/L and LAMMPS staged pair styles.
 The foundation and LES bundles refuse FP64 on HIP before compilation.
 The calculator owns LES geometry, so a pipeline session refuses MACELES
 by name. MH1 runs FP32 and FP64 with unfactored R0. A factored R0 request
@@ -260,9 +220,13 @@ plus the explicitly frozen builtin exception,
 unavailable compilers, policy behavior, and real host/CUDA/HIP compiler
 fixtures. Runtime qualification still requires a fresh exact CPU build and an
 exact accelerator build on matching hardware. Compiler/package fixtures do not
-substitute for CUDA or HIP execution. Publication scripts pin `r0`; see
-{doc}`/developer/jit_and_artifacts` for the recorded full-mode tradeoff and the
-currently unmet frozen-R0 retirement gates.
+substitute for CUDA or HIP execution. Portable CPU (`x86-64-v3`) and CUDA 13
+`sm120` release workflows set `MH0_AOT_MODEL`, which builds with
+`--prebuilt-operator-artifacts full` and bundles nine FP32 MH0 stage
+artifacts; other release wheel targets (`cpu-avx512`, non-`cuda13-sm120` CUDA
+wheels) and default source builds pin `r0`. See
+{doc}`/developer/jit_and_artifacts` for operator identity and retirement
+status.
 
 ## Dispersion reference and backend qualification
 
@@ -273,8 +237,9 @@ fixtures. Ordinary builds and installed ASE calculations must not import
 PyTorch or torch-dftd. The `dispersion` extra is an empty, deprecated
 compatibility spelling.
 
-Run the CPU correctness, finite-difference, integration, metadata, and device
-contract tests with:
+Run the real-space D2/D3 CPU correctness, finite-difference, integration,
+metadata, and device contract tests (plus `symmetrix/test/test_fourier_d3*.py`
+for reciprocal FourierD3) with:
 
 ```bash
 pytest symmetrix/test/test_dispersion_parameters.py \
@@ -301,10 +266,11 @@ construction, and warmup from steady-state timing. For CPU scaling, use
 `--cpu <first-logical-cpu> --cpu-count <physical-cores>`; the driver selects
 that many distinct package/core topology keys from its inherited affinity mask
 before importing NumPy or native modules and sets Kokkos, OpenMP, OpenBLAS,
-MKL, BLIS, and NumExpr thread counts to the same value. Schema version 3 records
-the requested count, selected affinity, and each thread setting, and rejects a
-mismatch when it reparses the output. Use `OMP_PROC_BIND=close` and
-`OMP_PLACES=cores` so the OpenMP runtime keeps workers on the selected cores.
+MKL, BLIS, and NumExpr thread counts to the same value. Schema version 4
+records the requested count, selected affinity, and each thread setting (for
+D2, D3, and FourierD3), and rejects a mismatch when reparsing the output. Use
+`OMP_PROC_BIND=close` and `OMP_PLACES=cores` so the OpenMP runtime keeps
+workers on the selected cores.
 
 Current D3 diagnostics report grow-only workspace capacity. The reference
 weight and derivative capacity is `2 * atom_capacity * 5 * sizeof(Precision)`;

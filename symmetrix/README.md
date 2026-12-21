@@ -2,13 +2,17 @@
 
 In Symmetrix-XL, **XL** stands for **eXtreme scale, Low latency**.
 
-Symmetrix-XL provides native CPU and GPU inference for MACE and
-MACEField models. The published distribution is named `symmetrix-xl`; the
+Symmetrix-XL provides native CPU and GPU inference for standard MACE (MH-0),
+MACE-MH-1 (`MACE_Nonlinear`), MACEField, MACELES, and MACE-POLAR-1
+(`MACE_Polar`) models, along with native DFT-D2, DFT-D3, and FourierD3
+dispersion corrections. The published distribution is named `symmetrix-xl`; the
 Python import namespace and command-line interface remain `symmetrix`.
 
-Contributors should read the [repository guidance](../AGENTS.md) and
-[package-local guidance](AGENTS.md) before changing the distribution, sources,
-or tests.
+Contributors should read the
+[repository guidance](https://github.com/bonan-group/symmetrix-xl/blob/main/AGENTS.md)
+and
+[package-local guidance](https://github.com/bonan-group/symmetrix-xl/blob/main/symmetrix/AGENTS.md)
+before changing the distribution, sources, or tests.
 
 The methods and benchmark protocol are described in
 [Train for Accuracy, Execute at Scale: Architecture-Preserving Inference for Equivariant Atomistic Foundation Models](https://arxiv.org/abs/2610.01036).
@@ -56,26 +60,19 @@ efficiency.
 
 ## Demonstrated speed
 
-The Symmetrix-XL paper reports the matched performance study, including the
-model, graph policy, hardware, warmup, and measurement protocol. Release
-documentation does not reproduce timings from comparison packages; consult the
-paper when evaluating performance claims.
-
-### Release qualification scope
-
-Public documentation states approved release behavior only. Before final wheel
-builds, an internal pre-release verification plan runs the selected
-CPU/CUDA/HIP correctness cases and OpenMP scaling/throughput/tile/speedup cases
-exactly once to detect regressions; results remain private unless explicitly
-approved for publication. Correctness must pass with no unacceptable regression;
-wheel evidence requires archive/install
-integrity, source/Python/catalog identity, a strict native-first doctor with
-one compatible OpenMP runtime and OpenBLAS, no native issues, and applicable
-numerical smoke/E-F/S checks.
+Symmetrix-XL v0.3.0 staged execution reached 2.225 million atom-steps/s on an
+RTX 5090 and 0.894 million atom-steps/s on an A100 for 40,000-atom cubic
+SrTiO₃ with MACE-OMAT-0 medium (FP32, energy/forces/stress). See the
+[project README](https://github.com/bonan-group/symmetrix-xl#demonstrated-speed)
+for full v0.2.0-vs-v0.3.0 staged benchmarks and the
+[Symmetrix-XL paper](https://arxiv.org/abs/2610.01036) for matched
+comparison-package studies.
 
 ## Installation
 
-Symmetrix-XL supports CPython 3.10 through 3.14 on Linux x86-64.
+Pre-built wheels support CPython 3.10 through 3.14 on Linux x86-64. Source
+builds also support custom CPU targets, AMD HIP, and Apple Silicon Macs
+([Apple Metal guide](https://github.com/bonan-group/symmetrix-xl/blob/main/docs/user/metal.md)).
 
 ```bash
 python -m pip install symmetrix-xl
@@ -246,8 +243,8 @@ Model evaluation defaults to FP32. Request FP64 explicitly when needed:
 atoms.calc = Symmetrix("srtio3-mace.json", dtype="float64")
 ```
 
-Native DFT-D2 and two-body DFT-D3 corrections can be added without PyTorch or
-`torch-dftd`:
+Native DFT-D2, two-body DFT-D3, and reciprocal-space FourierD3 corrections can
+be added without PyTorch or `torch-dftd`:
 
 ```python
 from symmetrix import D3Correction, Symmetrix
@@ -314,11 +311,12 @@ print(calc.staged_mechanism, calc.staged_recipe, calc.staged_target)
 ```
 
 Attach `calc` to an ASE structure, or pass independent structures to
-`calc.evaluate_batch` on the standard staged MH0 route. For repeated
-trajectory batches, see `symmetrix.JoinedBatchEvaluator`. Staged device targets
-follow the loaded device on implemented routes. See the
-[staged ASE quickstart](https://github.com/bonan-group/symmetrix-xl/blob/main/docs/user/getting_started.md#opt-in-to-staged-execution-in-ase)
-and [CLI reference](https://github.com/bonan-group/symmetrix-xl/blob/main/docs/reference/cli.md#prepare-execution-artifacts)
+`calc.evaluate_batch` (supported across all five model families on admitted
+whole-module and staged routes). For repeated trajectory batches, see
+`symmetrix.JoinedBatchEvaluator`. Staged device targets follow the loaded
+device on implemented routes. See the
+[staged ASE quickstart](https://github.com/bonan-group/symmetrix-xl/blob/main/docs/user/getting_started.md#3-opt-in-to-staged-execution)
+and [CLI reference](https://github.com/bonan-group/symmetrix-xl/blob/main/docs/reference/cli.md#symmetrix-prepare)
 for family, precision, and cache options.
 
 ## MACEField
@@ -401,11 +399,11 @@ Detailed diagnostic guidance is available in the
 ## Development
 
 Use the fingerprinted Python 3.12 editable route in the
-[developer build guide](../docs/developer/build_and_test.md), then run the
-desired test profile:
+[developer build guide](https://github.com/bonan-group/symmetrix-xl/blob/main/docs/developer/build_and_test.md),
+then run the desired test profile:
 
 ```bash
-# Default internal verification profile (~2,000 cases, including explicit ASE end-to-end checks).
+# Default internal verification profile (excluding matrix-expanded extended cases).
 pytest -m "not extended" symmetrix/test
 # Matrix-expanded coverage only, when needed.
 pytest -m extended symmetrix/test

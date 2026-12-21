@@ -6,7 +6,7 @@ explicitly instantiates both supported precisions. This keeps implementation
 edits local and lets expensive CPU and accelerator template work compile in
 parallel.
 
-## Owners
+## `MACEKokkos` owners (12 translation units)
 
 | Source | Responsibility |
 |---|---|
@@ -20,12 +20,29 @@ parallel.
 | `mace_kokkos_h1_phi1.cpp` | H1, field H1, and Phi1 forward and reverse paths |
 | `mace_kokkos_second_interaction.cpp` | A1 variants, M1, H2, and readouts |
 | `mace_kokkos_model.cpp` | JSON model loading and model-contract validation |
+| `mace_kokkos_foundation_pipeline.cpp` | Staged MH-0 foundation topology, admission, bundle loaders, workspace, transitions, fused GEMMs, tiled walk, and distributed hooks |
+| `mace_kokkos_staged_training.cpp` | Staged MH-0 E/F/S fine-tuning workspace, gradient accumulation, and native Kokkos optimizer updates |
 
 The authoritative build list is the `SYMMETRIX_KOKKOS` source block in
 `libsymmetrix/CMakeLists.txt`. The layout contract is enforced by
 `symmetrix/test/test_mace_kokkos_source_partitioning.py`. Its order is a build
 scheduling contract: with the current equal-priority Ninja graph, longer CUDA
 owners are listed first so they enter the ready queue before shorter owners.
+
+## Sibling partitions and shared native layers
+
+- **Shared JSON document parser**: `mace_model_document.{hpp,cpp}`
+  (`SelectedMACEModel`, `read_selected_mace_model`) is the single JSON
+  document parsing owner shared across evaluators.
+- **`MACELESKokkos` partition**: `mace_les_kokkos.cpp` (explicit
+  instantiations), `mace_les_kokkos_model.cpp`, `mace_les_kokkos_evaluate.cpp`,
+  `mace_les_kokkos_lifecycle.cpp`, `mace_les_kokkos_state.hpp`, and
+  `mace_les_model.cpp`.
+- **`MacePolarKokkosT` partition**: shares `MaceBackboneKokkosT` (defined in
+  `mace_nonlinear_kokkos.hpp` / `mace_nonlinear_kokkos_impl.tpp`) and owns
+  `mace_polar_*.{hpp,cpp,tpp}` for polarisable electrostatics.
+- **Batched periodic MD driver**: `simulation.{hpp,cpp}` and
+  `simulation_math.hpp` (currently bound to `MACEKokkos<Precision>`).
 
 ## The MACE_Nonlinear (MH-1) partition
 
@@ -72,15 +89,16 @@ zero-fence Kokkos profiling calls.
 
 ## Private shared contracts
 
-Four headers under `libsymmetrix/source/` carry implementation details that
+Five headers under `libsymmetrix/source/` carry implementation details that
 must be complete in more than one owner:
 
 | Header | Consumers | Contract |
 |---|---|---|
-| `mace_kokkos_factorized_blas_detail.hpp` | runtime, factorized execution | BLAS context lifetime, stream binding, and CUDA/HIP batched GEMM launch helpers |
-| `mace_kokkos_kernel_launch_detail.hpp` | runtime, factorized lifecycle, factorized execution, model | Backend capability probing and standard-module launch-profile selection |
-| `mace_kokkos_jit_plugin_detail.hpp` | factorized execution, first interaction, H1/Phi1 | Validated host and device JIT-plugin launch-packet construction |
+| `mace_kokkos_factorized_blas_detail.hpp` | runtime, factorized execution, second interaction | BLAS context lifetime, stream binding, and CUDA/HIP batched GEMM launch helpers |
+| `mace_kokkos_kernel_launch_detail.hpp` | runtime, factorized lifecycle, factorized execution, first interaction, model | Backend capability probing and standard-module launch-profile selection |
+| `mace_kokkos_jit_plugin_detail.hpp` | factorized execution, first interaction, H1/Phi1, second interaction | Validated host and device JIT-plugin launch-packet construction |
 | `mace_kokkos_spherical_harmonics_detail.hpp` | runtime, first interaction | Complete nested spherical-harmonics state and backend-specific teardown |
+| `mace_kokkos_edge_geometry_shift.hpp` | factorized lifecycle, foundation pipeline | Shared integer shift-code edge geometry helper for whole-module and staged tiled walks |
 
 Owner-local helpers stay in the unnamed namespace of their source file. Do not
 add a common implementation prelude: it recreates broad invalidation and makes
@@ -123,7 +141,7 @@ unrelated owners parse the same implementation.
 ## Rebuild expectations
 
 Editing one `.cpp` owner should recompile that owner and relink its targets, but
-must not recompile the other nine owners. Editing a private detail header should
+must not recompile the other eleven owners. Editing a private detail header should
 recompile only the consumers listed above. Changes to `mace_kokkos.hpp` remain
 class-wide and are expected to rebuild every owner.
 
