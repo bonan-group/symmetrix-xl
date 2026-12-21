@@ -1019,6 +1019,12 @@ def test_polar_pme_batch_independent_grids(polar_batch_model_path, dtype, pipeli
     check(frames, [4, 2])
     assert batch.joined_graph_prepare_count == 1
     # Repacking changes the active group count, atom counts and graph offsets.
+    check(frames[:5], [4, 1])
+    # The public joined API requires at least two structures.
+    tail = _single_reference(calc, frames[0], properties)
+    expected = _single_reference(reference, frames[0], properties)
+    for key in properties:
+        _assert_polar_field(tail[key], expected[key], dtype, key)
     check([frames[1], frames[2], frames[3]], [3])
     check([frames[5], frames[0]], [2])
     frames[5].set_cell(np.asarray(cell) * 0.99, scale_atoms=True)
