@@ -144,17 +144,9 @@ def _write_polar_hsi_box_data(
 @pytest.fixture(scope="module")
 def polar_models(tmp_path_factory) -> dict[str, Path]:
     _require_lmp()
-    from test_mh1_polar_tile_v4 import _build_compact_polar_data
+    from test_mh1_polar_tile_v4 import _resolve_polar_model
 
-    root = tmp_path_factory.mktemp("polar-tile-v4-models")
-    paths: dict[str, Path] = {}
-    for size, depth in (("S", 1), ("M", 2)):
-        path = root / f"polar_{size}_{depth}l.json"
-        path.write_text(
-            json.dumps(_build_compact_polar_data(depth), separators=(",", ":"))
-        )
-        paths[size] = path
-    return paths
+    return {size: _resolve_polar_model(size, tmp_path_factory) for size in ("S", "M")}
 
 
 def _write_water_box_data(
@@ -331,11 +323,34 @@ def macefield_fixture(tmp_path_factory, tile_v4_cache):
 def mh1_fixture(tmp_path_factory):
     _require_lmp()
     directory = tmp_path_factory.mktemp("mh1-tile-v4")
-    model_path = _mh1_fixture(directory)
-    # Also create a triclinic and empty-rank H/Si data file matching species H Si.
-    from ase.io import read
+    configured = os.environ.get("SYMMETRIX_MH1_MODEL_2L")
+    if configured:
+        from ase import Atoms
 
-    atoms = read(directory / "mh1.data", format="lammps-data", Z_of_type={1: 1, 2: 14})
+        model_path = Path(configured)
+        rng = np.random.default_rng(19)
+        grid = np.stack(
+            np.meshgrid(
+                np.linspace(0.7, 9.3, 4),
+                np.linspace(0.7, 9.3, 4),
+                np.linspace(0.8, 9.2, 3),
+                indexing="ij",
+            ),
+            axis=-1,
+        ).reshape(-1, 3)
+        positions = grid + rng.uniform(-0.18, 0.18, size=grid.shape)
+        numbers = [1 if i % 2 == 0 else 14 for i in range(len(positions))]
+        atoms = Atoms(
+            numbers=numbers, positions=positions, cell=[10.0, 10.0, 10.0], pbc=True
+        )
+        atoms.write(directory / "mh1.data", format="lammps-data", masses=True)
+    else:
+        model_path = _mh1_fixture(directory)
+        from ase.io import read
+
+        atoms = read(
+            directory / "mh1.data", format="lammps-data", Z_of_type={1: 1, 2: 14}
+        )
     tri = atoms.copy()
     cell = np.array(tri.cell)
     cell[1, 0] += 0.55

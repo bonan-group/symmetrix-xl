@@ -1072,8 +1072,9 @@ def test_polar_untiled_chunks_delta_chain_past_2048_cap(tmp_path_factory, dtype)
     )
     tols = _parity_tolerances(dtype)
     # 2,268 periodic copies of unrelaxed synthetic weights yield ~1.7e3 eV/A
-    # forces; FP64 still matches to 1e-10 while FP32 reduction order drifts ~1e-3.
-    large_n_tol = 2e-3 if dtype == "float32" else tols["forces"]
+    # forces; FP64 still matches to 1e-10 while FP32 reduction order drifts
+    # ~1e-3 on CUDA/CPU and ~2.1e-3 on HIP (rocBLAS/hipFFT).
+    large_n_tol = 3e-3 if dtype == "float32" else tols["forces"]
     for key in props:
         _assert_close(
             untiled.results[key],
