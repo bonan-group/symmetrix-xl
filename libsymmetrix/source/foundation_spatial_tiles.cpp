@@ -457,9 +457,10 @@ std::size_t SpatialCellList::persistent_bytes() const noexcept
 double SpatialCellList::sample_mean_degree(
     const std::size_t sample_count) const
 {
-    if (num_atoms <= 0)
+    const int owned = (num_owned >= 0) ? num_owned : num_atoms;
+    if (owned <= 0)
         return 0.0;
-    const std::size_t n = static_cast<std::size_t>(num_atoms);
+    const std::size_t n = static_cast<std::size_t>(owned);
     const std::size_t count = std::min<std::size_t>(n, std::max<std::size_t>(1, sample_count));
     const std::size_t stride = std::max<std::size_t>(1, n / count);
     std::size_t sampled = 0;
@@ -481,7 +482,8 @@ void build_spatial_cell_list_into(
     const std::span<const int> pbc,
     const double cutoff,
     const int num_species,
-    SpatialCellList& result)
+    SpatialCellList& result,
+    const int num_owned_atoms)
 {
     if (positions.size() % 3 != 0)
         throw std::invalid_argument(
@@ -508,7 +510,21 @@ void build_spatial_cell_list_into(
                 "tile-v4 cell entries must be finite.");
 
     const int num_atoms = static_cast<int>(num_atoms_size);
+    if (num_owned_atoms < -1)
+        throw std::invalid_argument(
+            "tile-v4 num_owned_atoms must be -1 (all owned) or non-negative.");
+    const int resolved_owned = (num_owned_atoms == -1) ? num_atoms : num_owned_atoms;
+    if (resolved_owned > num_atoms)
+        throw std::invalid_argument(
+            "tile-v4 num_owned_atoms cannot exceed total atom count.");
+    if (resolved_owned < num_atoms
+        && (pbc[0] != 0 || pbc[1] != 0 || pbc[2] != 0))
+        throw std::invalid_argument(
+            "tile-v4 owned-plus-ghost mode requires non-periodic pbc=(0,0,0) "
+            "because periodic images are already materialized as explicit ghosts.");
+
     result.num_atoms = num_atoms;
+    result.num_owned = resolved_owned;
     result.cutoff = cutoff;
     for (int axis = 0; axis < 3; ++axis)
         result.pbc[axis] = (pbc[axis] != 0);
@@ -888,11 +904,13 @@ SpatialCellList build_spatial_cell_list(
     const std::span<const double> cell,
     const std::span<const int> pbc,
     const double cutoff,
-    const int num_species)
+    const int num_species,
+    const int num_owned_atoms)
 {
     SpatialCellList result;
     build_spatial_cell_list_into(
-        positions, node_types, cell, pbc, cutoff, num_species, result);
+        positions, node_types, cell, pbc, cutoff, num_species, result,
+        num_owned_atoms);
     return result;
 }
 
@@ -911,14 +929,15 @@ std::int64_t plan_spatial_tile_atoms(
     if (requested_tile_atoms < 0)
         throw std::invalid_argument(
             "tile-v4 tile_atoms must be non-negative (0 selects automatic planning).");
-    if (cell_list.num_atoms == 0)
+    const std::int64_t num_owned = static_cast<std::int64_t>(cell_list.num_owned);
+    const std::int64_t num_total = static_cast<std::int64_t>(cell_list.num_atoms);
+    if (num_owned == 0)
         return 0;
-    const std::int64_t num_atoms = static_cast<std::int64_t>(cell_list.num_atoms);
     if (requested_tile_atoms > 0)
-        return std::min(requested_tile_atoms, num_atoms);
+        return std::min(requested_tile_atoms, num_owned);
     if (memory_budget_bytes == 0) {
         const std::int64_t auto_cap = std::max<std::int64_t>(1, default_auto_tile_atoms);
-        return std::min(auto_cap, num_atoms);
+        return std::min(auto_cap, num_owned);
     }
 
     const double mean_degree = std::max(1.0, cell_list.sample_mean_degree(32));
@@ -932,7 +951,7 @@ std::int64_t plan_spatial_tile_atoms(
                 side + 2.0 * static_cast<double>(num_layers - 1) * r_cut;
             const double halo_estimate = rho * expanded * expanded * expanded;
             active_nodes = std::min(
-                static_cast<double>(num_atoms),
+                static_cast<double>(num_total),
                 std::max(active_nodes, halo_estimate));
         }
         const double active_edges = active_nodes * mean_degree;
@@ -950,7 +969,7 @@ std::int64_t plan_spatial_tile_atoms(
             + " bytes).");
 
     std::int64_t lo = 1;
-    std::int64_t hi = num_atoms;
+    std::int64_t hi = num_owned;
     while (lo < hi) {
         const std::int64_t mid = lo + (hi - lo + 1) / 2;
         if (estimate_tile_bytes(mid) <= budget)
@@ -966,10 +985,10 @@ void partition_spatial_morton_tiles_into(
     const std::int64_t tile_atoms,
     SpatialTilePartition& partition)
 {
-    if (cell_list.num_atoms > 0 && tile_atoms <= 0)
+    if (cell_list.num_owned > 0 && tile_atoms <= 0)
         throw std::invalid_argument(
             "tile-v4 tile_atoms must be positive for a nonempty structure.");
-    const std::size_t n = static_cast<std::size_t>(cell_list.num_atoms);
+    const std::size_t n = static_cast<std::size_t>(cell_list.num_owned);
     partition.ordered_atoms.resize(n);
     std::iota(partition.ordered_atoms.begin(), partition.ordered_atoms.end(), 0);
     // Single-tile case covers all atoms [0, N), so Morton sorting is a no-op

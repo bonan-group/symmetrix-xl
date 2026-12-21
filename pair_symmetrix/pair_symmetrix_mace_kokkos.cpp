@@ -48,6 +48,7 @@
 #include <fstream>
 #include <type_traits>
 #include <vector>
+#include "foundation_pipeline_cursor.hpp"
 #include "mh1_pipeline_sequence.hpp"
 #include "jit_bundle_lookup.hpp"
 #include "jit_codegen_core.hpp"
@@ -118,7 +119,12 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::compute(int eflag, int vfla
   if (time_pair) Kokkos::fence("Symmetrix timing pair begin");
   const double pair_start = time_pair ? platform::walltime() : 0.0;
   execution_pair_evaluation_count += 1.0;
-  if (mh1_model) {
+  if (tile_mode == "tile-v4") {
+    if (mh1_model)
+      compute_tile_v4_mh1(eflag, vflag);
+    else
+      compute_tile_v4_mh0(eflag, vflag);
+  } else if (mh1_model) {
     compute_mh1(eflag, vflag);
   } else if (mode == "no_domain_decomposition") {
     compute_no_domain_decomposition(eflag, vflag);
@@ -225,6 +231,7 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::settings(int narg, char **a
 {
   mode = (comm->nprocs == 1) ? "no_domain_decomposition" : "mpi_message_passing";
   electric_field_set = false;
+  electric_field_host = {0.0, 0.0, 0.0};
   dispersion_d3 = false;
   dispersion_functional = "pbe";
   dispersion_damping = "bj";
@@ -236,6 +243,13 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::settings(int narg, char **a
   low_memory_alias_set = false;
   low_memory_alias_value = false;
   use_tiled_execution = false;
+  use_tiled_execution_set = false;
+  tile_mode = "untiled";
+  tile_mode_set = false;
+  tile_atoms = 0;
+  tile_atoms_set = false;
+  memory_budget_bytes = 0;
+  memory_budget_bytes_set = false;
   debug_execution_plan.clear();
   debug_single_layer_workspace_receivers = 0;
   debug_dual_layer_workspace_receivers = 0;
@@ -325,6 +339,7 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::settings(int narg, char **a
       h_electric_field(1) = field_values[1];
       h_electric_field(2) = field_values[2];
       Kokkos::deep_copy(electric_field, h_electric_field);
+      electric_field_host = field_values;
       electric_field_set = true;
       i += 3;
     } else if (token == "dispersion") {
@@ -385,12 +400,63 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::settings(int narg, char **a
       if (i+1 >= narg)
         error->all(FLERR, "pair_style symmetrix/mace/kk use_tiled_execution requires yes or no");
       const std::string value(arg[++i]);
+      use_tiled_execution_set = true;
       if (value == "yes")
         use_tiled_execution = true;
       else if (value == "no")
         use_tiled_execution = false;
       else
         error->all(FLERR, "pair_style symmetrix/mace/kk use_tiled_execution requires yes or no");
+    } else if (token == "tile_mode") {
+      if (i+1 >= narg)
+        error->all(
+          FLERR,
+          "pair_style symmetrix/mace/kk tile_mode requires untiled, tiled, "
+          "tile-v3, or tile-v4");
+      tile_mode = arg[++i];
+      tile_mode_set = true;
+      if (tile_mode != "untiled" && tile_mode != "tiled"
+          && tile_mode != "tile-v3" && tile_mode != "tile-v4")
+        error->all(
+          FLERR,
+          "pair_style symmetrix/mace/kk tile_mode requires untiled, tiled, "
+          "tile-v3, or tile-v4 (got '{}')", tile_mode);
+    } else if (token == "tile_atoms") {
+      if (i+1 >= narg)
+        error->all(FLERR, "pair_style symmetrix/mace/kk tile_atoms requires a positive integer");
+      const std::string value(arg[++i]);
+      bool invalid_value = false;
+      try {
+        std::size_t consumed = 0;
+        tile_atoms = std::stoll(value, &consumed);
+        invalid_value = consumed != value.size();
+      } catch (const std::exception&) {
+        invalid_value = true;
+      }
+      if (invalid_value || tile_atoms <= 0)
+        error->all(FLERR, "pair_style symmetrix/mace/kk tile_atoms requires a positive integer");
+      tile_atoms_set = true;
+    } else if (token == "memory_budget_bytes") {
+      if (i+1 >= narg)
+        error->all(
+          FLERR,
+          "pair_style symmetrix/mace/kk memory_budget_bytes requires a positive integer");
+      const std::string value(arg[++i]);
+      bool invalid_value = false;
+      long long parsed = 0;
+      try {
+        std::size_t consumed = 0;
+        parsed = std::stoll(value, &consumed);
+        invalid_value = consumed != value.size();
+      } catch (const std::exception&) {
+        invalid_value = true;
+      }
+      if (invalid_value || parsed <= 0)
+        error->all(
+          FLERR,
+          "pair_style symmetrix/mace/kk memory_budget_bytes requires a positive integer");
+      memory_budget_bytes = static_cast<std::size_t>(parsed);
+      memory_budget_bytes_set = true;
     } else if (token == "_debug_execution_plan") {
       if (i+1 >= narg)
         error->all(FLERR, "pair_style symmetrix/mace/kk _debug_execution_plan requires a plan ID");
@@ -582,14 +648,18 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::settings(int narg, char **a
       comm->nprocs);
 
   // Plain hybrid wrappers may give a many-body sub-style a type-filtered
-  // neighbor list.  The MPI path requires one receiver for every owned atom;
+  // neighbor list.  MPI message passing and spatial tile-v4 both require
+  // complete ownership of all atom pairs (tile-v4 builds its own spatial cell
+  // list over all atoms rather than reading LAMMPS's filtered pair list);
   // hybrid/overlay/kk preserves that invariant because one_coeff maps this
   // style to every type pair.
-  if (mode == "mpi_message_passing" and force->pair != this
+  if ((mode == "mpi_message_passing" || tile_mode == "tile-v4")
+      and force->pair != this
       and !utils::strmatch(force->pair_style, "^hybrid/overlay/kk$"))
     error->all(
       FLERR,
-      "pair_style symmetrix/mace/kk mpi_message_passing is supported under hybrid/overlay/kk only");
+      "pair_style symmetrix/mace/kk {} is supported under hybrid/overlay/kk only",
+      tile_mode == "tile-v4" ? "tile_mode tile-v4" : "mpi_message_passing");
 
   // A D3 correction spans every element pair, so it cannot share the style
   // with a hybrid sub-style that owns only part of the type map.
@@ -677,6 +747,65 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::settings(int narg, char **a
     error->all(
       FLERR,
       "pair_style symmetrix/mace/kk M0/R0 device artifacts require profile capacity");
+  if ((tile_atoms_set || memory_budget_bytes_set) && tile_mode != "tile-v4")
+    error->all(
+      FLERR,
+      "pair_style symmetrix/mace/kk tile_atoms and memory_budget_bytes require "
+      "tile_mode tile-v4");
+  if (tile_mode == "tile-v4") {
+    if (execution_stage_pipeline != "staged")
+      error->all(
+        FLERR,
+        "pair_style symmetrix/mace/kk tile_mode tile-v4 requires "
+        "execution_stage_pipeline staged");
+    if (use_tiled_execution)
+      error->all(
+        FLERR,
+        "pair_style symmetrix/mace/kk tile_mode tile-v4 conflicts with "
+        "use_tiled_execution yes");
+    if (execution_deterministic)
+      error->all(
+        FLERR,
+        "pair_style symmetrix/mace/kk tile_mode tile-v4 conflicts with "
+        "execution_deterministic yes");
+    if (debug_execution_plan == "mh0-single-layer-tiled-v1"
+        || debug_execution_plan == "mh0-dual-layer-tiled-v1"
+        || debug_execution_plan == "foundation-pipeline-v3-tiled")
+      error->all(
+        FLERR,
+        "pair_style symmetrix/mace/kk tile_mode tile-v4 conflicts with "
+        "_debug_execution_plan {}", debug_execution_plan);
+  }
+  if (tile_mode == "tile-v3") {
+    if (execution_stage_pipeline != "staged")
+      error->all(
+        FLERR,
+        "pair_style symmetrix/mace/kk tile_mode tile-v3 requires "
+        "execution_stage_pipeline staged");
+    if (use_tiled_execution_set && !use_tiled_execution)
+      error->all(
+        FLERR,
+        "pair_style symmetrix/mace/kk tile_mode tile-v3 conflicts with "
+        "use_tiled_execution no");
+    use_tiled_execution = true;
+  }
+  if (tile_mode == "tiled") {
+    if (execution_stage_pipeline != "staged")
+      error->all(
+        FLERR,
+        "pair_style symmetrix/mace/kk tile_mode tiled requires "
+        "execution_stage_pipeline staged");
+    if (use_tiled_execution_set && !use_tiled_execution)
+      error->all(
+        FLERR,
+        "pair_style symmetrix/mace/kk tile_mode tiled conflicts with "
+        "use_tiled_execution no");
+  }
+  if (tile_mode_set && tile_mode == "untiled" && use_tiled_execution)
+    error->all(
+      FLERR,
+      "pair_style symmetrix/mace/kk tile_mode untiled conflicts with "
+      "use_tiled_execution yes");
   if (use_tiled_execution && execution_profile != "capacity")
     error->all(
       FLERR,
@@ -730,7 +859,9 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::settings(int narg, char **a
   settings_key.clear();
   for (const std::string &value : {
          mode, streamed_edges, execution_profile,
-         std::string(use_tiled_execution ? "1" : "0"), debug_execution_plan,
+         std::string(use_tiled_execution ? "1" : "0"), tile_mode,
+         std::to_string(tile_atoms), std::to_string(memory_budget_bytes),
+         debug_execution_plan,
          std::to_string(debug_single_layer_workspace_receivers),
          std::to_string(debug_dual_layer_workspace_receivers), prediction_head,
          jit_host_artifact, jit_device_artifact, jit_m0_device_artifact,
@@ -809,6 +940,11 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::coeff(int narg, char **arg)
       FLERR,
       "pair_style symmetrix/mace/kk mh1_walk applies to MACE_Nonlinear "
       "models only");
+  if (tile_mode == "tiled")
+    error->all(
+      FLERR,
+      "pair_style symmetrix/mace/kk tile_mode tiled applies to MACE_Nonlinear "
+      "(MH-1) models only; use tile_mode tile-v3 or tile-v4 for MH-0 models");
   utils::logmesg(lmp, "success\n");
   const std::string requested_streamed_edges = streamed_edges;
   if (streamed_edges == "auto")
@@ -866,7 +1002,8 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::coeff(int narg, char **arg)
         FLERR,
         "pair_style symmetrix/mace/kk execution_stage_pipeline staged "
         "requires streamed_edges direct");
-    if (!mace->single_layer_readout
+    const bool mh0_tile_v4 = (tile_mode == "tile-v4");
+    if (!mh0_tile_v4 && !mace->single_layer_readout
         && jit_host_artifact.empty() && jit_device_artifact.empty())
       error->all(
         FLERR,
@@ -874,7 +1011,8 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::coeff(int narg, char **arg)
         "foundation model also needs the generated whole-model direct "
         "artifact (jit_host_artifact or jit_device_artifact): the staged "
         "modules replace stage execution, not the direct graph admission");
-    if (jit_m0_device_artifact.empty() || jit_r0_device_artifact.empty())
+    if (!mh0_tile_v4
+        && (jit_m0_device_artifact.empty() || jit_r0_device_artifact.empty()))
       error->all(
         FLERR,
         "pair_style symmetrix/mace/kk execution_stage_pipeline staged for a "
@@ -883,16 +1021,18 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::coeff(int narg, char **arg)
         "plan admits; the pair-style fragment printed by "
         "`prepare_jit_device_artifact --lammps-arguments` carries them, and a "
         "host build loads the generated host plugins from the same paths");
-    if (mode == "mpi_message_passing" && mace->has_field_coupling)
+    if (!mh0_tile_v4 && mode == "mpi_message_passing" && mace->has_field_coupling)
       error->all(
         FLERR,
         "pair_style symmetrix/mace/kk execution_stage_pipeline staged does "
         "not support MACEField models under mpi_message_passing: the staged "
         "walk has no hidden-state exchange for the field-coupled H1 pass; "
-        "use execution_stage_pipeline whole-module");
+        "use tile_mode tile-v4 or execution_stage_pipeline whole-module");
     try {
       mace->set_direct_foundation(true);
       mace->set_direct_foundation_pipeline(true);
+      if (mh0_tile_v4)
+        mace->set_tile_v4_options(true, tile_atoms, memory_budget_bytes);
     } catch (const std::exception& exception) {
       error->all(
         FLERR,
@@ -1076,13 +1216,15 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::coeff(int narg, char **arg)
         "the foundation stage set loaded without becoming ready; refusing to "
         "continue");
   }
-  try {
-    mace->resolve_execution_plan();
-  } catch (const std::exception& exception) {
-    error->all(
-      FLERR,
-      "pair_style symmetrix/mace/kk could not resolve profile '{}': {}",
-      execution_profile, exception.what());
+  if (tile_mode != "tile-v4") {
+    try {
+      mace->resolve_execution_plan();
+    } catch (const std::exception& exception) {
+      error->all(
+        FLERR,
+        "pair_style symmetrix/mace/kk could not resolve profile '{}': {}",
+        execution_profile, exception.what());
+    }
   }
   if (comm->me == 0) {
     utils::logmesg(
@@ -1139,6 +1281,7 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::coeff(int narg, char **arg)
   }
   mace->prepare_active_types(active_mace_types);
   Kokkos::deep_copy(mace_types, h_mace_types);
+  host_mace_types.assign(h_mace_types.data(), h_mace_types.data() + atom->ntypes);
 
   // set message size
   // D3 needs each node's atomic number. Record the LAMMPS-type map here so the
@@ -1152,7 +1295,7 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::coeff(int narg, char **arg)
   if (dispersion_d3 && mace->has_field_coupling)
     error->all(FLERR, "pair_style symmetrix/mace/kk dispersion d3 is not supported with MACEField models");
   if (mode == "mpi_message_passing") {
-    if (mace->single_layer_readout) {
+    if (mace->single_layer_readout || tile_mode == "tile-v4") {
       comm_forward = 0;
       comm_reverse = 0;
     } else {
@@ -1255,6 +1398,11 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::coeff_mh1(int narg, char **
         "deterministic stage variants in this release; use "
         "execution_deterministic no, or select execution_stage_pipeline "
         "whole-module");
+    if (tile_mode == "tile-v3")
+      error->all(
+        FLERR,
+        "pair_style symmetrix/mace/kk tile_mode tile-v3 applies to MH-0 "
+        "models only; use tile_mode untiled, tiled, or tile-v4 for MH-1");
     auto staged = prepare_staged_set(std::string(arg[2]));
     load_mh1_stage_set(staged);
     // `auto` (the default) resolves to the native staged walk on host and
@@ -1263,12 +1411,23 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::coeff_mh1(int narg, char **
     std::string walk = mh1_walk;
     if (walk == "auto")
       walk = "native";
+    if ((tile_mode == "tile-v4" || tile_mode == "tiled") && walk == "whole-module")
+      error->all(
+        FLERR,
+        "pair_style symmetrix/mace/kk tile_mode {} conflicts with "
+        "mh1_walk whole-module", tile_mode);
     if (comm->me == 0)
       utils::logmesg(
         lmp,
         "Symmetrix MH1 walk selection: {} (requested {})\n", walk, mh1_walk);
     try {
       mace_nonlinear->set_mh1_pipeline_walk(walk);
+      if (tile_mode == "tile-v4") {
+        mace_nonlinear->set_mh1_tile_v4_options(
+          true, tile_atoms, memory_budget_bytes);
+      } else if (tile_mode == "tiled") {
+        mace_nonlinear->configure_mh1_walk_tiling(0, "recompute-v1");
+      }
     } catch (const std::exception &exception) {
       error->all(FLERR, "MH1 walk selection failed: {}", exception.what());
     }
@@ -1306,11 +1465,12 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::coeff_mh1(int narg, char **
     h_mace_types(i-3) = mace_index;
   }
   Kokkos::deep_copy(mace_types, h_mace_types);
+  host_mace_types.assign(h_mace_types.data(), h_mace_types.data() + atom->ntypes);
 
   comm_forward = comm_reverse = 0;
   mh1_halo_.invalidate();
   mh1_collective_.reset();
-  if (mode == "mpi_message_passing" && comm->nprocs > 1) {
+  if (tile_mode != "tile-v4" && mode == "mpi_message_passing" && comm->nprocs > 1) {
 #ifndef MPI_STUBS
     try {
       auto transport = std::make_shared<PolarMeshMPI<Precision>>(
@@ -1730,17 +1890,27 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::init_style()
     ghostneigh = 0;
 
   double required_comm_cutoff = 0.0;
+  if (tile_mode == "tile-v4" && comm->nprocs > 1) {
+    const int depth = mh1_model
+      ? mace_nonlinear->mh1_interaction_count()
+      : (mace->single_layer_readout ? 1 : mace->num_interactions);
+    const double model_cut = mh1_model ? mace_nonlinear->r_cut : mace->r_cut;
+    required_comm_cutoff = std::max(
+      required_comm_cutoff,
+      static_cast<double>(depth) * model_cut + neighbor->skin);
+  }
   if (dispersion_needs_ghost_rows)
     required_comm_cutoff = std::max(
         required_comm_cutoff,
         2*std::max(dispersion_pair_cutoff, dispersion_coordination_cutoff)
             + neighbor->skin);
   if (required_comm_cutoff > 0.0 && comm->get_comm_cutoff() < required_comm_cutoff) {
-    std::string cutoff_val = std::to_string(required_comm_cutoff);
+    std::string cutoff_val = fmt::format("{:.17g}", required_comm_cutoff);
     char *args[2];
     args[0] = (char *)"cutoff";
     args[1] = const_cast<char *>(cutoff_val.c_str());
     comm->modify_params(2, args);
+    comm->cutghostuser = std::max(comm->cutghostuser, required_comm_cutoff);
     if (comm->me == 0)
       error->warning(FLERR, "symmetrix/mace/kk is setting the communication cutoff to {}", cutoff_val);
   }
@@ -3980,6 +4150,254 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::compute_dispersion_d3(
     for (int atom_index=0; atom_index<nlocal; ++atom_index)
       for (int component=0; component<6; ++component)
         virial[component] -= h_virial(atom_index,component);
+  }
+}
+
+/* ---------------------------------------------------------------------- */
+
+template<class DeviceType, typename Precision>
+void PairSymmetrixMACEKokkos<DeviceType, Precision>::compute_tile_v4_mh0(
+  int eflag, int vflag)
+{
+  ev_init(eflag, vflag, 0);
+  if (vflag_atom)
+    error->all(FLERR, "Atomic virials not yet supported by pair_style symmetrix/mace/kk.");
+  if (eflag_atom && k_eatom.view<DeviceType>().extent(0) < maxeatom) {
+    memoryKK->destroy_kokkos(k_eatom, eatom);
+    memoryKK->create_kokkos(k_eatom, eatom, maxeatom, "pair:eatom");
+  }
+  if (eflag_atom)
+    Kokkos::deep_copy(k_eatom.template view<DeviceType>(), 0.0);
+
+  const bool multi_rank = comm->nprocs > 1;
+  const int depth = mace->single_layer_readout ? 1 : mace->num_interactions;
+  if (multi_rank) {
+    const double min_required =
+      static_cast<double>(depth) * mace->r_cut + neighbor->skin;
+    if (comm->get_comm_cutoff() < min_required - 1.0e-12)
+      error->all(
+        FLERR,
+        "pair_style symmetrix/mace/kk tile_mode tile-v4 MPI requires comm "
+        "cutoff >= {} (T * r_cut + skin), got {}", min_required, comm->get_comm_cutoff());
+    if (atom->nghost > std::numeric_limits<int>::max() - atom->nlocal)
+      error->one(FLERR, "pair_style symmetrix/mace/kk tile_mode tile-v4 local+ghost count overflow");
+  }
+
+  const int n_owned = atom->nlocal;
+  const int n_total = multi_rank ? (atom->nlocal + atom->nghost) : atom->nlocal;
+  if (n_total < 0
+      || static_cast<std::size_t>(n_total)
+          > static_cast<std::size_t>(std::numeric_limits<int>::max() / 3))
+    error->one(FLERR, "pair_style symmetrix/mace/kk tile_mode tile-v4 atom count exceeds native index capacity");
+
+  atomKK->sync(Host, X_MASK | TYPE_MASK);
+  const auto h_x = atomKK->k_x.view_host();
+  const auto h_type = atomKK->k_type.view_host();
+  tile_v4_positions_host.resize(std::size_t{3} * static_cast<std::size_t>(n_total));
+  tile_v4_types_host.resize(static_cast<std::size_t>(n_total));
+  for (int i = 0; i < n_total; ++i) {
+    tile_v4_positions_host[std::size_t{3} * static_cast<std::size_t>(i)] = h_x(i, 0);
+    tile_v4_positions_host[std::size_t{3} * static_cast<std::size_t>(i) + 1] = h_x(i, 1);
+    tile_v4_positions_host[std::size_t{3} * static_cast<std::size_t>(i) + 2] = h_x(i, 2);
+    const int lmp_type = h_type(i) - 1;
+    if (lmp_type < 0 || static_cast<std::size_t>(lmp_type) >= host_mace_types.size())
+      error->one(FLERR, "pair_style symmetrix/mace/kk tile-v4 encountered an unmapped LAMMPS type");
+    tile_v4_types_host[static_cast<std::size_t>(i)] =
+      host_mace_types[static_cast<std::size_t>(lmp_type)];
+  }
+
+  const std::array<double, 9> host_cell{
+    domain->xprd, 0.0, 0.0,
+    domain->xy, domain->yprd, 0.0,
+    domain->xz, domain->yz, domain->zprd};
+  const std::array<int, 3> host_pbc = multi_rank
+    ? std::array<int, 3>{0, 0, 0}
+    : std::array<int, 3>{domain->xperiodic, domain->yperiodic, domain->zperiodic};
+
+  typename MACEKokkos<Precision>::TileV4EvaluationOptions options;
+  options.num_owned_atoms = multi_rank ? n_owned : -1;
+  if (mace->has_field_coupling) {
+    options.electric_field = electric_field_host;
+    const double cell_vol = domain->xprd * domain->yprd * domain->zprd;
+    options.field_volume = (cell_vol > 0.0) ? cell_vol : 1.0;
+  }
+
+  symmetrix::foundation_pipeline::FoundationPipelineReducedResult result;
+  try {
+    result = mace->compute_tile_v4_foundation_pipeline_evaluation(
+      tile_v4_positions_host, tile_v4_types_host, host_cell, host_pbc,
+      tile_atoms, /*volume=*/1.0, memory_budget_bytes, options);
+  } catch (const std::exception& exception) {
+    error->one(FLERR, "pair_style symmetrix/mace/kk tile-v4 MH0 evaluation failed: {}", exception.what());
+  }
+
+  if (eflag_global) {
+    double energy = 0.0;
+    for (const double e : result.node_energies) energy += e;
+    eng_vdwl += energy;
+  }
+  if (eflag_atom && n_owned > 0) {
+    const std::size_t ne = static_cast<std::size_t>(n_owned);
+    if (tile_v4_energies_dev.extent(0) < ne)
+      Kokkos::realloc(Kokkos::WithoutInitializing, tile_v4_energies_dev, ne);
+    auto e_sub = Kokkos::subview(tile_v4_energies_dev, Kokkos::make_pair(std::size_t(0), ne));
+    Kokkos::deep_copy(e_sub, Kokkos::View<const double*, Kokkos::HostSpace,
+      Kokkos::MemoryTraits<Kokkos::Unmanaged>>(result.node_energies.data(), ne));
+    auto d_eatom = k_eatom.template view<DeviceType>();
+    Kokkos::parallel_for(
+      "PairSymmetrixMACEKokkos::tile_v4_mh0_eatom",
+      Kokkos::RangePolicy<DeviceType>(0, n_owned),
+      KOKKOS_LAMBDA(const int i) { d_eatom(i) += e_sub(i); });
+    k_eatom.modify<DeviceType>();
+    k_eatom.sync_host();
+  }
+  if (n_total > 0 && result.atom_forces.size() == std::size_t{3} * static_cast<std::size_t>(n_total)) {
+    atomKK->sync(execution_space, F_MASK);
+    const std::size_t nf = result.atom_forces.size();
+    if (tile_v4_forces_dev.extent(0) < nf)
+      Kokkos::realloc(Kokkos::WithoutInitializing, tile_v4_forces_dev, nf);
+    auto f_sub = Kokkos::subview(tile_v4_forces_dev, Kokkos::make_pair(std::size_t(0), nf));
+    Kokkos::deep_copy(f_sub, Kokkos::View<const double*, Kokkos::HostSpace,
+      Kokkos::MemoryTraits<Kokkos::Unmanaged>>(result.atom_forces.data(), nf));
+    auto f = atomKK->k_f.template view<DeviceType>();
+    Kokkos::parallel_for(
+      "PairSymmetrixMACEKokkos::tile_v4_mh0_forces",
+      Kokkos::RangePolicy<DeviceType>(0, n_total),
+      KOKKOS_LAMBDA(const int i) {
+        const std::size_t i3 = std::size_t{3} * static_cast<std::size_t>(i);
+        f(i, 0) += f_sub(i3);
+        f(i, 1) += f_sub(i3 + 1);
+        f(i, 2) += f_sub(i3 + 2);
+      });
+  }
+  if (vflag_global && result.stress.size() == 9) {
+    virial[0] -= result.stress[0];
+    virial[1] -= result.stress[4];
+    virial[2] -= result.stress[8];
+    virial[3] -= 0.5 * (result.stress[1] + result.stress[3]);
+    virial[4] -= 0.5 * (result.stress[2] + result.stress[6]);
+    virial[5] -= 0.5 * (result.stress[5] + result.stress[7]);
+  }
+}
+
+/* ---------------------------------------------------------------------- */
+
+template<class DeviceType, typename Precision>
+void PairSymmetrixMACEKokkos<DeviceType, Precision>::compute_tile_v4_mh1(
+  int eflag, int vflag)
+{
+  ev_init(eflag, vflag, 0);
+  if (vflag_atom)
+    error->all(FLERR, "Atomic virials not yet supported by pair_style symmetrix/mace/kk.");
+  if (eflag_atom && k_eatom.view<DeviceType>().extent(0) < maxeatom) {
+    memoryKK->destroy_kokkos(k_eatom, eatom);
+    memoryKK->create_kokkos(k_eatom, eatom, maxeatom, "pair:eatom");
+  }
+  if (eflag_atom)
+    Kokkos::deep_copy(k_eatom.template view<DeviceType>(), 0.0);
+
+  const bool multi_rank = comm->nprocs > 1;
+  const int depth = mace_nonlinear->mh1_interaction_count();
+  if (multi_rank) {
+    const double min_required =
+      static_cast<double>(depth) * mace_nonlinear->r_cut + neighbor->skin;
+    if (comm->get_comm_cutoff() < min_required - 1.0e-12)
+      error->all(
+        FLERR,
+        "pair_style symmetrix/mace/kk tile_mode tile-v4 MPI requires comm "
+        "cutoff >= {} (T * r_cut + skin), got {}", min_required, comm->get_comm_cutoff());
+    if (atom->nghost > std::numeric_limits<int>::max() - atom->nlocal)
+      error->one(FLERR, "pair_style symmetrix/mace/kk tile_mode tile-v4 local+ghost count overflow");
+  }
+
+  const int n_owned = atom->nlocal;
+  const int n_total = multi_rank ? (atom->nlocal + atom->nghost) : atom->nlocal;
+  if (n_total < 0
+      || static_cast<std::size_t>(n_total)
+          > static_cast<std::size_t>(std::numeric_limits<int>::max() / 3))
+    error->one(FLERR, "pair_style symmetrix/mace/kk tile_mode tile-v4 atom count exceeds native index capacity");
+
+  atomKK->sync(Host, X_MASK | TYPE_MASK);
+  const auto h_x = atomKK->k_x.view_host();
+  const auto h_type = atomKK->k_type.view_host();
+  tile_v4_positions_host.resize(std::size_t{3} * static_cast<std::size_t>(n_total));
+  tile_v4_types_host.resize(static_cast<std::size_t>(n_total));
+  for (int i = 0; i < n_total; ++i) {
+    tile_v4_positions_host[std::size_t{3} * static_cast<std::size_t>(i)] = h_x(i, 0);
+    tile_v4_positions_host[std::size_t{3} * static_cast<std::size_t>(i) + 1] = h_x(i, 1);
+    tile_v4_positions_host[std::size_t{3} * static_cast<std::size_t>(i) + 2] = h_x(i, 2);
+    const int lmp_type = h_type(i) - 1;
+    if (lmp_type < 0 || static_cast<std::size_t>(lmp_type) >= host_mace_types.size())
+      error->one(FLERR, "pair_style symmetrix/mace/kk tile-v4 encountered an unmapped LAMMPS type");
+    tile_v4_types_host[static_cast<std::size_t>(i)] =
+      host_mace_types[static_cast<std::size_t>(lmp_type)];
+  }
+
+  const std::array<double, 9> host_cell{
+    domain->xprd, 0.0, 0.0,
+    domain->xy, domain->yprd, 0.0,
+    domain->xz, domain->yz, domain->zprd};
+  const std::array<int, 3> host_pbc = multi_rank
+    ? std::array<int, 3>{0, 0, 0}
+    : std::array<int, 3>{domain->xperiodic, domain->yperiodic, domain->zperiodic};
+
+  symmetrix::mh1_pipeline::Mh1TileV4Result result;
+  try {
+    result = mace_nonlinear->compute_mh1_tile_v4_evaluation(
+      tile_v4_positions_host, tile_v4_types_host, host_cell, host_pbc,
+      tile_atoms, /*volume=*/1.0, memory_budget_bytes,
+      /*include_forces=*/true, /*include_stress=*/vflag_global != 0,
+      multi_rank ? n_owned : -1);
+  } catch (const std::exception& exception) {
+    error->one(FLERR, "pair_style symmetrix/mace/kk tile-v4 MH1 evaluation failed: {}", exception.what());
+  }
+
+  if (eflag_global) {
+    double energy = 0.0;
+    for (const double e : result.node_energies) energy += e;
+    eng_vdwl += energy;
+  }
+  if (eflag_atom && n_owned > 0) {
+    const std::size_t ne = static_cast<std::size_t>(n_owned);
+    if (tile_v4_energies_dev.extent(0) < ne)
+      Kokkos::realloc(Kokkos::WithoutInitializing, tile_v4_energies_dev, ne);
+    auto e_sub = Kokkos::subview(tile_v4_energies_dev, Kokkos::make_pair(std::size_t(0), ne));
+    Kokkos::deep_copy(e_sub, Kokkos::View<const double*, Kokkos::HostSpace,
+      Kokkos::MemoryTraits<Kokkos::Unmanaged>>(result.node_energies.data(), ne));
+    auto d_eatom = k_eatom.template view<DeviceType>();
+    Kokkos::parallel_for(
+      "PairSymmetrixMACEKokkos::tile_v4_mh1_eatom",
+      Kokkos::RangePolicy<DeviceType>(0, n_owned),
+      KOKKOS_LAMBDA(const int i) { d_eatom(i) += e_sub(i); });
+    k_eatom.modify<DeviceType>();
+    k_eatom.sync_host();
+  }
+  if (n_total > 0 && result.atom_forces.size() == std::size_t{3} * static_cast<std::size_t>(n_total)) {
+    atomKK->sync(execution_space, F_MASK);
+    const std::size_t nf = result.atom_forces.size();
+    if (tile_v4_forces_dev.extent(0) < nf)
+      Kokkos::realloc(Kokkos::WithoutInitializing, tile_v4_forces_dev, nf);
+    auto f_sub = Kokkos::subview(tile_v4_forces_dev, Kokkos::make_pair(std::size_t(0), nf));
+    Kokkos::deep_copy(f_sub, Kokkos::View<const double*, Kokkos::HostSpace,
+      Kokkos::MemoryTraits<Kokkos::Unmanaged>>(result.atom_forces.data(), nf));
+    auto f = atomKK->k_f.template view<DeviceType>();
+    Kokkos::parallel_for(
+      "PairSymmetrixMACEKokkos::tile_v4_mh1_forces",
+      Kokkos::RangePolicy<DeviceType>(0, n_total),
+      KOKKOS_LAMBDA(const int i) {
+        const std::size_t i3 = std::size_t{3} * static_cast<std::size_t>(i);
+        f(i, 0) += f_sub(i3);
+        f(i, 1) += f_sub(i3 + 1);
+        f(i, 2) += f_sub(i3 + 2);
+      });
+  }
+  if (vflag_global && result.stress.size() == 9) {
+    virial[0] -= result.stress[0];
+    virial[1] -= result.stress[4];
+    virial[2] -= result.stress[8];
+    virial[3] -= 0.5 * (result.stress[1] + result.stress[3]);
+    virial[4] -= 0.5 * (result.stress[2] + result.stress[6]);
+    virial[5] -= 0.5 * (result.stress[5] + result.stress[7]);
   }
 }
 

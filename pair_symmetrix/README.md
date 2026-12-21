@@ -166,6 +166,38 @@ byte estimate can exceed the device while the tiled plan's own bound fits, so
 a large cell is refused by the by-bytes admission without the option and runs
 with it. The capacity log reports the selected plan and its workspace sizes.
 
+For portable spatial-tile streaming across host CPU, CUDA, and HIP, select
+`tile_mode tile-v4` alongside `execution_stage_pipeline staged` on either
+`symmetrix/mace[/float32]/kk` (MH0 1L/2L, `MACEField`, and MH1) or
+`symmetrix/mace/polar[/float32]/kk` (`MACE_Polar` S/M/L):
+
+```text
+pair_style    symmetrix/mace/float32/kk mpi_message_passing &
+              streamed_edges direct execution_stage_pipeline staged &
+              tile_mode tile-v4 tile_atoms 1024
+pair_coeff    * * model.json H O
+```
+
+The tile-streaming keywords are `tile_mode untiled|tiled|tile-v3|tile-v4`
+(`tile-v3` is MH0-only; `tiled` is MH1/Polar-only), optional positive
+`tile_atoms <B>`, and optional positive `memory_budget_bytes <M>` (both require
+`tile_mode tile-v4`). Under `tile_mode tile-v4`, MH0 does not require legacy
+whole-model R1/M0/R0 artifacts and supports `MACEField` (`electric_field`) and
+additive `dispersion d3` on both single-rank and multi-rank MPI runs. On one
+rank (`comm->nprocs == 1`), `tile-v4` streams directly over owned atoms
+`[0, nlocal)` using the periodic LAMMPS cell without extra multi-hop ghost
+copies. Under multi-rank `mpi_message_passing` (`newton pair on` required),
+`init_style()` raises `comm->cutghostuser` to at least `T * r_cut + skin`
+(where `T` is the interaction depth, 1–3) so every tile halo is satisfied from
+LAMMPS's explicit coordinate ghosts with zero inter-layer `H1`/`H2` MPI
+exchanges (`comm_forward = comm_reverse = 0`), scattering forces onto owned and
+ghost atoms for LAMMPS's standard reverse communication. Multi-rank `MACE_Polar`
+`tile-v4` requires `mpi_message_passing` and `polar_electrostatics pme`, reusing
+the distributed PME collective while skipping `H1`/`H2` MPI exchanges.
+`tile_mode tile-v4` refuses `whole-module`, `use_tiled_execution yes`,
+`polar_tile_rows`, `execution_deterministic yes`, and per-atom virials
+(`vflag_atom`) by name.
+
 The measured route, on one RTX 5090 (CUDA `sm_120`, FP32, driver 610.43.02)
 with the two-layer OMAT-0 medium model on cubic SrTiO3: at 5,000 atoms the
 one-rank tiled plan measured 1.208 `us/atom/step` against the untiled staged

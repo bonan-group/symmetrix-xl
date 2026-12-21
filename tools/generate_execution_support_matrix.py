@@ -290,11 +290,15 @@ LAMMPS_STAGED_CELLS: tuple[LammpsStagedCell, ...] = (
         family="MACE",
         model_types=("MACE",),
         pipeline="mh0",
-        host="supported",
+        host=(
+            "supported, including `tile_mode tile-v4` (single-rank and "
+            "multi-rank `mpi_message_passing` with $T$-hop ghosts)"
+        ),
         sm120=(
-            "supported, including the staged tiled plan "
-            "(`use_tiled_execution yes`) on one rank and on two ranks on one "
-            "GPU under `mpi_message_passing`"
+            "supported, including `tile_mode tile-v4` (single-rank and "
+            "multi-rank `mpi_message_passing` with $T$-hop ghosts) and the "
+            "staged tiled plan (`use_tiled_execution yes`) on one rank and on "
+            "two ranks on one GPU under `mpi_message_passing`"
         ),
         hip="supported: the stage target derives from the loaded device (gfx1151 qualified)",
         other_cuda="supported: the stage target derives from the loaded device",
@@ -304,15 +308,23 @@ LAMMPS_STAGED_CELLS: tuple[LammpsStagedCell, ...] = (
         family="MACE",
         model_types=("MACEField",),
         pipeline="mh0",
-        host="supported for compatible models on one untiled rank",
-        sm120="supported for compatible models on one untiled rank",
+        host=(
+            "supported for compatible models on one untiled rank, and on "
+            "single-rank or multi-rank `mpi_message_passing` under "
+            "`tile_mode tile-v4`"
+        ),
+        sm120=(
+            "supported for compatible models on one untiled rank, and on "
+            "single-rank or multi-rank `mpi_message_passing` under "
+            "`tile_mode tile-v4`"
+        ),
         hip=(
             "supported: the stage target derives from the loaded device. "
-            "Requires a compatible model on one untiled rank."
+            "Requires a compatible model on one untiled rank (or `tile_mode tile-v4`)."
         ),
         other_cuda=(
             "supported: the stage target derives from the loaded device. "
-            "Requires a compatible model on one untiled rank."
+            "Requires a compatible model on one untiled rank (or `tile_mode tile-v4`)."
         ),
         default="Native monolith direct (R1); staged is an explicit opt-in",
     ),
@@ -330,8 +342,14 @@ LAMMPS_STAGED_CELLS: tuple[LammpsStagedCell, ...] = (
         family="MACE_Nonlinear",
         model_types=("MACE_Nonlinear",),
         pipeline="mh1",
-        host="supported with explicit MPI halo exchange",
-        sm120="supported, MPI qualification pending",
+        host=(
+            "supported with explicit MPI halo exchange and under "
+            "`tile_mode tile-v4` (single-rank and multi-rank MPI)"
+        ),
+        sm120=(
+            "supported, including `tile_mode tile-v4` (single-rank and "
+            "multi-rank MPI)"
+        ),
         hip=(
             "supported: the stage target derives from the loaded device. "
             "Qualification covers one rank on `gfx1151` with legacy L0."
@@ -343,8 +361,14 @@ LAMMPS_STAGED_CELLS: tuple[LammpsStagedCell, ...] = (
         family="MACE_Polar",
         model_types=("MACE_Polar",),
         pipeline="mh1",
-        host="supported",
-        sm120="supported",
+        host=(
+            "supported, including `tile_mode tile-v4` (single-rank and "
+            "multi-rank MPI with distributed PME)"
+        ),
+        sm120=(
+            "supported, including `tile_mode tile-v4` (single-rank and "
+            "multi-rank MPI with distributed PME)"
+        ),
         hip="supported: the stage target derives from the loaded device (gfx1151 qualified)",
         other_cuda="supported: the stage target derives from the loaded device",
         default=(

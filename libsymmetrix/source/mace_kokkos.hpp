@@ -448,6 +448,11 @@ void run_tiled_foundation_pipeline_evaluation(
 // neural activations and edge-stream buffers stay bounded by tile size B
 // independent of N.
 struct TileV4EvaluationOptions {
+    // When >= 0, [0, num_owned_atoms) are owned tile candidates and
+    // [num_owned_atoms, N) are explicit halo-only ghost search candidates
+    // (requiring pbc == (0, 0, 0) when ghosts are present). Default -1 treats
+    // all N atoms as owned.
+    int num_owned_atoms = -1;
     std::span<const double> electric_field;
     double field_volume = 0.0;
     bool compute_polarizability = false;

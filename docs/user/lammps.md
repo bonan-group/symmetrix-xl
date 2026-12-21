@@ -242,14 +242,57 @@ bytes against 26,183,870,055 available. Both commands finished inside the
 benchmark's 60-second wall budget (17.8 s for the tiled arm and 13.5 s for the
 refused untiled arm).
 
-Staged MACEField admission requires a compatible two-layer FP32 export and one
-rank with `no_domain_decomposition`. Tiling and `mpi_message_passing` refuse
-field models. Stage resolution also checks the model shape, including the
-requirement for R1 channels to be a multiple of 32. See the
-{doc}`/reference/execution_support_matrix` for qualification scope.
+Staged MACEField admission requires a compatible two-layer FP32 export. Under
+untiled staged execution, MACEField is served on one rank with
+`no_domain_decomposition`, and `use_tiled_execution yes` / `mpi_message_passing`
+refuse field models. Under `tile_mode tile-v4`, staged MACEField is served on
+both single-rank and multi-rank `mpi_message_passing` runs (`newton pair on`,
+$T$-hop coordinate ghosts, zero `H1` MPI exchange). Stage resolution also checks
+the model shape, including the requirement for R1 channels to be a multiple of
+32. See the {doc}`/reference/execution_support_matrix` for qualification scope.
 The pair style's `dispersion d3` option serves eligible standard MACE models
-and refuses MACEField. Symmetrix-XL's D2 and FourierD3 corrections are ASE
-calculator features.
+(including under `tile_mode tile-v4`) and refuses MACEField. Symmetrix-XL's D2
+and FourierD3 corrections are ASE calculator features.
+
+### Spatial-tile streaming (`tile_mode tile-v4`)
+
+Both `pair_style symmetrix/mace[/float32]/kk` (MH0 1L/2L, `MACEField`, and MH1)
+and `pair_style symmetrix/mace/polar[/float32]/kk` (`MACE_Polar` S/M/L) accept
+`tile_mode tile-v4` alongside `execution_stage_pipeline staged`, with optional
+`tile_atoms <B>` and `memory_budget_bytes <M>` bounds:
+
+```text
+pair_style symmetrix/mace/float32/kk mpi_message_passing &
+           streamed_edges direct execution_stage_pipeline staged &
+           tile_mode tile-v4 tile_atoms 1024
+pair_coeff * * model.json H O
+```
+
+```text
+pair_style symmetrix/mace/polar/float32/kk mpi_message_passing &
+           polar_electrostatics pme execution_stage_pipeline staged &
+           tile_mode tile-v4 tile_atoms 1024
+pair_coeff * * MACE-POLAR-1-M.json H O
+```
+
+* **Single rank (`comm->nprocs == 1`)**: streams spatial tiles directly over
+  `[0, nlocal)` using the LAMMPS periodic box without duplicating $T$-hop
+  ghosts, keeping neural activation workspace bounded at $O(B)$.
+* **Multi-rank MPI (`mpi_message_passing`, `newton pair on`)**: `init_style()`
+  raises `comm->cutghostuser` to at least $T \cdot r_{\text{cut}} + \text{skin}$
+  and validates `comm->get_comm_cutoff() >= T * r_cut` at evaluation time.
+  Tiles stream over owned atoms `[0, nlocal)` with ghosts `[nlocal, nlocal + nghost)`
+  supplying halo search candidates, requiring zero inter-layer `H1`/`H2` MPI
+  exchanges; forces accumulate into owned and ghost rows for LAMMPS's standard
+  reverse communication. Multi-rank `MACE_Polar` `tile-v4` requires
+  `polar_electrostatics pme` and runs the distributed PME collective at the
+  barrier between the forward and reverse spatial-tile passes.
+* **Fail-closed contracts**: `tile_mode tile-v4` requires
+  `execution_stage_pipeline staged` and refuses `use_tiled_execution yes`,
+  `polar_tile_rows`, `execution_deterministic yes`, `newton pair off` on multi-rank
+  MPI, and per-atom virials (`compute stress/atom`). `tile_atoms` and
+  `memory_budget_bytes` require `tile_mode tile-v4`. MH0 `tile-v4` does not
+  require legacy whole-model R1/M0/R0 artifacts.
 
 An optional source-free stage package can be prepared after a native build:
 

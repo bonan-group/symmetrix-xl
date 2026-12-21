@@ -615,6 +615,9 @@ public:
     std::size_t execution_mh1_conditioning_recomputation_count() const {
         return execution_mh1_conditioning_recomputations;
     }
+    int mh1_interaction_count() const {
+        return static_cast<int>(interactions.size());
+    }
     std::vector<int> execution_mh1_retained_interaction_output_dimensions() const {
         // These dimensions belong to the prepared node runtime, which only the
         // direct route's host and device arena preparation builds.  An
@@ -758,7 +761,8 @@ public:
         double volume,
         std::size_t memory_budget_bytes,
         bool include_forces,
-        bool include_stress);
+        bool include_stress,
+        int num_owned_atoms = -1);
     symmetrix::mh1_pipeline::Mh1TileV4Result compute_mh1_tile_v4_with_barrier(
         std::span<const double> positions,
         std::span<const int> node_types,
@@ -775,7 +779,8 @@ public:
             Kokkos::View<const Precision**, Kokkos::LayoutRight>(
                 const std::vector<
                     Kokkos::View<const Precision**, Kokkos::LayoutRight>>&,
-                bool&)>& barrier_callback);
+                bool&)>& barrier_callback,
+        int num_owned_atoms = -1);
     Mh1TileV4RuntimeState& ensure_mh1_tile_v4_state();
     void validate_mh1_tile_v4_admission(
         double volume, std::span<const int> pbc, bool include_stress) const;

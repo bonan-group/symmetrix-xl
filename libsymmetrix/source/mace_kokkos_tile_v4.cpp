@@ -1908,6 +1908,22 @@ MACEKokkos<Precision>::compute_tile_v4_foundation_pipeline_evaluation(
     const int num_species = static_cast<int>(atomic_numbers_host.size());
     const auto execution_space = factorized_execution_space;
 
+    const std::size_t num_owned = (options.num_owned_atoms >= 0)
+        ? static_cast<std::size_t>(options.num_owned_atoms)
+        : num_atoms;
+    const bool has_ghosts = num_owned < num_atoms;
+    if (options.num_owned_atoms >= 0 && num_owned > num_atoms)
+        throw std::invalid_argument(
+            "tile-v4 num_owned_atoms cannot exceed total atom count.");
+    if (has_ghosts) {
+        if (pbc[0] != 0 || pbc[1] != 0 || pbc[2] != 0)
+            throw std::invalid_argument(
+                "tile-v4 owned-plus-ghost mode requires pbc=(0,0,0).");
+        if (alchemical_active)
+            throw std::invalid_argument(
+                "tile-v4 owned-plus-ghost mode does not support alchemical descriptors.");
+    }
+
     TileAlchemicalDescriptor alchemical_desc{};
     if (alchemical_active) {
         if (options.atom_virtual_offsets.size() != num_atoms + 1u)
@@ -1953,19 +1969,22 @@ MACEKokkos<Precision>::compute_tile_v4_foundation_pipeline_evaluation(
         };
     }
 
-    if (num_atoms == 0) {
+    if (num_owned == 0) {
         symmetrix::spatial_tiles::build_spatial_cell_list_into(
             positions, node_types_in, cell, pbc, r_cut, num_species,
-            state.cell_list);
+            state.cell_list, static_cast<int>(num_owned));
         FoundationPipelineReducedResult empty;
+        empty.atom_forces.assign(3 * num_atoms, 0.0);
         empty.stress.assign(9, 0.0);
         if (field_coupling) {
             empty.electric_field_adj.assign(3, 0.0);
             empty.polarization.assign(3, 0.0);
             if (compute_polarizability)
                 empty.polarizability.assign(9, 0.0);
+            if (compute_becs)
+                empty.becs.assign(9 * num_atoms, 0.0);
         }
-        tile_v4_last_system_atoms = 0;
+        tile_v4_last_system_atoms = num_owned;
         tile_v4_last_tile_count = 0;
         tile_v4_last_tile_atoms = 0;
         tile_v4_last_max_tile_owned = 0;
@@ -2037,31 +2056,33 @@ MACEKokkos<Precision>::compute_tile_v4_foundation_pipeline_evaluation(
     foundation_pipeline_plan_id = "foundation-pipeline-v4-tiled";
 
     // Check whether this call targets the single-tile (B >= N, unbudgeted)
-    // exact Verlet-skin cached topology fast path.
-    const std::int64_t num_atoms_i64 = static_cast<std::int64_t>(num_atoms);
-    const bool single_tile_eligible = (memory_budget_bytes == 0)
-        && ((tile_atoms > 0 && tile_atoms >= num_atoms_i64)
-            || (tile_atoms == 0 && kDefaultTileV4AutoTileAtoms >= num_atoms_i64));
+    // exact Verlet-skin cached topology fast path (disabled when explicit
+    // external ghosts are passed since host ghost lists rebuild externally).
+    const std::int64_t num_owned_i64 = static_cast<std::int64_t>(num_owned);
+    const bool single_tile_eligible = !has_ghosts
+        && (memory_budget_bytes == 0)
+        && ((tile_atoms > 0 && tile_atoms >= num_owned_i64)
+            || (tile_atoms == 0 && kDefaultTileV4AutoTileAtoms >= num_owned_i64));
     const bool cache_hit = single_tile_eligible
         && tile_v4_workspace_owned
         && tile_v4_workspace_reuse_adjoints == use_foundation_adjoint_reuse()
         && state.single_tile_cache_matches(
             positions, node_types_in, cell, pbc, num_interactions, alchemical_desc);
 
-    std::int64_t resolved_tile_atoms = num_atoms_i64;
+    std::int64_t resolved_tile_atoms = num_owned_i64;
     if (!cache_hit) {
         if (single_tile_eligible) {
             const double skin = std::min(0.4, 0.1 * r_cut);
             symmetrix::spatial_tiles::build_spatial_cell_list_into(
                 positions, node_types_in, cell, pbc, r_cut + skin, num_species,
-                state.cell_list);
-            resolved_tile_atoms = num_atoms_i64;
+                state.cell_list, static_cast<int>(num_owned));
+            resolved_tile_atoms = num_owned_i64;
             symmetrix::spatial_tiles::partition_spatial_morton_tiles_into(
                 state.cell_list, resolved_tile_atoms, state.partition);
         } else {
             symmetrix::spatial_tiles::build_spatial_cell_list_into(
                 positions, node_types_in, cell, pbc, r_cut, num_species,
-                state.cell_list);
+                state.cell_list, static_cast<int>(num_owned));
             auto [per_node_bytes, per_edge_bytes] =
                 tile_v4_per_unit_workspace_bytes();
             if (alchemical_active) {
@@ -2084,8 +2105,10 @@ MACEKokkos<Precision>::compute_tile_v4_foundation_pipeline_evaluation(
     (void)maybe_reset_tile_v4_workspace(resolved_tile_atoms, memory_budget_bytes);
 
     // Persistent minimal system-sized FP64 output accumulators (high-water).
+    // Energies are owned-only [0, num_owned); forces cover owned + ghosts
+    // [0, num_atoms) so LAMMPS reverse_comm sums ghost forces back to owners.
     ensure_dev_storage(
-        execution_space, state.global_node_energies, num_atoms, false,
+        execution_space, state.global_node_energies, num_owned, false,
         "tile_v4 global node energies");
     ensure_dev_storage(
         execution_space, state.global_atom_forces, 3 * num_atoms, false,
@@ -2093,7 +2116,7 @@ MACEKokkos<Precision>::compute_tile_v4_foundation_pipeline_evaluation(
     ensure_dev_storage(
         execution_space, state.global_stress, 9, false, "tile_v4 global stress");
     auto global_node_energies = Kokkos::subview(
-        state.global_node_energies, Kokkos::make_pair(std::size_t(0), num_atoms));
+        state.global_node_energies, Kokkos::make_pair(std::size_t(0), num_owned));
     auto global_atom_forces = Kokkos::subview(
         state.global_atom_forces, Kokkos::make_pair(std::size_t(0), 3 * num_atoms));
     auto global_stress = Kokkos::subview(
@@ -2591,13 +2614,13 @@ MACEKokkos<Precision>::compute_tile_v4_foundation_pipeline_evaluation(
 
     // Single-fence pinned D2H readback of all outputs.
     ensure_pinned_storage(
-        state.pin_out_energies, num_atoms, false, "tile_v4 pin out energies");
+        state.pin_out_energies, num_owned, false, "tile_v4 pin out energies");
     ensure_pinned_storage(
         state.pin_out_forces, 3 * num_atoms, false, "tile_v4 pin out forces");
     ensure_pinned_storage(
         state.pin_out_stress, 9, false, "tile_v4 pin out stress");
     auto out_e_host = Kokkos::subview(
-        state.pin_out_energies, Kokkos::make_pair(std::size_t(0), num_atoms));
+        state.pin_out_energies, Kokkos::make_pair(std::size_t(0), num_owned));
     auto out_f_host = Kokkos::subview(
         state.pin_out_forces, Kokkos::make_pair(std::size_t(0), 3 * num_atoms));
     auto out_s_host = Kokkos::subview(
@@ -2636,7 +2659,7 @@ MACEKokkos<Precision>::compute_tile_v4_foundation_pipeline_evaluation(
     stress_tensor = global_stress;
     guard.committed = true;
 
-    tile_v4_last_system_atoms = num_atoms;
+    tile_v4_last_system_atoms = num_owned;
     tile_v4_last_tile_atoms = resolved_tile_atoms;
     tile_v4_last_tile_count = num_tiles_run;
     tile_v4_last_max_tile_owned = max_owned;
@@ -2655,11 +2678,12 @@ MACEKokkos<Precision>::compute_tile_v4_foundation_pipeline_evaluation(
             state.cell_list.persistent_bytes(),
             state.tile_scratch[0].bytes()),
         checked_tile_v4_mul(
-            4u * num_atoms + 9u + extra_persistent_doubles, sizeof(double)));
+            num_owned + 3u * num_atoms + 9u + extra_persistent_doubles,
+            sizeof(double)));
     foundation_pipeline_workspace_bytes = peak_workspace;
 
     FoundationPipelineReducedResult result;
-    result.node_energies.assign(out_e_host.data(), out_e_host.data() + num_atoms);
+    result.node_energies.assign(out_e_host.data(), out_e_host.data() + num_owned);
     result.atom_forces.assign(out_f_host.data(), out_f_host.data() + 3 * num_atoms);
     result.stress.assign(out_s_host.data(), out_s_host.data() + 9);
     if (field_coupling) {

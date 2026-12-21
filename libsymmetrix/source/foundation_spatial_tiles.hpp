@@ -116,6 +116,7 @@ struct TileAlchemicalDescriptor {
 
 struct SpatialCellList {
     int num_atoms = 0;
+    int num_owned = -1; // <= num_atoms; [num_owned, num_atoms) are halo-only ghosts
     double cutoff = 0.0;
     bool any_periodic = false;
     bool all_periodic = false;
@@ -155,7 +156,10 @@ std::uint64_t spatial_morton_encode_3d(
 
 // Build an O(N) spatial cell list into reusable storage `out`, supporting
 // non-periodic, mixed-PBC, and arbitrary triclinic / small periodic cells
-// (including periodic self-images).
+// (including periodic self-images). When `num_owned_atoms >= 0`, atoms
+// [0, num_owned_atoms) are owned tile candidates and [num_owned_atoms, N) are
+// halo-only ghost search candidates (requiring pbc == (0, 0, 0) when ghosts
+// are present).
 void build_spatial_cell_list_into(
     std::span<const double> positions,
     std::span<const int> node_types,
@@ -163,7 +167,8 @@ void build_spatial_cell_list_into(
     std::span<const int> pbc,
     double cutoff,
     int num_species,
-    SpatialCellList& out);
+    SpatialCellList& out,
+    int num_owned_atoms = -1);
 
 // Convenience wrapper returning a new SpatialCellList.
 SpatialCellList build_spatial_cell_list(
@@ -172,7 +177,8 @@ SpatialCellList build_spatial_cell_list(
     std::span<const double> cell,
     std::span<const int> pbc,
     double cutoff,
-    int num_species);
+    int num_species,
+    int num_owned_atoms = -1);
 
 // Plan tile size B (owned atoms per spatial tile).
 // If `requested_tile_atoms > 0`, returns min(requested_tile_atoms, num_atoms).

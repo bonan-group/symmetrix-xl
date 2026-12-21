@@ -1386,7 +1386,8 @@ MaceBackboneKokkosT<Precision>::compute_mh1_tile_v4_evaluation(
     const double volume,
     const std::size_t memory_budget_bytes,
     const bool include_forces,
-    const bool include_stress)
+    const bool include_stress,
+    const int num_owned_atoms)
 {
     using namespace symmetrix::spatial_tiles;
     using namespace symmetrix_mh1_tile_v4_detail;
@@ -1398,11 +1399,30 @@ MaceBackboneKokkosT<Precision>::compute_mh1_tile_v4_evaluation(
             "MH1 tile-v4 positions length must equal 3 * len(node_types).");
     if (cell.size() != 9)
         throw std::invalid_argument("MH1 tile-v4 requires a 3x3 cell.");
+    const std::size_t num_owned = (num_owned_atoms >= 0)
+        ? static_cast<std::size_t>(num_owned_atoms)
+        : num_atoms;
+    if (num_owned_atoms >= 0 && num_owned > num_atoms)
+        throw std::invalid_argument(
+            "MH1 tile-v4 num_owned_atoms cannot exceed total atom count.");
+    if (num_owned < num_atoms && (pbc[0] != 0 || pbc[1] != 0 || pbc[2] != 0))
+        throw std::invalid_argument(
+            "MH1 tile-v4 owned-plus-ghost mode requires pbc=(0,0,0).");
 
     symmetrix::mh1_pipeline::Mh1TileV4Result result;
-    if (num_atoms == 0) {
+    if (num_owned == 0) {
+        if (include_forces)
+            result.atom_forces.assign(3 * num_atoms, 0.0);
         if (include_stress)
             result.stress.assign(9, 0.0);
+        mh1_tile_v4_last_system_atoms_ = 0;
+        mh1_tile_v4_last_tile_count_ = 0;
+        mh1_tile_v4_last_tile_atoms_ = 0;
+        mh1_tile_v4_last_max_tile_owned_ = 0;
+        mh1_tile_v4_last_max_tile_active_nodes_ = 0;
+        mh1_tile_v4_last_max_tile_feature_nodes_ = 0;
+        mh1_tile_v4_last_max_tile_edges_ = 0;
+        mh1_tile_v4_last_workspace_peak_bytes_ = 0;
         return result;
     }
 
@@ -1426,7 +1446,7 @@ MaceBackboneKokkosT<Precision>::compute_mh1_tile_v4_evaluation(
     // 2. Build O(N) spatial cell list & plan tile size B.
     build_spatial_cell_list_into(
         positions, node_types_in, cell, pbc, r_cut, model_num_elements,
-        state.cell_list);
+        state.cell_list, static_cast<int>(num_owned));
     const auto [per_node_bytes, per_edge_bytes] =
         mh1_tile_v4_per_unit_workspace_bytes();
     const std::int64_t resolved_tile_atoms = plan_spatial_tile_atoms(
@@ -1440,12 +1460,14 @@ MaceBackboneKokkosT<Precision>::compute_mh1_tile_v4_evaluation(
     const std::size_t num_tiles = state.partition.num_tiles();
 
     // 3. Allocate/zero persistent O(N) global output accumulators.
+    // Energies are owned-only [0, num_owned); forces cover owned + ghosts
+    // [0, num_atoms) so LAMMPS reverse_comm sums ghost forces back to owners.
     ensure_dev_storage(
-        exec, state.global_node_energies_storage, num_atoms, false,
+        exec, state.global_node_energies_storage, num_owned, false,
         "mh1 tile_v4 global node energies");
     auto global_node_energies = Kokkos::subview(
         state.global_node_energies_storage,
-        Kokkos::make_pair(std::size_t(0), num_atoms));
+        Kokkos::make_pair(std::size_t(0), num_owned));
     Kokkos::deep_copy(exec, global_node_energies, 0.0);
 
     Kokkos::View<double*> global_atom_forces;
@@ -1550,9 +1572,9 @@ MaceBackboneKokkosT<Precision>::compute_mh1_tile_v4_evaluation(
 
     // 5. Single-fence pinned D2H readback.
     ensure_pinned_storage(
-        state.pin_out_energies, num_atoms, false, "mh1 tile_v4 pin out energies");
+        state.pin_out_energies, num_owned, false, "mh1 tile_v4 pin out energies");
     auto out_e_host = Kokkos::subview(
-        state.pin_out_energies, Kokkos::make_pair(std::size_t(0), num_atoms));
+        state.pin_out_energies, Kokkos::make_pair(std::size_t(0), num_owned));
     Kokkos::deep_copy(exec, out_e_host, global_node_energies);
 
     Kokkos::View<double*, Kokkos::SharedHostPinnedSpace> out_f_host;
@@ -1584,7 +1606,7 @@ MaceBackboneKokkosT<Precision>::compute_mh1_tile_v4_evaluation(
     mh1_l0_route_ = "legacy";
     mh1_l0_fallback_reason_.clear();
     mh1_tile_v4_last_plan_id_ = "mh1-pipeline-v4-tiled";
-    mh1_tile_v4_last_system_atoms_ = num_atoms;
+    mh1_tile_v4_last_system_atoms_ = num_owned;
     mh1_tile_v4_last_tile_atoms_ = resolved_tile_atoms;
     mh1_tile_v4_last_tile_count_ = num_tiles;
     mh1_tile_v4_last_max_tile_owned_ = max_owned;
@@ -1596,9 +1618,9 @@ MaceBackboneKokkosT<Precision>::compute_mh1_tile_v4_evaluation(
         checked_add(
             state.cell_list.persistent_bytes(),
             state.tile_scratch[0].bytes()),
-        checked_mul(4u * num_atoms + 9u, sizeof(double)));
+        checked_mul(num_owned + 3u * num_atoms + 9u, sizeof(double)));
 
-    result.node_energies.assign(out_e_host.data(), out_e_host.data() + num_atoms);
+    result.node_energies.assign(out_e_host.data(), out_e_host.data() + num_owned);
     if (include_forces)
         result.atom_forces.assign(
             out_f_host.data(), out_f_host.data() + 3 * num_atoms);
@@ -1625,7 +1647,8 @@ MaceBackboneKokkosT<Precision>::compute_mh1_tile_v4_with_barrier(
         Kokkos::View<const Precision**, Kokkos::LayoutRight>(
             const std::vector<
                 Kokkos::View<const Precision**, Kokkos::LayoutRight>>&,
-            bool&)>& barrier_callback)
+            bool&)>& barrier_callback,
+    const int num_owned_atoms)
 {
     using namespace symmetrix::spatial_tiles;
     using namespace symmetrix_mh1_tile_v4_detail;
@@ -1640,11 +1663,30 @@ MaceBackboneKokkosT<Precision>::compute_mh1_tile_v4_with_barrier(
     if (polar_feature_dim == 0)
         throw std::invalid_argument(
             "Polar tile-v4 requires a positive node feature dimension.");
+    const std::size_t num_owned = (num_owned_atoms >= 0)
+        ? static_cast<std::size_t>(num_owned_atoms)
+        : num_atoms;
+    if (num_owned_atoms >= 0 && num_owned > num_atoms)
+        throw std::invalid_argument(
+            "Polar tile-v4 num_owned_atoms cannot exceed total atom count.");
+    if (num_owned < num_atoms && (pbc[0] != 0 || pbc[1] != 0 || pbc[2] != 0))
+        throw std::invalid_argument(
+            "Polar tile-v4 owned-plus-ghost mode requires pbc=(0,0,0).");
 
     symmetrix::mh1_pipeline::Mh1TileV4Result result;
-    if (num_atoms == 0) {
+    if (num_owned == 0) {
+        if (include_forces)
+            result.atom_forces.assign(3 * num_atoms, 0.0);
         if (include_stress)
             result.stress.assign(9, 0.0);
+        mh1_tile_v4_last_system_atoms_ = 0;
+        mh1_tile_v4_last_tile_count_ = 0;
+        mh1_tile_v4_last_tile_atoms_ = 0;
+        mh1_tile_v4_last_max_tile_owned_ = 0;
+        mh1_tile_v4_last_max_tile_active_nodes_ = 0;
+        mh1_tile_v4_last_max_tile_feature_nodes_ = 0;
+        mh1_tile_v4_last_max_tile_edges_ = 0;
+        mh1_tile_v4_last_workspace_peak_bytes_ = 0;
         return result;
     }
 
@@ -1669,7 +1711,7 @@ MaceBackboneKokkosT<Precision>::compute_mh1_tile_v4_with_barrier(
     // 2. Build O(N) spatial cell list & plan tile size B.
     build_spatial_cell_list_into(
         positions, node_types_in, cell, pbc, r_cut, model_num_elements,
-        state.cell_list);
+        state.cell_list, static_cast<int>(num_owned));
     const auto [per_node_bytes, per_edge_bytes] =
         mh1_tile_v4_per_unit_workspace_bytes();
     const std::int64_t resolved_tile_atoms = plan_spatial_tile_atoms(
@@ -1682,14 +1724,15 @@ MaceBackboneKokkosT<Precision>::compute_mh1_tile_v4_with_barrier(
         state.cell_list, resolved_tile_atoms, state.partition);
     const std::size_t num_tiles = state.partition.num_tiles();
 
-    // 3. Allocate minimal O(N) global buffers: energies, retained layer
-    //    features for the global Polar solver, and optional forces/stress.
+    // 3. Allocate minimal O(N) global buffers: owned energies, owned retained
+    //    layer features for the global Polar solver, and optional owned+ghost
+    //    forces / unit-volume stress.
     ensure_dev_storage(
-        exec, state.global_node_energies_storage, num_atoms, false,
+        exec, state.global_node_energies_storage, num_owned, false,
         "polar tile_v4 global node energies");
     auto global_node_energies = Kokkos::subview(
         state.global_node_energies_storage,
-        Kokkos::make_pair(std::size_t(0), num_atoms));
+        Kokkos::make_pair(std::size_t(0), num_owned));
     Kokkos::deep_copy(exec, global_node_energies, 0.0);
 
     if (state.polar_global_features.size() != depth_sz)
@@ -1700,7 +1743,7 @@ MaceBackboneKokkosT<Precision>::compute_mh1_tile_v4_with_barrier(
         const_feature_views(depth_sz);
     for (std::size_t l = 0; l < depth_sz; ++l) {
         auto& storage = state.polar_global_features[l];
-        if (storage.extent(0) < num_atoms
+        if (storage.extent(0) < num_owned
             || storage.extent(1) != polar_feature_dim) {
             if (storage.extent(0) > 0)
                 exec.fence("Polar tile-v4 grow global feature storage");
@@ -1708,10 +1751,10 @@ MaceBackboneKokkosT<Precision>::compute_mh1_tile_v4_with_barrier(
                 Kokkos::view_alloc(
                     Kokkos::WithoutInitializing,
                     "polar tile_v4 global layer features"),
-                num_atoms, polar_feature_dim);
+                num_owned, polar_feature_dim);
         }
         global_feature_views[l] = Kokkos::subview(
-            storage, Kokkos::make_pair(std::size_t(0), num_atoms), Kokkos::ALL);
+            storage, Kokkos::make_pair(std::size_t(0), num_owned), Kokkos::ALL);
         const_feature_views[l] = global_feature_views[l];
     }
 
@@ -1828,7 +1871,7 @@ MaceBackboneKokkosT<Precision>::compute_mh1_tile_v4_with_barrier(
 
     // 6. Pass 2: Rematerialized reverse sweep over spatial tiles.
     if (run_pass2) {
-        if (global_seed.extent(0) != num_atoms || global_seed.extent(1) == 0)
+        if (global_seed.extent(0) != num_owned || global_seed.extent(1) == 0)
             throw std::logic_error(
                 "Polar tile-v4 barrier returned an invalid global product seed.");
         state.wait_all_slots();
@@ -1886,9 +1929,9 @@ MaceBackboneKokkosT<Precision>::compute_mh1_tile_v4_with_barrier(
 
     // 7. Single-fence pinned D2H readback.
     ensure_pinned_storage(
-        state.pin_out_energies, num_atoms, false, "polar tile_v4 pin out energies");
+        state.pin_out_energies, num_owned, false, "polar tile_v4 pin out energies");
     auto out_e_host = Kokkos::subview(
-        state.pin_out_energies, Kokkos::make_pair(std::size_t(0), num_atoms));
+        state.pin_out_energies, Kokkos::make_pair(std::size_t(0), num_owned));
     Kokkos::deep_copy(exec, out_e_host, global_node_energies);
 
     Kokkos::View<double*, Kokkos::SharedHostPinnedSpace> out_f_host;
@@ -1919,7 +1962,7 @@ MaceBackboneKokkosT<Precision>::compute_mh1_tile_v4_with_barrier(
     mh1_l0_route_ = "legacy";
     mh1_l0_fallback_reason_.clear();
     mh1_tile_v4_last_plan_id_ = std::string(plan_id);
-    mh1_tile_v4_last_system_atoms_ = num_atoms;
+    mh1_tile_v4_last_system_atoms_ = num_owned;
     mh1_tile_v4_last_tile_atoms_ = resolved_tile_atoms;
     mh1_tile_v4_last_tile_count_ = num_tiles;
     mh1_tile_v4_last_max_tile_owned_ = max_owned;
@@ -1928,17 +1971,17 @@ MaceBackboneKokkosT<Precision>::compute_mh1_tile_v4_with_barrier(
     mh1_tile_v4_last_max_tile_edges_ = max_edges;
     mh1_tile_v4_last_workspace_peak_bytes_ = peak_workspace;
     const std::size_t feature_barrier_bytes = checked_mul(
-        checked_mul(depth_sz, num_atoms),
+        checked_mul(depth_sz, num_owned),
         checked_mul(polar_feature_dim, sizeof(Precision)));
     mh1_tile_v4_last_persistent_bytes_ = checked_add(
         checked_add(
             state.cell_list.persistent_bytes(),
             state.tile_scratch[0].bytes()),
         checked_add(
-            checked_mul(4u * num_atoms + 9u, sizeof(double)),
+            checked_mul(num_owned + 3u * num_atoms + 9u, sizeof(double)),
             feature_barrier_bytes));
 
-    result.node_energies.assign(out_e_host.data(), out_e_host.data() + num_atoms);
+    result.node_energies.assign(out_e_host.data(), out_e_host.data() + num_owned);
     if (include_forces)
         result.atom_forces.assign(
             out_f_host.data(), out_f_host.data() + 3 * num_atoms);

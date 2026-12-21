@@ -260,6 +260,25 @@ void PairSymmetrixMACEPolarKokkos<DeviceType,Precision>::settings(
     } else if(token=="use_tiled_execution") {
       if(i+1>=narg)error->all(FLERR,"use_tiled_execution requires yes or no");
       stage_settings_.use_tiled_execution=utils::logical(FLERR,arg[++i],false,lmp);
+      stage_settings_.use_tiled_execution_set=true;
+    } else if(token=="tile_mode") {
+      if(i+1>=narg)
+        error->all(FLERR,"pair_style symmetrix/mace/polar/kk tile_mode requires untiled, tiled, or tile-v4");
+      stage_settings_.tile_mode=arg[++i];
+      stage_settings_.tile_mode_set=true;
+    } else if(token=="tile_atoms") {
+      if(i+1>=narg)
+        error->all(FLERR,"pair_style symmetrix/mace/polar/kk tile_atoms requires a positive integer");
+      stage_settings_.tile_atoms=utils::bnumeric(FLERR,arg[++i],false,lmp);
+      stage_settings_.tile_atoms_set=true;
+    } else if(token=="memory_budget_bytes") {
+      if(i+1>=narg)
+        error->all(FLERR,"pair_style symmetrix/mace/polar/kk memory_budget_bytes requires a positive integer");
+      const auto parsed=utils::bnumeric(FLERR,arg[++i],false,lmp);
+      if(parsed<=0)
+        error->all(FLERR,"pair_style symmetrix/mace/polar/kk memory_budget_bytes must be a positive integer");
+      stage_settings_.memory_budget_bytes=static_cast<std::size_t>(parsed);
+      stage_settings_.memory_budget_bytes_set=true;
     } else if(token=="polar_tile_rows") {
       if(i+1>=narg)error->all(FLERR,"polar_tile_rows requires one integer");
       stage_settings_.tile_rows=utils::inumeric(FLERR,arg[++i],false,lmp);
@@ -336,8 +355,14 @@ void PairSymmetrixMACEPolarKokkos<DeviceType,Precision>::settings(
   }
   try {
     symmetrix::lammps::validate_polar_graph_settings(graph_settings_);
-    if(distributed_&&stage_settings_.use_tiled_execution)
-      throw std::invalid_argument("Tiled Polar requires single-rank execution");
+    if(stage_settings_.tile_mode_set&&stage_settings_.tile_mode=="tiled"
+        &&stage_settings_.use_tiled_execution_set&&!stage_settings_.use_tiled_execution)
+      throw std::invalid_argument(
+        "Polar tile_mode tiled conflicts with use_tiled_execution no");
+    const bool node_grid_tiled=
+      stage_settings_.use_tiled_execution||stage_settings_.tile_mode=="tiled";
+    if(distributed_&&node_grid_tiled)
+      throw std::invalid_argument("Tiled Polar (tile_mode tiled / use_tiled_execution yes) requires single-rank execution");
     if(distributed_&&graph_settings_.electrostatics!="pme")
       throw std::invalid_argument("Polar mpi_message_passing requires polar_electrostatics pme");
     if(distributed_&&!jit_artifact_.empty())
@@ -354,6 +379,9 @@ void PairSymmetrixMACEPolarKokkos<DeviceType,Precision>::settings(
   settings_key_=prediction_head_+'\n'+jit_target_+'\n'+jit_artifact_
     +'\n'+stage_settings_.execution_stage_pipeline
     +'\n'+std::to_string(stage_settings_.use_tiled_execution)
+    +'\n'+stage_settings_.tile_mode
+    +'\n'+std::to_string(stage_settings_.tile_atoms)
+    +'\n'+std::to_string(stage_settings_.memory_budget_bytes)
     +'\n'+std::to_string(stage_settings_.tile_rows)
     +'\n'+stage_settings_.stage_compile_policy
     +'\n'+stage_settings_.stage_prepare_request;
@@ -420,8 +448,13 @@ void PairSymmetrixMACEPolarKokkos<DeviceType,Precision>::coeff(
       auto staged=prepare_staged_set(std::string(arg[2]));
       load_staged_mh1_set(staged);
       consumer_->set_mh1_pipeline_walk("native");
-      if(stage_settings_.use_tiled_execution)
+      if(stage_settings_.tile_mode=="tile-v4") {
+        consumer_->set_mh1_tile_v4_options(
+          true,stage_settings_.tile_atoms,stage_settings_.memory_budget_bytes);
+      } else if(stage_settings_.use_tiled_execution
+                ||stage_settings_.tile_mode=="tiled") {
         consumer_->configure_mh1_walk_tiling(stage_settings_.tile_rows);
+      }
       if(!consumer_->mh1_staged_walk_active())
         throw std::invalid_argument(
           "MACE Polar staged MH1 walk did not activate after loading the stage "
@@ -460,6 +493,7 @@ void PairSymmetrixMACEPolarKokkos<DeviceType,Precision>::coeff(
   } catch(const std::exception& exception) {
     error->all(FLERR,"Failed to load MACE Polar model: {}",exception.what());
   }
+  type_atomic_numbers_host_=atomic_numbers;
   type_atomic_numbers_=decltype(type_atomic_numbers_)(
     "polar LAMMPS atomic numbers",atom->ntypes);
   const Kokkos::View<const int*,Kokkos::HostSpace,Kokkos::MemoryUnmanaged>
@@ -514,6 +548,24 @@ void PairSymmetrixMACEPolarKokkos<DeviceType,Precision>::init_style()
     error->all(FLERR,"pair_style symmetrix/mace/polar/kk options changed after pair_coeff; issue pair_coeff again");
   if(distributed_&&!force->newton_pair)
     error->all(FLERR,"Polar mpi_message_passing requires newton pair on");
+  if(distributed_&&stage_settings_.tile_mode=="tile-v4") {
+    const int depth=consumer_->interaction_count();
+    const double required_comm_cutoff=
+      static_cast<double>(depth)*consumer_->cutoff()+neighbor->skin;
+    if(comm->get_comm_cutoff()<required_comm_cutoff) {
+      std::string cutoff_val=fmt::format("{:.17g}",required_comm_cutoff);
+      char *args[2];
+      args[0]=const_cast<char *>("cutoff");
+      args[1]=const_cast<char *>(cutoff_val.c_str());
+      comm->modify_params(2,args);
+      comm->cutghostuser=std::max(comm->cutghostuser,required_comm_cutoff);
+    }
+    if(comm->me==0)
+      utils::logmesg(
+        lmp,
+        "MACE Polar tile-v4 MPI ghost cutoff set to {:.6g} (depth={} * r_cut={:.6g} + skin={:.6g})\n",
+        comm->get_comm_cutoff(),depth,consumer_->cutoff(),neighbor->skin);
+  }
   if(atom->map_style==Atom::MAP_NONE) {
     atom->map_user=Atom::MAP_YES;
     atom->map_style=Atom::MAP_YES;
@@ -544,6 +596,150 @@ void PairSymmetrixMACEPolarKokkos<DeviceType,Precision>::compute(
     symmetrix::lammps::admit_polar_pair_style(admission);
   } catch(const std::exception& exception) {error->all(FLERR,"{}",exception.what());}
   if(!consumer_)error->all(FLERR,"Pair coefficients are not set for symmetrix/mace/polar/kk");
+
+  if(stage_settings_.tile_mode=="tile-v4") {
+    const int owned_nodes=atom->nlocal;
+    const bool distributed=distributed_;
+    if(distributed) {
+      int min_owned=0;
+      MPI_Allreduce(&owned_nodes,&min_owned,1,MPI_INT,MPI_MIN,world);
+      if(min_owned<=0)
+        error->all(FLERR,"Polar mpi_message_passing requires at least one owned atom per rank");
+      if(atom->nghost>std::numeric_limits<int>::max()-owned_nodes)
+        error->one(FLERR,"Polar halo exceeds local index capacity");
+      const double min_required=
+        static_cast<double>(consumer_->interaction_count())*consumer_->cutoff()
+        +neighbor->skin;
+      if(comm->get_comm_cutoff()<min_required-1.0e-12)
+        error->all(
+          FLERR,
+          "MACE Polar tile-v4 MPI requires comm cutoff >= {} (T * r_cut + skin), got {}",
+          min_required,comm->get_comm_cutoff());
+    }
+    const int total_nodes=distributed?(owned_nodes+atom->nghost):owned_nodes;
+    if(total_nodes<0||static_cast<std::size_t>(total_nodes)
+        >static_cast<std::size_t>(std::numeric_limits<int>::max()/3))
+      error->all(FLERR,"MACE Polar atom count exceeds native index capacity");
+
+    const std::array<double,9> host_cell{
+      domain->xprd,0.0,0.0,domain->xy,domain->yprd,0.0,
+      domain->xz,domain->yz,domain->zprd};
+    const std::array<int,3> host_pbc{
+      domain->xperiodic,domain->yperiodic,domain->zperiodic};
+    const auto solver=symmetrix::execution::long_range::
+      parse_long_range_solver_request(graph_settings_.electrostatics);
+    try {consumer_->preflight_solver(solver,host_pbc);}
+    catch(const std::exception& exception) {
+      error->all(FLERR,"MACE Polar solver request rejected: {}",exception.what());
+    }
+
+    atomKK->sync(Host,X_MASK|TYPE_MASK);
+    const auto h_x=atomKK->k_x.view_host();
+    const auto h_type=atomKK->k_type.view_host();
+    tile_v4_positions_host_.resize(std::size_t{3}*static_cast<std::size_t>(total_nodes));
+    tile_v4_atomic_numbers_host_.resize(static_cast<std::size_t>(total_nodes));
+    for(int i=0;i<total_nodes;++i) {
+      tile_v4_positions_host_[std::size_t{3}*static_cast<std::size_t>(i)]=h_x(i,0);
+      tile_v4_positions_host_[std::size_t{3}*static_cast<std::size_t>(i)+1]=h_x(i,1);
+      tile_v4_positions_host_[std::size_t{3}*static_cast<std::size_t>(i)+2]=h_x(i,2);
+      const int lmp_type=h_type(i)-1;
+      if(lmp_type<0||static_cast<std::size_t>(lmp_type)>=type_atomic_numbers_host_.size())
+        error->one(FLERR,"MACE Polar tile-v4 encountered an unmapped LAMMPS atom type");
+      tile_v4_atomic_numbers_host_[static_cast<std::size_t>(i)]=
+        type_atomic_numbers_host_[static_cast<std::size_t>(lmp_type)];
+    }
+
+    const bool need_forces=true;
+    const bool need_stress=vflag_global;
+    symmetrix::mace_polar::ConsumerResult result;
+    try {
+      if(distributed) {
+        if(!collective_)throw std::logic_error("Missing Polar PME collective");
+        consumer_->set_tile_v4_partition(
+          owned_nodes,static_cast<int>(atom->natoms),collective_);
+      }
+      result=consumer_->evaluate_tile_v4_host(
+        tile_v4_atomic_numbers_host_,tile_v4_positions_host_,host_cell,host_pbc,
+        distributed?owned_nodes:-1,
+        graph_settings_.total_charge,graph_settings_.total_spin,
+        graph_settings_.fermi_level,graph_settings_.electric_field,
+        solver,need_forces,need_stress,graph_settings_.report_dipole,
+        graph_settings_.pme_mesh,graph_settings_.pme_order,
+        stage_settings_.tile_atoms,stage_settings_.memory_budget_bytes);
+    } catch(const std::exception& exception) {
+      if(distributed)error->one(FLERR,"MACE Polar tile-v4 evaluation failed: {}",exception.what());
+      error->all(FLERR,"MACE Polar tile-v4 evaluation failed: {}",exception.what());
+    }
+
+    const auto &evaluation=result.diagnostics.evaluation;
+    if(!prepared_graph_valid_||evaluation.resolved_solver!=last_solver_
+        ||evaluation.particle_mesh_shape!=last_mesh_) {
+      last_solver_=evaluation.resolved_solver;
+      last_mesh_=evaluation.particle_mesh_shape;
+      if(comm->me==0)utils::logmesg(lmp,"MACE Polar solver {} ({}) mesh {} {} {} order {}\n",
+        symmetrix::execution::long_range::to_string(last_solver_),
+        evaluation.solver_reason,last_mesh_[0],last_mesh_[1],last_mesh_[2],
+        evaluation.particle_mesh_volume?graph_settings_.pme_order:0);
+    }
+    if(graph_settings_.report_dipole&&result.dipole.size()==3) {
+      if(dipole_.extent(0)!=3)Kokkos::realloc(dipole_,3);
+      std::array<Precision,3> dip_p{
+        static_cast<Precision>(result.dipole[0]),
+        static_cast<Precision>(result.dipole[1]),
+        static_cast<Precision>(result.dipole[2])};
+      Kokkos::deep_copy(dipole_,Kokkos::View<const Precision*,Kokkos::HostSpace,
+        Kokkos::MemoryTraits<Kokkos::Unmanaged>>(dip_p.data(),3));
+      if(distributed)collective_->sum_device(Kokkos::DefaultExecutionSpace{},dipole_.data(),3);
+      if(comm->me==0) {
+        const auto host=Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(),dipole_);
+        utils::logmesg(lmp,"MACE Polar dipole {:.17g} {:.17g} {:.17g}\n",
+          host(0),host(1),host(2));
+      }
+    }
+    if(eflag_global)eng_vdwl+=result.energy;
+    if(total_nodes>0&&result.forces.size()==std::size_t{3}*static_cast<std::size_t>(total_nodes)) {
+      atomKK->sync(execution_space,F_MASK);
+      const std::size_t nf=result.forces.size();
+      if(tile_v4_forces_dev_.extent(0)<nf)
+        Kokkos::realloc(Kokkos::WithoutInitializing,tile_v4_forces_dev_,nf);
+      auto f_sub=Kokkos::subview(tile_v4_forces_dev_,Kokkos::make_pair(std::size_t(0),nf));
+      Kokkos::deep_copy(f_sub,Kokkos::View<const double*,Kokkos::HostSpace,
+        Kokkos::MemoryTraits<Kokkos::Unmanaged>>(result.forces.data(),nf));
+      const auto f=atomKK->k_f.template view<DeviceType>();
+      Kokkos::parallel_for("MACE Polar tile-v4 force writeback",
+        Kokkos::RangePolicy<DeviceType>(0,total_nodes),
+        KOKKOS_LAMBDA(const int i) {
+          const std::size_t i3=std::size_t{3}*static_cast<std::size_t>(i);
+          f(i,0)+=f_sub(i3);
+          f(i,1)+=f_sub(i3+1);
+          f(i,2)+=f_sub(i3+2);
+        });
+      atomKK->modified(execution_space,F_MASK);
+    }
+    if(vflag_global&&result.stress.size()==6) {
+      const double volume=domain->xprd*domain->yprd*domain->zprd;
+      const bool periodic=host_pbc[0]||host_pbc[1]||host_pbc[2];
+      const std::array<double,6> stress_arr{
+        result.stress[0],result.stress[1],result.stress[2],
+        result.stress[3],result.stress[4],result.stress[5]};
+      const auto mapped=symmetrix::lammps::polar_stress_to_lammps_virial(
+        stress_arr,volume,periodic);
+      for(int component=0;component<6;++component)virial[component]+=mapped[component];
+    }
+    prepared_graph_valid_=true;
+    prepared_nodes_=total_nodes;
+    prepared_cell_=host_cell;
+    prepared_pbc_=host_pbc;
+    transaction_count_=static_cast<double>(result.diagnostics.transaction_count);
+    reverse_count_=static_cast<double>(result.diagnostics.reverse_count);
+    active_nodes_=static_cast<double>(result.diagnostics.active_nodes);
+    staged_active_=1.0;
+    mh1_walk_evaluation_count_=static_cast<double>(
+      consumer_->mh1_walk_evaluation_count());
+    mh1_walk_stage_launch_count_=static_cast<double>(
+      consumer_->mh1_walk_stage_launch_count());
+    return;
+  }
 
   auto *k_list=static_cast<NeighListKokkos<DeviceType> *>(list);
   if(!k_list||list->inum!=atom->nlocal)

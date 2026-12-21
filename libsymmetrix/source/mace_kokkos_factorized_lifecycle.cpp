@@ -405,6 +405,7 @@ void MACEKokkos<Precision>::begin_factorized_production_evaluation()
     begin_metal_evaluation();
     if (uses_direct_execution(streamed_edges)
         && !single_layer_readout
+        && !(foundation_pipeline_ready() && foundation_tile_v4_active)
         && !factorized_observer_enabled
         && !execution_parameter_gradients_enabled
         && !jit_host_plugin_ready() && !jit_device_plugin_ready())

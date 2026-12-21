@@ -202,6 +202,23 @@ public:
     {
         evaluator_.set_polar_partition(owned,global,std::move(collective),std::move(exchange));
     }
+    void set_tile_v4_partition(int owned,int global,
+        std::shared_ptr<particle_mesh::MeshCollective<Precision>> collective)
+    {
+        evaluator_.set_polar_tile_v4_partition(owned,global,std::move(collective));
+    }
+    void set_mh1_tile_v4_options(
+        const bool enabled,
+        const std::int64_t tile_atoms,
+        const std::size_t memory_budget_bytes)
+    {
+        evaluator_.set_mh1_tile_v4_options(
+            enabled,tile_atoms,memory_budget_bytes);
+    }
+    std::map<std::string,std::string> mh1_tile_v4_report() const
+    {
+        return evaluator_.mh1_tile_v4_report();
+    }
     double cutoff() const { return evaluator_.polar_cutoff(); }
     int interaction_count() const
     {
@@ -697,6 +714,65 @@ public:
         result.diagnostics.public_output_d2h_bytes=sizeof(double);
         result.diagnostics.scalar_output_d2h_bytes=sizeof(double);
         result.diagnostics.force_output_d2h_bytes=0;
+        diagnostics_=result.diagnostics;
+        return result;
+    }
+
+    ConsumerResult evaluate_tile_v4_host(
+        const std::span<const int> atomic_numbers,
+        const std::span<const double> positions,
+        const std::span<const double> cell,
+        const std::span<const int> pbc,
+        const int num_owned_atoms,
+        const double total_charge,const double total_spin,
+        const double fermi_level,const std::array<double,3>& electric_field,
+        const execution::long_range::LongRangeSolverRequest solver_request,
+        const bool include_forces,const bool include_stress,
+        const bool include_dipole,
+        const std::array<std::int64_t,3>& pme_mesh,
+        const std::int64_t pme_spline_order,
+        const std::int64_t tile_atoms,
+        const std::size_t memory_budget_bytes)
+    {
+        const auto node_types=map_atomic_numbers(atomic_numbers);
+        ConsumerSystemRequest sys_req{
+            atomic_numbers,positions,cell,pbc,total_charge,total_spin,
+            fermi_level,electric_field,solver_request,include_forces,
+            include_stress,include_dipole,pme_mesh,pme_spline_order};
+        TileV4EvaluationRequest req;
+        req.node_types=node_types;
+        req.positions=positions;
+        req.cell=cell;
+        req.graph_pbc=pbc;
+        req.total_charge=total_charge;
+        req.total_spin=total_spin;
+        req.external_potential=consumer_scientific_external_potential(sys_req);
+        req.include_forces=include_forces;
+        req.include_stress=include_stress;
+        req.include_dipole=include_dipole;
+        req.solver_request=solver_request;
+        req.pme_mesh=pme_mesh;
+        req.pme_spline_order=pme_spline_order;
+        req.tile_atoms=tile_atoms;
+        req.memory_budget_bytes=memory_budget_bytes;
+        req.num_owned_atoms=num_owned_atoms;
+
+        const auto evaluated=evaluator_.evaluate_tile_v4(req);
+        ConsumerResult result;
+        result.energy=evaluated.energy;
+        result.free_energy=evaluated.free_energy;
+        result.forces=evaluated.forces;
+        result.stress=evaluated.stress;
+        result.dipole=evaluated.dipole;
+        result.diagnostics.evaluation=evaluated.diagnostics;
+        result.diagnostics.transaction_count=
+            evaluator_.whole_model_transaction_count();
+        result.diagnostics.reverse_count=
+            evaluator_.whole_model_reverse_count();
+        result.diagnostics.active_nodes=
+            num_owned_atoms>=0
+                ?static_cast<std::size_t>(num_owned_atoms)
+                :node_types.size();
         diagnostics_=result.diagnostics;
         return result;
     }

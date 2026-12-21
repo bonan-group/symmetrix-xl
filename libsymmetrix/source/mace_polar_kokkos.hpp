@@ -70,6 +70,11 @@ struct TileV4EvaluationRequest {
     std::int64_t pme_spline_order=6;
     std::int64_t tile_atoms=0;
     std::size_t memory_budget_bytes=0;
+    // When >= 0, [0, num_owned_atoms) are owned atoms evaluated by this rank's
+    // tiles and PME solver, while [num_owned_atoms, N) are explicit T-hop
+    // short-range ghosts materialized by LAMMPS (spatial tiling uses pbc=(0,0,0)
+    // while Polar PME keeps graph_pbc). Default -1 treats all N atoms as owned.
+    int num_owned_atoms=-1;
 };
 
 struct PreparedEvaluationDiagnostics {
@@ -246,6 +251,35 @@ public:
 #endif
         polar_deltas().set_pme_collective(std::move(collective),global);
         this->set_mh1_halo(owned,std::move(exchange));
+        polar_owned_=static_cast<std::size_t>(owned);
+    }
+    // Distributed partition for tile-v4: attaches the multi-rank PME collective
+    // (switching to the monolithic collective PME workspace) while leaving the
+    // short-range MH-1 halo exchange unset because tile-v4 streams T-hop ghosts
+    // locally without inter-layer H1/H2 MPI exchanges.
+    void set_polar_tile_v4_partition(int owned, int global,
+        std::shared_ptr<symmetrix::particle_mesh::MeshCollective<Precision>> collective)
+    {
+        if (owned <= 0 || owned > global || !collective)
+            throw std::invalid_argument("Invalid Polar tile-v4 ownership partition.");
+#if defined(SYMMETRIX_PARTICLE_MESH_AVAILABLE) && SYMMETRIX_PARTICLE_MESH_AVAILABLE
+        if (polar_state_.particle_mesh_workspace
+            && polar_state_.particle_mesh_workspace->lane_chunked()
+            && polar_state_.long_range_contract.has_value()) {
+            const auto& contract = *polar_state_.long_range_contract;
+            polar_state_.particle_mesh_workspace = std::make_shared<
+                symmetrix::mace_polar::PolarParticleMeshWorkspaceT<Precision>>(
+                    Kokkos::DefaultExecutionSpace{}, contract.density_max_l,
+                    contract.feature_max_l, contract.spin_channel_count,
+                    static_cast<std::int64_t>(
+                        contract.feature_smearing_widths.size()),
+                    /*lane_chunked=*/false);
+            polar_deltas().set_particle_mesh_workspace(
+                polar_state_.particle_mesh_workspace);
+        }
+#endif
+        polar_deltas().set_pme_collective(std::move(collective),global);
+        this->set_mh1_halo(0,{});
         polar_owned_=static_cast<std::size_t>(owned);
     }
     double polar_cutoff() const { return this->r_cut; }
@@ -1017,11 +1051,18 @@ MacePolarKokkosT<Precision>::evaluate_tile_v4(
 {
     using namespace symmetrix::mace_polar;
     this->clear_layer_product_seed();
-    if(polar_owned_!=0)
-        throw std::invalid_argument(
-            "MACE Polar tile-v4 does not support distributed multi-rank "
-            "partitioning.");
     const std::size_t nodes=request.node_types.size();
+    const std::size_t owned=(request.num_owned_atoms>=0)
+        ?static_cast<std::size_t>(request.num_owned_atoms)
+        :(polar_owned_?polar_owned_:nodes);
+    const bool distributed_partition=(polar_owned_!=0)||(owned<nodes);
+    if(owned==0||owned>nodes)
+        throw std::invalid_argument(
+            "polar tile-v4 owned atom count must be in [1, total_nodes].");
+    if(distributed_partition&&(polar_owned_==0||owned!=polar_owned_))
+        throw std::invalid_argument(
+            "polar tile-v4 distributed evaluation requires a matching "
+            "set_polar_tile_v4_partition(owned, global, collective).");
     const bool invalid_position_extent=
         nodes>std::numeric_limits<std::size_t>::max()/3
         ||request.positions.size()!=3*nodes;
@@ -1052,6 +1093,11 @@ MacePolarKokkosT<Precision>::evaluate_tile_v4(
         long_range.feature_max_l,polar_solver_capabilities());
     if(!route.accepted)
         throw std::invalid_argument(route.error);
+    if(distributed_partition
+        &&route.resolved!=symmetrix::execution::long_range::LongRangeSolver::pme)
+        throw std::invalid_argument(
+            "polar tile-v4 multi-rank distributed evaluation requires "
+            "polar_electrostatics='pme'.");
     const bool periodic_route=route.resolved
             ==symmetrix::execution::long_range::LongRangeSolver::direct_reciprocal
         ||route.resolved
@@ -1078,7 +1124,7 @@ MacePolarKokkosT<Precision>::evaluate_tile_v4(
         const bool reverse=request.include_forces||need_backbone_stress;
         const std::size_t feature_dim=
             static_cast<std::size_t>(chain.contract().node_feature_dimension);
-        std::vector<int> node_graph_index(nodes,0);
+        std::vector<int> node_graph_index(owned,0);
 
         const auto barrier=[&](
             const std::vector<
@@ -1090,9 +1136,9 @@ MacePolarKokkosT<Precision>::evaluate_tile_v4(
             inputs.solver_request=request.solver_request;
             inputs.node_feature_views=features;
             inputs.node_types.assign(
-                request.node_types.begin(),request.node_types.end());
+                request.node_types.begin(),request.node_types.begin()+owned);
             inputs.positions.assign(
-                request.positions.begin(),request.positions.end());
+                request.positions.begin(),request.positions.begin()+3*owned);
             inputs.cell.assign(request.cell.begin(),request.cell.end());
             inputs.graph_pbc.assign(
                 request.graph_pbc.begin(),request.graph_pbc.end());
@@ -1113,7 +1159,7 @@ MacePolarKokkosT<Precision>::evaluate_tile_v4(
             inputs.chunk_nodes=static_cast<int>(
                 std::max<std::int64_t>(
                     1,std::min<std::int64_t>(
-                        static_cast<std::int64_t>(nodes),chunk_cap)));
+                        static_cast<std::int64_t>(owned),chunk_cap)));
 
             const auto composed=chain.forward_composed_energy(
                 inputs,/*materialize_public_state=*/false,
@@ -1131,12 +1177,18 @@ MacePolarKokkosT<Precision>::evaluate_tile_v4(
             return {};
         };
 
+        // When running under distributed multi-rank MPI, LAMMPS already
+        // materialized all periodic and cross-rank images into [owned, nodes),
+        // so spatial tiling uses pbc=(0,0,0) even if a rank happens to have
+        // zero ghosts (owned == nodes), while Polar PME retains graph_pbc.
+        const std::array<int,3> spatial_pbc=
+            distributed_partition?std::array<int,3>{0,0,0}:pbc;
         const auto backbone=this->compute_mh1_tile_v4_with_barrier(
             request.positions,request.node_types,request.cell,
-            request.graph_pbc,request.tile_atoms,reporting_volume,
+            spatial_pbc,request.tile_atoms,reporting_volume,
             request.memory_budget_bytes,request.include_forces,
             need_backbone_stress,"polar-pipeline-v4-tiled",feature_dim,
-            barrier);
+            barrier,static_cast<int>(owned));
 
         const auto polar_outputs_host=Kokkos::create_mirror_view_and_copy(
             Kokkos::HostSpace(),chain.composed_graph_outputs_device());
@@ -1154,7 +1206,7 @@ MacePolarKokkosT<Precision>::evaluate_tile_v4(
             for(std::size_t i=0;i<nodes;++i)
                 for(int c=0;c<3;++c)
                     result.forces[3*i+c]=backbone.atom_forces[3*i+c]
-                        -(i<polar_pos_host.extent(0)
+                        -((i<owned&&i<polar_pos_host.extent(0))
                             ?static_cast<double>(polar_pos_host(i,c)):0.0);
         }
         if(request.include_stress) {
