@@ -58,6 +58,20 @@ std::array<double, 9> inverse(const std::array<double, 9>& cell, double det)
         (cell[0] * cell[4] - cell[1] * cell[3]) * scale};
 }
 
+template <typename Float>
+KOKKOS_INLINE_FUNCTION double spectral_wave(
+    const particle_mesh::ReciprocalGridDeviceView<Float>& grid,
+    const std::int64_t bin, const particle_mesh::PackedMatrix3& cell_inverse,
+    const bool grouped, double (&wave)[3])
+{
+    particle_mesh::wave_vector(grid.global_bin(bin), grid.nx, grid.ny,
+        grid.spectrum_extent, cell_inverse, wave);
+    const double norm = grouped
+        ? Kokkos::sqrt(wave[0] * wave[0] + wave[1] * wave[1] + wave[2] * wave[2])
+        : grid.k_norm(bin);
+    return norm * norm;
+}
+
 double cl_sigma(const int angular_order, const double sigma, const bool receiver)
 {
     if (receiver) {
@@ -148,6 +162,34 @@ double fourier_l1_coefficient(const double sigma, const bool receiver)
 }
 
 }  // namespace
+
+template <typename Precision>
+void PolarParticleMeshWorkspaceT<Precision>::set_batch_geometry(
+    const Kokkos::View<const int*>& groups,
+    const std::span<const double> cells)
+{
+    if (graphs_ <= 1 || cells.size() != static_cast<std::size_t>(graphs_ * 9))
+        throw std::invalid_argument("POLAR batched PME cell extents do not match graphs.");
+    auto inverses = Kokkos::create_mirror_view(group_inverse_);
+    auto volumes = Kokkos::create_mirror_view(group_volumes_);
+    for (std::int64_t graph = 0; graph < graphs_; ++graph) {
+        std::array<double, 9> cell{};
+        std::copy_n(cells.data() + 9 * graph, 9, cell.data());
+        const double volume = determinant(cell);
+        if (!finite_double(volume) || volume <= 0.0)
+            throw std::invalid_argument("POLAR batched PME requires positive finite cell volumes.");
+        const auto cell_inverse = inverse(cell, volume);
+        if (!std::all_of(cell_inverse.begin(), cell_inverse.end(), finite_double))
+            throw std::invalid_argument("POLAR batched PME requires finite cell inverses.");
+        inverses(graph) = particle_mesh::pack_matrix(cell_inverse);
+        volumes(graph) = volume;
+    }
+    Kokkos::deep_copy(execution_space_, group_inverse_, inverses);
+    Kokkos::deep_copy(execution_space_, group_volumes_, volumes);
+    execution_space_.fence("POLAR batched PME reciprocal geometry");
+    groups_ = groups;
+    begin_resident_geometry();
+}
 
 template <typename Precision>
 PolarParticleMeshForwardResult PolarParticleMeshWorkspaceT<Precision>::scalar_forward(
@@ -335,6 +377,15 @@ PolarParticleMeshWorkspaceT<Precision>::forward_impl(
         }
         nodes = static_cast<std::int64_t>(resident_positions->extent(0));
     }
+    const std::int64_t graphs = graphs_;
+    const bool grouped = graphs > 1;
+    if (grouped && (!resident_sources || !resident_positions || groups_.extent(0) != nodes))
+        throw std::invalid_argument("POLAR batched PME requires resident positions, sources and graph indices.");
+    const typename particle_mesh::ParticleMeshWorkspace<Precision>::groups_view
+        groups(grouped ? groups_.data() : nullptr, grouped ? nodes : 0);
+    const auto group_inverse = group_inverse_;
+    const auto group_volumes = group_volumes_;
+    const std::int64_t transform_lanes = layout_.transform_lanes;
     const std::int64_t coordinates = particle_mesh::detail::checked_product(
         nodes, 3, "POLAR particle-mesh position coordinates");
     if (resident_positions == nullptr
@@ -380,7 +431,7 @@ PolarParticleMeshWorkspaceT<Precision>::forward_impl(
             || resident_features->extent(1)
                 != static_cast<std::size_t>(resident_feature_columns)
             || resident_energies->extent(0)
-                != static_cast<std::size_t>(active_channels)) {
+                != static_cast<std::size_t>(graphs * active_channels)) {
             throw std::invalid_argument(
                 "POLAR particle-mesh resident source/output shapes do not match "
                 "the active workspace layout.");
@@ -496,7 +547,13 @@ PolarParticleMeshWorkspaceT<Precision>::forward_impl(
                     const double x = cartesian(node, 0);
                     const double y = cartesian(node, 1);
                     const double z = cartesian(node, 2);
-                    if (axis == 0)
+                    if (grouped) {
+                        const auto inv = group_inverse(groups(node));
+                        const double extent = axis == 0 ? extent_x
+                            : (axis == 1 ? extent_y : extent_z);
+                        grid(element) = extent * (x * inv(0, axis)
+                            + y * inv(1, axis) + z * inv(2, axis));
+                    } else if (axis == 0)
                         grid(element) = extent_x
                             * (x * inverse_00 + y * inverse_10 + z * inverse_20);
                     else if (axis == 1)
@@ -538,7 +595,6 @@ PolarParticleMeshWorkspaceT<Precision>::forward_impl(
     if (resident_sources != nullptr) {
         const auto sources = *resident_sources;
         const auto weights = transform_weights_;
-        const std::int64_t transform_lanes = layout_.transform_lanes;
         const std::int64_t elements = particle_mesh::detail::checked_product(
             nodes, transform_lanes,
             "POLAR particle-mesh resident transform weights");
@@ -567,7 +623,7 @@ PolarParticleMeshWorkspaceT<Precision>::forward_impl(
     const typename particle_mesh::ParticleMeshWorkspace<Precision>::weights_view
         weights(transform_weights_.data(), nodes, layout_.transform_lanes);
     try {
-        neutral_.spread(weights);
+        neutral_.spread(weights, groups, 0, grouped);
     } catch (const std::exception& error) {
         throw std::runtime_error(
             std::string("POLAR particle-mesh source spread failed: ")
@@ -587,7 +643,8 @@ PolarParticleMeshWorkspaceT<Precision>::forward_impl(
     const std::int64_t bins = grid.bins;
     if (source_spectrum_snapshot != nullptr) {
         const std::int64_t snapshot_elements =
-            particle_mesh::detail::checked_product(source_columns, bins,
+            particle_mesh::detail::checked_product(
+                grouped ? graphs * transform_lanes : source_columns, bins,
                 "POLAR particle-mesh forward source spectrum snapshot");
         if (source_spectrum_snapshot->extent(0)
             < static_cast<std::size_t>(snapshot_elements)) {
@@ -611,8 +668,6 @@ PolarParticleMeshWorkspaceT<Precision>::forward_impl(
     const double source_l1 = layout_.density_max_l == 0
         ? 0.0
         : fourier_l1_coefficient(source_sigma, false);
-    const double feature_prefactor = field_constant / volume;
-    const double energy_prefactor = 0.5 * field_constant / volume;
     const double receiver_l0_prefactor = 2.0 * std::sqrt(std::numbers::pi);
     const double receiver_l1_prefactor = std::numbers::pi * std::sqrt(1.5);
     using complex_type = Kokkos::complex<Precision>;
@@ -620,23 +675,26 @@ PolarParticleMeshWorkspaceT<Precision>::forward_impl(
         particle_mesh::detail::checked_product(active_channels,
             feature_dimension, "POLAR particle-mesh active feature lanes");
     const auto channel_energies = channel_energies_;
-    for (std::int64_t channel = 0; channel < active_channels; ++channel) {
-        const std::int64_t source_offset = channel * source_components;
-        const auto energy = Kokkos::subview(channel_energies, channel);
+    for (std::int64_t index = 0; index < graphs * active_channels; ++index) {
+        const std::int64_t graph = index / active_channels;
+        const std::int64_t channel = index % active_channels;
+        const std::int64_t source_offset = graph * transform_lanes + channel * source_components;
+        const auto energy = Kokkos::subview(channel_energies, index);
         Kokkos::parallel_reduce(
             "POLAR particle-mesh channel energy",
             Kokkos::RangePolicy<execution_space>(execution_space_, 0, bins),
             KOKKOS_LAMBDA(const std::int64_t bin, double& sum) {
-                    const double norm = grid.k_norm(bin);
-                    const double squared = norm * norm;
+                    double wave[3];
+                    const double squared = spectral_wave(grid, bin,
+                        grouped ? group_inverse(graph) : grid.cell_inverse,
+                        grouped, wave);
                     if (squared == 0.0) {
                         return;
                     }
+                    const double energy_prefactor = 0.5 * field_constant
+                        / (grouped ? group_volumes(graph) : volume);
                     const double source_gaussian = Kokkos::exp(
                         -0.5 * source_sigma_squared * squared);
-                    double wave[3];
-                    particle_mesh::wave_vector(grid.global_bin(bin), grid.nx, grid.ny,
-                        grid.spectrum_extent, grid.cell_inverse, wave);
                     const auto scalar =
                         spectrum.data()[source_offset * bins + bin];
                     double density_real = source_l0 * source_gaussian
@@ -666,8 +724,11 @@ PolarParticleMeshWorkspaceT<Precision>::forward_impl(
     if (compute_features) {
         Kokkos::parallel_for(
             "POLAR particle-mesh spectral forward",
-            Kokkos::RangePolicy<execution_space>(execution_space_, 0, bins),
-            KOKKOS_LAMBDA(const std::int64_t bin) {
+            Kokkos::RangePolicy<execution_space>(execution_space_, 0, graphs * bins),
+            KOKKOS_LAMBDA(const std::int64_t element) {
+            const std::int64_t graph = element / bins;
+            const std::int64_t bin = element % bins;
+            auto* group_spectrum = spectrum.data() + graph * transform_lanes * bins;
             complex_type source_amplitudes[8] = {
                 complex_type(0, 0), complex_type(0, 0),
                 complex_type(0, 0), complex_type(0, 0),
@@ -676,21 +737,21 @@ PolarParticleMeshWorkspaceT<Precision>::forward_impl(
             // All source lanes must be captured before receiver lanes are
             // written: for two spin channels their ranges overlap.
             for (std::int64_t lane = 0; lane < source_columns; ++lane) {
-                source_amplitudes[lane] = spectrum.data()[lane * bins + bin];
+                source_amplitudes[lane] = group_spectrum[lane * bins + bin];
             }
-            const double norm = grid.k_norm(bin);
-            const double squared = norm * norm;
+            double wave[3];
+            const double squared = spectral_wave(grid, bin,
+                grouped ? group_inverse(graph) : grid.cell_inverse, grouped, wave);
             if (squared == 0.0) {
                 for (std::int64_t lane = 0; lane < active_feature_lanes; ++lane) {
-                    spectrum.data()[lane * bins + bin] = complex_type(0, 0);
+                    group_spectrum[lane * bins + bin] = complex_type(0, 0);
                 }
                 return;
             }
             const double source_gaussian =
                 Kokkos::exp(-0.5 * source_sigma_squared * squared);
-            double wave[3];
-            particle_mesh::wave_vector(grid.global_bin(bin), grid.nx, grid.ny,
-                grid.spectrum_extent, grid.cell_inverse, wave);
+            const double feature_prefactor = field_constant
+                / (grouped ? group_volumes(graph) : volume);
             for (std::int64_t channel = 0; channel < active_channels; ++channel) {
                 const std::int64_t source_offset = channel * source_components;
                 const std::int64_t feature_offset = channel * feature_dimension;
@@ -721,7 +782,7 @@ PolarParticleMeshWorkspaceT<Precision>::forward_impl(
                         / squared / static_cast<double>(grid.deconvolution(bin));
                     const double receiver_l0 =
                         receiver_l0_prefactor * receiver_gaussian;
-                    spectrum.data()[(feature_offset + width) * bins + bin] =
+                    group_spectrum[(feature_offset + width) * bins + bin] =
                         complex_type(static_cast<Precision>(
                                          kernel * receiver_l0 * density_real),
                             static_cast<Precision>(
@@ -736,7 +797,7 @@ PolarParticleMeshWorkspaceT<Precision>::forward_impl(
                                 + width * 3 + component;
                             const double factor = kernel * receiver_l1
                                 * permuted_wave[component];
-                            spectrum.data()[
+                            group_spectrum[
                                 (feature_offset + feature) * bins + bin] =
                                 complex_type(static_cast<Precision>(
                                                  -factor * density_imaginary),
@@ -754,9 +815,11 @@ PolarParticleMeshWorkspaceT<Precision>::forward_impl(
                 "POLAR particle-mesh unused spectrum lanes");
             Kokkos::parallel_for(
                 "POLAR particle-mesh clear unused lanes",
-                Kokkos::RangePolicy<execution_space>(execution_space_, 0, unused),
+                Kokkos::RangePolicy<execution_space>(execution_space_, 0, graphs * unused),
                 KOKKOS_LAMBDA(const std::int64_t element) {
-                    spectrum.data()[active_feature_lanes * bins + element] =
+                    const std::int64_t graph = element / unused;
+                    const std::int64_t local = element % unused;
+                    spectrum.data()[(graph * transform_lanes + active_feature_lanes) * bins + local] =
                         complex_type(0, 0);
                 });
         }
@@ -769,10 +832,7 @@ PolarParticleMeshWorkspaceT<Precision>::forward_impl(
             Precision>::position_forces_view forces(
             transform_position_forces_.data(), nodes, 3);
         try {
-            neutral_.gather(weights,
-                typename particle_mesh::ParticleMeshWorkspace<
-                    Precision>::groups_view(),
-                0, gathered, forces);
+            neutral_.gather(weights, groups, 0, gathered, forces, grouped, group_inverse);
         } catch (const std::exception& error) {
             throw std::runtime_error(
                 std::string("POLAR particle-mesh receiver gather failed: ")
@@ -784,7 +844,6 @@ PolarParticleMeshWorkspaceT<Precision>::forward_impl(
         const auto output_energies = *resident_energies;
         const auto workspace_features = receiver_features_;
         const auto workspace_energies = channel_energies_;
-        const std::int64_t transform_lanes = layout_.transform_lanes;
         if (compute_features) {
             const std::int64_t output_elements =
                 particle_mesh::detail::checked_product(nodes,
@@ -803,7 +862,7 @@ PolarParticleMeshWorkspaceT<Precision>::forward_impl(
         }
         Kokkos::parallel_for("POLAR particle-mesh resident energy outputs",
             Kokkos::RangePolicy<execution_space>(
-                execution_space_, 0, active_channels),
+                execution_space_, 0, graphs * active_channels),
             KOKKOS_LAMBDA(const std::int64_t channel) {
                 output_energies(channel) = workspace_energies(channel);
             });
@@ -857,14 +916,16 @@ PolarParticleMeshWorkspaceT<Precision>::forward_impl(
             using EnergyMember = typename EnergyPolicy::member_type;
             Kokkos::parallel_for(
                 "POLAR particle-mesh resident energy self correction",
-                EnergyPolicy(execution_space_, active_channels, Kokkos::AUTO),
+                EnergyPolicy(execution_space_, graphs * active_channels, Kokkos::AUTO),
                 KOKKOS_LAMBDA(const EnergyMember& team) {
-                    const std::int64_t channel = team.league_rank();
-                    const std::int64_t offset = channel * source_components;
+                    const std::int64_t index = team.league_rank();
+                    const std::int64_t graph = index / active_channels;
+                    const std::int64_t offset = (index % active_channels) * source_components;
                     double correction = 0.0;
                     Kokkos::parallel_reduce(
                         Kokkos::TeamThreadRange(team, nodes),
                         [=](const std::int64_t node, double& sum) {
+                            if (grouped && groups(node) != graph) return;
                             const double scalar = sources(node, offset);
                             sum += 0.5 * scalar_self * scalar * scalar;
                             if (source_components == 4) {
@@ -877,7 +938,7 @@ PolarParticleMeshWorkspaceT<Precision>::forward_impl(
                             }
                         }, correction);
                     Kokkos::single(Kokkos::PerTeam(team), [=]() {
-                        output_energies(channel) -= correction;
+                        output_energies(index) -= correction;
                     });
                 });
         }
@@ -1149,6 +1210,16 @@ PolarParticleMeshWorkspaceT<Precision>::reverse_impl(
         nodes, active_channels,
         "POLAR particle-mesh reverse node-channel elements");
     const bool resident = resident_sources != nullptr;
+    const std::int64_t graphs = graphs_;
+    const bool grouped = graphs > 1;
+    if (grouped && (!resident || !resident_positions || groups_.extent(0) != nodes))
+        throw std::invalid_argument("POLAR batched PME reverse requires resident inputs and graph indices.");
+    const typename particle_mesh::ParticleMeshWorkspace<Precision>::groups_view
+        groups(grouped ? groups_.data() : nullptr, grouped ? nodes : 0);
+    const auto group_inverse = group_inverse_;
+    const auto group_volumes = group_volumes_;
+    const std::int64_t transform_lanes = layout_.transform_lanes;
+    const std::int64_t snapshot_lanes = grouped ? graphs * transform_lanes : source_lanes;
     const bool all_resident_views = resident && resident_feature_seeds != nullptr
         && resident_energy_seeds != nullptr
         && resident_forward_features != nullptr
@@ -1183,13 +1254,13 @@ PolarParticleMeshWorkspaceT<Precision>::reverse_impl(
             || resident_feature_seeds->extent(1)
                 != static_cast<std::size_t>(feature_lanes)
             || resident_energy_seeds->extent(0)
-                != static_cast<std::size_t>(active_channels)
+                != static_cast<std::size_t>(graphs * active_channels)
             || resident_forward_features->extent(0)
                 != static_cast<std::size_t>(nodes)
             || resident_forward_features->extent(1)
                 != static_cast<std::size_t>(feature_lanes)
             || resident_forward_energies->extent(0)
-                != static_cast<std::size_t>(active_channels)
+                != static_cast<std::size_t>(graphs * active_channels)
             || resident_source_adjoints->extent(0)
                 != static_cast<std::size_t>(nodes)
             || resident_source_adjoints->extent(1)
@@ -1197,7 +1268,7 @@ PolarParticleMeshWorkspaceT<Precision>::reverse_impl(
             || resident_position_adjoints->extent(0)
                 != static_cast<std::size_t>(nodes)
             || resident_position_adjoints->extent(1) != 3
-            || resident_cell_adjoints->extent(0) != 9) {
+            || resident_cell_adjoints->extent(0) != graphs * 9) {
             throw std::invalid_argument(
                 "POLAR resident particle-mesh reverse views do not match the "
                 "active workspace layout.");
@@ -1304,17 +1375,17 @@ PolarParticleMeshWorkspaceT<Precision>::reverse_impl(
             "POLAR particle-mesh mesh axes must be at least the spline order.");
     }
     neutral_.validate_reserve(mesh[0], mesh[1], mesh[2], nodes,
-        layout_.transform_lanes, spline_order);
+        graphs * transform_lanes, spline_order);
 
     // Reserve the reverse-only spectrum snapshot before forward_impl can
     // commit an incompatible mesh.  Keep the candidate local until that
     // forward succeeds, so either allocation failure leaves the complete
     // previously committed shape usable.
     const particle_mesh::MeshShape requested_shape(
-        mesh[0], mesh[1], mesh[2], layout_.transform_lanes,
+        mesh[0], mesh[1], mesh[2], graphs * transform_lanes,
         particle_mesh::MeshLayout::right);
     const std::int64_t requested_snapshot_elements =
-        particle_mesh::detail::checked_product(source_lanes,
+        particle_mesh::detail::checked_product(snapshot_lanes,
             neutral_.local_bins(requested_shape),
             "POLAR particle-mesh reverse source spectrum snapshot");
     auto snapshot_candidate = replacement(source_spectrum_snapshot_,
@@ -1358,7 +1429,6 @@ PolarParticleMeshWorkspaceT<Precision>::reverse_impl(
         Kokkos::deep_copy(execution_space_, *resident_cell_adjoints, 0.0);
     }
 
-    const std::int64_t transform_lanes = layout_.transform_lanes;
     const std::int64_t transform_elements = particle_mesh::detail::checked_product(
         nodes, transform_lanes,
         "POLAR particle-mesh reverse transform elements");
@@ -1371,8 +1441,7 @@ PolarParticleMeshWorkspaceT<Precision>::reverse_impl(
     const auto forces = typename particle_mesh::ParticleMeshWorkspace<
         Precision>::position_forces_view(
         transform_position_forces_.data(), nodes, 3);
-    const auto no_groups = typename particle_mesh::ParticleMeshWorkspace<
-        Precision>::groups_view();
+
 
     Kokkos::View<Precision*, Kokkos::HostSpace> host_weights;
     if (!resident) {
@@ -1410,7 +1479,7 @@ PolarParticleMeshWorkspaceT<Precision>::reverse_impl(
         // The neutral gather reports physical forces (minus position adjoints).
         // Sampling the already-computed receiver fields with the feature seeds
         // captures the receiver-side interpolation contribution.
-        neutral_.gather(weights, no_groups, 0, gathered, forces);
+        neutral_.gather(weights, groups, 0, gathered, forces, grouped, group_inverse);
         if (!resident) {
             auto host_forces = Kokkos::create_mirror_view_and_copy(
                 Kokkos::HostSpace(), transform_position_forces_);
@@ -1433,7 +1502,7 @@ PolarParticleMeshWorkspaceT<Precision>::reverse_impl(
         }
         // The same feature weights feed the receiver-seed transform; gather
         // does not mutate them.
-        neutral_.spread(weights);
+        neutral_.spread(weights, groups, 0, grouped);
         neutral_.transform_forward();
         neutral_.deconvolve_amplitudes();
     }
@@ -1446,7 +1515,7 @@ PolarParticleMeshWorkspaceT<Precision>::reverse_impl(
     const std::int64_t spin_channels = active_channels;
     const std::int64_t receiver_components = layout_.receiver_components;
     const std::int64_t snapshot_elements =
-        particle_mesh::detail::checked_product(source_lanes, bins,
+        particle_mesh::detail::checked_product(snapshot_lanes, bins,
             "POLAR particle-mesh reverse source spectrum snapshot");
     // Reverse the receiver projection. The seed assignment is deconvolved
     // once; the explicit receiver-side assignment divisor in the forward
@@ -1464,7 +1533,6 @@ PolarParticleMeshWorkspaceT<Precision>::reverse_impl(
     const double source_l1 = layout_.density_max_l == 0
         ? 0.0
         : fourier_l1_coefficient(source_sigma, false);
-    const double feature_prefactor = field_constant / volume;
     const double receiver_l0_prefactor = 2.0 * std::sqrt(std::numbers::pi);
     const double receiver_l1_prefactor = std::numbers::pi * std::sqrt(1.5);
     using complex_type = Kokkos::complex<Precision>;
@@ -1480,7 +1548,7 @@ PolarParticleMeshWorkspaceT<Precision>::reverse_impl(
     } else {
         const auto active_energy_seeds = Kokkos::subview(
             device_energy_seeds,
-            std::make_pair(std::int64_t(0), spin_channels));
+            std::make_pair(std::int64_t(0), graphs * spin_channels));
         Kokkos::deep_copy(execution_space_, active_energy_seeds,
             *resident_energy_seeds);
     }
@@ -1498,20 +1566,27 @@ PolarParticleMeshWorkspaceT<Precision>::reverse_impl(
     const auto cell_bin_adjoints = cell_bin_adjoints_;
     Kokkos::parallel_for(
         "POLAR particle-mesh affine cell bins",
-        Kokkos::RangePolicy<execution_space>(execution_space_, 0, bins),
-        KOKKOS_LAMBDA(const std::int64_t bin) {
+        Kokkos::RangePolicy<execution_space>(execution_space_, 0, graphs * bins),
+        KOKKOS_LAMBDA(const std::int64_t element) {
+            const std::int64_t graph = element / bins;
+            const std::int64_t bin = element % bins;
+            auto* group_spectrum = spectrum.data() + graph * transform_lanes * bins;
+            const auto* group_snapshot = source_snapshot.data() + graph * transform_lanes * bins;
             double bin_derivatives[9] = {
                 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0};
             double wave[3];
             particle_mesh::wave_vector(grid.global_bin(bin), grid.nx, grid.ny,
-                grid.spectrum_extent, grid.cell_inverse, wave);
+                grid.spectrum_extent,
+                grouped ? group_inverse(graph) : grid.cell_inverse, wave);
             const double squared = wave[0] * wave[0]
                 + wave[1] * wave[1] + wave[2] * wave[2];
             if (!(squared > 0.0)) {
                 for (int tensor = 0; tensor < 9; ++tensor)
-                    cell_bin_adjoints(bin * 9 + tensor) = 0.0;
+                    cell_bin_adjoints(element * 9 + tensor) = 0.0;
                 return;
             }
+            const double feature_prefactor = field_constant
+                / (grouped ? group_volumes(graph) : volume);
             const double kernel = feature_prefactor / squared;
             const double source_gaussian = Kokkos::exp(
                 -0.5 * source_sigma_squared * squared);
@@ -1537,7 +1612,7 @@ PolarParticleMeshWorkspaceT<Precision>::reverse_impl(
                     channel * source_components;
                 const std::int64_t feature_offset =
                     channel * feature_dimension;
-                const auto scalar_source = source_snapshot[
+                const auto scalar_source = group_snapshot[
                     source_offset * bins + bin];
                 const double scalar_real =
                     static_cast<double>(scalar_source.real());
@@ -1558,7 +1633,7 @@ PolarParticleMeshWorkspaceT<Precision>::reverse_impl(
                 }
                 if (source_components == 4) {
                     for (int component = 0; component < 3; ++component) {
-                        const auto dipole = source_snapshot[
+                        const auto dipole = group_snapshot[
                             (source_offset + 1 + component) * bins + bin];
                         const double dipole_real =
                             static_cast<double>(dipole.real());
@@ -1596,7 +1671,7 @@ PolarParticleMeshWorkspaceT<Precision>::reverse_impl(
                             -0.5 * receiver_squared * squared);
                         const double scalar_factor = kernel
                             * receiver_l0_prefactor * receiver_gaussian;
-                        const auto scalar_seed = spectrum.data()[
+                        const auto scalar_seed = group_spectrum[
                             (feature_offset + width) * bins + bin];
                         const double scalar_seed_real =
                             static_cast<double>(scalar_seed.real());
@@ -1633,7 +1708,7 @@ PolarParticleMeshWorkspaceT<Precision>::reverse_impl(
                                 const double factor = kernel * vector_scale
                                     * receiver_gaussian
                                     * permuted_wave[component];
-                                const auto vector_seed = spectrum.data()[
+                                const auto vector_seed = group_spectrum[
                                     (feature_offset + feature) * bins + bin];
                                 const double vector_seed_real =
                                     static_cast<double>(vector_seed.real());
@@ -1683,7 +1758,7 @@ PolarParticleMeshWorkspaceT<Precision>::reverse_impl(
                             * (density_real * density_real_derivatives[tensor]
                                 + density_imaginary
                                     * density_imaginary_derivatives[tensor]);
-                        bin_derivatives[tensor] += device_energy_seeds(channel)
+                        bin_derivatives[tensor] += device_energy_seeds(graph * spin_channels + channel)
                             * (0.5 * kernel_derivatives[tensor] * norm_squared
                                 + 0.5 * kernel * norm_squared_derivative);
                     }
@@ -1692,32 +1767,37 @@ PolarParticleMeshWorkspaceT<Precision>::reverse_impl(
             const double weight =
                 static_cast<double>(grid.hermitian_weight(bin));
             for (int tensor = 0; tensor < 9; ++tensor)
-                cell_bin_adjoints(bin * 9 + tensor) =
+                cell_bin_adjoints(element * 9 + tensor) =
                     weight * bin_derivatives[tensor];
         });
-    for (int tensor = 0; tensor < 9; ++tensor) {
-        const auto derivative = Kokkos::subview(cell_adjoints, tensor);
-        Kokkos::parallel_reduce(
-            "POLAR particle-mesh affine cell reduce",
-            Kokkos::RangePolicy<execution_space>(execution_space_, 0, bins),
-            KOKKOS_LAMBDA(const std::int64_t bin, double& sum) {
-                sum += cell_bin_adjoints(bin * 9 + tensor);
-            }, derivative);
+    for (std::int64_t graph = 0; graph < graphs; ++graph) {
+        for (int tensor = 0; tensor < 9; ++tensor) {
+            const auto derivative = Kokkos::subview(cell_adjoints, graph * 9 + tensor);
+            Kokkos::parallel_reduce(
+                "POLAR particle-mesh affine cell reduce",
+                Kokkos::RangePolicy<execution_space>(execution_space_, 0, bins),
+                KOKKOS_LAMBDA(const std::int64_t bin, double& sum) {
+                    sum += cell_bin_adjoints((graph * bins + bin) * 9 + tensor);
+                }, derivative);
+        }
     }
 
     if (feature_seed_active) {
         Kokkos::parallel_for(
             "POLAR particle-mesh feature spectral reverse",
-            Kokkos::RangePolicy<execution_space>(execution_space_, 0, bins),
-            KOKKOS_LAMBDA(const std::int64_t bin) {
+            Kokkos::RangePolicy<execution_space>(execution_space_, 0, graphs * bins),
+            KOKKOS_LAMBDA(const std::int64_t element) {
+            const std::int64_t graph = element / bins;
+            const std::int64_t bin = element % bins;
+            auto* group_spectrum = spectrum.data() + graph * transform_lanes * bins;
             complex_type density_cotangent[2] = {
                 complex_type(0, 0), complex_type(0, 0)};
-            const double norm = grid.k_norm(bin);
-            const double squared = norm * norm;
+            double wave[3];
+            const double squared = spectral_wave(grid, bin,
+                grouped ? group_inverse(graph) : grid.cell_inverse, grouped, wave);
             if (squared > 0.0) {
-                double wave[3];
-                particle_mesh::wave_vector(grid.global_bin(bin), grid.nx, grid.ny,
-                    grid.spectrum_extent, grid.cell_inverse, wave);
+                const double feature_prefactor = field_constant
+                    / (grouped ? group_volumes(graph) : volume);
                 const double permuted_wave[3] = {wave[1], wave[2], wave[0]};
                 const double kernel = feature_prefactor / squared;
                 for (std::int64_t channel = 0;
@@ -1732,7 +1812,7 @@ PolarParticleMeshWorkspaceT<Precision>::reverse_impl(
                             -0.5 * receiver_sigma * receiver_sigma * squared);
                         const double scalar_factor = kernel
                             * receiver_l0_prefactor * gaussian;
-                        const auto scalar = spectrum.data()[
+                        const auto scalar = group_spectrum[
                             (feature_offset + width) * bins + bin];
                         real += scalar_factor * static_cast<double>(scalar.real());
                         imaginary += scalar_factor
@@ -1743,7 +1823,7 @@ PolarParticleMeshWorkspaceT<Precision>::reverse_impl(
                             for (int component = 0; component < 3; ++component) {
                                 const std::int64_t feature = widths
                                     + width * 3 + component;
-                                const auto vector = spectrum.data()[
+                                const auto vector = group_spectrum[
                                     (feature_offset + feature) * bins + bin];
                                 const double factor = vector_base
                                     * permuted_wave[component];
@@ -1762,17 +1842,12 @@ PolarParticleMeshWorkspaceT<Precision>::reverse_impl(
             }
             const double source_gaussian = Kokkos::exp(
                 -0.5 * source_sigma_squared * squared);
-            double wave[3] = {0.0, 0.0, 0.0};
-            if (squared > 0.0) {
-                particle_mesh::wave_vector(grid.global_bin(bin), grid.nx, grid.ny,
-                    grid.spectrum_extent, grid.cell_inverse, wave);
-            }
             const double permuted_wave[3] = {wave[1], wave[2], wave[0]};
             for (std::int64_t channel = 0;
                 channel < spin_channels; ++channel) {
                 const std::int64_t source_offset = channel * source_components;
                 const auto cotangent = density_cotangent[channel];
-                spectrum.data()[source_offset * bins + bin] = complex_type(
+                group_spectrum[source_offset * bins + bin] = complex_type(
                     static_cast<Precision>(source_l0 * source_gaussian
                         * static_cast<double>(cotangent.real())),
                     static_cast<Precision>(source_l0 * source_gaussian
@@ -1782,7 +1857,7 @@ PolarParticleMeshWorkspaceT<Precision>::reverse_impl(
                         const double factor = source_l1 * source_gaussian
                             * permuted_wave[component];
                         // Adjoint of multiplication by -i*factor.
-                        spectrum.data()[(source_offset + 1 + component)
+                        group_spectrum[(source_offset + 1 + component)
                                 * bins + bin] = complex_type(
                             static_cast<Precision>(-factor
                                 * static_cast<double>(cotangent.imag())),
@@ -1793,7 +1868,7 @@ PolarParticleMeshWorkspaceT<Precision>::reverse_impl(
             }
             for (std::int64_t lane = source_lanes;
                 lane < transform_lanes; ++lane) {
-                spectrum.data()[lane * bins + bin] = complex_type(0, 0);
+                group_spectrum[lane * bins + bin] = complex_type(0, 0);
             }
             });
         neutral_.deconvolve_cotangent();
@@ -1870,7 +1945,7 @@ PolarParticleMeshWorkspaceT<Precision>::reverse_impl(
         }
     };
     if (feature_seed_active) {
-        neutral_.gather(weights, no_groups, 0, gathered, forces);
+        neutral_.gather(weights, groups, 0, gathered, forces, grouped, group_inverse);
         accumulate_source_pass();
     }
 
@@ -1881,23 +1956,24 @@ PolarParticleMeshWorkspaceT<Precision>::reverse_impl(
         Kokkos::deep_copy(execution_space_, source_spectrum, snapshot_active);
         Kokkos::parallel_for(
             "POLAR particle-mesh energy spectral reverse",
-            Kokkos::RangePolicy<execution_space>(execution_space_, 0, bins),
-            KOKKOS_LAMBDA(const std::int64_t bin) {
+            Kokkos::RangePolicy<execution_space>(execution_space_, 0, graphs * bins),
+            KOKKOS_LAMBDA(const std::int64_t element) {
+            const std::int64_t graph = element / bins;
+            const std::int64_t bin = element % bins;
+            auto* group_spectrum = spectrum.data() + graph * transform_lanes * bins;
             complex_type amplitudes[8] = {
                 complex_type(0, 0), complex_type(0, 0),
                 complex_type(0, 0), complex_type(0, 0),
                 complex_type(0, 0), complex_type(0, 0),
                 complex_type(0, 0), complex_type(0, 0)};
             for (std::int64_t lane = 0; lane < source_lanes; ++lane) {
-                amplitudes[lane] = spectrum.data()[lane * bins + bin];
+                amplitudes[lane] = group_spectrum[lane * bins + bin];
             }
-            const double norm = grid.k_norm(bin);
-            const double squared = norm * norm;
-            double wave[3] = {0.0, 0.0, 0.0};
-            if (squared > 0.0) {
-                particle_mesh::wave_vector(grid.global_bin(bin), grid.nx, grid.ny,
-                    grid.spectrum_extent, grid.cell_inverse, wave);
-            }
+            double wave[3];
+            const double squared = spectral_wave(grid, bin,
+                grouped ? group_inverse(graph) : grid.cell_inverse, grouped, wave);
+            const double feature_prefactor = field_constant
+                / (grouped ? group_volumes(graph) : volume);
             const double permuted_wave[3] = {wave[1], wave[2], wave[0]};
             const double gaussian = Kokkos::exp(
                 -0.5 * source_sigma_squared * squared);
@@ -1921,11 +1997,11 @@ PolarParticleMeshWorkspaceT<Precision>::reverse_impl(
                     }
                 }
                 const double kernel = squared > 0.0
-                    ? device_energy_seeds(channel) * feature_prefactor / squared
+                    ? device_energy_seeds(graph * spin_channels + channel) * feature_prefactor / squared
                     : 0.0;
                 const double cotangent_real = kernel * density_real;
                 const double cotangent_imaginary = kernel * density_imaginary;
-                spectrum.data()[offset * bins + bin] = complex_type(
+                group_spectrum[offset * bins + bin] = complex_type(
                     static_cast<Precision>(source_l0 * gaussian
                         * cotangent_real),
                     static_cast<Precision>(source_l0 * gaussian
@@ -1934,7 +2010,7 @@ PolarParticleMeshWorkspaceT<Precision>::reverse_impl(
                     for (int component = 0; component < 3; ++component) {
                         const double factor = source_l1 * gaussian
                             * permuted_wave[component];
-                        spectrum.data()[(offset + 1 + component) * bins + bin] =
+                        group_spectrum[(offset + 1 + component) * bins + bin] =
                             complex_type(
                                 static_cast<Precision>(
                                     -factor * cotangent_imaginary),
@@ -1944,12 +2020,12 @@ PolarParticleMeshWorkspaceT<Precision>::reverse_impl(
             }
             for (std::int64_t lane = source_lanes;
                 lane < transform_lanes; ++lane) {
-                spectrum.data()[lane * bins + bin] = complex_type(0, 0);
+                group_spectrum[lane * bins + bin] = complex_type(0, 0);
             }
             });
         neutral_.deconvolve_cotangent();
         neutral_.transform_inverse();
-        neutral_.gather(weights, no_groups, 0, gathered, forces);
+        neutral_.gather(weights, groups, 0, gathered, forces, grouped, group_inverse);
         accumulate_source_pass();
     }
 
@@ -2061,7 +2137,8 @@ PolarParticleMeshWorkspaceT<Precision>::reverse_impl(
                     const std::int64_t node = element / spin_channels;
                     const std::int64_t channel = element % spin_channels;
                     const std::int64_t offset = channel * source_components;
-                    const double seed = seed_view(channel);
+                    const std::int64_t graph = grouped ? groups(node) : 0;
+                    const double seed = seed_view(graph * spin_channels + channel);
                     output_source(node, offset) -= static_cast<Precision>(
                         seed * scalar_self * source_view(node, offset));
                     for (int component = 0; component < source_components - 1;

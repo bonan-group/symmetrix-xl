@@ -372,9 +372,13 @@ Admitted routes are:
 - `MACE_Polar` (`execution_pipeline="whole-module"` or untiled
   `execution_pipeline="staged"` with `staged_mechanism="mh1-bundle"`): shares
   one joined MH-1 backbone forward and reverse pass across all structures while
-  running the polar delta chain per segment, supporting per-structure
-  `total_charge`, `total_spin`, `fermi_level`, and `electric_field` and
-  publishing `dipole` when requested.
+  preserving each segment's `total_charge`, `total_spin`, `fermi_level`,
+  and `electric_field` and publishing `dipole` when requested. With explicit
+  `polar_electrostatics="pme"`, up to four fully periodic segments share one
+  particle-mesh FFT batch at the configured mesh dimensions, spline order,
+  and precision. Each segment retains its own cell geometry, reciprocal
+  vectors, mesh amplitudes and energy/force/stress reductions. Other solver
+  requests continue to evaluate the Polar delta chain per segment.
 
 `joined_neighbor_skin=None` uses at least 1 Angstrom of topology reserve for
 source-keyed trajectories while leaving ordinary single-structure calculations

@@ -956,3 +956,75 @@ def test_mace_polar_staged_batch_matches_single_structure(
                 atol=5e-5 if dtype == "float32" else 1e-11,
                 err_msg=key,
             )
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+@pytest.mark.parametrize("pipeline", ["whole-module", "staged"])
+def test_polar_pme_batch_independent_grids(polar_batch_model_path, dtype, pipeline):
+    from symmetrix import load_backend
+
+    if load_backend()._kokkos_default_execution_space() not in ("Cuda", "OpenMP"):
+        pytest.skip("POLAR PME requires CUDA or OpenMP")
+    if not load_backend()._particle_mesh_capability()["available"]:
+        pytest.skip("requires a particle-mesh FFT provider")
+
+    def make_calc():
+        return Symmetrix(
+            str(polar_batch_model_path),
+            dtype=dtype,
+            streamed_edges="direct",
+            execution_pipeline=pipeline,
+            polar_electrostatics="pme",
+            polar_pme_mesh=(24, 26, 28),
+            polar_pme_order=6,
+            neighbor_skin=0.5,
+            joined_neighbor_skin=0.5,
+        )
+
+    a, b = _polar_structures()
+    a.positions *= 2.0
+    b.positions *= 1.6
+    cell = [[12, 0, 0], [0.5, 12.5, 0], [0.2, 0.4, 13]]
+    a.set_cell(cell)
+    b.set_cell(cell)
+    a.info["electric_field"] = [0.02, -0.01, 0.03]
+    b.info.update(total_charge=1.0, total_spin=1.0)
+    c = a.copy()
+    c.set_cell(np.asarray(cell) * 1.05)
+    frames = [a.copy(), b.copy(), a.copy(), b.copy(), a.copy(), c]
+    for frame in frames:
+        frame.info[SOURCE_KEY] = Source()
+    properties = ("energy", "forces", "stress", "dipole")
+    calc = make_calc()
+    batch = JoinedBatchEvaluator(calc)
+    reference = make_calc()
+    control = JoinedBatchEvaluator(make_calc())
+    control.calculator.evaluator._set_polar_pme_batch_limit(1)
+
+    def check(atoms, groups):
+        rows = batch.evaluate(atoms, properties)
+        assert calc.evaluator.polar_pme_batch_groups == groups
+        sequential_rows = control.evaluate(atoms, properties)
+        assert control.calculator.evaluator.polar_pme_batch_groups == [1] * len(atoms)
+        for row, sequential, frame in zip(rows, sequential_rows, atoms, strict=True):
+            expected = _single_reference(reference, frame, properties)
+            for key in properties:
+                _assert_polar_field(row[key], sequential[key], dtype, key)
+                _assert_polar_field(row[key], expected[key], dtype, key)
+
+    check(frames, [4, 2])
+    # Only one structure changes. The other independent grids must retain
+    # their own fields, charges and reverse contributions.
+    frames[1].positions[0, 0] += 0.07
+    check(frames, [4, 2])
+    assert batch.joined_graph_prepare_count == 1
+    # Repacking changes the active group count, atom counts and graph offsets.
+    check([frames[1], frames[2], frames[3]], [3])
+    check([frames[5], frames[0]], [2])
+    frames[5].set_cell(np.asarray(cell) * 0.99, scale_atoms=True)
+    check([frames[5], frames[0]], [2])
+    rows = batch.evaluate([frames[5], frames[0]], ("energy",))
+    assert calc.evaluator.polar_pme_batch_groups == [2]
+    for row, frame in zip(rows, [frames[5], frames[0]], strict=True):
+        expected = _single_reference(reference, frame, ("energy",))
+        _assert_polar_field(row["energy"], expected["energy"], dtype, "energy")
