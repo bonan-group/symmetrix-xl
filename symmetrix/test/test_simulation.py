@@ -78,3 +78,23 @@ def test_independent_rebuild(model):
                 source.calc = calc
                 assert_same(row["atoms"], source)
                 assert_same(row["atoms"], control["atoms"])
+
+
+def test_exclusive_calculator_transfer(model):
+    atoms = systems()
+    calc = reference(model)
+    control = reference(model)
+    assert SimulationBatch._calculator_rejection_reason(calc) is None
+    assert SimulationBatch._calculator_rejection_reason(calc, route="polar") is not None
+    calc.calculate(atoms[0], ["energy", "forces"])
+    assert calc._mh0_staged_session is not None
+    with SimulationBatch._from_calculator(calc, atoms, ids=[10, 20]) as run:
+        assert run._calculator is calc
+        assert calc._mh0_staged_session is None
+        for row, atom in zip(run.results(), atoms, strict=True):
+            atom.calc = control
+            assert_same(row["atoms"], atom)
+        run.repack(atoms[::-1], ids=[20, 10])
+        run.update_geometry(atoms[::-1])
+        for row, atom in zip(run.results(), atoms[::-1], strict=True):
+            assert_same(row["atoms"], atom)

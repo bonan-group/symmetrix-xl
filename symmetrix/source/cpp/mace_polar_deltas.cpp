@@ -1397,6 +1397,8 @@ void bind_polar_delta_surface(py::class_<Evaluator>& cls)
         py::arg("pme_spline_order")=6,
         "Execute a joined-backbone MACE Polar batch over segmented systems.");
 
+    cls.def_property_readonly("polar_pme_batch_groups", &Evaluator::pme_batch_groups);
+    cls.def("_set_polar_pme_batch_limit", &Evaluator::set_pme_batch_limit);
     cls.def_property_readonly("polar_whole_model_transaction_count",
         &Evaluator::whole_model_transaction_count);
     cls.def_property_readonly("polar_whole_model_reverse_count",

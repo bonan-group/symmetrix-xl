@@ -740,6 +740,7 @@ public:
         std::shared_ptr<PolarParticleMeshWorkspaceT<Precision>> workspace)
     {
         particle_mesh_workspace_ = std::move(workspace);
+        batched_particle_mesh_workspaces_ = {};
     }
     void set_pme_collective(
         std::shared_ptr<particle_mesh::MeshCollective<Precision>> collective,
@@ -762,8 +763,8 @@ public:
     PolarParticleMeshUsage particle_mesh_usage() const
     {
 #if defined(SYMMETRIX_PARTICLE_MESH_AVAILABLE) && SYMMETRIX_PARTICLE_MESH_AVAILABLE
-        return particle_mesh_workspace_ ? particle_mesh_workspace_->usage()
-                                        : PolarParticleMeshUsage{};
+        const auto* workspace = active_particle_mesh_workspace();
+        return workspace ? workspace->usage() : PolarParticleMeshUsage{};
 #else
         return {};
 #endif
@@ -1236,6 +1237,14 @@ private:
     execution::long_range::LongRangeSolverDecision solver_decision_;
     std::shared_ptr<PolarParticleMeshWorkspaceT<Precision>>
         particle_mesh_workspace_;
+    // Retain separate plans for full groups and shorter tails.
+    std::array<std::shared_ptr<PolarParticleMeshWorkspaceT<Precision>>,
+        max_pme_batch_graphs + 1> batched_particle_mesh_workspaces_;
+    PolarParticleMeshWorkspaceT<Precision>* active_particle_mesh_workspace() const
+    {
+        return graphs_ > 1 ? batched_particle_mesh_workspaces_[graphs_].get()
+                           : particle_mesh_workspace_.get();
+    }
     std::shared_ptr<particle_mesh::MeshCollective<Precision>> collective_;
     int global_nodes_ = 0;
 

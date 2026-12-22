@@ -68,6 +68,34 @@ exact-cutoff list. Keep `joined_neighbor_skin` at least as large as
 from a copy. For example, use `frame = cells[0].copy()` followed by
 `frame.info.pop(SOURCE_KEY, None)`.
 
+## Batch periodic MACE-POLAR-1 with PME
+
+Explicit PME on a CPU/OpenMP or CUDA backend with an FFT provider can batch
+the long-range chain as well as the shared backbone. Supply fully
+three-dimensional periodic structures and select the same mesh dimensions
+and spline order for the batch. The cells and atom counts may differ.
+
+```python
+from symmetrix import Symmetrix
+
+calc = Symmetrix(
+    "polar.json",
+    dtype="float32",
+    execution_pipeline="staged",
+    polar_electrostatics="pme",
+    polar_pme_mesh=(64, 64, 64),
+    polar_pme_order=6,
+)
+rows = calc.evaluate_batch(cells, properties=("energy", "forces", "stress"))
+```
+
+The model must admit the selected backbone route. The implementation
+processes up to four structures per FFT batch, using independent grids and
+cell geometries. It retains transform plans for the full groups and shorter
+tails. Each structure keeps its own charge, spin, electric field and
+electrostatic interactions. The automatic solver continues to choose its
+long-range route independently for each structure.
+
 ## Advance fixed-cell NVE trajectories
 
 Download {download}`mh0_batch_md.py <../../benchmarks/mh0_batch_md.py>`

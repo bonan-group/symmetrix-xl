@@ -1409,3 +1409,64 @@ def test_polar_l1_pme_self_policies_match_direct(
 
     np.testing.assert_allclose(result["features"], reference_features, atol=2e-5)
     assert result["energy"] == pytest.approx(reference_energy, abs=2e-5)
+
+
+@pytest.mark.parametrize("precision", ["float32", "float64"])
+@pytest.mark.parametrize(("density_l", "feature_l"), [(1, 0), (0, 1)])
+def test_polar_pme_mixed_angular_self_correction(
+    native, precision, density_l, feature_l
+):
+    positions, _, cell = _scalar_case()
+    source_components = (density_l + 1) ** 2
+    receiver_components = (feature_l + 1) ** 2
+    rng = np.random.default_rng(821)
+    sources = rng.normal(size=(len(positions), 2 * source_components))
+    feature_seeds = rng.normal(size=(len(positions), 2 * receiver_components))
+    energy_seeds = np.zeros(2)
+    workspace = native._PolarParticleMeshWorkspace(
+        precision, density_l, feature_l, 2, 1
+    )
+    scalar = _scalar_workspace(native, precision=precision, receiver_widths=1)
+    geometry = (cell, [True, True, True], 0.6, [0.5], [18, 18, 18], 6)
+    charges = sources[:, ::source_components].copy()
+    scalar_with = scalar.forward_channels(positions, charges, *geometry, True, True)
+    scalar_without = scalar.forward_channels(positions, charges, *geometry, False, True)
+    correction = scalar_with["features"] - scalar_without["features"]
+    expected_forward = np.zeros_like(feature_seeds)
+    expected_forward[:, ::receiver_components] = correction
+    expected_reverse = np.zeros_like(sources)
+    expected_reverse[:, ::source_components] = (
+        correction / charges * feature_seeds[:, ::receiver_components]
+    )
+    tolerance = 3e-5 if precision == "float32" else 2e-12
+    arguments = (positions, sources, feature_seeds, energy_seeds, *geometry)
+    for reverse in (workspace.reverse_channels, workspace.reverse_channels_device):
+        with_self = reverse(*arguments, True, True)
+        without_self = reverse(*arguments, False, True)
+        np.testing.assert_allclose(
+            with_self["source_multipole_adjoints"]
+            - without_self["source_multipole_adjoints"],
+            expected_reverse,
+            rtol=tolerance,
+            atol=tolerance,
+        )
+        for key in ("position_adjoints", "cell_adjoints"):
+            np.testing.assert_allclose(
+                with_self[key], without_self[key], rtol=tolerance, atol=tolerance
+            )
+
+    for forward in (workspace.forward_channels, workspace.forward_channels_device):
+        with_self = forward(positions, sources, *geometry, True, True)
+        without_self = forward(positions, sources, *geometry, False, True)
+        np.testing.assert_allclose(
+            with_self["features"] - without_self["features"],
+            expected_forward,
+            rtol=tolerance,
+            atol=tolerance,
+        )
+        np.testing.assert_allclose(
+            with_self["energies"],
+            without_self["energies"],
+            rtol=tolerance,
+            atol=tolerance,
+        )
