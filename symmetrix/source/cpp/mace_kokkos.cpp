@@ -4431,6 +4431,8 @@ void bind_mace_kokkos(py::module_ &m)
                 throw std::invalid_argument("Gradient contains non-finite values.");
             return std::make_pair(grad_norm, clip_coeff);
         });
+    m.def("_metal_device_name", &symmetrix_metal_device_name,
+        "Return the name of the Metal GPU used by metal=True, or an empty string.");
     bind_mace_kokkos<double>(m, "MACEKokkos");
     bind_mace_kokkos<float>(m, "MACEKokkosFloat");
 }
