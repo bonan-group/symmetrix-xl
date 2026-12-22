@@ -510,6 +510,95 @@ void PolarLocalElectronReadoutKokkosT<Precision>::prepare(const int nodes)
 }
 
 template<typename Precision>
+void PolarLocalElectronReadoutKokkosT<Precision>::reset_retained_inputs(
+    const std::size_t rows)
+{
+    retained_input_offset_ = 0;
+    if (!retain_inputs_) {
+        retained_inputs_ = {};
+        return;
+    }
+    const std::size_t width = static_cast<std::size_t>(mlp_.input_size());
+    if (retained_inputs_.extent(0) != rows || retained_inputs_.extent(1) != width)
+        retained_inputs_ = Kokkos::View<Precision**, Kokkos::LayoutRight>(
+            Kokkos::view_alloc(Kokkos::WithoutInitializing,
+                "polar local retained mlp inputs"),
+            rows, width);
+}
+
+template<typename Precision>
+void PolarLocalElectronReadoutKokkosT<Precision>::retain_chunk_inputs(
+    const std::size_t begin, const std::size_t rows)
+{
+    if (!retain_inputs_ || rows == 0)
+        return;
+    const std::size_t first = retained_input_offset_ + begin;
+    if (first + rows > retained_inputs_.extent(0)) {
+        // An evaluation route that does not size the buffer leaves no
+        // gradient rather than a gradient over a mixture of evaluations.
+        retained_inputs_ = {};
+        return;
+    }
+    Kokkos::deep_copy(
+        Kokkos::subview(retained_inputs_, std::make_pair(first, first + rows),
+            Kokkos::ALL),
+        Kokkos::subview(invariants_, std::make_pair(std::size_t(0), rows),
+            Kokkos::ALL));
+}
+
+template<typename Precision>
+std::vector<double>
+PolarLocalElectronReadoutKokkosT<Precision>::mlp_energy_parameter_gradients(
+    Kokkos::View<const Precision**, Kokkos::LayoutRight> node_seed)
+{
+    if (!retain_inputs_ || retained_inputs_.extent(0) == 0)
+        throw std::logic_error(
+            "MLP parameter gradients need an evaluation with retained "
+            "local-electron inputs (retain_local_electron_inputs).");
+    const int nodes = static_cast<int>(retained_inputs_.extent(0));
+    Kokkos::View<Precision**, Kokkos::LayoutRight> seed(
+        "polar local mlp gradient seed", nodes, 1);
+    if (node_seed.data() == nullptr)
+        Kokkos::deep_copy(seed, Precision(1));
+    else {
+        require_rows<Precision>(node_seed, 1, "local-electron node seed");
+        if (static_cast<int>(node_seed.extent(0)) != nodes)
+            throw std::invalid_argument(
+                "The local-electron node seed must have one row per node.");
+        Kokkos::deep_copy(seed, node_seed);
+    }
+    Kokkos::View<Precision*> gradients(
+        "polar local mlp gradients", mlp_.parameter_count());
+    mlp_.accumulate_parameter_gradients(retained_inputs_, seed, gradients);
+    auto host = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, gradients);
+    return std::vector<double>(host.data(), host.data() + host.extent(0));
+}
+
+template<typename Precision>
+std::vector<double>
+PolarLocalElectronReadoutKokkosT<Precision>::mlp_parameters() const
+{
+    auto host = Kokkos::create_mirror_view_and_copy(
+        Kokkos::HostSpace{}, mlp_.packed_runtime_parameters());
+    return std::vector<double>(host.data(), host.data() + host.extent(0));
+}
+
+template<typename Precision>
+void PolarLocalElectronReadoutKokkosT<Precision>::set_mlp_parameters(
+    const std::vector<double>& parameters)
+{
+    Kokkos::View<Precision*> packed(
+        Kokkos::view_alloc(Kokkos::WithoutInitializing,
+            "polar local mlp parameters"),
+        parameters.size());
+    auto host = Kokkos::create_mirror_view(packed);
+    for (std::size_t index = 0; index < parameters.size(); ++index)
+        host(index) = static_cast<Precision>(parameters[index]);
+    Kokkos::deep_copy(packed, host);
+    mlp_.set_parameters(packed);
+}
+
+template<typename Precision>
 void PolarLocalElectronReadoutKokkosT<Precision>::evaluate(
     Kokkos::View<const Precision**, Kokkos::LayoutRight> node_features,
     Kokkos::View<const Precision**, Kokkos::LayoutRight> field_features,
@@ -3621,6 +3710,9 @@ PolarDeltaChainKokkosT<Precision>::forward(
                     density_steps_[static_cast<std::size_t>(steps)],
                     global_range, Kokkos::ALL),
                 Kokkos::subview(local_energy_, global_range, Kokkos::ALL));
+            local_electron_readout_.retain_chunk_inputs(
+                static_cast<std::size_t>(begin),
+                static_cast<std::size_t>(end - begin));
         }
 
         State result;
@@ -3790,6 +3882,8 @@ PolarDeltaChainKokkosT<Precision>::forward(
         potential_features_steps_[static_cast<std::size_t>(steps - 1)],
         density_steps_[0], density_steps_[static_cast<std::size_t>(steps)],
         local_energy_);
+    local_electron_readout_.retain_chunk_inputs(
+        0, static_cast<std::size_t>(nodes));
 
     State result;
     result.nodes = static_cast<std::size_t>(nodes);
@@ -4370,6 +4464,9 @@ PolarDeltaChainKokkosT<Precision>::reverse(
             local_electron_readout_.evaluate(
                 last_sub, pot_last_sub, density0_sub, density_last_sub,
                 Kokkos::subview(local_energy_, global_range, Kokkos::ALL));
+            local_electron_readout_.retain_chunk_inputs(
+                static_cast<std::size_t>(begin),
+                static_cast<std::size_t>(end - begin));
             local_electron_readout_.reverse(
                 Kokkos::subview(energy_seed, global_range, Kokkos::ALL),
                 last_sub, pot_last_sub, density0_sub, density_last_sub,

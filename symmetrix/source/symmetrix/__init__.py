@@ -14,6 +14,7 @@ __version__ = "0.3.0"
 
 _FRONTEND_EXPORTS = {
     "DirectMACEEnergyTrainer": (".training", "DirectMACEEnergyTrainer"),
+    "MacePolarTrainer": (".mace_polar_training", "MacePolarTrainer"),
     "AlchemicalConfig": (".mace_alchemical", "AlchemicalConfig"),
     "AlchemicalPair": (".mace_alchemical", "AlchemicalPair"),
     "ElementMixture": (".mace_alchemical", "ElementMixture"),
@@ -125,6 +126,7 @@ __all__ = [
     "FieldAwareCalculator",
     "FieldContributionCalculator",
     "FourierD3Correction",
+    "MacePolarTrainer",
     "Symmetrix",
     "SymmetrixEnsemble",
     "available_backends",

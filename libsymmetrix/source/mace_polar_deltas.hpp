@@ -606,6 +606,26 @@ public:
         return dot_products_v_;
     }
     AffineMLPKokkosT<Precision>& mlp() { return mlp_; }
+    // The MLP inputs of one evaluation are kept only chunk by chunk. With
+    // retention enabled, every evaluated chunk is also copied into a buffer
+    // of reset_retained_inputs(rows) rows, at retained_input_offset() plus
+    // the chunk's first row, so that the parameter gradient can cover every
+    // node of a chunked evaluation or of a batch of segments.
+    void set_retain_inputs(bool retain) { retain_inputs_ = retain; }
+    bool retain_inputs() const { return retain_inputs_; }
+    void reset_retained_inputs(std::size_t rows);
+    void set_retained_input_offset(std::size_t offset)
+    {
+        retained_input_offset_ = offset;
+    }
+    void retain_chunk_inputs(std::size_t begin, std::size_t rows);
+    // Gradient of the summed local-electron energy over the retained nodes
+    // with respect to the MLP parameters, weighted per node by node_seed
+    // ([nodes, 1]; empty means one per node), in the MLP's packed order.
+    std::vector<double> mlp_energy_parameter_gradients(
+        Kokkos::View<const Precision**, Kokkos::LayoutRight> node_seed = {});
+    std::vector<double> mlp_parameters() const;
+    void set_mlp_parameters(const std::vector<double>& parameters);
     void prepare(int nodes);
     void set_linear_workspace(
         std::shared_ptr<typename E3LinearKokkosT<Precision>::Workspace> ws)
@@ -660,6 +680,9 @@ private:
         field_embedding_adjoint_, invariants_, invariants_adjoint_, energy_,
         invariant_q_, invariant_q_adjoint_, invariant_v_,
         invariant_v_adjoint_;
+    bool retain_inputs_ = false;
+    std::size_t retained_input_offset_ = 0;
+    Kokkos::View<Precision**, Kokkos::LayoutRight> retained_inputs_;
 };
 
 // The polar delta chain: the parsed blocks plus the unrolled
@@ -1005,6 +1028,11 @@ public:
         return field_updates_[static_cast<std::size_t>(step)];
     }
     PolarLocalElectronReadoutKokkosT<Precision>& local_electron_readout()
+    {
+        return local_electron_readout_;
+    }
+    const PolarLocalElectronReadoutKokkosT<Precision>&
+    local_electron_readout() const
     {
         return local_electron_readout_;
     }
