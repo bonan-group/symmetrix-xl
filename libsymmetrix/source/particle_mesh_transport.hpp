@@ -198,10 +198,13 @@ public:
         reciprocal_grid_prepared_ = true;
     }
 
+    // Independent group lanes use one contiguous lane block per graph.
+    // The caller validates the graph indices against the number of lane blocks.
     void spread(
         const weights_view& weights,
         const groups_view& groups = groups_view(),
-        std::int32_t selected_group = 0);
+        std::int32_t selected_group = 0,
+        bool independent_group_lanes = false);
 
     std::int64_t local_bins(const MeshShape& shape) const
     {
@@ -277,12 +280,15 @@ public:
     // Empty `groups` defines a complete gather and clears both outputs before
     // writing them. A nonempty `groups` view accumulates only `selected_group`
     // into caller-cleared outputs, allowing adapters to compose grouped passes.
+    // Independent-group mode clears all outputs and uses each group's inverse cell.
     void gather(
         const weights_view& weights,
         const groups_view& groups,
         std::int32_t selected_group,
         const weight_adjoints_view& weight_adjoints,
-        const position_forces_view& position_forces);
+        const position_forces_view& position_forces,
+        bool independent_group_lanes = false,
+        const Kokkos::View<const PackedMatrix3*>& group_inverse = {});
 
     [[nodiscard]] typename MeshStorage<Float>::real_active_view real_mesh() const
     {
@@ -509,11 +515,16 @@ template <typename Float>
 void ParticleMeshWorkspace<Float>::spread(
     const weights_view& weights,
     const groups_view& groups,
-    const std::int32_t selected_group)
+    const std::int32_t selected_group,
+    const bool independent_group_lanes)
 {
     require_reserved("spread");
+    const std::int64_t weight_lanes = weights.extent(1);
     if (static_cast<std::int64_t>(weights.extent(0)) != particles_
-        || static_cast<std::int64_t>(weights.extent(1)) != lanes_) {
+        || (independent_group_lanes
+            ? (groups.extent(0) == 0 || weight_lanes == 0
+                || lanes_ % weight_lanes != 0 || collective_)
+            : weight_lanes != lanes_)) {
         throw std::invalid_argument(
             "Particle-mesh spread weights must have shape [particles, lanes].");
     }
@@ -541,12 +552,12 @@ void ParticleMeshWorkspace<Float>::spread(
     const auto base = assignment.base();
     const auto stencil_weight = assignment.weights();
     const std::int64_t particles = lane_weights.extent(0);
-    const std::int64_t lanes = lanes_;
+    const std::int64_t lanes = weight_lanes;
     const std::int64_t nx = grid_.nx;
     const std::int64_t ny = grid_.ny;
     const std::int64_t nz = grid_.nz;
     const int order = static_cast<int>(spline_order_);
-    const bool filter_groups = groups.extent(0) != 0;
+    const bool filter_groups = groups.extent(0) != 0 && !independent_group_lanes;
     const std::int64_t particle_lanes = detail::checked_product(
         particles, lanes, "particle-mesh spread particle lanes");
 
@@ -559,6 +570,8 @@ void ParticleMeshWorkspace<Float>::spread(
             if (filter_groups && groups(particle) != selected_group) {
                 return;
             }
+            const std::int64_t mesh_lane = independent_group_lanes
+                ? static_cast<std::int64_t>(groups(particle)) * lanes + lane : lane;
             const Float particle_weight = lane_weights(particle, lane);
             if (particle_weight == Float(0)) {
                 return;
@@ -575,7 +588,7 @@ void ParticleMeshWorkspace<Float>::spread(
                         const Float w2 = stencil_weight((particle * 3 + 2) * order + k);
                         const std::int64_t n2 =
                             wrap_node(base(particle * 3 + 2) + k, nz);
-                        Kokkos::atomic_add(&field(local ? n0 : lane, local ? lane : n0, n1, n2),
+                        Kokkos::atomic_add(&field(local ? n0 : mesh_lane, local ? mesh_lane : n0, n1, n2),
                             plane * w2);
                     }
                 }
@@ -643,13 +656,20 @@ void ParticleMeshWorkspace<Float>::gather(
     const groups_view& groups,
     const std::int32_t selected_group,
     const weight_adjoints_view& weight_adjoints,
-    const position_forces_view& position_forces)
+    const position_forces_view& position_forces,
+    const bool independent_group_lanes,
+    const Kokkos::View<const PackedMatrix3*>& group_inverse)
 {
     require_reserved("gather");
+    const std::int64_t weight_lanes = weights.extent(1);
     if (static_cast<std::int64_t>(weights.extent(0)) != particles_
-        || static_cast<std::int64_t>(weights.extent(1)) != lanes_
+        || (independent_group_lanes
+            ? (groups.extent(0) == 0 || weight_lanes == 0
+                || lanes_ % weight_lanes != 0 || collective_
+                || group_inverse.extent(0) != lanes_ / weight_lanes)
+            : weight_lanes != lanes_)
         || static_cast<std::int64_t>(weight_adjoints.extent(0)) != particles_
-        || static_cast<std::int64_t>(weight_adjoints.extent(1)) != lanes_
+        || static_cast<std::int64_t>(weight_adjoints.extent(1)) != weight_lanes
         || static_cast<std::int64_t>(position_forces.extent(0)) != particles_
         || static_cast<std::int64_t>(position_forces.extent(1)) != 3) {
         throw std::invalid_argument(
@@ -663,7 +683,7 @@ void ParticleMeshWorkspace<Float>::gather(
     }
 
     profiling::PhaseTimer timer("gather");
-    const bool filter_groups = groups.extent(0) != 0;
+    const bool filter_groups = groups.extent(0) != 0 && !independent_group_lanes;
     const bool local = collective_ != nullptr;
     auto lane_weights = weights;
     auto adjoints = weight_adjoints;
@@ -686,7 +706,7 @@ void ParticleMeshWorkspace<Float>::gather(
     const auto stencil_weight = assignment.weights();
     const auto stencil_slope = assignment.slopes();
     const std::int64_t particles = lane_weights.extent(0);
-    const std::int64_t lanes = lanes_;
+    const std::int64_t lanes = weight_lanes;
     const std::int64_t nx = grid_.nx;
     const std::int64_t ny = grid_.ny;
     const std::int64_t nz = grid_.nz;
@@ -718,6 +738,10 @@ void ParticleMeshWorkspace<Float>::gather(
             }
             Float accumulated_adjoint = Float(0);
             Float accumulated_force[3] = {Float(0), Float(0), Float(0)};
+            const std::int64_t graph = independent_group_lanes ? groups(particle) : 0;
+            const std::int64_t mesh_lane = graph * lanes + lane;
+            const PackedMatrix3 particle_inverse = independent_group_lanes
+                ? group_inverse(graph) : inverse;
             const Float particle_weight = lane_weights(particle, lane);
             for (int i = 0; i < order; ++i) {
                 const Float w0 = weight[0][i];
@@ -737,10 +761,10 @@ void ParticleMeshWorkspace<Float>::gather(
                         for (std::int64_t c = 0; c < 3; ++c) {
                             for (std::int64_t a = 0; a < 3; ++a) {
                                 cartesian[c] += fractional[a]
-                                    * static_cast<Float>(inverse(c, a));
+                                    * static_cast<Float>(particle_inverse(c, a));
                             }
                         }
-                        const Float potential = field(local ? n0 : lane, local ? lane : n0, n1, n2);
+                        const Float potential = field(local ? n0 : mesh_lane, local ? mesh_lane : n0, n1, n2);
                         accumulated_adjoint += value * potential;
                         accumulated_force[0] -=
                             particle_weight * potential * cartesian[0];

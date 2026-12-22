@@ -527,6 +527,12 @@ receivers and grow only by the inverse row map, four bytes per feature node.
 Two-layer staged refuses this shape by name until its hidden-state exchange
 exists.
 
+## Batched fixed-cell relaxation
+
+Use the native TorchSim tensor bridge or the AtomBatch scheduler to relax
+independent periodic structures. See {doc}`batch_relaxation` for runnable
+examples, device selection, and active-batch limits.
+
 ## Radial stage tuning and table reuse
 
 For two-layer MH0 CUDA FP32 staged execution, opt in to autotuning with the

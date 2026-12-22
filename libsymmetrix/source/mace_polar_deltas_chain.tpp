@@ -1061,15 +1061,15 @@ void PolarDeltaChainKokkosT<Precision>::prepare(
     pme_position_adjoints_ = Kokkos::View<double**, Kokkos::LayoutRight>(
         "polar PME position adjoints", nodes, 3);
     pme_channel_energies_ = Kokkos::View<double*, Kokkos::LayoutRight>(
-        "polar PME channel energies", 2);
+        "polar PME channel energies", 2 * graphs);
     pme_energy_seeds_ = Kokkos::View<double*, Kokkos::LayoutRight>(
-        "polar PME energy seeds", 2);
+        "polar PME energy seeds", 2 * graphs);
     pme_energy_channel_energy_ = Kokkos::View<double*, Kokkos::LayoutRight>(
-        "polar PME composed energy", 1);
+        "polar PME composed energy", graphs);
     pme_energy_seed_ = Kokkos::View<double*, Kokkos::LayoutRight>(
-        "polar PME composed energy seed", 1);
+        "polar PME composed energy seed", graphs);
     pme_cell_adjoints_ = Kokkos::View<double*, Kokkos::LayoutRight>(
-        "polar PME cell adjoints", 9);
+        "polar PME cell adjoints", 9 * graphs);
 #endif
     {
         auto constants = Kokkos::create_mirror_view(si_energy_constants_device_);
@@ -1384,7 +1384,17 @@ void PolarDeltaChainKokkosT<Precision>::resolve_solver(
     automatic_reciprocal_modes_ = 0;
     automatic_reciprocal_modes_are_lower_bound_ = false;
 
-    if (graphs != 1) {
+    bool compatible_batch = graphs > 1 && graphs <= max_pme_batch_graphs
+        && inputs.solver_request == LongRangeSolverRequest::pme && !collective_;
+    if (compatible_batch) {
+        for (int graph = 0; graph < graphs; ++graph) {
+            compatible_batch = compatible_batch
+                && std::all_of(inputs.graph_pbc.begin() + 3 * graph,
+                    inputs.graph_pbc.begin() + 3 * graph + 3,
+                    [](int pbc) { return pbc == 1; });
+        }
+    }
+    if (graphs != 1 && !compatible_batch) {
         solver_decision_ = LongRangeSolverDecision{};
         solver_decision_.requested = inputs.solver_request;
         solver_decision_.reason = "single_system_required";
@@ -1741,7 +1751,7 @@ void PolarDeltaChainKokkosT<Precision>::potential_features_device(
         const std::array<int, 3> pbc{graph_pbc_[0], graph_pbc_[1],
             graph_pbc_[2]};
         try {
-        particle_mesh_workspace_->forward_channels_device(
+        active_particle_mesh_workspace()->forward_channels_device(
             typename PolarParticleMeshWorkspaceT<Precision>::
                 const_device_double_matrix(cache_.realspace_positions),
             typename PolarParticleMeshWorkspaceT<Precision>::const_device_matrix(
@@ -2203,7 +2213,7 @@ void PolarDeltaChainKokkosT<Precision>::adjoint_potential_features_device(
         std::copy_n(cell_.data(), cell.size(), cell.begin());
         const std::array<int, 3> pbc{graph_pbc_[0], graph_pbc_[1],
             graph_pbc_[2]};
-        particle_mesh_workspace_->reverse_channels_device(
+        active_particle_mesh_workspace()->reverse_channels_device(
             typename PolarParticleMeshWorkspaceT<Precision>::
                 const_device_double_matrix(cache_.realspace_positions),
             typename PolarParticleMeshWorkspaceT<Precision>::const_device_matrix(
@@ -2240,25 +2250,27 @@ void PolarDeltaChainKokkosT<Precision>::adjoint_potential_features_device(
         using CellPolicy = Kokkos::TeamPolicy<Kokkos::DefaultExecutionSpace>;
         using CellMember = typename CellPolicy::member_type;
         auto pme_cell = pme_cell_adjoints_;
+        auto node_graph = cache_.node_graph_index;
         Kokkos::parallel_for("polar chain PME fixed-Cartesian cell adjoint",
-            CellPolicy(9, Kokkos::AUTO),
+            CellPolicy(9 * graphs_, Kokkos::AUTO),
             KOKKOS_LAMBDA(const CellMember& team) {
-                const int index = team.league_rank();
+                const int graph = team.league_rank() / 9;
+                const int index = team.league_rank() % 9;
                 const int row = index / 3;
                 const int column = index % 3;
                 double virial = 0.0;
                 Kokkos::parallel_reduce(Kokkos::TeamThreadRange(team, nodes),
                     [=](const int node, double& sum) {
-                        sum += positions(node, row)
-                            * pme_position(node, column);
+                        if (node_graph(node) == graph)
+                            sum += positions(node, row)
+                                * pme_position(node, column);
                     }, virial);
                 Kokkos::single(Kokkos::PerTeam(team), [=]() {
-                    correction_strain(0, index) += static_cast<Precision>(
-                        pme_cell(index) - virial);
+                    correction_strain(graph, index) += static_cast<Precision>(
+                        pme_cell(graph * 9 + index) - virial);
                 });
             });
 
-        auto node_graph = cache_.node_graph_index;
         auto matrix = ops_.external_field_kernel_;
         auto external = external_potential_device_;
         auto barycenter = realspace_barycenter_device_;
@@ -3317,6 +3329,19 @@ PolarDeltaChainKokkosT<Precision>::forward(
     current_inputs_pme_spline_order_ = inputs.pme_spline_order;
     build_geometry_cache(inputs);
 #if defined(SYMMETRIX_PARTICLE_MESH_AVAILABLE) && SYMMETRIX_PARTICLE_MESH_AVAILABLE
+    if (graphs > 1 && solver_decision_.resolved
+            == execution::long_range::LongRangeSolver::pme) {
+        auto& workspace = batched_particle_mesh_workspaces_[graphs];
+        if (!workspace) {
+            const auto& layout = particle_mesh_workspace_->layout();
+            workspace = std::make_shared<
+                PolarParticleMeshWorkspaceT<Precision>>(
+                particle_mesh_workspace_->neutral_workspace().execution_instance(),
+                layout.density_max_l, layout.feature_max_l,
+                layout.spin_channels, layout.receiver_widths, graphs);
+        }
+        workspace->set_batch_geometry(cache_.node_graph_index, inputs.cell);
+    }
     if (collective_) particle_mesh_workspace_->begin_resident_geometry();
 #endif
     if (solver_decision_.resolved
@@ -3853,7 +3878,7 @@ PolarDeltaChainKokkosT<Precision>::forward_composed_energy(
             const std::array<int, 3> pbc{graph_pbc_[0], graph_pbc_[1],
                 graph_pbc_[2]};
             try {
-            particle_mesh_workspace_->forward_channels_device(
+            active_particle_mesh_workspace()->forward_channels_device(
                 typename PolarParticleMeshWorkspaceT<Precision>::
                     const_device_double_matrix(cache_.realspace_positions),
                 typename PolarParticleMeshWorkspaceT<Precision>::const_device_matrix(
@@ -3874,9 +3899,9 @@ PolarDeltaChainKokkosT<Precision>::forward_composed_energy(
             }
             electrostatic = realspace_graph_energy_seed_device_;
             auto pme_energies = pme_energy_channel_energy_;
-            Kokkos::parallel_for("polar composed PME energy stage", 1,
-                KOKKOS_LAMBDA(const int) {
-                    electrostatic(0) = static_cast<Precision>(pme_energies(0));
+            Kokkos::parallel_for("polar composed PME energy stage", graphs,
+                KOKKOS_LAMBDA(const int graph) {
+                    electrostatic(graph) = static_cast<Precision>(pme_energies(graph));
                 });
 #else
             throw std::logic_error("PME route compiled without particle mesh.");
@@ -4830,7 +4855,7 @@ PolarDeltaChainKokkosT<Precision>::reverse_composed_energy(
         std::copy_n(cell_.data(), cell.size(), cell.begin());
         const std::array<int, 3> pbc{graph_pbc_[0], graph_pbc_[1],
             graph_pbc_[2]};
-        particle_mesh_workspace_->reverse_channels_device(
+        active_particle_mesh_workspace()->reverse_channels_device(
             typename PolarParticleMeshWorkspaceT<Precision>::
                 const_device_double_matrix(cache_.realspace_positions),
             typename PolarParticleMeshWorkspaceT<Precision>::const_device_matrix(
@@ -4909,21 +4934,23 @@ PolarDeltaChainKokkosT<Precision>::reverse_composed_energy(
         using CellMember = typename CellPolicy::member_type;
         const int node_count = nodes_;
         Kokkos::parallel_for("polar composed PME fixed-Cartesian cell seed",
-            CellPolicy(9, Kokkos::AUTO),
+            CellPolicy(9 * graphs_, Kokkos::AUTO),
             KOKKOS_LAMBDA(const CellMember& team) {
-                const int index = team.league_rank();
+                const int graph = team.league_rank() / 9;
+                const int index = team.league_rank() % 9;
                 const int row = index / 3;
                 const int column = index % 3;
                 double virial = 0.0;
                 Kokkos::parallel_reduce(
                     Kokkos::TeamThreadRange(team, node_count),
                     [=](const int node, double& sum) {
-                        sum += positions(node, row)
-                            * stage_position(node, column);
+                        if (node_graph(node) == graph)
+                            sum += positions(node, row)
+                                * stage_position(node, column);
                     }, virial);
                 Kokkos::single(Kokkos::PerTeam(team), [=]() {
-                    cell_seed(0, index) = static_cast<Precision>(
-                        pme_cell(index) - virial);
+                    cell_seed(graph, index) = static_cast<Precision>(
+                        pme_cell(graph * 9 + index) - virial);
                 });
             });
 

@@ -208,6 +208,8 @@ class MacePolarKokkosT final : public MaceBackboneKokkosT<Precision> {
 
     MacePolarFamilyState<Precision> polar_state_;
     std::size_t whole_model_transaction_count_=0;
+    std::vector<std::size_t> pme_batch_groups_;
+    std::size_t pme_batch_limit_ = symmetrix::mace_polar::max_pme_batch_graphs;
     std::size_t whole_model_reverse_count_=0;
     std::size_t whole_model_failure_count_=0;
 
@@ -244,6 +246,7 @@ public:
                     contract.feature_max_l, contract.spin_channel_count,
                     static_cast<std::int64_t>(
                         contract.feature_smearing_widths.size()),
+                    /*graphs=*/1,
                     /*lane_chunked=*/false);
             polar_deltas().set_particle_mesh_workspace(
                 polar_state_.particle_mesh_workspace);
@@ -273,6 +276,7 @@ public:
                     contract.feature_max_l, contract.spin_channel_count,
                     static_cast<std::int64_t>(
                         contract.feature_smearing_widths.size()),
+                    /*graphs=*/1,
                     /*lane_chunked=*/false);
             polar_deltas().set_particle_mesh_workspace(
                 polar_state_.particle_mesh_workspace);
@@ -384,6 +388,16 @@ public:
     std::size_t whole_model_failure_count() const
     {
         return whole_model_failure_count_;
+    }
+    const std::vector<std::size_t>& pme_batch_groups() const
+    {
+        return pme_batch_groups_;
+    }
+    void set_pme_batch_limit(std::size_t limit)
+    {
+        if (limit == 0 || limit > symmetrix::mace_polar::max_pme_batch_graphs)
+            throw std::invalid_argument("Polar PME batch limit must be between one and four.");
+        pme_batch_limit_ = limit;
     }
 
 private:
@@ -521,6 +535,7 @@ void MacePolarKokkosT<Precision>::set_polar_long_range_contract(
                 contract.feature_max_l,contract.spin_channel_count,
                 static_cast<std::int64_t>(
                     contract.feature_smearing_widths.size()),
+                /*graphs=*/1,
                 /*lane_chunked=*/polar_owned_==0);
     } else {
         polar_state_.particle_mesh_workspace.reset();
@@ -1389,6 +1404,7 @@ MacePolarKokkosT<Precision>::evaluate_prepared_batch(
     }
 
     ++whole_model_transaction_count_;
+    pme_batch_groups_.clear();
     std::vector<double> polar_energies(graphs,0.0);
     std::vector<double> polar_dipoles(request.include_dipole?3*graphs:0,0.0);
     std::vector<double> polar_stresses(request.include_stress?9*graphs:0,0.0);
@@ -1405,11 +1421,25 @@ MacePolarKokkosT<Precision>::evaluate_prepared_batch(
                     "polar batched evaluation requires one retained backbone "
                     "feature view per interaction layer.");
             Kokkos::View<Precision**,Kokkos::LayoutRight> batch_seed;
-            for(std::size_t g=0;g<graphs;++g) {
+            for(std::size_t g=0;g<graphs;) {
+                // Each PME lane group shares the mesh dimensions, with its
+                // own cell, grid amplitudes and charge/spin constraints.
+                // Bound the transform workspace while amortizing FFT launches.
+                std::size_t stop = g + 1;
+                const bool pme = request.solver_request
+                    == symmetrix::execution::long_range::LongRangeSolverRequest::pme;
+                if (pme) {
+                    while (stop < graphs && stop - g < pme_batch_limit_
+                        && std::all_of(request.graph_pbcs.begin() + 3 * stop,
+                            request.graph_pbcs.begin() + 3 * (stop + 1),
+                            [](int pbc) { return pbc == 1; })) {
+                        ++stop;
+                    }
+                }
                 const std::size_t begin=static_cast<std::size_t>(
                     request.atom_offsets[g]);
                 const std::size_t end=static_cast<std::size_t>(
-                    request.atom_offsets[g+1]);
+                    request.atom_offsets[stop]);
                 const std::size_t seg_nodes=end-begin;
                 typename symmetrix::mace_polar::PolarDeltaChainKokkosT<Precision>::Inputs
                     inputs;
@@ -1427,16 +1457,23 @@ MacePolarKokkosT<Precision>::evaluate_prepared_batch(
                     request.positions.begin()+3*end);
                 inputs.cell.assign(
                     request.cells.begin()+9*g,
-                    request.cells.begin()+9*(g+1));
+                    request.cells.begin()+9*stop);
                 inputs.graph_pbc.assign(
                     request.graph_pbcs.begin()+3*g,
-                    request.graph_pbcs.begin()+3*(g+1));
-                inputs.node_graph_index.assign(seg_nodes,0);
-                inputs.total_charge={request.total_charges[g]};
-                inputs.total_spin={request.total_spins[g]};
+                    request.graph_pbcs.begin()+3*stop);
+                inputs.node_graph_index.resize(seg_nodes);
+                for (std::size_t graph = g; graph < stop; ++graph) {
+                    std::fill(inputs.node_graph_index.begin() + (request.atom_offsets[graph] - begin),
+                        inputs.node_graph_index.begin() + (request.atom_offsets[graph + 1] - begin),
+                        static_cast<int>(graph - g));
+                }
+                inputs.total_charge.assign(request.total_charges.begin()+g,
+                    request.total_charges.begin()+stop);
+                inputs.total_spin.assign(request.total_spins.begin()+g,
+                    request.total_spins.begin()+stop);
                 inputs.external_potential.assign(
                     request.external_potentials.begin()+4*g,
-                    request.external_potentials.begin()+4*(g+1));
+                    request.external_potentials.begin()+4*stop);
                 inputs.pme_mesh=request.pme_mesh;
                 inputs.pme_spline_order=request.pme_spline_order;
                 inputs.chunk_nodes=seg_nodes>0
@@ -1449,11 +1486,13 @@ MacePolarKokkosT<Precision>::evaluate_prepared_batch(
                     /*materialize_outputs=*/false);
                 const auto graph_out_host=Kokkos::create_mirror_view_and_copy(
                     Kokkos::HostSpace(),chain.composed_graph_outputs_device());
-                polar_energies[g]=static_cast<double>(graph_out_host(0,0));
-                if(request.include_dipole) {
-                    for(int c=0;c<3;++c)
-                        polar_dipoles[3*g+c]=static_cast<double>(
-                            graph_out_host(0,5+c));
+                for (std::size_t graph = g; graph < stop; ++graph) {
+                    polar_energies[graph]=static_cast<double>(graph_out_host(graph-g,0));
+                    if(request.include_dipole) {
+                        for(int c=0;c<3;++c)
+                            polar_dipoles[3*graph+c]=static_cast<double>(
+                                graph_out_host(graph-g,5+c));
+                    }
                 }
                 if(reverse) {
                     const auto reverse_result=chain.reverse_composed_energy(
@@ -1484,12 +1523,15 @@ MacePolarKokkosT<Precision>::evaluate_prepared_batch(
                     if(request.include_stress) {
                         const auto stress_host=Kokkos::create_mirror_view_and_copy(
                             Kokkos::HostSpace(),chain.composed_stress_device());
-                        for(int c=0;c<9;++c)
-                            polar_stresses[9*g+c]=
-                                static_cast<double>(stress_host(0,c));
+                        for (std::size_t graph = g; graph < stop; ++graph)
+                            for(int c=0;c<9;++c)
+                                polar_stresses[9*graph+c]=
+                                    static_cast<double>(stress_host(graph-g,c));
                     }
-                    ++whole_model_reverse_count_;
+                    whole_model_reverse_count_ += stop - g;
                 }
+                if (pme) pme_batch_groups_.push_back(stop - g);
+                g = stop;
             }
             if(reverse) {
                 Kokkos::View<const Precision**,Kokkos::LayoutRight> flat_seed=

@@ -24,6 +24,8 @@
 
 namespace symmetrix::mace_polar {
 
+inline constexpr std::int64_t max_pme_batch_graphs = 4;
+
 struct PolarParticleMeshLayout {
     int density_max_l = 0;
     int feature_max_l = 0;
@@ -50,6 +52,7 @@ struct PolarParticleMeshUsage {
     std::uint64_t reuses = 0;
     std::uint64_t generation = 0;
     std::int64_t nodes = 0;
+    std::int64_t graphs = 1;
     std::array<std::int64_t, 3> mesh{0, 0, 0};
     std::int64_t spline_order = 0;
     std::uint64_t forward_plan_builds = 0;
@@ -108,6 +111,7 @@ public:
         int feature_max_l,
         int spin_channels,
         std::int64_t receiver_widths,
+        std::int64_t graphs = 1,
         bool lane_chunked = false);
     [[nodiscard]] bool lane_chunked() const noexcept { return lane_chunked_; }
 
@@ -137,6 +141,11 @@ public:
     }
 
     [[nodiscard]] PolarParticleMeshUsage usage() const;
+    [[nodiscard]] std::int64_t graphs() const noexcept { return graphs_; }
+    // Each graph owns separate transform lanes and its own reciprocal geometry.
+    // All graphs share the mesh dimensions and spline order.
+    void set_batch_geometry(const Kokkos::View<const int*>& groups,
+        std::span<const double> cells);
     [[nodiscard]] PolarParticleMeshForwardResult scalar_forward(
         std::span<const double> positions,
         std::span<const double> sources,
@@ -387,6 +396,10 @@ private:
     execution_space execution_space_;
     bool lane_chunked_ = false;
     PolarParticleMeshLayout layout_;
+    const std::int64_t graphs_;
+    Kokkos::View<const int*> groups_;
+    Kokkos::View<particle_mesh::PackedMatrix3*> group_inverse_;
+    Kokkos::View<double*> group_volumes_;
     particle_mesh::ParticleMeshWorkspace<Precision> neutral_;
     std::optional<Key> key_;
     std::int64_t active_nodes_ = 0;
@@ -400,9 +413,9 @@ private:
     std::string resident_stencil_path_;
     bool chain_geometry_ = false;
     bool stencil_valid_ = false;
-    // POLAR-owned buffers followed by the six neutral stencil/grid buffers
-    // plus lane-chunked density_k/density_cotangent buffers.
-    std::array<std::uint64_t, 20> allocation_ids_{};
+    // POLAR-owned buffers followed by the six neutral stencil/grid buffers,
+    // batched group buffers (18, 19), and lane-chunked density_k/density_cotangent (20, 21).
+    std::array<std::uint64_t, 22> allocation_ids_{};
 
     Kokkos::View<double*> positions_;
     Kokkos::View<Precision*> source_multipoles_;
@@ -427,10 +440,16 @@ PolarParticleMeshWorkspaceT<Precision>::PolarParticleMeshWorkspaceT(
     const int feature_max_l,
     const int spin_channels,
     const std::int64_t receiver_widths,
+    const std::int64_t graphs,
     const bool lane_chunked)
     : execution_space_(std::move(execution_space)),
+      graphs_(particle_mesh::detail::checked_extent(graphs, "POLAR PME graphs")),
       lane_chunked_(lane_chunked),
       neutral_(particle_mesh::MeshLayout::right, [&] {
+          if (lane_chunked && graphs > 1) {
+              throw std::invalid_argument(
+                  "POLAR lane-chunked particle-mesh requires graphs == 1.");
+          }
           if (density_max_l < 0 || density_max_l > 1) {
               throw std::invalid_argument(
                   "POLAR particle-mesh density_max_l must be 0 or 1.");
@@ -468,15 +487,23 @@ PolarParticleMeshWorkspaceT<Precision>::PolarParticleMeshWorkspaceT(
           layout_.transform_lanes = lane_chunked
               ? std::max(layout_.source_components, layout_.receiver_components)
               : std::max(layout_.source_lanes, layout_.receiver_lanes);
-          return layout_.transform_lanes;
+          return particle_mesh::detail::checked_product(
+              graphs_, layout_.transform_lanes, "POLAR PME batched transform lanes");
       }(), execution_space_)
 {
     receiver_sigmas_ = Kokkos::View<double*>(
         "symmetrix_polar_pme_receiver_sigmas", layout_.receiver_widths);
     allocation_ids_[14] = ++allocation_serial_;
     channel_energies_ = Kokkos::View<double*>(
-        "symmetrix_polar_pme_channel_energies", layout_.spin_channels);
+        "symmetrix_polar_pme_channel_energies", graphs_ * layout_.spin_channels);
     allocation_ids_[15] = ++allocation_serial_;
+    if (graphs_ > 1) {
+        group_inverse_ = Kokkos::View<particle_mesh::PackedMatrix3*>(
+            "symmetrix_polar_pme_group_inverse", graphs_);
+        allocation_ids_[18] = ++allocation_serial_;
+        group_volumes_ = Kokkos::View<double*>("symmetrix_polar_pme_group_volumes", graphs_);
+        allocation_ids_[19] = ++allocation_serial_;
+    }
 }
 
 template <typename Precision>
@@ -511,17 +538,17 @@ PolarParticleMeshReserveOutcome PolarParticleMeshWorkspaceT<Precision>::reserve(
     const std::int64_t receiver_elements = particle_mesh::detail::checked_product(
         nodes, layout_.transform_lanes, "POLAR particle-mesh receiver elements");
     const particle_mesh::MeshShape requested_shape(
-        nx, ny, nz, layout_.transform_lanes,
+        nx, ny, nz, graphs_ * layout_.transform_lanes,
         particle_mesh::MeshLayout::right);
     const std::int64_t local_bins = neutral_.local_bins(requested_shape);
     const std::int64_t cell_bin_elements = lane_chunked_
         ? 0
         : particle_mesh::detail::checked_product(
-            local_bins, 9,
+            local_bins, graphs_ * 9,
             "POLAR particle-mesh cell-bin adjoints");
     // Reject invalid mesh/order/stencil ranges before any outer allocation.
     neutral_.validate_reserve(
-        nx, ny, nz, nodes, layout_.transform_lanes, spline_order);
+        nx, ny, nz, nodes, graphs_ * layout_.transform_lanes, spline_order);
 
     auto positions = replacement(
         positions_, coordinates, "symmetrix_polar_pme_positions",
@@ -550,7 +577,7 @@ PolarParticleMeshReserveOutcome PolarParticleMeshWorkspaceT<Precision>::reserve(
         position_adjoints_, coordinates, "symmetrix_polar_pme_position_adjoints",
         "POLAR particle-mesh position adjoints");
     auto cell_adjoints = replacement(
-        cell_adjoints_, 9, "symmetrix_polar_pme_cell_adjoints",
+        cell_adjoints_, graphs_ * 9, "symmetrix_polar_pme_cell_adjoints",
         "POLAR particle-mesh cell adjoints");
     auto cell_bin_adjoints = lane_chunked_
         ? Kokkos::View<double*>{}
@@ -578,9 +605,9 @@ PolarParticleMeshReserveOutcome PolarParticleMeshWorkspaceT<Precision>::reserve(
     mark_replacement(6, position_adjoints);
     mark_replacement(7, cell_adjoints);
     mark_replacement(17, cell_bin_adjoints);
-    mark_replacement(18, density_k);
+    mark_replacement(20, density_k);
     auto neutral = neutral_.plan_reserve(
-        nx, ny, nz, nodes, layout_.transform_lanes, spline_order);
+        nx, ny, nz, nodes, graphs_ * layout_.transform_lanes, spline_order);
     mark_replacement(8, neutral.stencil_base);
     mark_replacement(9, neutral.stencil_weight);
     mark_replacement(10, neutral.stencil_slope);
@@ -602,9 +629,12 @@ PolarParticleMeshReserveOutcome PolarParticleMeshWorkspaceT<Precision>::reserve(
     // Drop reverse-only buffers if the newly committed mesh outgrew them so
     // usage() never observes active_elements > capacity_elements after a
     // forward-only mesh growth following a smaller reverse pass.
+    const std::int64_t snapshot_lanes = graphs_ == 1
+        ? (lane_chunked_ ? layout_.source_components : layout_.source_lanes)
+        : graphs_ * layout_.transform_lanes;
     const std::int64_t required_snapshot = particle_mesh::detail::checked_product(
-        lane_chunked_ ? layout_.source_components : layout_.source_lanes,
-        local_bins, "POLAR particle-mesh reserve source spectrum snapshot");
+        snapshot_lanes, local_bins,
+        "POLAR particle-mesh reserve source spectrum snapshot");
     const bool drop_snapshot = source_spectrum_snapshot_.extent(0) != 0
         && static_cast<std::int64_t>(source_spectrum_snapshot_.extent(0))
             < required_snapshot;
@@ -618,7 +648,7 @@ PolarParticleMeshReserveOutcome PolarParticleMeshWorkspaceT<Precision>::reserve(
         }
         if (drop_cotangent) {
             density_cotangent_ = {};
-            allocation_ids[19] = 0;
+            allocation_ids[21] = 0;
         }
     }
     allocation_serial_ = allocation_serial;
@@ -641,6 +671,7 @@ PolarParticleMeshUsage PolarParticleMeshWorkspaceT<Precision>::usage() const
     result.reuses = reuses_;
     result.generation = generation_;
     result.nodes = active_nodes_;
+    result.graphs = graphs_;
     result.layout = layout_;
     if (key_) {
         result.mesh = key_->mesh;
@@ -678,13 +709,19 @@ PolarParticleMeshUsage PolarParticleMeshWorkspaceT<Precision>::usage() const
         source_multipole_adjoints_.extent(0), sizeof(Precision), allocation_ids_[5]);
     add("position_adjoints", coordinates, position_adjoints_.extent(0), sizeof(double),
         allocation_ids_[6]);
-    add("cell_adjoints", key_ ? 9 : 0, cell_adjoints_.extent(0), sizeof(double),
+    add("cell_adjoints", key_ ? graphs_ * 9 : 0, cell_adjoints_.extent(0), sizeof(double),
         allocation_ids_[7]);
     add("receiver_sigmas", layout_.receiver_widths, receiver_sigmas_.extent(0),
         sizeof(double), allocation_ids_[14]);
-    add("channel_energies", layout_.spin_channels, channel_energies_.extent(0),
+    add("channel_energies", graphs_ * layout_.spin_channels, channel_energies_.extent(0),
         sizeof(double), allocation_ids_[15]);
 
+    if (graphs_ > 1) {
+        add("group_inverse", graphs_, group_inverse_.extent(0),
+            sizeof(particle_mesh::PackedMatrix3), allocation_ids_[18]);
+        add("group_volumes", graphs_, group_volumes_.extent(0),
+            sizeof(double), allocation_ids_[19]);
+    }
     if (key_) {
         const auto mesh_usage = neutral_.storage().usage();
         for (auto item : mesh_usage.buffers) {
@@ -698,7 +735,7 @@ PolarParticleMeshUsage PolarParticleMeshWorkspaceT<Precision>::usage() const
         const std::int64_t bins = neutral_.reciprocal_grid().bins;
         const std::int64_t cell_bins = lane_chunked_
             ? 0
-            : particle_mesh::detail::checked_product(bins, 9,
+            : particle_mesh::detail::checked_product(bins, graphs_ * 9,
                 "POLAR particle-mesh active cell-bin adjoints");
         add("cell_bin_adjoints", cell_bins, cell_bin_adjoints_.extent(0),
             sizeof(double), allocation_ids_[17]);
@@ -717,9 +754,9 @@ PolarParticleMeshUsage PolarParticleMeshWorkspaceT<Precision>::usage() const
             neutral_.reciprocal_grid().hermitian_weight.extent(0),
             sizeof(Precision), allocation_ids_[13]);
         if (source_spectrum_snapshot_.extent(0) != 0) {
-            const std::int64_t snapshot_lanes = lane_chunked_
-                ? layout_.source_components
-                : layout_.source_lanes;
+            const std::int64_t snapshot_lanes = graphs_ == 1
+                ? (lane_chunked_ ? layout_.source_components : layout_.source_lanes)
+                : graphs_ * layout_.transform_lanes;
             const std::int64_t snapshot = particle_mesh::detail::checked_product(
                 snapshot_lanes, bins,
                 "POLAR particle-mesh active source spectrum snapshot");
@@ -729,10 +766,10 @@ PolarParticleMeshUsage PolarParticleMeshWorkspaceT<Precision>::usage() const
         }
         if (lane_chunked_) {
             add("density_k", bins, density_k_.extent(0),
-                sizeof(Kokkos::complex<double>), allocation_ids_[18]);
+                sizeof(Kokkos::complex<double>), allocation_ids_[20]);
             if (density_cotangent_.extent(0) != 0) {
                 add("density_cotangent", bins, density_cotangent_.extent(0),
-                    sizeof(Kokkos::complex<double>), allocation_ids_[19]);
+                    sizeof(Kokkos::complex<double>), allocation_ids_[21]);
             }
         }
     }

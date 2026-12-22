@@ -448,12 +448,12 @@ public:
             engine_ = std::make_shared<
                 symmetrix::mace_polar::PolarParticleMeshWorkspaceT<float>>(
                     Kokkos::DefaultExecutionSpace{}, density_max_l, feature_max_l,
-                    spin_channels, receiver_widths, lane_chunked);
+                    spin_channels, receiver_widths, /*graphs=*/1, lane_chunked);
         } else if (precision == k_float64) {
             engine_ = std::make_shared<
                 symmetrix::mace_polar::PolarParticleMeshWorkspaceT<double>>(
                     Kokkos::DefaultExecutionSpace{}, density_max_l, feature_max_l,
-                    spin_channels, receiver_widths, lane_chunked);
+                    spin_channels, receiver_widths, /*graphs=*/1, lane_chunked);
         } else {
             throw std::invalid_argument(
                 "POLAR particle-mesh precision must be 'float32' or 'float64'.");

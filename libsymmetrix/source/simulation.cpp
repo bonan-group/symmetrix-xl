@@ -70,7 +70,7 @@ struct Images {
 } // namespace
 Session::Session(MACEKokkos<float> &evaluator, const std::vector<int> &types,
                  const std::vector<std::int64_t> &offsets, const std::vector<std::int64_t> &ids,
-                 const Snapshot &input, double buffer)
+                 const Snapshot &input, double buffer, bool evaluate_initial)
     : model(evaluator), skin(buffer), systems(ids.size()), nodes(types.size()) {
     if (nodes <= 0 || systems <= 0 || types.size() > 10000000 ||
         offsets.size() != ids.size() + 1 || offsets.front() != 0 || offsets.back() != nodes ||
@@ -105,17 +105,23 @@ Session::Session(MACEKokkos<float> &evaluator, const std::vector<int> &types,
     model.prepare_active_types(types);
     model.prepare_factorized_graph(nodes, types, std::vector<int>(nodes), {}, {});
     model.execution_prepared_geometry_invalid = Int("invalid", 1);
-    geometry(input.at("x"), input.at("cell"));
+    set_geometry(input.at("x"), input.at("cell"));
+    if (evaluate_initial)
+        evaluate();
 }
 Session::~Session() = default;
 
-void Session::geometry(const Values &positions, const Values &cells) {
+void Session::set_geometry(const Values &positions, const Values &cells) {
     auto x = upload(positions, 3 * nodes);
     auto h = upload(cells, 9 * systems);
     state.x = x;
     state.cell = h;
     model.execution_prepared_positions = x;
     model.execution_prepared_batch_cells = h;
+}
+
+void Session::geometry(const Values &positions, const Values &cells) {
+    set_geometry(positions, cells);
     evaluate();
 }
 
@@ -238,7 +244,10 @@ void Session::rebuild() {
     cursor = std::make_unique<Cursor>(model, Values{}, Values{}, Values{});
 }
 
-void Session::evaluate() {
+void Session::evaluate() try {
+    if (failed)
+        throw std::logic_error("Simulation evaluation failed; repack before retrying");
+    evaluated = false;
     rebuild();
     if (cursor->finished())
         cursor->reset();
@@ -266,9 +275,73 @@ void Session::evaluate() {
                     a = c = 0.5 * (a + c);
                 }
         });
+    evaluated = true;
+} catch (...) {
+    // A failed graph preparation or stage may have partially overwritten
+    // state. Retry only through a newly packed session.
+    failed = true;
+    evaluated = false;
+    model.factorized_execution_space.fence();
+    throw;
 }
 
+std::pair<int, int> Session::dlpack_device() const {
+    // DLPack uses the process-local device ordinal and standardized device types.
+#ifdef KOKKOS_ENABLE_CUDA
+    return {2, model.execution_cuda_device_ordinal()};
+#elif defined(KOKKOS_ENABLE_HIP)
+    return {10, model.factorized_execution_space.hip_device()};
+#else
+    return {1, 0};
+#endif
+}
+
+template <typename T>
+void Session::evaluate_positions(const T *positions, T *energies, T *forces) {
+    if (failed)
+        throw std::logic_error("Simulation evaluation failed; repack before retrying");
+    using Space = typename Real::memory_space;
+    using Input = Kokkos::View<const T *, Space, Kokkos::MemoryUnmanaged>;
+    using Output = Kokkos::View<T *, Space, Kokkos::MemoryUnmanaged>;
+    auto ex = model.factorized_execution_space;
+    Input input(positions, 3 * nodes);
+    Output energy(energies, systems), force(forces, 3 * nodes);
+    auto x = state.x;
+    evaluated = false;
+    try {
+        int invalid = 0;
+        Kokkos::parallel_reduce(
+            "import tensor positions", Kokkos::RangePolicy(ex, 0, 3 * nodes),
+            KOKKOS_LAMBDA(int i, int &count) {
+                double value = input(i);
+                x(i) = value;
+                count += !Kokkos::isfinite(value);
+            }, invalid);
+        if (invalid)
+            throw std::invalid_argument("Expected finite tensor positions");
+        evaluate();
+        auto s = state;
+        Kokkos::parallel_for(
+            "export tensor energies", Kokkos::RangePolicy(ex, 0, systems),
+            KOKKOS_LAMBDA(int i) { energy(i) = static_cast<T>(s.energy(i)); });
+        Kokkos::parallel_for(
+            "export tensor forces", Kokkos::RangePolicy(ex, 0, 3 * nodes),
+            KOKKOS_LAMBDA(int i) { force(i) = static_cast<T>(s.force(i)); });
+        // Imported and exported buffers belong to the external tensor producer.
+        // All native accesses must complete before its capsule can be released.
+        ex.fence();
+    } catch (...) {
+        ex.fence();
+        throw;
+    }
+}
+
+template void Session::evaluate_positions<float>(const float *, float *, float *);
+template void Session::evaluate_positions<double>(const double *, double *, double *);
+
 Snapshot Session::snapshot() const {
+    if (!evaluated)
+        throw std::logic_error("No successful simulation evaluation");
     model.factorized_execution_space.fence();
     return {{"x", download(state.x)},
             {"p", download(state.p)},
