@@ -1,53 +1,45 @@
 # Getting Started
 
-Install the Python frontend and the default CPU/OpenMP backend from a source
-checkout:
+## 1. Install Symmetrix-XL
+
+Install the base package (Python frontend and CPU/OpenMP backend on Linux
+x86-64-v3) from PyPI:
 
 ```bash
-git clone --recursive https://github.com/bonan-group/symmetrix-xl.git
-cd symmetrix-xl
-uv venv
-source .venv/bin/activate
-python tools/symmetrix_build.py install --backend cpu --cpu-target native
+python -m pip install symmetrix-xl
+```
+
+To add a published GPU backend matching your visible hardware:
+
+```bash
+symmetrix backend install --arch auto
+```
+
+Verify the installed backends and runtime environment:
+
+```bash
 symmetrix backend list
 symmetrix doctor
 ```
 
-Use `--cpu-target x86-64-v3` for a portable deployment build. The frontend
-loads exactly one backend per process; inspect choices with `symmetrix backend
-list` or select one explicitly with `SYMMETRIX_BACKEND=cpu` before importing a
-calculator.
-
-Run the built-in benchmark on a deterministic, rattled 6x6x6 SrTiO3 supercell
-(1,080 atoms) with the MACE-OMAT-0 medium checkpoint:
+For custom CPU targets, Apple Silicon (Metal), AMD HIP, or native development,
+build from source instead (see {doc}`installation`):
 
 ```bash
-uv pip install mace-torch
-symmetrix bench
+git clone --recursive https://github.com/bonan-group/symmetrix-xl.git
+cd symmetrix-xl
+uv venv && source .venv/bin/activate
+python tools/symmetrix_build.py install --backend cpu --cpu-target native
 ```
 
-The benchmark uses direct execution and the capacity profile, defaults to
-FP32, and reports median `us/atom` and atoms per second. `--model` accepts a
-local checkpoint or extracted JSON path, as well as a name recognized by
-MACE's `mace_mp` downloader. Symmetrix-XL caches a compact extraction restricted
-to the benchmark species and reuses it on subsequent runs. This workload-local
-benchmark cache is not the recommended deployment export; retain the full
-checkpoint species domain as described in {doc}`models`. When the original
-checkpoint and MACE-Torch are available, an untimed reference evaluation also
-validates energy, forces, and stress; JSON-only inputs report an explicit skip.
-Adjust `--dtype`, `--threads`, `--warmups`, and `--repeats` for a qualification run.
-For a large cell, use `--skip-validation` to avoid constructing the separate
-MACE-Torch reference model:
+The frontend loads exactly one backend per process. Inspect choices with
+`symmetrix backend list` or select one explicitly with `SYMMETRIX_BACKEND=cpu`
+before importing `symmetrix`.
 
-```bash
-symmetrix bench --supercell-repeat 20 --skip-validation
-```
+## 2. Evaluate a structure in ASE
 
-Timing is finalized before reference validation begins. If the reference
-calculation runs out of memory, Symmetrix-XL retains and reports the benchmark
-result and marks validation unavailable.
-It fails clearly if the selected direct backend or required JIT artifact is
-not available; it does not fall back to a slower path.
+Convert a MACE checkpoint to compact JSON once (see {doc}`models`), then load
+it with the ASE calculator:
 
 ```python
 from ase.spacegroup import crystal
@@ -60,36 +52,22 @@ atoms = crystal(
     spacegroup=221,
     cellpar=[a, a, a, 90, 90, 90],
 )
-atoms.calc = Symmetrix("srtio3-mace.json")
+atoms.calc = Symmetrix("srtio3-mace.json")  # FP32 whole-module default
 print(atoms.get_potential_energy())
+print(atoms.get_forces())
+print(atoms.get_stress())
 ```
 
-This is the first-class path: FP32, `direct`, and capacity-aware plan selection
-are the defaults. Two-interaction models require an admitted contract and a
-usable FP32 host or device JIT artifact; prepare one as shown in
-{doc}`execution`. Admitted single-layer models use built-in direct execution.
-They do not need an R1 artifact, although capacity planning may specialize
-their M0/R0 operators.
-Request `dtype="float64"` explicitly for high-precision evaluation and prepare
-the matching FP64 artifact when specialization is required. mace-torch is the
-reference implementation and comparison path.
+By default, `Symmetrix` uses FP32, `execution_pipeline="whole-module"`,
+`streamed_edges="direct"`, and capacity-aware plan selection. Pass
+`dtype="float64"` when higher precision is required. `mace-torch` is the
+reference implementation; Symmetrix-XL fails clearly if a required artifact or
+contract is missing rather than silently falling back to a slower path.
 
-See {doc}`models` to create `srtio3-mace.json`, {doc}`execution` for direct plans
-and capacity, and {doc}`backends` for CUDA/HIP installation.
+## 3. Opt in to staged execution
 
-
-## Opt in to staged execution in ASE
-
-Use an exported compact `srtio3-mace.json` that admits staged execution. To
-warm the host cache before running ASE, use:
-
-```bash
-export SYMMETRIX_BACKEND=cpu
-export SYMMETRIX_JIT_CACHE="$HOME/.cache/symmetrix/execution-jit"
-symmetrix prepare srtio3-mace.json --stages --backend host --precision float32
-```
-
-Then evaluate with ASE. This example uses a periodic one-cell SrTiO3 structure.
+For the staged pipeline used in the v0.3.0 throughput benchmarks, pass
+`execution_pipeline="staged"`:
 
 ```python
 from ase.spacegroup import crystal
@@ -102,7 +80,9 @@ atoms = crystal(
     cellpar=[3.905, 3.905, 3.905, 90, 90, 90],
 )
 calc = Symmetrix(
-    "srtio3-mace.json", dtype="float32", execution_pipeline="staged"
+    "srtio3-mace.json",
+    dtype="float32",
+    execution_pipeline="staged",
 )
 atoms.calc = calc
 print(atoms.get_potential_energy(), atoms.get_forces())
@@ -110,15 +90,58 @@ print(calc.execution_pipeline, calc.staged_mechanism, calc.staged_target)
 print(calc.staged_recipe, calc.staged_stage_variants)
 ```
 
-The cache warm-up is optional when the selected policy permits compilation on
-a miss. Keep the model, precision, and target consistent between preparation
-and evaluation. For CUDA or HIP, select the installed backend before starting
-Python. The staged target follows the loaded device on implemented routes.
-See {doc}`/reference/cli` for precision and cache options, and
-{doc}`/reference/execution_support_matrix` for family and target qualification.
+Optionally warm the stage cache before running ASE:
 
-For independent structures with a standard staged MH0 model, use
-`calc.evaluate_batch([atoms, atoms.copy()])`. For repeated trajectory batches,
-use `symmetrix.JoinedBatchEvaluator`. See
-{doc}`/reference/python_api` for admitted batch routes, properties, and
-per-trajectory source tokens. For the staged LAMMPS setup, see {doc}`lammps`.
+```bash
+export SYMMETRIX_BACKEND=cpu
+export SYMMETRIX_JIT_CACHE="$HOME/.cache/symmetrix/execution-jit"
+symmetrix prepare srtio3-mace.json --stages --backend host --precision float32
+```
+
+Cache warm-up is optional when compilation on miss is permitted. Keep the
+model, precision, and target consistent between preparation and evaluation. On
+CUDA or HIP, select the installed backend before starting Python; the staged
+target follows the loaded device on supported routes.
+
+## 4. Evaluate multiple structures in a batch
+
+`calc.evaluate_batch([atoms, atoms.copy()])` evaluates multiple independent
+structures across all five model families (`MACE`, `MACE_Nonlinear`,
+`MACEField`, `MACELES`, and `MACE_Polar`) on admitted whole-module and staged
+routes. For repeated trajectory batches, use `symmetrix.JoinedBatchEvaluator`.
+Follow {doc}`batch_evaluation` for repeated evaluation and NVE trajectories,
+or {doc}`batch_relaxation` to relax your own ASE structures with TorchSim
+or AtomBatch. See {doc}`/reference/python_api` for per-family restrictions.
+
+## 5. Run the built-in benchmark
+
+`symmetrix bench` times a deterministic, rattled 6×6×6 SrTiO₃ supercell (1,080
+atoms) with MACE-OMAT-0 medium using whole-module direct execution (FP32,
+capacity profile) and reports median `us/atom` and atoms/s:
+
+```bash
+python -m pip install "symmetrix-xl[mace]"
+symmetrix bench
+```
+
+`--model` accepts a local checkpoint, an extracted JSON path, or a `mace_mp`
+model name. When both the original checkpoint and `mace-torch` are available,
+an untimed reference evaluation validates energy, forces, and stress after
+timing completes (JSON-only inputs skip validation). For large cells, pass
+`--skip-validation` to avoid building the reference model:
+
+```bash
+symmetrix bench --supercell-repeat 20 --skip-validation
+```
+
+Adjust `--dtype`, `--threads`, `--warmups`, and `--repeats` as needed. Note
+that `symmetrix bench` caches a species-restricted benchmark extraction; for
+production deployments, export full-domain JSON as described in {doc}`models`.
+
+## Next steps
+
+- {doc}`models`: model families, checkpoint export, multi-head models, and alchemical mixing
+- {doc}`execution`: whole-module vs. staged execution, tiling, JIT cache, and fine-tuning
+- {doc}`dispersion_corrections`: native D2, D3, and FourierD3 dispersion
+- {doc}`backends` and {doc}`metal`: CUDA, HIP, and Apple Metal setup
+- {doc}`lammps`: LAMMPS `pair_symmetrix` integration

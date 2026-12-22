@@ -80,7 +80,7 @@ def test_staged_mh1_batch_admission(matrix):
     batch = matrix.render_matrix().split("## Multi-structure batch evaluation")[1]
     batch = batch.split("\n## ")[0]
     assert "`mh1-bundle`" in batch
-    assert 'mh1_pipeline_walk="native"' in batch
+    assert 'execution_staged={"pipeline_walk": "native"}' in batch
     assert "alchemical batches" in batch
     assert "one selected prediction head" in batch
     assert "`ElementMixture`" in batch
@@ -281,6 +281,17 @@ def test_polar_lammps_rows_distinguish_mpi_and_single_rank(matrix):
     )
     assert capabilities["stress"].status == "qualified"
     assert "exact-zero isolated stress" in capabilities["stress"].scope
+    assert (
+        "Distributed Polar LAMMPS requires explicit PME"
+        in capabilities["stress"].limits
+    )
+
+
+def test_staged_training_documents_combined_direction_and_execution_space(matrix):
+    training = matrix.render_matrix().split("## Staged MH-0 fine-tuning")[1]
+    training = training.split("\n## ")[0]
+    assert "one fixed-graph central-difference pair" in training
+    assert "optimizer updates run in the evaluator's Kokkos execution space" in training
 
 
 def test_generated_matrix_documents_runtime_jit_and_standalone_prebuild(matrix):

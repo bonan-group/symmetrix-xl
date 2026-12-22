@@ -1,14 +1,28 @@
 # Contributing
 
-Read the repository root `AGENTS.md` and the nearest directory-local
-`AGENTS.md` before editing. Use {doc}`build_and_test` for the canonical
-worktree-development and isolated-qualification routes: editable installation
-with the shared CPU build for ordinary development, and the maintained build
-frontend in a fresh task environment for qualification or release evidence.
+Open an issue before starting a large behavioral or API change so its scope and
+backend impact can be agreed first. Clone with `git clone --recursive`, then
+read the repository root `AGENTS.md` and the nearest directory-local
+`AGENTS.md` before editing.
 
-For documentation, select `./symmetrix[test,docs]` in the canonical editable
-install command from {doc}`build_and_test`; do not run a second unfingerprinted
-package reinstall. Then render with warnings as errors:
+## Development and testing workflow
+
+Use {doc}`build_and_test` for the canonical worktree-development and
+isolated-qualification routes: editable installation with the shared CPU build
+for ordinary development, and `python tools/symmetrix_build.py install` in a
+fresh task environment for qualification or release evidence. Run
+`python tools/symmetrix_build.py verify` before citing test or benchmark
+results.
+
+Run focused tests first, then the applicable full suite and
+`uvx pre-commit run --all-files`.
+
+## Documentation workflow
+
+To build documentation locally, install `./symmetrix[test,docs]` in the
+canonical editable install command from {doc}`build_and_test` (or use the
+`uvx` Sphinx invocation documented in `docs/AGENTS.md`), then render with
+warnings as errors:
 
 ```bash
 make -C docs html
@@ -29,7 +43,7 @@ truth. Changes to an execution or installation contract must update
 implementation and documentation together; adding a model family follows
 {doc}`adding_a_family`.
 
-Run focused tests first, then the applicable suite and pre-commit as specified
-by the root and nearest local guidance. Keep README files as human-facing
-prose and directory-local `AGENTS.md` files as enforcement plus links; update
-both sides of a moved workflow rather than leaving competing instructions.
+## Licensing
+
+Contributions are licensed under the license governing the modified files:
+MIT for the main project and GPLv2 for `pair_symmetrix`.

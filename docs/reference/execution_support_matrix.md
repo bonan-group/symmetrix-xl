@@ -52,7 +52,7 @@ editing this block.
 | `MACE_Polar` (polar-mace) | `reference` | qualified | the artifact-free portable MH-1 backbone and native polar program | CPU and CUDA runtime-qualified; HIP gfx1151 is runtime-qualified from source builds only; other HIP architectures remain unqualified |
 | `MACE_Polar` (polar-mace) | `portable` | qualified | the layer-local MH-1 fast path and the long-range kind group's portable nodes | independent per-layer UVU widths; supported keep-last layouts only |
 | `MACE_Polar` (polar-mace) | `generated` | qualified | the generated MH-1 backbone subprogram with retained outputs and external product seeds | a prepared artifact and a recognized keep-last schedule are required; CPU and CUDA are runtime-qualified, while HIP gfx1151 is runtime-qualified from source builds only; other HIP architectures remain unqualified |
-| `MACE_Polar` (polar-mace) | `stress` | qualified | released M FP32/FP64 EFS: exact-zero isolated stress and composed periodic stress | CPU and CUDA sm120; HIP gfx1151 source-build/runtime evidence covers Polar S/M/L FP32/FP64 direct molecule, slab, and bulk energy/forces/stress; HIP wheels, other HIP architectures, multi-GPU/distributed execution, PME publication, and distributed Polar LAMMPS are excluded |
+| `MACE_Polar` (polar-mace) | `stress` | qualified | released M FP32/FP64 EFS: exact-zero isolated stress and composed periodic stress | CPU and CUDA sm120; HIP gfx1151 source-build/runtime evidence covers Polar S/M/L FP32/FP64 direct molecule, slab, and bulk energy/forces/stress; this HIP qualification excludes wheels, other HIP architectures, distributed execution and PME. Distributed Polar LAMMPS requires explicit PME on OpenMP or CUDA with an FFT provider |
 | `MACE_Polar` (polar-mace) | `field` | qualified | a program property | declared when the model's compiled program carries the external-field projection node |
 | `MACE_Polar` (polar-mace) | `parameter_gradients` | unsupported | - | not implemented for this family |
 | `MACE_Polar` (polar-mace) | `host_artifact` | qualified | every build | none |
@@ -62,7 +62,7 @@ editing this block.
 
 `Symmetrix.evaluate_batch(structures, properties=("energy", "forces"))` and `JoinedBatchEvaluator(calculator, *, native_atoms=None, neighbor_cache_size=64)` evaluate a sequence of `ase.Atoms` as one joined, disconnected neighbor graph and return one `dict` per input structure, index-aligned with the input sequence -- that is the ordering guarantee. Each dict carries `energy` (the FP64 sum of that structure's node energies), `free_energy` (the same float), `energies` (per-atom, shape `(n,)`), and `forces` (shape `(n, 3)`); `stress` (ASE Voigt 6) is present only when `"stress"` is requested. Unrequested keys are absent. The whole-module direct route serves `MACE` (MH-0), `MACE_Nonlinear` (MH-1), `MACEField`, `MACELES`, and `MACE_Polar`. Staged execution uses the MH-0 foundation cursor (`foundation-cursor` for `MACE` and `MACEField`), the in-evaluator MH-0 bundle (`foundation-in-evaluator` for `MACELES`), or the MH-1 bundle (`mh1-bundle` for `MACE_Nonlinear` and `MACE_Polar`). `MACEField` batches share the calculator's electric field and publish `node_energy` plus per-structure `polarization` when requested; `MACELES` publishes `les_energy`, `mace_les_energy`, and `latent_charges` with per-segment monopole evaluation; `MACE_Polar` shares one joined backbone pass across structures while allowing per-structure `total_charge`, `total_spin`, `fermi_level`, and `electric_field` and publishing `dipole` when requested. Admission requires the evaluator's batch surfaces and the requested precision on the selected target. There is no backend fallback.
 
-Staged MH-1 requires an untiled native walk (`mh1_pipeline_walk="native"`) and host-built neighbor lists (`SYMMETRIX_NEIGHBOR_BACKEND=automatic` or `host`). One retained cursor evaluates the joined graph in `float32` or `float64` where admitted. Each structure keeps its own periodic images, cell and stress normalization.
+Staged MH-1 requires an untiled native walk (`execution_staged={"pipeline_walk": "native"}`) and host-built neighbor lists (`SYMMETRIX_NEIGHBOR_BACKEND=automatic` or `host`). One retained cursor evaluates the joined graph in `float32` or `float64` where admitted. Each structure keeps its own periodic images, cell and stress normalization.
 
 Two-layer standard `MACE` also supports alchemical batches on both routes with one selected prediction head. `ElementMixture` resolves the reference element independently in each structure. `AlchemicalConfig` shares site indices across equal-size structures. The joined graph retains zero-weight copies across updates and reduces energies and forces to physical atoms.
 
@@ -121,7 +121,7 @@ Execution observers are admitted on the staged MH-0 `MACE` and `MACEField` route
 
 ## Staged MH-0 fine-tuning
 
-`DirectMACEEnergyTrainer` uses the staged two-layer ordinary compact MACE walk with full retention on CPU and CUDA `sm_120` in FP64 or FP32. It trains readouts or the `easily-trainable-v1` subset in the coupled product basis. Energy gradients use retained adjoints. Force and periodic stress losses use separate fixed-graph directional differences. Parameter reductions and optimizer updates run on the host. Single-layer, residual-first, field, LES, MH-1 and Polar training are unsupported.
+`DirectMACEEnergyTrainer` uses the staged two-layer ordinary compact MACE walk with full retention on CPU and CUDA `sm_120` in FP64 or FP32. It trains readouts or the `easily-trainable-v1` subset in the coupled product basis. Energy gradients use retained adjoints. Joint force and periodic stress losses combine both directions in one fixed-graph central-difference pair. Gradient accumulation and optimizer updates run in the evaluator's Kokkos execution space. Single-layer, residual-first, field, LES, MH-1 and Polar training are unsupported.
 
 ## Staged parameter gradients
 
@@ -159,28 +159,35 @@ Current pair keywords: `execution_stage_pipeline staged|whole-module`, `executio
 <!-- END GENERATED EXECUTION SUPPORT MATRIX -->
 
 Runtime JIT is the primary staged lifecycle. Two-interaction MH0 renders nine
-stage sources, admitted one-interaction standard MACE renders five, and MH1
-renders seventeen; each is looked up independently by its semantic source
-key. Cold preparation compiles the missing stages at up to four concurrent
+stage sources and admitted one-interaction standard MACE renders five.
+MH-1 backbones render 9, 17, or 25 stages for one, two, or three interactions
+respectively, including Polar S, M, and L. Each stage is looked up independently
+by its semantic source key. Cold preparation compiles the missing stages at up to four concurrent
 workers by default, while warm preparation reuses validated user-cache or
 installed-package entries without compiling. `stage_jobs=1` selects sequential
 compilation, and the worker count is never an identity input. An optional
-standalone `symmetrix-build stage-package` run uses the same native resolver,
-scheduler, and loader after the native build; there is no CMake stage-prebuild
-target and no bundle manifest or request-keyed transport. Installed stage
-packages carry only artifacts and per-stage manifests and are read-only:
-compilation writes only to the user stage cache.
+standalone `python tools/symmetrix_build.py stage-package` run uses the same
+native resolver, scheduler, and loader after the native build; there is no
+CMake stage-prebuild target and no bundle manifest or request-keyed transport.
+Installed stage packages carry only artifacts and per-stage manifests and are
+read-only: compilation writes only to the user stage cache.
 
 The staged route does not replace the retained defaults. Without an explicit
 staged request, MACE-MH-1 executes the whole-module plugin and MH0 executes
 the native monolith direct route. On LAMMPS, host CPU, CUDA, and HIP builds
-implement staged MH0 and MH1 with numerical parity over repeated steps;
-development and qualification happen on `sm_120`, `sm_80`, and `gfx1151`
-(recorded evidence, not an admission list), while any other CUDA or HIP
-architecture derives its stage target from the loaded device and surfaces any
-build or run failure with no host, whole-module, or other-device fallback. The
-staged qualification covers single-rank
-execution; multi-rank device domain decomposition remains outside it.
+implement staged MH0, MH1, and `MACE_Polar` (S, M, and L) with numerical parity
+over repeated steps; development and qualification happen on `sm_120`, `sm_80`,
+and `gfx1151` (recorded evidence, not an admission list), while any other CUDA
+or HIP architecture derives its stage target from the loaded device and
+surfaces any build or run failure with no host, whole-module, or other-device
+fallback. MH-1 ranks exchange hidden features and their adjoints. Distributed
+Polar also requires explicit PME on a fully periodic system. See the generated
+*LAMMPS staged execution* table above for transport and backend coverage.
+
+For MH-0, the table records single- and two-rank qualification, including
+two-rank CUDA `sm_120` on `2x1x1` with `use_tiled_execution yes`. Host CPU
+staged MPI additionally passes four-rank grids (`2x2x1`) in the distributed
+qualification suite.
 
 Alchemical weights are carried by the MH0 staged packet itself
 (`foundation-pipeline/8`): `edge_weights` and `node_weights` are nullable
@@ -221,38 +228,28 @@ as `neighbor_skin`.
 
 ### FP64 staged MH0
 
-The standard two-layer `MACE` FP64 staged contract is served on the host
-and CUDA `sm_120` targets as an availability route: the scalar-typed
-`foundation-pipeline/8` packet ABI, the precision-carrying stage key, and
-the double renderer spelling make staged match whole-module
-`MACEKokkos<double>` within `rtol` 1e-9 / `atol` 1e-10, with no
+One- and two-layer standard `MACE` FP64 staged contracts are served on host
+and CUDA `sm_<arch>` targets (`sm_120` is the qualified reference) as an
+availability route: the scalar-typed `foundation-pipeline/8` packet ABI, the
+precision-carrying stage key, and the double renderer spelling match
+whole-module `MACEKokkos<double>` within `rtol=1e-9` / `atol=1e-10`, with no
 performance claim. On a device target the FP64 R1 reverse default is
-precision-aware: the declared `baseline` body (edge tile 64) is the
-default at scalar size 8, because the promoted `packed_edge` tile of 128
-edges needs 63,488 static shared bytes at double scalars and exceeds the
-48 KiB CUDA static shared window; scalar size 4, the host table, and an
-explicit variant request are unchanged. FP64 staged on the HIP device
-targets, on the `MACEField` and `MACELES` families, and on the
-single-layer `MACE` route still refuses by name before any compile;
-retained non-staged MACELES FP64 remains supported. Serving those staged
-routes needs renderer, loader, native execution, and
-numerical-qualification work beyond this contract.
+precision-aware: the declared `baseline` body (edge tile 64) is the default at
+scalar size 8 because the promoted `packed_edge` tile of 128 edges needs
+63,488 static shared bytes at double scalars and exceeds the 48 KiB CUDA
+static shared window; scalar size 4, the host table, and an explicit variant
+request are unchanged. FP64 staged on HIP device targets and on `MACEField`
+and `MACELES` refuses by name before any compile; retained whole-module
+`MACELES` FP64 remains supported.
 
 ### MH0 staged R1 compact-radial grid (experimental)
 
-Ordinary compact-MH0 extraction keeps R0=R1=256 and
+Ordinary compact-MH0 extraction keeps `R0=R1=256` and
 `spline_grid_min=1e-12`; the retained direct and whole-module routes are
-unchanged. An explicit export may declare R0=256 with R1=1024 and
+unchanged. An explicit export may declare `R0=256` with `R1=1024` and
 `spline_grid_min=0.5`, and the runtime materializes independent
-per-interaction tables. The best measured experimental staged recipe is all
-R0/R1 `upstream_v03` stage variants under `v3_segmented_fp32`: nine loaded
-stages, +9 launches per evaluation, zero fallback, and no graph replay. On the
-5000-atom SrTiO3 `X0-Staged-SM120 / T-NativeCompute` comparison it measured
-0.7601727732 us/atom against 0.7193628699 us/atom for fresh upstream v0.3.0
-(ratio 1.0567306), which misses the 1.05 default-promotion gate. A mixed arm
-with reverse `packed_edge` was slower at 0.7623688318 us/atom (ratio
-1.0597836). The grid and stage recipe are therefore experimental rather than a
-qualified default; staged MH0 remains an explicit opt-in.
+per-interaction tables. Experimental staged `upstream_v03` recipes on this
+grid remain opt-in rather than a default promotion.
 
 For MACE Polar, `direct` selects the generated or portable backbone
 implementation. They do not select electrostatic boundary conditions.
@@ -260,9 +257,8 @@ The independent runtime request `polar_electrostatics` defaults to `auto`,
 which chooses real space for an all-FFF single system. Periodic inputs use
 direct reciprocal space unless the backend, FFT provider, multipole order,
 and fully periodic system size admit automatic PME selection. This runtime
-choice is not serialized in the model JSON. PME implementation and automatic
-selection exist, but PME remains outside the qualified public release contract;
-the strict periodic frozen-oracle configuration explicitly selects
+choice is independent of the model JSON. PME requires an FFT provider on
+OpenMP or CUDA. The strict periodic frozen-oracle configuration selects
 `direct_reciprocal`. The separate LAMMPS domain-decomposition route
 requires `mpi_message_passing` and `polar_electrostatics pme`.
 
@@ -300,13 +296,12 @@ a second implementation. mace-torch is the reference implementation.
 
 MACE_Nonlinear device plugins retain capacity for two interaction slots.
 The generated Polar-S specialization admits one active interaction for its
-validated scalar-only retained product and linear energy readout. Focused
-CPU and CUDA sm120 FP32/FP64 checks passed before final integration; final
-combined-source release qualification remains pending, and the generated
-table above retains the earlier released-M qualification boundary. The
+validated scalar-only retained product and linear energy readout. The
 count-agnostic composed ABI-v7 host plugin does not imply support for arbitrary
-interaction counts on devices. MACE_Nonlinear execution on HIP and released
-Polar-L remain unqualified.
+interaction counts on devices. On HIP, `MACE_Nonlinear` staged execution is
+qualified on `gfx1151` (FP32 and FP64 with legacy L0, see the generated table
+above); whole-module `MACE_Nonlinear` device plugins on HIP and released
+Polar-L remain outside the qualified release boundary.
 
 Periodic stress derivatives are reduced, symmetrized, and volume-scaled on the
 execution device. CUDA transfers only the final nine-double tensor, and a
@@ -337,12 +332,15 @@ benchmark reports provide the evidence for a specific backend and workload.
 
 `execution_profile="capacity"` and `"speed"` select resource objectives inside
 the direct algorithm. `use_tiled_execution=True` separately permits bounded
-tiled workspace for qualified ordinary MH0 standard MACE models on CUDA in
-FP32 and FP64; under `execution_pipeline="staged"` the same opt-in (or
-`execution_staged={"tile_mode": "tile-v3"}`) is the explicit request for the
-staged tiled plan `foundation-pipeline-v3-tiled`, served on host and device
-backends for one- and two-layer field-free standard MACE with full retention
-(see *Explicit staged preparation*). Passing
+tiled workspace for qualified ordinary MH0 standard MACE models on CUDA and HIP
+in FP32 and FP64 (whole-module); under `execution_pipeline="staged"` the same
+opt-in (or `execution_staged={"tile_mode": "tile-v3"}`) selects
+`foundation-pipeline-v3-tiled` on host and device backends for one- and
+two-layer field-free standard `MACE` (including two-layer alchemical in FP32
+and FP64) with full retention, as well as node tiling (`tile_mode="tiled"`) for
+staged `MACE_Nonlinear` and Polar S, M, and L (see the generated *Explicit
+staged preparation* section above). `MACEField` and `MACELES` do not support
+`tile-v3` fixed-workspace plans. Passing
 `execution_staged={"tile_mode": "tile-v4"}` under `execution_pipeline="staged"`
 selects memory-bounded spatial-tile streaming (`foundation-pipeline-v4-tiled`
 for 1L/2L `MACE`, 2L `MACEField` with in-tile response differences, 2L

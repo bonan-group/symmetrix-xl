@@ -6,20 +6,25 @@ particular CPU/GPU backend installed.
 
 ## Frontend and Backend Selection
 
-`symmetrix.available_backends()` returns installed backend descriptors without
-loading their native extensions or probing whether their target devices are
-available. Use `symmetrix backend list` for a usability inventory.
-`symmetrix.load_backend(request=None)` loads the automatic or named backend and
-permanently selects it for the process. `symmetrix.selected_backend()` exposes
-the resolved descriptor after selection.
+- `symmetrix.available_backends()` — returns installed backend descriptors
+  without loading native extensions or probing device availability. Use
+  `symmetrix backend list` for a usability inventory.
+- `symmetrix.load_backend(request=None)` — loads the automatic or named
+  backend and permanently binds it for the process.
+- `symmetrix.selected_backend()` — returns the bound backend descriptor after
+  selection.
+- `symmetrix.BackendError` — exception raised when backend selection, loading,
+  or switching fails.
 
-Select a backend before loading a calculator or native symbol.
+Select a backend before loading a calculator or importing any native symbol
+re-exported from `symmetrix` (such as `MACEKokkos`, `MACEKokkosFloat`,
+`MACENonlinearKokkos`, `CubicSpline*`, `E3Linear*`, `ZBL*`, or `sph_harm*`).
 
 ## Symmetrix
 
 ```python
 Symmetrix(
-    model_file, dtype="float32",
+    model_file, dtype="float32", *,
     streamed_edges="direct", execution_profile="capacity",
     execution_pipeline="whole-module",
     execution_staged=None,
@@ -29,226 +34,90 @@ Symmetrix(
     edge_geometry_policy="cartesian-f64-v1",
     neighbor_skin=0.5, joined_neighbor_skin=None,
     head=None, alchemical=None,
-    polar_electrostatics="auto", total_charge=None, total_spin=None,
-    fermi_level=None, electric_field=None,
+    polar_electrostatics="auto", polar_pme_mesh=(64, 64, 64),
+    polar_pme_order=6, total_charge=None, total_spin=None,
+    fermi_level=None,
     les_electrostatics="auto", les_pme_mesh=None, les_pme_order=6,
     corrections=None,
     dispersion=False, dispersion_damping="bj", dispersion_xc="pbe",
     dispersion_cutoff=None, dispersion_device=None, metal=False,
-    **ase_kwargs,
+    **ase_kwargs,  # also accepts electric_field for MACEField / MACE_Polar
 )
 ```
 
-`execution_staged` is the staged configuration surface: one mapping keyed by the
-option names the model's family entry declares, and `None` (the default)
-resolves every option to that declaration's default. The prefixed
-`execution_mh0_*`, `execution_mh1_*`, `execution_deterministic`, and
-`mh1_pipeline_walk` keywords that configured staged execution before it remain
-as deprecated aliases; *Staged options* below lists the canonical keys per
-family and the replacement and retirement of every alias.
+`Symmetrix` is an ASE calculator supporting standard MACE (MH-0), MACEField,
+MACELES, MACE-MH-1 (`MACE_Nonlinear`), and MACE-POLAR-1 (`MACE_Polar`).
+Ordinary models expose `energy`, `free_energy`, `energies`, `forces`, and
+`stress`; `MACEField` additionally exposes `polarization`, `becs`, and
+`polarizability`; `MACELES` adds `les_energy`, `mace_les_energy`, and
+`latent_charges`; and `MACE_Polar` adds `dipole`. Every argument after `dtype`
+is keyword-only (the retired third positional argument and `use_kokkos` keyword
+are rejected explicitly). Model family resolution and evaluator dispatch are
+driven by `symmetrix.family_registry` (`mace_family.py`,
+`mace_nonlinear_family.py`, `mace_polar_family.py`).
 
-`Symmetrix` is an ASE calculator. `dtype` defaults to `"float32"` and also
-accepts `"float64"`. Select float64 explicitly for high-precision calculations.
-`streamed_edges` accepts the routing `direct` (default), the temporary
-compatibility request `auto`, and the compatibility aliases `factorized` and
-`direct_streamed`. Every documented spelling resolves through one declared
-vocabulary, so the accepted spellings have a single source. In the Python frontend the compatibility
-aliases preserve the former throughput behavior by changing an
-otherwise-`capacity` request to the `speed` profile. Use literal `direct` for
-capacity behavior. The removed `receiver_factorized` selector is rejected.
+### Core parameters
 
-`direct` runs the prepared plan against a contract-bound generated (T3)
-artifact and fails at graph preparation when none is qualified. It is the only
-routing; mace-torch is the reference implementation and the comparison path,
-and the removed spellings raise with that guidance. The third positional
-argument of `Symmetrix` and the `use_kokkos` keyword are retired and rejected
-explicitly.
+| Parameter | Default | Description |
+|---|---|---|
+| `model_file` | required | Path to a compact Symmetrix-XL JSON model (or checkpoint when converter dependencies are installed). |
+| `dtype` | `"float32"` | `"float32"` or `"float64"`. JIT artifacts are precision-specific. |
+| `execution_pipeline` | `"whole-module"` | `"whole-module"` (native monolith/plugin default) or `"staged"` (per-stage artifacts). Falls back to `SYMMETRIX_EXECUTION_PIPELINE` when omitted. |
+| `execution_staged` | `None` | Family-specific staged option mapping (see *Staged options* below). Replaces deprecated `execution_mh0_*`, `execution_mh1_*`, `execution_deterministic`, and `mh1_pipeline_walk` keywords. |
+| `streamed_edges` | `"direct"` | `"direct"` (default), `"auto"`, or throughput aliases `"factorized"` / `"direct_streamed"` (which shift default `capacity` to `speed`). Retired `receiver_factorized` and `use_kokkos` are rejected. |
+| `execution_profile` | `"capacity"` | `"capacity"` (memory-aware plan selection) or `"speed"` (retained throughput plan). Legacy `low_memory=True\|False` maps to `capacity\|speed`. |
+| `use_tiled_execution` | `False` | Enables bounded tiled workspace plans where supported (whole-module CUDA/HIP MH-0, staged host/CUDA MH-0 `foundation-pipeline-v3-tiled`, and staged MH-1 node tiling). |
+| `neighbor_skin` / `joined_neighbor_skin` | `0.5` / `None` | Neighbor-list Verlet skin in Å (`joined_neighbor_skin` defaults to `>= 1.0` Å for source-keyed batches and must be `>= neighbor_skin`). |
+| `head` | `None` | Prediction head name for multi-head models (defaults to the JSON's declared default head). |
+| `alchemical` | `None` | `dict`, `ElementMixture`, or `AlchemicalConfig` for training-free alchemical message mixing. |
+| `corrections` | `None` | Sequence of native dispersion correction objects (`D2Correction`, `D3Correction`, `FourierD3Correction`). |
+| `metal` | `False` | Enables Apple Silicon Metal GPU stages (FP32 whole-module two-layer standard MACE only). |
 
-Both frontends prepare the artifact a `direct` request executes through from
-the family's declared adapter for the target the build binds, and both read the
-family's declared evaluator surface rather than probing the evaluator. A
-preparation that cannot produce a qualified
-artifact fails there — before any evaluator is constructed — and reports the
-same four-way diagnostic (empty cache with a working compiler, no compiler, a
-missing prebuilt artifact, or a cached artifact rejected as stale) for every
-family.
+`direct` is the only retained routing and requires a contract-bound artifact
+for two-interaction models (admitted single-layer models have no R1 stage and
+use built-in direct execution with optional M0/R0 operator modules). Missing or
+stale artifacts fail closed with a four-way diagnostic (empty cache with
+working compiler, no compiler, missing prebuilt artifact, or stale cached
+artifact) rather than falling back to a slower algorithm. `mace-torch` is the
+reference implementation. `jit` is deprecated and ignored;
+`SYMMETRIX_JIT_POLICY` controls specialization policy.
 
-Both frontends resolve the model family and its native evaluator class through
-the declared family registry
-(`symmetrix/source/symmetrix/family_registry.py`) instead of branching on the
-model type or architecture string. Each family declares one entry beside its
-own modules — `mace_family.py` for the compact models and their field variant,
-`mace_nonlinear_family.py` for the nonlinear models, `mace_polar_family.py` for
-the polarisable long-range models — and that entry owns the family's detection
-keys, evaluator variants per
-precision and execution space, contract route, its schema, extractor,
-generator, and artifact-adapter declarations, and the evaluator surface each
-execution mode reads. The execution-mode vocabulary is not an entry's: the two
-compact families share `family_registry.COMPACT_MODE_VOCABULARY`, declared
-beside the entry data model the declarations are written against and read by
-the calculator as `_MODE_VOCABULARY`. A mode that
-needs a prepared-path method the evaluator does not provide fails naming the
-family, the capability, and the method; no request silently resolves to a
-slower path.
-`execution_profile` is `capacity` (default) or `speed`;
-the compatibility `low_memory=True` and `low_memory=False` spellings map to
-those profiles.
+### Staged execution
 
-`execution_pipeline` is `"whole-module"` (default) or `"staged"` and selects
-the evaluation mode for every family. `SYMMETRIX_EXECUTION_PIPELINE` supplies
-the value only when the argument is omitted; an explicit argument wins over the
-environment, which wins over the default. `execution_mh1_pipeline`,
-`SYMMETRIX_MH1_EXECUTION_PIPELINE`, and the value `"bundle"` are removed with
-no alias. Staged is dispatched per family through the mechanism that family
-already implements: `MACE` (two- and one-layer) and a two-layer `MACEField`
-use the foundation cursor; `MACELES` installs the foundation bundle in the
-evaluator and keeps its LES terms native; `MACE_Nonlinear` uses the MH1 stage
-set, and `MACE_Polar` mounts that same stage set (`polar-mh1-backbone-bundle`,
-one to three interactions): the staged target follows the loaded device, so a
-polar staged request runs on host, CUDA, and the qualified HIP gfx targets, and
-a HIP architecture outside the qualified set is refused by name, with no
-whole-module fallback. A one-layer `MACEField` is refused too (no single-layer
-field coupling). Foundation families default to `dtype="float32"`; one- and two-layer
-standard `MACE` serves `dtype="float64"` on the host and CUDA
-`sm_120` targets as an availability route (energy, forces, and stress match
-whole-module `dtype="float64"` — `MACEKokkos<double>` — within `rtol`
-1e-9, `atol` 1e-10 on the default shape and the default-profile width grid;
-no performance claim), while an FP64 request on HIP, `MACEField` or
-`MACELES` refuses by name. Two-layer `MACE` (FP32 and FP64, untiled and
-tiled `foundation-pipeline-v3-tiled`) and two-layer `MACEField` (FP32,
-untiled, v4 `pre_linear_up` basis) models with `alchemical=` run on the
-staged route and publish the family's reduced physical-atom keys (`energy`,
-`free_energy`, `energies`, `forces`, `stress`, and for `MACEField`
-`node_energy` with reduced virtual `E0s`, `polarization`, `becs`, and
-`polarizability`).
-`joined_neighbor_skin` is admitted at any value at least `neighbor_skin`, and
-the multi-structure batch surface below serves staged MH-0 `MACE` and MH-1
-`MACE_Nonlinear`.
-On the foundation-cursor families (`MACE` and `MACEField`),
-`Symmetrix(model, execution_pipeline="staged", streamed_edges="direct",
-execution_profile="capacity", use_tiled_execution=True)` is the explicit
-request for the staged tiled plan `foundation-pipeline-v3-tiled` (the
-`_debug_execution_plan` spelling of that id translates to the same
-request), served on host and device backends for one- and two-layer field-free
-standard `MACE` (including two-layer `alchemical=` in FP32 and FP64 on host
-and CUDA `sm_120`) with the MH-0 state policy pinned to `full-retention-v1`.
-It is refused by name for field
-coupling, `MACELES`, single-layer alchemical, `MACE_Nonlinear`, `MACE_Polar`,
-and any model that is not one- or
-two-layer field-free standard `MACE`; for execution parameter gradients,
-a bound execution observer, adjoint reuse (an explicit reuse policy also
-fails `foundation-pipeline-v3-tiled requires full-retention-v1`), a tile
-size other than the evaluator's `single_layer_workspace_receiver_limit`,
-and `execution_staged={"deterministic": True}`. A three-interaction model is refused by
-the model-level validation's interaction count before the request's family
-gate. Its graph-preparation byte admission requires the tiled plan's
-workspace bound plus the fixed model tables, not the untiled plan's bytes;
-on a host neighbour graph, whose cursor receives explicit `xyz`/`radii`,
-it also counts the cursor's geometry staging at the listed edge extent
-(32 B per candidate edge).
-The route runs the staged walk tile by tile at the workspace receiver
-limit: a two-layer model makes three passes over the tiles — ZBL and the
-first layer's forward, the second layer's forward and reverse over the
-whole-graph `h1` and `h1_adj`, the first layer's reverse from the complete
-`h1_adj` after recomputing the tile's own first-layer primals
-(`r0_forward`, `gemm_r0_forward`) and restoring its readout skip seed from
-the graph-sized carry — with two named execution-space fences between the
-passes (`Dual-layer tiled walk H1 boundary`, `Dual-layer tiled walk H1
-adjoint boundary`) and a once-only `h1_adj` zero before the second pass, and
-its launch
-counters are `stage_launch_count == 12*tiles` and
-`launch_count == 20*tiles + 1`. Its
-report carries `workspace_estimate_bytes` beside
-`measured_workspace_bytes`, which agree in exact bytes at the tile limit
-for one- and two-layer models: both count each tile's row slabs (`phi0`,
-`phi0_adj`, `a0`, `a0_adj`, `a1`, `a1_adj`, `m0`, `m0_adj`, `phi1`,
-`phi1_adj`, `m1`, `m1_adj` and `m0_scalar_adj`, published as
-`workspace_nodes`, the tile's row count) and the largest tile's compact
-active stream and `directed_forces` (`workspace_edges`), plus the
-graph-sized terms — the receiver offsets, the per-species neighbour
-offsets and active counts, the four density rows (dots and inverses), the
-row/node maps, and, for two layers, the whole-graph `h1` and `h1_adj`
-(the design's D2). `workspace_rows_high_water` publishes the largest row
-count the allocation branch has sized the row slabs at since the
-evaluator's construction — the tile on a tiled walk from its first
-allocation, the graph's rows on the untiled route — and
-`workspace_edges_high_water` the largest per-edge extent the compact
-stream's views have been given: the carving's largest tile on a tiled walk
-(the first allocation takes none) and the graph's edge count on the untiled
-route. The tile size is the
-evaluator's `single_layer_workspace_receiver_limit`; no public calculator
-parameter sets it, and the walk refuses a tile size that differs from
-that limit.
-The allocated bytes exceed `logical_workspace_bytes` by 32 B per candidate
-edge (the cursor's geometry staging: on the untiled staged route
-`workspace_bytes` 125,152 against `logical_workspace_bytes` 124,960 at the
-three-node water fixture). The untiled staged route's `workspace_bytes`
-carries the same contract: the reserved figure counts the cursor's per-edge
-geometry staging (32 B per candidate edge) while
-`logical_workspace_bytes` stays the staging-free figure. No
-session exercises the deterministic kernels under a tile window (the
-windowed folds accumulate through atomics), and the calculator refuses
-`execution_staged={"deterministic": True}` with a fixed-workspace tiled plan by name:
-the ordered folds composed with the tiled walk (the design's D6) are not
-delivered.
-The whole-module
-plans `mh0-single-layer-tiled-v1`, `mh0-dual-layer-tiled-v1`, and
-`mh0-direct-capacity-y-only` still refuse by name at configuration under
-staged: use `execution_pipeline='whole-module'` for a bounded-workspace
-plan. A staged `MACELES` with a tiled or Y-only pin refuses in
-the plan resolver; under staged, `use_tiled_execution=True` is the tiled
-request and `MACELES` is refused by the walk's family message, while the
-model-capability message is whole-module's refusal for the same opt-in.
-Under staged, the automatic request keeps retained harmonics at every graph
-size; the automatic Y-only throughput arm at or above 40,960 directed candidate
-edges is a whole-module choice and does not apply; an explicit
-`execution_profile="speed"` request is unchanged.
-`SYMMETRIX_NEIGHBOR_BACKEND` follows the whole-module eligibility rules: the
-staged two-layer `MACE` route builds its graph with the native Kokkos periodic
-builder under an explicit `kokkos` request and under `automatic` with a
-positive `neighbor_skin` on CUDA and HIP at any cell size (the route holds its
-graph in the native builder's state), refuses an explicit
-request on a zero `neighbor_skin` or on a non-periodic cell, and uses the host
-graph otherwise; the staged one-layer `MACE` and `MACEField` evaluators keep
-the stateful execution profile, so they build the host graph and refuse an
-explicit `kokkos` by name. `Pipeline` sessions keep the host graph. Staged
-publishes exactly the keys the whole-module route publishes for that family.
-On a two-layer `MACEField` model, staged `polarizability` and `becs` are
-central differences at `E + h e_s` and `E - h e_s`, with the module constant
-`_STAGED_RESPONSE_FIELD_STEP` (`1.6e-2`, in the model's field units) as the
-one step: six further staged evaluations on the prepared graph, the same
-six for both properties when both are requested. `polarizability` is the
-difference of the staged `polarization` divided by `2 h eps0`, gated
-against the whole-module analytic value (`atol` 3e-3, `rtol` 1e-3),
-against halving the step (`atol` 1e-3) and against the `MACEField` oracle
-tolerance (`atol` 0.005). `becs` is the difference of the staged forces
-divided by `2 h`, in whole-module's atom / field component / cartesian
-order, gated against the whole-module analytic value (`atol` 2e-2,
-`rtol` 1e-3), against the step halving (`atol` 1e-2) and against the
-oracle tolerance (`atol` 0.05). The construction is backend-agnostic over the
-staged route and is qualified on host and CUDA `sm_120`; a device run
-differences `sm_120` stage outputs, and the qualification tests assert
-`staged_target` so a host stage set cannot pass. `Pipeline` sessions publish
-`polarization` only.
-The status
-attributes are `execution_pipeline`, `staged_mechanism`
-(`"foundation-cursor"`, `"foundation-in-evaluator"`, `"mh1-bundle"`, or
-`None`), `staged_recipe`, `staged_stage_variants`, and `staged_target`.
+`execution_pipeline="staged"` dispatches to each family's staged mechanism:
 
-A staged `MACE_Nonlinear` calculator drives one retained `Pipeline` session
-over its own admitted evaluator and bundle, so the candidate topology, the
-harmonics, the prepared schedules, and the workspace survive between calls
-instead of being rebuilt per `calculate()`. A call whose positions stay inside
-the prepared neighbor skin advances that session in place
-(`PipelineSession.update_geometry`); a geometry the skin no longer covers, a
-change of node count, species, cell, or periodicity, a bundle or stage
-generation change, a launch-policy change, and a different calling thread each
-retire the session and build a fresh one, so no stale graph is ever reused. The
-calculator exposes the retained carrier's own residency through
-`mh1_node_state_policy_resolved` and `mh1_node_state_policy_effective`, and
-`close()` releases the session without releasing the evaluator the calculator
-owns. `execution_staged={"pipeline_walk": "python"}` keeps the per-call reference walk for
-comparison and is never selected as a fallback.
+- **`MACE` (one- and two-layer) and two-layer `MACEField`**:
+  `staged_mechanism="foundation-cursor"`. Standard `MACE` serves FP32 and
+  FP64 on host and CUDA targets (`sm_120` qualified; FP64 matches
+  `MACEKokkos<double>` within `rtol=1e-9, atol=1e-10`). `MACEField` serves
+  FP32 (two-layer only; one-layer `MACEField` refuses by name). On two-layer
+  `MACEField`, staged `polarizability` and `becs` use six-point central finite
+  differences at `E ± h e_s` (`h = 1.6e-2`, `_STAGED_RESPONSE_FIELD_STEP`),
+  requiring six extra staged evaluations on the prepared graph (`Pipeline`
+  sessions publish `polarization` only).
+- **`MACELES`**: `staged_mechanism="foundation-in-evaluator"` (FP32 only; FP64
+  refuses by name). Installs the MH-0 foundation bundle while LES terms remain
+  native.
+- **`MACE_Nonlinear` (MH-1) and `MACE_Polar`** use
+  `staged_mechanism="mh1-bundle"` on host, CUDA, and qualified HIP `gfx`
+  targets. Polar S, M, and L use `polar-mh1-backbone-bundle` with 9, 17,
+  and 25 stages respectively. Each interaction needs a `native_tree_stage`
+  block in the export. A staged two-interaction `MACE_Nonlinear` calculator
+  retains one `Pipeline` session across in-skin
+  `calculate()` calls (`PipelineSession.update_geometry`) and retires and
+  rebuilds it on out-of-skin motion, atom count/species/cell/periodicity
+  changes, bundle/stage generation changes, launch-policy changes, or a
+  different calling thread; `close()` releases the session without releasing
+  the evaluator. Pass `execution_staged={"pipeline_walk": "python"}` only for
+  the per-call reference walk.
+
+The retired `execution_mh1_pipeline` keyword,
+`SYMMETRIX_MH1_EXECUTION_PIPELINE`, and `"bundle"` value have no alias.
+`calc.execution_pipeline`, `calc.staged_mechanism`, `calc.staged_recipe`,
+`calc.staged_stage_variants`, and `calc.staged_target` report the active
+staged state.
+
+### Staged tiled execution
 
 `use_tiled_execution=True` separately permits bounded tiled workspace plans
 for qualified CUDA FP32 direct capacity execution, and under
@@ -310,301 +179,200 @@ $O(B)$. For two-layer MH1, `Pipeline`
 also accepts the flag with `staged={"tile_rows": 128}`. Foundation cursors
 use the calculator's fixed-workspace plan instead.
 
-The `deterministic` staged option defaults to `False` and requires
-`execution_pipeline='staged'`: when true it selects the `deterministic`
-variant of every reverse radial stage the model's stage order declares
-(`r0_reverse`, and `r1_reverse` for a two-layer model), on top of the
-admitted stage recipe; the recipe's other variants stay. A single-layer
-model has no `r1_reverse`, so the overlay names only stages present. With the
-ordered finalize and the ordered stress fold that selection already takes, ten
-evaluations of one positions set are bitwise in energy, forces and stress
-on the same graph and target (host and CUDA `sm_120`, the single-layer and
-two-layer `MACE` staged routes, including alchemical weights on two-layer
-models only. FP64 renders the
-same deterministic variants on the host and CUDA `sm_120` targets). A run
-without the switch changes nothing. No `SYMMETRIX_*` environment variable
-selects it. Refused by name, with the refusal messages spelling the deprecated
-keyword `execution_deterministic`:
-whole-module; an MH1 model (`MACE_Nonlinear`, `MACE_Polar`); `MACEField`
-and `MACELES` until their deterministic bodies are qualified; the tiled
-plan (`use_tiled_execution=True` or a fixed-workspace
-`_debug_execution_plan`: `mh0-single-layer-tiled-v1`,
-`mh0-dual-layer-tiled-v1`, `foundation-pipeline-v3-tiled`); and a
-multi-rank staged distributed walk
-(the staged distributed begin refuses it). A target without a
-deterministic body fails through the check that owns it, naming the
-variant or the precision rather than the switch: the R0 deterministic
-body specialises hidden widths 32 and 64 only, so another width is
-refused by the stage renderer naming the width, and FP64 on a device
-target the FP64 staged route does not serve — every HIP target — is
-refused by the route's own named precision refusal. The parameter-gradient
-replay is fixed-order by its own construction on both replay modes
-(`host` serial host loops, `kokkos` the fixed-order two-phase reduce) and
-does not change with the switch, so gradients enabled beside it are
-admitted and the published gradients are the same with it on or off.
+On foundation-cursor models, `Symmetrix(model, execution_pipeline="staged",
+streamed_edges="direct", execution_profile="capacity",
+use_tiled_execution=True)` selects `foundation-pipeline-v3-tiled` on host and
+CUDA for one- and two-layer field-free standard `MACE` (including two-layer
+`alchemical=` in FP32 and FP64), pinning `state_policy` to
+`"full-retention-v1"`.
 
-An evaluator-level execution observer is admitted on the staged MH-0 `MACE`
-and `MACEField` routes; the staged `MACELES` route and the staged tiled
-request refuse it by name.
-`evaluator._set_factorized_observer(enabled,
-max_bytes=256*1024*1024)` copies the cursor's retained fields (`phi0`, `a0`,
-`m0`, `h1`, `phi1`, `a1`, `m1` and their adjoints) into evaluator-owned host
-storage after each completed walk, and
-`evaluator.foundation_pipeline_observer` returns one
-`{"shape", "ready", "bytes", "array"}` entry per field. It is empty while the
-observer is off or before the first evaluation, and the calculator publishes
-the same mapping under `results["factorized_observer"]`. `bytes` is the exact
-held size and `max_bytes` bounds the sum: a field the walk did not retain, or
-one the budget cannot hold, is published with `ready` false and an empty
-`array`.
-Enabling the observer pins `full-retention-v1`, so an explicit
-`execution_staged={"state_policy": "reuse-adjoints-v1"}` is refused by name
-while it is on, and enabling the observer while that policy is pinned is
-refused by name;
-the evaluator keeps the host neighbor builder. Per-l R1 tile states and
-before/after force deltas are not published on the staged route. The A0/A1
-fields carry the same
-values as the whole-module observer's `r0_output`/`output` and their adjoints,
-in the cursor's element order — l-major slabs over the species-sorted receiver
-rows — rather than the whole-module capture's `(node, harmonic, channel)` atom
-order, so the two are one multiset in two element orders and parity is
-compared over the sorted values.
+- **Refusals**: field coupling (`MACEField`), `MACELES`, single-layer
+  alchemical weights, `MACE_Nonlinear` / `MACE_Polar` (which use MH-1 node
+  tiling instead), execution parameter gradients, execution observers,
+  explicit adjoint reuse (`foundation-pipeline-v3-tiled requires
+  full-retention-v1`), tile sizes other than
+  `single_layer_workspace_receiver_limit`, and
+  `execution_staged={"deterministic": True}`.
+- **Two-layer walk**: runs three tile passes separated by
+  `Dual-layer tiled walk H1 boundary` and
+  `Dual-layer tiled walk H1 adjoint boundary`, with `stage_launch_count ==
+  12*tiles` and `launch_count == 20*tiles + 1`.
+- **Workspace accounting**: `evaluator.foundation_pipeline_report` reports
+  `workspace_estimate_bytes` and `measured_workspace_bytes` (exact agreement
+  at the tile limit), `workspace_nodes`, `workspace_edges`,
+  `workspace_rows_high_water`, and `workspace_edges_high_water`. Graph-sized
+  terms are receiver/species offsets, the four density rows (dots and
+  inverses), row/node maps, and (for two layers) whole-graph `h1`, `h1_adj`,
+  and the readout skip-seed carry. Allocated `workspace_bytes` exceeds
+  `logical_workspace_bytes` by 32 B per candidate edge (the cursor's geometry
+  staging).
+- **Determinism**: No session exercises the deterministic kernels under a tile
+  window (windowed folds accumulate through atomics), and the calculator
+  refuses `execution_staged={"deterministic": True}` with any fixed-workspace
+  tiled plan.
+- **Whole-module tiled plans**: `mh0-single-layer-tiled-v1`,
+  `mh0-dual-layer-tiled-v1`, and `mh0-direct-capacity-y-only` require
+  `execution_pipeline="whole-module"`.
 
-An evaluator-level parameter-gradient surface is admitted on the staged MH-0
-`MACE` and `MACEField` routes; the staged `MACELES` route refuses it by name.
-`evaluator.set_execution_parameter_gradients(enabled, max_bytes=256*1024*1024)`
-serves whole-module's parameter-gradient groups minus the two compact
-density-network families — `H0_weights`, `A0_weights.l*`, `A1_weights.l*`,
-`compact_radial.R0.weights.*` and `compact_radial.R1.weights.*`, thirteen
-groups on the two-layer model, the `R1` and `A1` groups only when the model
-has an `R1`, while `compact_radial.A0.weights.*` and
-`compact_radial.A1.weights.*` are refused by name on a model that carries
-the networks (the staged replay does not chain the density networks;
-whole-module computes both families from the density adjoints) — under
-the same
-`symmetrix.execution.parameter-gradients` result schema as whole-module
-(version 1, `dtype` float64, the group names, layouts and shapes; the staged
-result declares the `"staged-table-fold-v1"` parameterization, the
-`"staged-reverse-pass-replay"` coverage and the `source_checkpoint_mapping`
-`"R0-A0-H0-A1-R1-staged-table-fold"`), and
-`evaluator.execution_parameter_gradient_group(name)` returns one published
-group while a name the model does not carry is refused by name. After each
-completed walk the published values are a replay over the retained
-forward and adjoint slabs on the chain both modes share — `phi0`/`a0_adj`
-for `H0`/`A0`, the retained
-`phi1`/`a1_adj` for `A1`, and the basis adjoints for the compact R0/R1
-networks —
-chained through the transposes of the staged table folds, the a1 forward
-GEMM and the chain's `projection · dQ` and `A0 · dQ^T` products, and agree
-with the whole-module FP64 replay within the recorded
-tolerance `rtol=1e-3, atol=1e-14` on host and on the device (measured
-two-layer maxima on host: 7.5e-15 absolute, 1.9e-4 relative); the same
-replay is pinned against a central finite difference in weight space.
-Whole-module refuses gradients for models without an R1 compact network (a
-pre-existing whole-module refusal), so a single-layer staged model serves
-its `R0` group with `H0` and `A0` and has no whole-module reference — its
-gradient chain is covered by the staged finite difference. Every group runs
-on `sm_120`: on one NVIDIA GeForce RTX 5090 (driver 610.43.02, compute
-capability 12.0), the measured maxima of the staged route against
-whole-module on the same backend are 1.2e-14 absolute and 9.5e-4 relative,
-and against the host staged route 4.6e-15 absolute and 1.1e-3 relative,
-gated in the device test at `rtol=1.0e-2, atol=1.0e-13` — one-model
-measurements, no speed claim. With gradients enabled, an evaluation
-admitted through the distributed staged entries is refused before anything
-is published, with the message "Foundation pipeline parameter gradients are
-not gathered across ranks on a distributed staged walk." Enabling gradients
-pins `full-retention-v1`: an explicit
-`execution_staged={"state_policy": "reuse-adjoints-v1"}` is refused by name
-while they are on, and enabling them while that policy is pinned is refused
-by name. There is no calculator keyword; read the result from the evaluator.
+### Reproducibility (`deterministic`)
 
-The replay's computation mode is selected with
-`evaluator.set_execution_parameter_gradient_replay("host" | "kokkos")`
-and read back through the `execution_parameter_gradient_replay` property
-(any other value is refused by name). `host` stays the default: it is the
-exact reference the parity tests compare against, and the recorded cost
-below is the owner's input to a decision on the default, not a change of
-it. On that record `kokkos` is the faster mode at every measured size
-(7.7 against 979.4 us/atom of gradient cost at 1,029 atoms; below eleven
-us/atom and below ten times the walk), so select
-it for a cell the `host` admission refuses, and the refusal names it. In
-`host` the replay mirrors the walk's per-node and per-edge slabs to the
-host and runs the folds as host loops and the chain's products through
-the host BLAS path. In
-`kokkos` the two per-edge network folds run as a fixed-order two-phase
-Kokkos reduce on the evaluator's execution space, in chunks of 16 compact
-edges: phase one launches one work item per (edge chunk of a spline
-coefficient cell, table function) and sums the chunk's edges in compact
-edge order into a partials entry the item alone writes; phase two
-launches one work item per (cell, cubic order, function) and combines the
-cell's chunk partials in ascending chunk order, writing the coefficient
-adjoint table entry once. No atomics reach a coefficient table or a
-partials table, so a `kokkos` replay is bitwise repeatable; the summation
-order differs from the host fold's, so the `compact_radial.*` groups
-agree with the `host` replay within `rtol=1e-10` and
-`atol=1e-12*max(abs(host group))`, every other group keeps its
-comparison, and `host` remains the exact reference. The node-slab
-products (`dQ` and the `A1` group) come from double GEMMs over double
-copies of the retained slabs, with the small results downloaded once and
-scattered on the host. After the folds both modes run one chain, which
-`host` shares: the `A0_weights.l*` group is the neighbour sum of `H0`
-times the `projection · dQ` product, computed as two products through the
-same GEMM path (device GEMMs, or the host BLAS path on the host backend)
-with the old nest's reduction index as the GEMM's `k` index, and the
-`H0_weights` and projection-adjoint groups are the elementwise kernels
-over those products. The operands, products and deltas are
-evaluator-owned views that keep capacity across replays, and the chain
-reads evaluator-owned caches, rebuilt when their key changes and never
-shared between models: the Phi1 host mirrors by the Phi1 tables'
-data-pointer identity; the per-pair factorized `R0` tables by the species
-pair and the compact model's identity; the network forward activations by
-(network, species pair), their model identity and the reverse extent;
-and the `R1` term table by the node count and the per-`l` path counts.
-Contract A is unchanged: `compact_radial.*` agrees with `host` within
-`rtol=1e-10` and `atol=1e-12*max(abs(host group))`, and a `kokkos`
-replay is bitwise repeatable. The `A0` groups moved in the last bit when
-their products became GEMMs — a maximum relative difference around
-`1e-13` on the two-layer capture, every other group bitwise equal —
-within contract A. The `max_bytes` budget bounds host bytes only: in
-`kokkos` mode the execution-space double copies (about 360 MB at the
-3,993-atom supercell of the 3-atom water cell) are allocated outside the
-budget, so the budget does not bound device memory, and on a device too
-small for them the failure is the CUDA allocation error, not the named
-`ValueError`. The folds' chunk partials are, per fold, the per-cell sum
-of `ceil(cell_edges/16)` chunk entries of `4*functions` doubles each
-(264,192 bytes for R0 and 5,283,840 bytes for R1 at 1,029 atoms,
-1,024,000 and 20,480,000 bytes at 3,993 atoms; the two occupied
-coefficient cells of the qualification fixture give 129 chunks at the
-1,029-atom cell and 500 at the 3,993-atom one), and the admission sums
-them with the coefficient tables,
-so on every backend they count against the host-bytes budget. On the
-host backend the retained chain views and the double copies are host
-bytes outside that admission (on a device backend they are
-execution-space memory): the admission's sums do not change, and in
-`host` mode the estimate-against-measured gap widens by the retained
-capacity. Parameter
-gradients are not served on the Kokkos device graph — the neighbor graph
-falls back to the host builder when they are enabled.
+`execution_staged={"deterministic": True}` (default `False`) requires
+`execution_pipeline="staged"` and overlays the `deterministic` variant on
+every reverse radial stage (`r0_reverse`, plus `r1_reverse` for two-layer
+models) alongside the ordered finalize and ordered stress fold. This yields
+bitwise-repeatable energy, forces, and stress across repeated evaluations on
+the same graph and target (host and CUDA `sm_120`, one- and two-layer
+standard `MACE` in FP32 and FP64, including two-layer alchemical weights).
 
-On a staged one-layer `MACE` evaluator, `_prepare_factorized_graph` takes the
-keyword-only `num_receivers`, `receiver_feature_indices`, and `feature_types`
-beside its five positional views and admits `num_feature_nodes >=
-num_receivers`: the receivers are a subset of the feature nodes and every other
-feature node is a ghost source. `atom_forces` then has `3 * num_feature_nodes`
-entries and `foundation_pipeline_report["distributed_shape"]` is
-`"single_layer_ghost_features"` (`"none"` on a full graph). Fewer feature nodes
-than receivers, a two-layer evaluator, and a pinned
-`execution_staged={"state_policy": "reuse-adjoints-v1"}` are each refused by
-name; the unpinned policy resolves to `full-retention-v1` on such a graph.
+No `SYMMETRIX_*` environment variable selects it. Refusals (spelling
+`execution_deterministic` in error messages) reject whole-module execution,
+MH-1 (`MACE_Nonlinear`, `MACE_Polar`), `MACEField`, `MACELES`, tiled plans
+(`use_tiled_execution=True` or fixed-workspace `_debug_execution_plan`), and
+multi-rank staged distributed walks. The R0 deterministic body specializes
+hidden widths 32 and 64 only; unsupported widths or device precisions (such as
+FP64 on HIP) fail by name in the stage renderer or precision check. Both
+parameter-gradient replay modes (`host` and `kokkos`) are already fixed-order
+and are unaffected by the switch.
 
-`direct` is the first-class performance path. Two-interaction models require a
-matching admitted R1 artifact; admitted single-layer models run without R1
-specialization, although capacity planning may still compile or load M0/R0
-operator modules. There is no compiler-free execution mode; use mace-torch for
-the reference implementation. The `jit` argument is deprecated and ignored;
-`SYMMETRIX_JIT_POLICY` controls required specialization or the explicit
-diagnostic-disabled policy.
+### Evaluator observers and parameter gradients
 
-Pass `corrections=[D2Correction(...)]`,
-`corrections=[D3Correction(...)]`, or
-`corrections=[FourierD3Correction(...)]` to add one native dispersion correction.
-`D2Correction(functional="pbe", cutoff=40 * ase.units.Bohr, skin=0.5)` uses
-fixed coefficients and zero damping. `D3Correction` additionally accepts
-`damping` (`zero`, `bj`, `zerom`, or `bjm`) and
-`coordination_cutoff`. All lengths are Angstrom. Both corrections contribute
-energy, free energy, per-atom energies, forces, and ASE-order stress through
-the loaded Kokkos backend. They require no optional Python package; the empty
-`dispersion` extra exists only for installation compatibility.
+- **Execution observer**: `evaluator._set_factorized_observer(enabled,
+  max_bytes=256*1024*1024)` is admitted on whole-module direct and staged
+  MH-0 `MACE` / `MACEField` routes (refused by `MACELES` and staged tiled
+  plans). On staged routes, `evaluator.foundation_pipeline_observer` (also
+  published as `results["factorized_observer"]`) exposes `{"shape", "ready",
+  "bytes", "array"}` for retained slabs (`phi0`, `a0`, `m0`, `h1`, `phi1`,
+  `a1`, `m1` and their adjoints) in l-major row-sorted order; any unretained
+  field or field exceeding `max_bytes` is published with `ready=False` and an
+  empty `array`. Enabling the observer pins `full-retention-v1` (conflicting
+  with an explicit `execution_staged={"state_policy": "reuse-adjoints-v1"}`,
+  which is refused by name) and keeps the host neighbor builder.
+- **Parameter gradients**:
+  `evaluator.set_execution_parameter_gradients(enabled,
+  max_bytes=256*1024*1024)` is admitted on whole-module direct and staged MH-0
+  `MACE` / `MACEField` routes (refused by `MACELES`, staged tiled plans, and
+  distributed staged walks — the latter raising `"Foundation pipeline parameter
+  gradients are not gathered across ranks on a distributed staged walk."`). It
+  publishes `H0_weights`, `A0_weights.l*`, `A1_weights.l*`,
+  `compact_radial.R0.weights.*`, and `compact_radial.R1.weights.*` (excluding
+  density-network families `compact_radial.A0/A1.weights.*`; single-layer
+  staged models serve `H0`, `A0`, and `R0`, whereas whole-module refuses models
+  without an `R1` compact network) via
+  `evaluator.execution_parameter_gradients()` and
+  `evaluator.execution_parameter_gradient_group(name)` under schema
+  `symmetrix.execution.parameter-gradients` v1 (`dtype=float64`,
+  `parameterization="staged-table-fold-v1"`). Enabling gradients pins
+  `full-retention-v1` (refusing explicit `reuse-adjoints-v1` by name) and uses
+  the host neighbor builder.
+- **Replay mode**: `evaluator.set_execution_parameter_gradient_replay("host" |
+  "kokkos")` (read via `evaluator.execution_parameter_gradient_replay`,
+  default `"host"`) selects either the reference host replay or the
+  fixed-order two-phase Kokkos reduce (16-edge chunks, bitwise repeatable,
+  within `rtol=1e-10` of `host`, and dramatically lower host-memory footprint
+  and per-atom cost on large cells). `max_bytes` bounds host bytes only.
+- **Single-layer ghost-feature graphs**: on staged one-layer `MACE`,
+  `_prepare_factorized_graph` accepts keyword-only `num_receivers`,
+  `receiver_feature_indices`, and `feature_types` (`num_feature_nodes >=
+  num_receivers`), setting `foundation_pipeline_report["distributed_shape"] ==
+  "single_layer_ghost_features"` and resolving state policy to
+  `full-retention-v1`.
 
-`FourierD3Correction` is the fully periodic reciprocal-space modified D3(BJ)
-model. It accepts either `mesh_spacing` (default 1.0 Angstrom) or an explicit
-three-axis `mesh`, plus `spline_order`, `decomposition_tolerance`, optional
-`rank_cap`, `chunk_size`, `coordination_cutoff`, and `skin`. It requires a
-provider-capable KokkosFFT build and has no real-space D3 fallback. See the
-user guide for the model distinction, geometry gate, mesh convergence, and
-backend qualification boundary.
+### Additive dispersion corrections
 
-`dispersion=True` is deprecated and translates to one `D3Correction` with the
-legacy damping, functional, and cutoff arguments, emitting `FutureWarning`.
-It cannot be combined with `corrections`. `dispersion_device` checks that a
-legacy request matches the already-loaded backend and never transfers work to
-another device. See {doc}`/user/dispersion_corrections` for graph ownership,
-neighbor policy, units, diagnostics, and unsupported method families.
+```python
+D2Correction(functional="pbe", cutoff=40 * ase.units.Bohr, skin=0.5)
+D3Correction(
+    functional="pbe", damping="bj",
+    cutoff=40 * ase.units.Bohr, coordination_cutoff=40 * ase.units.Bohr,
+    skin=0.5,
+)
+FourierD3Correction(
+    functional="pbe",
+    coordination_cutoff=40.0 * ase.units.Bohr,
+    skin=0.5,
+    mesh=None, mesh_spacing=None,
+    spline_order=4, decomposition_tolerance=1e-4,
+    rank_cap=None, chunk_size=512,
+)
+```
 
-Ordinary models implement `energy`, `free_energy`, `energies`, `forces`, and
-`stress`. MACEField models additionally expose `polarization`, `becs`, and
-`polarizability` when supported by the model and requested calculation.
+Pass one immutable configuration in `corrections=[...]` to add native DFT-D2,
+two-body DFT-D3 (`damping` in `{"zero", "bj", "zerom", "bjm"}`), or
+fully-periodic reciprocal `FourierD3Correction` (fixed BJ damping, default
+`mesh_spacing=1.0` Å when neither `mesh_spacing` nor `mesh` is supplied,
+provider-gated KokkosFFT with no real-space D3 fallback). All lengths are in
+Å; all three contribute `energy`, `free_energy`, per-atom `energies`,
+`forces`, and ASE Voigt `stress` on the loaded Kokkos backend with no PyTorch
+or `torch-dftd` dependency.
 
-MACE Polar is a separate public native evaluator over the same non-public
-backbone engine; it does not invoke `MACENonlinearKokkos`. Its family adapter
-passes compact graph inputs to one native whole-model transaction and receives
-energy, free energy, forces, stress, and dipole. Retained features, product
-seeds, electrostatic tables, and adjoints remain native and device-resident.
-Explicit Polar-only options are rejected for other model families.
+Legacy `dispersion=True` (with `dispersion_damping`, `dispersion_xc`,
+`dispersion_cutoff`, `dispersion_device`) is deprecated (`FutureWarning`),
+maps to one `D3Correction`, and cannot be combined with `corrections`. See
+{doc}`/user/dispersion_corrections`.
 
-`polar_electrostatics="auto"` uses real space for an isolated system and
-direct reciprocal space for partial periodicity. For full periodicity it can
-select PME at the 40 million atom-mode threshold on a supported build.
-Use `polar_electrostatics="pme"` with `polar_pme_mesh=(64, 64, 64)` and
-`polar_pme_order=6` to pin the mesh and order on OpenMP, CUDA, or HIP with an
-enabled FFT provider. Single-rank Polar PME (whole-module, untiled staged, and
-`tile-v4`) defaults to lane-chunked transforms (`max(source_components,
-receiver_components)` lanes with zero-allocation cell-strain reductions), while
-distributed multi-rank PME attaches a monolithic collective workspace. The
-calculator reports its selection through
-`polar_electrostatics_diagnostics["resolved_solver"]`. The exported JSON carries no solver or reverse-strategy selection. FP32 and FP64 E,
-EF, EFS, and dipole are qualified on CPU and CUDA for the released M
-checkpoint; isolated public stress is exactly zero. Mixed-system batches are
-not supported.
+### MACE Polar (`MACE_Polar`) and `MACELES` electrostatics
 
-For `MACELES`, `les_electrostatics` (`{"auto", "explicit_sum", "pme"}`, default
-`"auto"`), `les_pme_mesh` (`None` for automatic 7-smooth Nyquist-safe sizing or
-a 3-tuple of positive ints), and `les_pme_order` (`2..6`, default `6`) control
-the periodic reciprocal solver across `whole-module`, untiled `staged`, and
-`tile-v4` routes (and are rejected on non-`MACELES` models). `"auto"` switches
-fully periodic cells to `"pme"` at the 2 million analytic atom-mode threshold
-when an FFT provider is compiled in, and `calculator.les_diagnostics` reports
-`requested_solver`, `resolved_solver`, `solver_reason`, `pme_mesh`, and
-`pme_order`. See {doc}`/mace_les` for details.
+MACE Polar uses a dedicated native whole-model evaluator sharing the neutral
+backbone engine (not `MACENonlinearKokkos`). Graph inputs are `total_charge`,
+`total_spin`, `fermi_level`, and `electric_field`; public outputs are
+`energy`, `free_energy`, `forces`, `stress`, and `dipole`. Explicit Polar-only
+options are rejected for other families.
 
-Checkpoint extraction may require Python and upstream MACE. Evaluating an
-exported MACE Polar JSON is owned by the native family evaluator; the Python
-calculator is only an ASE adapter. The same native transaction is available to
-the compact C++ consumer and the LAMMPS pair
-style described in {doc}`/user/lammps`.
+- `polar_electrostatics="auto"` selects exact real space for fully
+  non-periodic cells and direct reciprocal space for periodic cells (or
+  automatic PME at the 40 million atom-mode threshold for fully periodic
+  cells on supported builds). Explicit `"realspace"`, `"periodic"`, `"direct_reciprocal"`,
+  and `"pme"` are accepted; `"pme"` uses `polar_pme_mesh` (default
+  `(64, 64, 64)`) and `polar_pme_order` (default `6`) on OpenMP, CUDA, or HIP
+  builds with an FFT provider for fully 3D-periodic cells. Single-rank Polar
+  PME (whole-module, untiled staged, and `tile-v4`) defaults to lane-chunked
+  transforms (`max(source_components, receiver_components)` lanes with
+  zero-allocation cell-strain reductions), while distributed multi-rank PME
+  attaches a monolithic collective workspace. Read the selected solver from
+  `polar_electrostatics_diagnostics["resolved_solver"]`.
+- Polar S, M, and L models also support `execution_pipeline="staged"` and
+  multi-structure batches. Evaluating exported JSON is native and does not
+  require Python/PyTorch; the same transaction powers
+  `symmetrix/mace/polar[/float32]/kk` in LAMMPS.
+- For `MACELES`, `les_electrostatics` (`{"auto", "explicit_sum", "pme"}`, default
+  `"auto"`), `les_pme_mesh` (`None` for automatic 7-smooth Nyquist-safe sizing or
+  a 3-tuple of positive ints), and `les_pme_order` (`2..6`, default `6`) control
+  the periodic reciprocal solver across `whole-module`, untiled `staged`, and
+  `tile-v4` routes (and are rejected on non-`MACELES` models). `"auto"` switches
+  fully periodic cells to `"pme"` at the 2 million analytic atom-mode threshold
+  when an FFT provider is compiled in, and `calculator.les_diagnostics` reports
+  `requested_solver`, `resolved_solver`, `solver_reason`, `pme_mesh`, and
+  `pme_order`. See {doc}`/mace_les` for details.
 
-With a positive `neighbor_skin`, fully periodic `direct` Kokkos calculations
-construct and retain the candidate neighbor graph in native Kokkos memory.
-The ASE layer keeps only node-sized state for Verlet validity checks. Energy,
-forces, stress, polarization, polarizability, and MACEField BECs use this path;
-host edge arrays are retained only by the legacy pair-derivative BEC reduction,
-which evaluators exposing the device-bins reduction no longer need. The
-diagnostic environment variable `SYMMETRIX_NEIGHBOR_BACKEND=host|kokkos` pins
-either implementation. On CUDA and HIP, the default `automatic` selects the host
-builder below 512 atoms and Kokkos at 512 atoms or above when native
-construction is eligible; the staged MH0 route instead takes Kokkos at every
-cell size on those execution spaces, because it prepares its graph per
-evaluation. Serial and OpenMP use the host builder by default.
-An evaluator in a stateful execution profile (the factorized observer or
-execution parameter gradients) uses the host builder under either setting,
-because native construction prepares only the direct-profile schedule.
-The calculator attribute `neighbor_graph_backend` reports the implementation
-that built the current cached graph.
+### Neighbor graphs and `sm_80` FP16x3 GEMM
 
-`SYMMETRIX_STAGED_FUSED_FP16_GEMM=1|true|on` enables fused 3×FP16
-whole-product GEMMs for FP32 MH0 staged execution on CUDA `sm_80` (A100).
-The FP32 cuBLAS path remains the default and handles shapes the fused
-kernel does not admit. Each served operand is checked in the kernel. An
-operand that is non-finite or has magnitude at least 65504 triggers a named
-error before the staged evaluation publishes results. The error names the
-product index, and the finalizer clears the status word for the next call.
-Weight tables are checked at model load. A range error requires the caller
-to retry with FP32 if desired. The option is refused by name on CPU, HIP,
-and CUDA builds or devices outside `sm_80`.
+With `neighbor_skin > 0`, fully periodic `direct` Kokkos evaluations can build
+and retain the candidate neighbor graph natively on CUDA/HIP:
 
-`foundation_pipeline_report()` records the selected mode
-(`fused_fp16_gemm_mode`), served products (`fused_fp16_gemm_served`),
-and fallback counters while the opt-in is active.
+- `SYMMETRIX_NEIGHBOR_BACKEND=automatic` (default): uses the host builder on
+  CPU/Serial/OpenMP. For fully periodic cells with a positive neighbor skin,
+  the CUDA/HIP threshold for whole-module direct is 512 atoms. Staged
+  two-layer `MACE` uses Kokkos from one atom on CUDA and HIP. Staged Polar
+  uses the one-atom threshold on CUDA and 512 atoms on HIP.
+- `SYMMETRIX_NEIGHBOR_BACKEND=host|kokkos`: pins either builder. Explicit
+  `kokkos` is refused by name when `neighbor_skin == 0`, on non-periodic cells,
+  or on staged one-layer `MACE` and `MACEField` (which keep the stateful
+  execution profile); evaluators with observers or parameter gradients enabled
+  use the host builder.
+- `Pipeline.prepare` defaults to `neighbor_backend="host"`.
+  `PipelineSession.evaluate` defaults to `"automatic"`. A
+  `PolarPipelineSession` keeps the backend selected at preparation.
+- Host graph construction lives in `symmetrix.neighbor_graph` and uses
+  `matscipy` when `symmetrix-xl[neighbors]` is installed (falling back to ASE).
+  Inspect `calc.neighbor_graph_backend` for the active builder.
+
+`SYMMETRIX_STAGED_FUSED_FP16_GEMM=1|true|on` (or `0|false|off` to disable)
+enables fused 3×FP16 whole-product GEMMs for FP32 MH-0 staged execution on
+CUDA `sm_80` (A100). Operands and weights are range-checked (`< 65504`,
+finite); out-of-range operands raise a named error so the caller can retry in
+FP32. Refused on CPU, HIP, and non-`sm_80` CUDA devices.
+`evaluator.foundation_pipeline_report` (a read-only `dict` property) records
+`fused_fp16_gemm_mode`, `fused_fp16_gemm_served`, and fallback counters.
 
 ### Multi-structure batch evaluation
 
@@ -612,11 +380,13 @@ Two public entry points in `symmetrix.batch` share one strict admission and
 evaluate a sequence of `ase.Atoms` as one joined, disconnected neighbor graph
 before splitting the results back per structure:
 
-- `Symmetrix.evaluate_batch(structures, properties=("energy", "forces"))`:
+- `Symmetrix.evaluate_batch(structures, properties=("energy", "forces"))` (and
+  module function `symmetrix.batch.evaluate_batch(calculator, structures, ...)`):
   one-shot batch evaluation returning an index-aligned `list` of `dict`.
 - `symmetrix.JoinedBatchEvaluator(calculator, *, native_atoms=None, neighbor_cache_size=64)`:
   persistent evaluator that keeps per-trajectory neighbor caches and the
-  prepared joined graph across calls. Each trajectory carries a
+  prepared joined graph across calls (see also
+  `symmetrix.batch.uses_ase_neighbor_list()`). Each trajectory carries a
   `symmetrix.JoinedBatchSource` token in `Atoms.info[JOINED_BATCH_SOURCE_KEY]`
   (literal `"atombatch_source"`, preserving the `atombatch` 0.1.x compatibility
   contract). `native_atoms` optionally routes structures at or above that atom
@@ -650,12 +420,12 @@ Admitted routes are:
   natively without downloading compact edge arrays.
 - Staged MH-1 (`execution_pipeline="staged"`, `staged_mechanism="mh1-bundle"`)
   for `MACE_Nonlinear` in `float32` or `float64` where admitted. The native
-  walk (`mh1_pipeline_walk="native"`) requires an untiled plan and uses one
-  cursor over host-built candidate lists. Set `SYMMETRIX_NEIGHBOR_BACKEND`
-  to `host` or leave it at `automatic`. Each segment supplies
-  its own periodic images and cell. In-skin motion reuses the cursor and a
-  cell change refreshes reference edge vectors. The native stress reduction
-  uses each structure's compact receiver rows and volume.
+  walk (`execution_staged={"pipeline_walk": "native"}`) requires an untiled
+  plan and uses one cursor over host-built candidate lists. Set
+  `SYMMETRIX_NEIGHBOR_BACKEND` to `host` or leave it at `automatic`. Each
+  segment supplies its own periodic images and cell. In-skin motion reuses
+  the cursor and a cell change refreshes reference edge vectors. The native
+  stress reduction uses each structure's compact receiver rows and volume.
 - Staged `MACELES` (`execution_pipeline="staged"`,
   `staged_mechanism="foundation-in-evaluator"`) in `float32`: joins the MH-0
   short-range backbone and latent-charge readouts into one staged pass while
@@ -698,29 +468,33 @@ graph construction can be substantially slower for large or long-cutoff
 systems. Matscipy accepts any finite, invertible cell and honours periodicity
 axis by axis, including vacuum-padded slabs and finite non-periodic boxes.
 
-Useful run-time attributes include `execution_plan`, `jit_status`,
-`jit_reason`, `jit_artifact_id`, `jit_variant_id`, `low_memory_policy`, `head`,
-and `available_heads`.
+### Diagnostics and runtime attributes
 
-`execution_plan` reports the native selection for the prepared graph: the
-requested algorithm and profile, the selection source and reason, the advisory
-memory budget, and the candidate list. The candidates are the plan space the
-model family declares, in declaration order, each with its plan id, whether it
-is qualified, its estimated graph bytes, and the reason for that verdict. A
-family that declares no plan space reports the single plan it selected as one
-implicit candidate instead of an empty list. The plan ids are the same
-cross-language contract the private `_debug_execution_plan` argument accepts.
-The report also carries the per-operator tier binding: `binding_report_version`
-and `bindings`, one entry per operator node with the bound implementation id,
-its tier, its target and precision policy, its identity fingerprint, whether an
-implementation below the generated tier serves it (`portable_covered`), and
-whether the artifact is therefore required (`artifact_required`). Version 0 with
-an empty list is the pre-binding state a report carries while the prepared
-direct path is not the active mode.
+Useful properties, attributes, and methods on `Symmetrix` include:
 
-A family that
-declares no plan candidate space reports the single implementation it selected
-as its one implicit candidate, so the report is never an empty plan.
+- **Execution & JIT (read-only)**: `execution_plan`, `execution_pipeline`,
+  `staged_mechanism`, `staged_recipe`, `staged_stage_variants`,
+  `staged_target`, `staged_selection_reason`, `mh1_node_state_policy_resolved`,
+  `mh1_node_state_policy_effective`, `jit_status`, `jit_reason`, `jit_origin`,
+  `jit_cache_key`, `jit_artifact_id`, `jit_artifact_path`, `jit_variant_id`,
+  `jit_operator_modules`, `r0_diagnostics`,
+  `kernel_launch_profile_diagnostics`, `size_regime_state`,
+  `low_memory_policy`, `neighbor_graph_backend`.
+- **Model & inputs**: read-only `head`, `available_heads`, `alchemical`,
+  `polar_electrostatics_diagnostics`; read-write properties `electric_field`,
+  `total_charge`, `total_spin`, `fermi_level`, `polar_electrostatics`,
+  `polar_pme_mesh`, `polar_pme_order`.
+- **Post-evaluation diagnostics** (populated after the first `calculate()`):
+  `correction_diagnostics`, `les_diagnostics`.
+- **Apple Metal**: read-only `metal_status`, `metal_device`, `metal_stages`,
+  and method `metal_statistics()`.
+
+`execution_plan` reports the native selection for the prepared graph:
+requested algorithm and profile, selection source and reason, advisory memory
+budget, candidate list (in declaration order, or one implicit candidate for
+families without a candidate space), and per-operator tier bindings
+(`binding_report_version`, `bindings`). Version `0` with an empty list
+indicates the pre-binding state before prepared direct execution is active.
 
 
 ### Radial table caching
@@ -886,9 +660,9 @@ snapshot, and reduces the expanded nodes (including virtual `E0s` for
 `MACEField` `node_energy` and physical-atom `becs` across all six
 perturbed-field evaluations) to the physical atoms.
 
-The weight-aware direct packets use implementation generation 13. Artifacts
-from earlier generations are incompatible and must be regenerated; ordinary
-calculations retain unity-weight behavior.
+The weight-aware direct packets use JIT generation 20 (`JIT_GENERATION_VERSION`).
+Artifacts from earlier generations are incompatible and must be regenerated;
+ordinary calculations retain unity-weight behavior.
 
 Numerical qualification of standard MACE covers FP32 and FP64 on CPU/OpenMP
 and CUDA (`sm_120`), including comparison with a frozen upstream reference for
@@ -1231,8 +1005,10 @@ prepare the artifacts, and build the session cursor from the resolved entry.
 ```python
 from symmetrix.pipeline import (
     CheckpointReport,
+    NeighborGraphStaleError,
     Pipeline,
     PipelineSession,
+    PolarPipelineSession,
     StaleStateViewError,
 )
 from symmetrix.pipeline_compare import (
@@ -1249,8 +1025,14 @@ from symmetrix.pipeline_compare import (
 ### `Pipeline`
 
 ```python
-Pipeline(model, *, target, precision, cache_root=None, neighbor_skin=0.0,
-         staged=None, use_tiled_execution=False, model_data=None)
+Pipeline(
+    model, *, target, precision, cache_root=None, neighbor_skin=0.0,
+    staged=None, use_tiled_execution=False,
+    mh0_state_policy=None, mh1_node_state_policy=None, model_data=None,
+    mh1_tile_mode=None, mh1_tile_rows=None, mh1_l0_route="auto",
+    walk_preparation=None, l0_store=None,
+    polar_electrostatics=None, polar_pme_mesh=None, polar_pme_order=None,
+)
 ```
 
 `staged` is the option mapping described in *Staged options*.
@@ -1273,7 +1055,10 @@ CUDA `sm_120` is the runtime-qualified reference. Standard single-layer and two-
 supports `float32` and `float64` on the host and CUDA, with FP64 parity
 qualified on the host and CUDA `sm_120`. `MACEField` and HIP foundation
 routes use FP32. MH1 supports both precisions on admitted
-targets. To stage `MACELES`, use the FP32 ASE calculator route.
+targets. The `mh1` lockstep cursor requires two interactions. For one- or
+three-interaction `MACE_Nonlinear`, use the staged calculator's native walk.
+The `polar` route accepts one to three interactions. To stage `MACELES`, use
+the FP32 ASE calculator route.
 
 `neighbor_skin` is a finite nonnegative scalar in angstrom and defaults to
 `0.0`. Booleans, lists, NaN, infinity, and negative values are rejected at
@@ -1292,15 +1077,13 @@ refuse each other, and a tiled walk requires the `legacy` layer-0 route.
 
 `walk_preparation` and `l0_store` pass MH-1 work a caller already owns, so a
 second `Pipeline` over the same model does not repeat it. A walk preparation is
-a function of the model and precision alone: `session.walk_preparation()` is
-the admitted object, `Pipeline(...).walk_preparation` is the one this object
-built, and an object that prepares more than one session builds it once. A
-layer-0 store is keyed by the model identity, the sorted species vocabulary,
-and the precision, not by the graph, so it survives a rebuild that only changed
-geometry; `session.l0_store()` is the admitted store and
-`Pipeline(...).l0_store` the one this object owns, and the built-in calculator
-passes both to the session that replaces a retired one. Host and device accept
-both; a session never writes into either object's entries.
+a function of the model and precision alone (`session.walk_preparation()`
+returns the admitted object). A layer-0 store is keyed by the model identity,
+the sorted species vocabulary, and the precision, so it survives a rebuild
+that only changed geometry (`session.l0_store()` returns the admitted store,
+and the built-in calculator passes both when replacing a retired session).
+Host and device accept both; a session never writes into either object's
+entries.
 
 ```python
 with Pipeline(
@@ -1318,7 +1101,7 @@ with Pipeline(
 ```
 
 The route is resolved from the model registry at construction: `two_layer`,
-`single_layer`, `macefield`, or `mh1`. Unsupported families or inconsistent
+`single_layer`, `macefield`, `mh1`, or `polar`. Unsupported families or inconsistent
 field-coupling flags are rejected. `cache_root` is optional unless a stage
 override is present; when supplied it must be an owner-private task root
 (mode `0700`, current user, outside the production JIT cache).
@@ -1333,37 +1116,61 @@ override is present; when supplied it must be an owner-private task root
   registration; compilation and full contract validation happen during
   `prepare`. Repeated calls replace the pending source until the configuration
   freezes. MH1 overrides apply to every transition served by that artifact.
-  MACEField native-only transitions are not artifacts and are rejected by name.
+  MACEField native-only transitions are rejected by name. Polar does not
+  accept source overrides.
 - `prepare(graph, *, electric_field=None, handle=None, prepared=None,
-  packet_extents=None, volume=None)`: validate the target, precision, cache,
-  field, overrides, and graph; compile/admit the complete artifact set; prepare
-  the graph and native cursor; and return an independent `PipelineSession` at
-  `initial`. `graph` is an ASE `Atoms`-like object with nonempty `(N, 3)`
-  positions, `numbers`, `cell`, `pbc`, and `get_volume()`; every element must
-  exist in the model. The first successful call freezes the `Pipeline`.
-  `handle`, `prepared`, and `packet_extents` share an already admitted
-  evaluator and bundle, which is how the staged calculator reuses its own
-  admission instead of compiling a second copy; the session then never releases
-  that evaluator, and a session over a shared handle refuses stage overrides.
-  `volume` overrides the reverse chain's stress denominator, which a zero-volume
-  cell needs because ASE reports `0.0` there.
+  packet_extents=None, volume=None, neighbor_backend="host", alchemical=None)`
+  validates the requested route and returns a `PolarPipelineSession` for
+  Polar or a `PipelineSession` for other families, starting at `initial`. `graph` is
+  an ASE `Atoms`-like object with nonempty `(N, 3)` positions, `numbers`,
+  `cell`, `pbc`, and `get_volume()`; every element must exist in the model.
+  The first successful call freezes the `Pipeline`. `handle`, `prepared`, and
+  `packet_extents` share an already admitted evaluator and bundle; a session
+  over a shared handle never releases the caller's evaluator on `close()` and
+  refuses stage overrides. `volume` overrides the reverse chain's stress
+  denominator for zero-volume cells.
 - `close()`: prevent new sessions and clear pending overrides. Existing
   sessions remain independent and valid.
 
-`electric_field` is accepted only by MACEField. It is one finite `float64`
-vector of shape `(3,)`; `None` means zero field. It is immutable for the
-session, so a different field requires a new session. Non-field routes reject a
-non-`None` value rather than ignoring it.
+MACEField and Polar accept `electric_field` as one finite `float64` vector
+of shape `(3,)`. Other routes reject a non-`None` field. A prepared MACEField
+walk uses a fixed field (zero by default). Passing a new field to
+`PipelineSession.evaluate` replaces the prepared graph and cursor.
+
+### `PolarPipelineSession`
+
+Use the session on its preparing thread in a `with` block. Polar owns its
+evaluator, artifacts and volume, so `prepare` rejects overrides for `handle`,
+`prepared`, `packet_extents` and `volume`. Set the solver and PME options
+on `Pipeline` at construction. Omit `walk_preparation` and `l0_store`.
+Polar sessions do not expose intermediate state, live swaps or lockstep
+comparison.
+
+The forward pass, Polar updates and seeded reverse pass share one checkpoint,
+`finalize`. Call `session.finalize()` to finish any pending evaluation and
+return a copy of its results. Call `session.evaluate(atoms, electric_field=...)`
+to run a new evaluation on the retained evaluator. Changing the neighbor
+backend requires a new session. See {doc}`/developer/pipeline_lockstep` for
+a complete example.
 
 ### `PipelineSession`
 
-Returned by `Pipeline.prepare`; it is confined to the preparing thread and does
+The session is confined to the preparing thread and does
 not support concurrent operations. It is a context manager and must be closed,
 or used in a `with` block, to release its native owners.
 
+- `family`, `stages`, `bundle`, `graph_backend`, `graph_edges`: session
+  family/stage/bundle and active graph metadata.
 - `checkpoints`: ordered semantic checkpoint names exposed by the route.
 - `position`: `initial`, a checkpoint name, or the route's final checkpoint.
 - `finished`: whether final-result publication has completed.
+- `evaluate(atoms, *, electric_field=None, neighbor_backend="automatic", alchemical=None)`:
+  high-level foundation-route evaluation helper implementing `StagedSession`.
+- `update_geometry(positions, cell=None, *, volume=None)`: update positions
+  (and optionally cell/volume) in place while staying within the prepared
+  neighbor skin; raises `NeighborGraphStaleError` when the skin is exceeded.
+- `walk_preparation()` / `l0_store()`: return the session's admitted MH-1 walk
+  preparation or layer-0 store for reuse across rebuilt sessions.
 - `step()`: execute exactly one native transition and return
   `CheckpointReport(checkpoint, executed, memoized)`. Raises `StopIteration` at
   completion; it does not add an implicit transition.
@@ -1522,63 +1329,131 @@ Comparison fences and state scans perturb execution. Use reports as
 correctness evidence only; measure launch performance with separate
 single-pipeline benchmark runs.
 
+## Model Preparation, Export, and Batched Simulation
 
-## Direct Artifacts
+### `symmetrix.prepare`
 
-`prepare_jit_host_artifact(...)` and `prepare_jit_device_artifact(...)` are
-the Python APIs behind the corresponding command-line tools. They prepare R1
-artifacts for standard MACE and MACEField compact JSON models; MACE-MH-1 uses
-its separate generated program during calculator construction. Artifacts are
-specific to the model contract, precision, ABI, implementation generation, and
-backend target. Use the command-line wrappers for repeatable deployments.
+```python
+from symmetrix.prepare import (
+    HOST_TARGET_ENVIRONMENT_VARIABLE,
+    PrepareReport,
+    prepare_model,
+    retained_route_for,
+)
+```
+
+`prepare_model(model_json, *, backend="host", precision=None, stages=False,
+execution_profile=None) -> PrepareReport` is the public Python entry point
+behind `symmetrix prepare` (the CLI uses internal planning for `--dry-run`).
+`precision=None` defaults to `"float64"`, and `execution_profile=None` leaves
+profile unset (passing an explicit `execution_profile` raises `ValueError` on
+families without policy cells such as `MACELES` and `MACE_Polar`).
+`retained_route_for(model_type: str) -> str | None` takes a model type
+string and returns its retained non-staged route name or `None` if no such
+route is registered. Legacy whole-module helpers `prepare_jit_host_artifact(...)` and
+`prepare_jit_device_artifact(...)` (with `Jit*ArtifactError` /
+`Jit*ArtifactResult`) remain available for LAMMPS artifact-fragment workflows
+and emit `DeprecationWarning`.
+
+### Checkpoint extraction
+
+For programmatic checkpoint conversion (requiring `symmetrix-xl[mace]`):
+
+- `symmetrix.extract_mace_data.extract_mace_data(...)` / `export_mace_model(...)`
+- `symmetrix.extract_mace_nonlinear.extract_mace_nonlinear_data(...)`
+- `symmetrix.extract_mace_polar.extract_mace_polar_data(...)`
+
+### `symmetrix.simulation.SimulationBatch`
+
+`symmetrix.simulation.SimulationBatch(model, structures, *, ids=None,
+skin=0.5)` wraps a native batched staged FP32 MH-0 evaluator for periodic
+structures with per-system neighbor-skin rebuilds, exposing
+`update_geometry(structures)`, `results()`, and `close()` (snapshot momenta
+are stored, while MD/thermostat stepping is not currently bound to Python).
 
 ## Staged MH-0 fine-tuning
 
-`symmetrix.DirectMACEEnergyTrainer(model_file, *, dtype="float64",
-neighbor_skin=0.5, jit_cache=None, head=None, execution_pipeline="staged",
-trainable="easily-trainable-v1")` owns a full-retention staged calculator.
-Supply a two-interaction, non-residual ordinary compact MACE JSON with a
-`foundation_pipeline` product basis. The trainer accepts the legacy H1
-skip and the format-4 `m0_composite` layout. Use FP64 for derivative
-checks. FP32 uses larger directional steps to limit cancellation.
+```python
+from symmetrix.training import DirectMACEEnergyTrainer, TrainingHistory
+```
 
-- `train_step(atoms, reference_energy)` and
-  `step_batch(batch, reference_energies)` fit total energies.
-- `step_force_batch(structures, reference_forces, displacement=None)` and
-  `step_stress_batch(batch, reference_stresses, strain=None)` fit one
-  derivative observable.
-- `step_energy_force_batch(structures, reference_energies, reference_forces)`
+`DirectMACEEnergyTrainer(model_file, *, dtype="float64",
+neighbor_skin=0.5, jit_cache=None, head=None, execution_pipeline="staged",
+trainable="easily-trainable-v1")` (also exported as
+`symmetrix.DirectMACEEnergyTrainer`) owns a full-retention staged calculator.
+Supply a two-interaction, non-residual ordinary compact MACE JSON with a
+`foundation_pipeline` product basis. The trainer accepts the legacy H1 skip
+and the format-4 `m0_composite` layout. Use FP64 for derivative checks; FP32
+uses larger directional steps to limit cancellation.
+
+- **Step methods**: `train_step(atoms, reference_energy)`,
+  `step_batch(batch, reference_energies)`,
+  `step_force_batch(structures, reference_forces, displacement=None)`,
+  `step_stress_batch(batch, reference_stresses, strain=None)`,
+  `step_energy_force_batch(structures, reference_energies, reference_forces)`,
   and `step_energy_force_stress_batch(batch, reference_energies,
-  reference_forces, reference_stresses)` take one optimizer step over
-  the weighted objective. The keyword weights `energy_weight`,
-  `force_weight`, and `stress_weight` default to one. Each term is half
-  the mean squared residual across all its components. Set
-  `energy_normalization="per_atom"` to divide each total energy residual
-  by its atom count before squaring. The default is `"structure"`.
-- `loss_and_gradients(batch, reference_energies=None, reference_forces=None,
-  reference_stresses=None)` returns diagnostics and flat gradients without
-  updating weights. Omitted labels disable a term. The batch methods take
-  `batch_mode="native"` (one disconnected graph) or `"sequential"`.
-  `energy_and_loss_gradients(atoms)` returns energy, `None`, and the
-  energy gradient. Passing a target gives the loss and loss gradient.
-- Use `parameter_names`, `get_parameters()`, and `set_parameters(mapping)`
-  to inspect or replace flat FP64 master weights. The default trains H1,
-  A1, H2, both readouts, and M0/M1 in species, coupled basis, channel
-  order. `trainable="readout-only"` selects the linear and two MLP arrays.
-  Atomic energies, H0/A0, compact radial and density networks, and ZBL stay
-  fixed. The native CPU or CUDA walk supplies the retained primals and
-  adjoints. Host NumPy contracts them, updates optimizer state, and
-  uploads the changed tables into the same evaluator. Reserve the trainer's
-  evaluator for staged use. Export a new model to switch execution routes.
-- `configure_optimizer(optimizer="adam", learning_rate=1e-4)` also supports
-  `"sgd"` and `"adamw"`, `weight_decay`, `gradient_clip_norm`, and a list
-  of `parameter_groups` covering all names exactly once. Each group has
-  `names` and optional learning rate and decay overrides.
-  `configure_lr_scheduler("exponential", gamma=0.95)` and
-  `configure_lr_scheduler("reduce_on_plateau")` take effect on explicit
-  `scheduler_step()` and `scheduler_step(metric=...)` calls respectively.
-  Use `enable_reporting(jsonl_path=...)` and
-  `record_validation(metrics={"loss": value}, count=n)` to log a run.
-  `save_training_state(path)` and `load_training_state(path)` use NPZ.
-  `save_model(path)` writes compact JSON in the input layout and updates
-  both the coupled and expanded polynomial weights and stage fingerprints.
+  reference_forces, reference_stresses)`. Weights `energy_weight`,
+  `force_weight`, and `stress_weight` default to `1.0`, and
+  `energy_normalization` is `"structure"` (default) or `"per_atom"`. When both
+  force and stress terms are active, their tangent directions are combined
+  into one central-difference pair.
+- **Gradient inspection**: `loss_and_gradients(...)`,
+  `energy_and_loss_gradients(atoms, ...)`, `force_and_loss_gradients(...)`,
+  and `stress_and_loss_gradients(...)` return diagnostics and flat gradients
+  without stepping the optimizer (`batch_mode="native"` or `"sequential"`).
+- **Parameters and native execution**: inspect or replace flat FP64 master
+  weights via `parameter_names`, `get_parameters()`, and
+  `set_parameters(mapping)` (`trainable="easily-trainable-v1"` trains H1, A1,
+  H2, both readouts, and M0/M1; `trainable="readout-only"` trains the linear
+  and MLP readouts only; atomic energies, H0/A0, compact radial and density
+  networks, and ZBL remain fixed). Both gradient accumulation and optimizer
+  updates run natively on the evaluator's Kokkos execution space (`d_params`,
+  `d_grad_accum`, moment buffers), with lazy host transfers on
+  `get_parameters()`, `set_parameters()`, and `save_training_state()`. Reserve
+  the trainer's evaluator for staged use; export a model with
+  `save_model(path)` to switch routes.
+- **Optimizer, scheduler, and history**:
+  `configure_optimizer(*, optimizer="adam", learning_rate=1e-4,
+  weight_decay=0.0, beta1=0.9, beta2=0.999, epsilon=1e-8, amsgrad=False,
+  momentum=0.0, nesterov=False, gradient_clip_norm=None,
+  parameter_groups=None)` (keyword-only; supports `"adam"`, `"adamw"`,
+  `"sgd"`; `parameter_groups`, when provided, must cover all parameter names
+  exactly once). `configure_lr_scheduler("exponential", gamma=0.99)` advances
+  on `scheduler_step()` (rejects `metric`), while
+  `configure_lr_scheduler("reduce_on_plateau")` requires
+  `scheduler_step(metric=...)`. Inspect training progress via `history`
+  (`TrainingHistory`), `global_step`, `epoch`, `set_epoch(n)`,
+  `learning_rates`, `optimizer_config`,
+  `enable_reporting(jsonl_path=..., console=False, interval=1)`,
+  `record_validation(metrics=..., count=n)`, and `export_history_jsonl(path)`.
+  `save_training_state(path)` / `load_training_state(path)` persist NPZ
+  checkpoints, and `save_model(path)` writes compact JSON with updated
+  polynomial weights and stage fingerprints.
+
+## Runtime Environment Variables
+
+| Variable | Effect |
+|---|---|
+| `SYMMETRIX_BACKEND` | Explicit backend selector read before first native import (e.g., `cpu`, `cuda13-sm120`). |
+| `SYMMETRIX_BACKEND_DESCRIPTOR_PATH` | Override path to backend descriptor metadata. |
+| `SYMMETRIX_EXECUTION_PIPELINE` | Default `execution_pipeline` (`whole-module` or `staged`) when not passed explicitly. |
+| `SYMMETRIX_JIT_CACHE` | Owner-private JIT artifact cache root (default `$XDG_CACHE_HOME/symmetrix/execution-jit` or `~/.cache/symmetrix/execution-jit`). |
+| `SYMMETRIX_JIT_TRUST_SHARED_CACHE` | Set to `1` to allow reusing a cache root owned by another user. |
+| `SYMMETRIX_JIT_PUBLISH` | Set to `lock-fallback` on filesystems lacking atomic `renameat2(RENAME_NOREPLACE)`. |
+| `SYMMETRIX_JIT_POLICY` | Control required specialization vs. diagnostic-disabled JIT policy. |
+| `SYMMETRIX_JIT_HOST_TARGET` / `SYMMETRIX_JIT_HOST_FLAGS` / `SYMMETRIX_JIT_HOST_FP_MODE` | Host JIT CPU target tier (`automatic`, `native`, `portable`), compiler flags, and FP policy. |
+| `SYMMETRIX_JIT_CUDA_JIT_BACKEND` / `SYMMETRIX_JIT_HIP_JIT_BACKEND` | Override CUDA / HIP runtime JIT compiler backend. |
+| `SYMMETRIX_STAGE_PACKAGE_ROOTS` | Colon-separated read-only source-free stage package roots. |
+| `SYMMETRIX_NEIGHBOR_BACKEND` | Neighbor builder selection (`automatic`, `host`, `kokkos`). |
+| `SYMMETRIX_STAGED_FUSED_FP16_GEMM` | Enable (`1\|true\|on`) or disable (`0\|false\|off`) fused 3×FP16 GEMMs on CUDA `sm_80`. |
+| `SYMMETRIX_HOST_GEMM_BLOCKED` | Control row-blocked host foundation GEMMs (`automatic`, `on\|1\|true`, `off\|0\|false`). |
+| `SYMMETRIX_R1_FORWARD_WARP_MIN_ROWS` / `SYMMETRIX_R1_REVERSE_WARP_MIN_ROWS` | Minimum launch rows for adaptive R1 warp staging in each direction. Set before loading the module. |
+| `SYMMETRIX_FOUNDATION_ANGULAR_GROUP_THRESHOLD` | Preserve the per-window angular group policy during R1 tuning. |
+| `SYMMETRIX_LAMMPS_STAGE_PACKAGE_ROOTS` / `SYMMETRIX_LAMMPS_STAGE_COMPILE_ON_MISS` | Stage package search roots and compilation policy for LAMMPS. |
+| `SYMMETRIX_MPI_TRANSPORT` | MH-1 and Polar MPI transport in LAMMPS. Set all ranks to the same value (`auto`, `nccl`, `gpu-aware-mpi`, or `host-staged-mpi`). |
+| `SYMMETRIX_POLAR_PROFILE` | Set to `1` to log Polar phase timings per rank. Timing fences affect throughput. |
+| `SYMMETRIX_MH1_WALK` / `SYMMETRIX_MH1_DENSE_POLICY` / `SYMMETRIX_MH1_STAGE_TIMING` | MH-1 walk, dense kernel policy, and opt-in per-stage wall-time instrumentation. |
+| `SYMMETRIX_CUFFT_LIBRARY` | Absolute path to `libcufft.so.11` (CUDA 12) or `libcufft.so.12` (CUDA 13) for source/system deployments. |
+| `SYMMETRIX_LAUNCH_TUNING_CACHE` | Override cache directory for `symmetrix_calibrate_kernel_launch` records. |
+| `SYMMETRIX_SELECTION_POLICY` / `SYMMETRIX_ORACLE_CORPUS` | Override selection policy or numerical oracle corpus root. |
+| `SYMMETRIX_CUDA_MAJOR` / `SYMMETRIX_ROCM_MAJOR` | Override detected toolkit major version for `symmetrix backend install`. |

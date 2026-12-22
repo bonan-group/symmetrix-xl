@@ -121,8 +121,9 @@ precision-, ABI-, generation-, and target-specific artifact:
 - Serial and OpenMP use a C++20 host compiler selected by `CXX` or `c++`.
 - CUDA uses NVRTC by default for device specialization.
 - HIP uses hipRTC by default for device specialization.
-- LAMMPS consumes prepared artifacts. An explicit staged request may compile
-  missing stages during setup on the supported host and `sm_120` paths when
+- LAMMPS consumes prepared whole-module artifacts. An explicit staged request
+  (`execution_stage_pipeline staged`) may compile missing stages during setup
+  on host, CUDA (`sm_<arch>`), and HIP (`gfx<arch>`) builds when
   compile-on-miss is enabled; `stage_compile_on_miss no` and `package-only`
   never invoke a compiler.
 
@@ -138,22 +139,13 @@ Compilation or loading failure is fatal for direct execution. Set
 `SYMMETRIX_JIT_POLICY=none` only for diagnosis; there is no compiler-free
 execution route.
 
-Generation-19 MH-1 device composition admits common operator ABI v3 with the
-`chunk32` production schedule. `tiled128x4-v1` remains disabled and is not a
-production alternative. The model-specific device module is version 5 and its
-launch plan is version 6; the current host plugin ABI is v7. Release evidence
-requires plan schema `/6`, plan version 6, device ABI 5, generation 19, and
-`split_phase_composition=true`; the old `external_product` marker is not a
-release-compatible alias. Stale, incomplete, or partial identities are rejected
-rather than adapted. Common product buffers are disjoint. Device M0 uses
-`table` revision 1, `chunk32` revision 2, and experimental `tiled128x4-v1`
-revision 3 with capability mask `0x1b`; device M1 uses revisions 2, 3, and 4
-respectively with capability mask `0x0b`. Host M1 `chunk32` remains revision 2
-with the host-ABI `0x1b` mask. No device schedule advertises alias safety, and
-exact input/output and input/input-adjoint aliases are rejected before launch.
-HIP follows the same contract and artifact split, but runtime support
-must be qualified on accessible architecture-matched AMD hardware. Compiler and
-rendered-source checks alone are not a HIP execution claim.
+MH-1 device composition uses common operator ABI v3 (`chunk32` production
+schedule), device module ABI v5, launch-plan version 7, host plugin ABI v7,
+and **JIT generation 20** (`split_phase_composition=true`); see
+{doc}`developer/jit_and_artifacts` for the complete revision table, capability
+masks, and release-record rules. Stale, incomplete, or partial identities are
+rejected rather than adapted. HIP follows the same contract and artifact split,
+requiring runtime qualification on architecture-matched AMD hardware.
 
 Artifacts are stored below a per-user cache created with owner-only
 permissions. Set `SYMMETRIX_JIT_CACHE` before Python starts to choose an
@@ -195,9 +187,10 @@ backend and deployment GPU.
 
 This source-keyed stage preparation is a separate, explicit lifecycle from
 the whole-model operator path. Runtime JIT is primary: for each evaluator or pair
-instance, native code resolves the model's stage sources once (nine stages for
-a two-interaction MH0 model, five for a single-interaction one, seventeen for
-MH1), and each entry receives its own stage key.
+instance, native code resolves the model's stage sources once. MH0 uses five
+stages for one interaction and nine for two. MH1 backbones, including Polar,
+use 9, 17, or 25 stages for one, two, or three interactions respectively.
+Each entry receives its own stage key.
 
 The stage key is the SHA-256 of the semantic generated source: the exact source
 bytes with exactly one delimited query-only metadata block removed. No bundle
@@ -224,8 +217,9 @@ Host stages are key-bearing on the effective host target. `automatic` tries
 native then portable (x86-64-v3) candidates without a compiler probe; `native`
 and `portable` each have exactly one candidate, and portable bytes are never
 published under a native key. A package built for a declared tier must be
-consumed with `SYMMETRIX_JIT_HOST_TARGET` set to the same tier. CUDA `sm_120`
-is fixed and has no portability fallback.
+consumed with `SYMMETRIX_JIT_HOST_TARGET` set to the same tier. Device stages
+derive their target from the loaded CUDA (`sm_<arch>`) or HIP (`gfx<arch>`)
+architecture and have no cross-architecture portability fallback.
 
 The optional standalone prebuild runs only after a native build:
 
@@ -240,17 +234,16 @@ loader as runtime. There is no CMake stage-prebuild target and no bundle
 manifest or request-keyed transport in the supported runtime or standalone
 path. The private Python request-keyed renderer is retained only for legacy
 parity tests; public preparation refuses it and never uses it as a fallback.
-LAMMPS staged execution supports MH0 and MH1 on host CPU and CUDA `sm_120`; HIP
-builds and CUDA devices other than SM120 refuse an explicit staged request by
-name with no fallback. A single-interaction MH0 model is admitted on the same
-terms with an operator-only fragment: it has no R1 execution contract, so no
-whole-model artifact exists to admit its graph, while its capacity direct plan
-still executes the generated state-free M0/R0 operators. Its set is the five
-stages `r0_forward`, `m0_forward`, `readout`, `m0_reverse`, `r0_reverse`; there
-is no R1 or M1 interaction stage. Operator-only preparation is a host route.
-That route is single-rank only and refuses a run on more than one rank at
-`pair_coeff`, before any stage is compiled. Without `execution_stage_pipeline staged`, MH1 remains on the
-whole-module plugin.
+LAMMPS staged execution supports MH0, MH1, and `MACE_Polar` (S, M, and L) on host
+CPU, CUDA (`sm_<arch>`), and HIP (`gfx<arch>`) builds (with `sm_120`, `sm_80`,
+and `gfx1151` as the development/qualification targets and no host,
+whole-module, or other-device fallback). A single-interaction MH0 model is
+admitted on host LAMMPS with an operator-only fragment (five stages:
+`r0_forward`, `m0_forward`, `readout`, `m0_reverse`, `r0_reverse`; no R1 or
+M1 stage), running under `no_domain_decomposition` on one rank and under
+`mpi_message_passing` on one, two, and four host ranks (`2x1x1`, `1x2x1`,
+`2x2x1`). Without `execution_stage_pipeline staged`, MH1 remains on the
+whole-module plugin and MH0 remains on the native monolith direct route.
 
 ### Field-Coupled MH0 Composition
 
@@ -342,25 +335,32 @@ qualification boundary is maintained in {doc}`user/lammps` and the
 
 ## Implementation Map
 
-- Public selection and artifact orchestration:
-  `symmetrix/source/symmetrix/calculator.py`
-- Declared family registry, the shared compact mode vocabulary, and the
-  per-family declarations beside each family's modules:
-  `symmetrix/source/symmetrix/family_registry.py` with `mace_family.py`,
-  `mace_nonlinear_family.py`, and `mace_polar_family.py`
-- Neutral host neighbor-graph builder shared by both frontends:
+- Public selection, orchestration, and stateful pipelines:
+  `symmetrix/source/symmetrix/calculator.py`, `pipeline.py`, `prepare.py`,
+  `batch.py`, `training.py`, `simulation.py`
+- Declared family registry, shared compact mode vocabulary, and per-family
+  declarations: `symmetrix/source/symmetrix/family_registry.py` with
+  `mace_family.py`, `mace_nonlinear_family.py`, and `mace_polar_family.py`
+- Neutral host neighbor-graph builder:
   `symmetrix/source/symmetrix/neighbor_graph.py`
-- Public, family-neutral mode parser: `libsymmetrix/source/execution_mode.hpp`
-- Native execution planner: `libsymmetrix/source/execution_plan.hpp`
-- MACE Kokkos lifecycle and execution:
-  `libsymmetrix/source/mace_kokkos_factorized_lifecycle.cpp` and
-  `libsymmetrix/source/mace_kokkos_factorized_execution.cpp`
-- Host, CUDA, and HIP artifact loaders: `libsymmetrix/source/mace_jit_host_plugin.cpp`,
-  `libsymmetrix/source/mace_jit_cuda_plugin.cpp`, and
-  `libsymmetrix/source/mace_jit_hip_plugin.cpp`
-- CUDA and HIP runtime compilers: `libsymmetrix/source/jit_nvrtc.cpp` and
-  `libsymmetrix/source/jit_hiprtc.cpp`
-- Generated MH-1 contracts and source:
+- Public, family-neutral mode parser and planner:
+  `libsymmetrix/source/execution_mode.hpp` and
+  `libsymmetrix/source/execution_plan.hpp`
+- MACE Kokkos whole-module, staged foundation, and fine-tuning owners:
+  `libsymmetrix/source/mace_kokkos_factorized_lifecycle.cpp`,
+  `mace_kokkos_factorized_execution.cpp`,
+  `mace_kokkos_foundation_pipeline.cpp`, and
+  `mace_kokkos_staged_training.cpp`
+- MACELES and MACE Polar native owners:
+  `libsymmetrix/source/mace_les_kokkos*.cpp` and
+  `libsymmetrix/source/mace_polar_*`
+- Staged source renderers and cursors:
+  `libsymmetrix/source/jit_stage_render_*.cpp`,
+  `foundation_pipeline_*.cpp`, and `mh1_pipeline_*.cpp`
+- Host, CUDA, and HIP artifact loaders and RTC compilers:
+  `libsymmetrix/source/mace_jit_host_plugin.cpp`, `mace_jit_cuda_plugin.cpp`,
+  `mace_jit_hip_plugin.cpp`, `jit_nvrtc.cpp`, and `jit_hiprtc.cpp`
+- Generated whole-module MH-1 contracts and codegen:
   `symmetrix/source/symmetrix/mace_nonlinear_execution_contract.py` and
   `symmetrix/source/symmetrix/mace_nonlinear_jit_codegen.py`
 

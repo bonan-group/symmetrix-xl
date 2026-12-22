@@ -88,19 +88,25 @@ jit_arguments=$(symmetrix_prepare_jit_host_artifact --model model.json \
 lmp -k on t 2 -var jit_arguments "$jit_arguments" -in in.staged
 ```
 
-The current keywords are `execution_stage_pipeline staged|whole-module`,
-`execution_deterministic yes|no`, `stage_prepare_request <path>`,
-`stage_package_root <dir>` (repeatable),
-`stage_compile_on_miss yes|no|package-only`, and
-`mh1_walk auto|native|whole-module`. `stage_prepare_request` supplies
-high-level policy only: `target`, `precision`, `profile`, `edge_tile`,
-`stage_jobs`, and `variants`. `stage_package_root` names source-free,
-hash-addressed stage entries; the user stage cache follows those roots, and
-compile-on-miss follows the cache. Compilation writes only to the user cache
-and never into a package root. The rank-zero `Prepared staged ... set` log
-reports the resolved target, compile policy, and counts from compilation,
-user cache, package roots, and requested roots. The stage-package command
-below is an option for predeployment preparation.
+The current `symmetrix/mace[/float32]/kk` staged keywords are:
+
+| Keyword | Values | Purpose |
+|---|---|---|
+| `execution_stage_pipeline` | `whole-module` (default) \| `staged` | Select whole-module or staged execution. |
+| `execution_deterministic` | `no` (default) \| `yes` | Enable bitwise-repeatable reverse stages and ordered reductions on single-rank staged standard MACE. |
+| `use_tiled_execution` | `no` (default) \| `yes` | Enable bounded tiled workspace (`foundation-pipeline-v3-tiled` under CUDA FP32 staged, or whole-module tiled under `mpi_message_passing`). |
+| `stage_prepare_request` | `<path>` | JSON policy file (`target`, `precision`, `profile`, `edge_tile`, `stage_jobs`, `variants`). |
+| `stage_package_root` | `<dir>` (repeatable) | Source-free hash-addressed stage package roots (also via `SYMMETRIX_LAMMPS_STAGE_PACKAGE_ROOTS`). |
+| `stage_compile_on_miss` | `yes` \| `no` \| `package-only` | Control runtime compilation on cache miss (also via `SYMMETRIX_LAMMPS_STAGE_COMPILE_ON_MISS`). |
+| `mh1_walk` | `auto` \| `native` \| `whole-module` | Select the staged MH-1 walk driver. |
+
+`stage_package_root` names source-free, hash-addressed stage entries; the user
+stage cache follows those roots, and compile-on-miss follows the cache.
+Compilation writes only to the user cache and never into a package root. The
+rank-zero `Prepared staged ... set` log reports the resolved target, compile
+policy, and counts from compilation, user cache, package roots, and requested
+roots. The stage-package command below is an option for predeployment
+preparation.
 
 The staged pair style derives its target from the Kokkos build and loaded
 device: `host`, CUDA `sm_<arch>`, or HIP `gfx<arch>`. CUDA `sm_120` and
@@ -218,29 +224,10 @@ untiled plan requires more device bytes than are available is therefore
 refused when the option is absent and completes when it is present: the
 untiled arm stops at setup with `Foundation pipeline memory plan requires ...
 device bytes ... but only ... bytes are available after the reserve`, while
-the tiled arm runs and prints its plan line.
-
-The measured records use a two-layer OMAT-0 medium model on cubic SrTiO3 (5
-atoms per 3.905 Angstrom cell, cutoff 6.0 Angstrom) on one RTX 5090 (CUDA
-`sm_120`, FP32, driver 610.43.02, 32,607 MiB), with no foreign compute process
-and one fresh `lmp` per arm. On 5,000 atoms and ten one-step runs after a
-two-step warm-up, the one-rank tiled plan measured 1.208 `us/atom/step`
-(1.196 to 1.219 across the runs) at a sampled peak of 1,582 MiB, against the
-untiled staged plan's 0.800 `us/atom/step` at 1,402 MiB: the tiled walk costs
-1.51 times the untiled route at this size, where the whole 5,000-row graph is
-one tile (`workspace_nodes` 5,000, `workspace_edges` 369,824, estimate and
-measured 578,523,108 B). On the same cell with two ranks on the one GPU (four
-one-step runs after a one-step warm-up) the three-phase walk measured 423.7
-`us/atom/step` at a sampled peak of 4,119 MiB; the H1 exchange dominates this
-small cell, so the two-rank route is qualified for correctness and capacity,
-not throughput. Capacity is the route's point: on 625,000 atoms (a
-50x50x50 cell, two one-step runs) the tiled plan measured 0.928
-`us/atom/step` at a sampled peak of 13,140 MiB with 32,768-row tiles
-(`workspace_edges` 2,817,658; estimate and measured 6,593,770,020 B), while
-the untiled staged plan was refused at setup, requiring 44,337,526,440 device
-bytes against 26,183,870,055 available. Both commands finished inside the
-benchmark's 60-second wall budget (17.8 s for the tiled arm and 13.5 s for the
-refused untiled arm).
+the tiled arm runs and prints its plan line. Tiled staged execution is a
+capacity mode: at small sizes where the untiled plan already fits, it adds
+overhead relative to the untiled staged walk, while allowing large cells
+(hundreds of thousands of atoms per GPU) to complete within device memory.
 
 Staged MACEField admission requires a compatible two-layer FP32 export. Under
 untiled staged execution, MACEField is served on one rank with
@@ -250,9 +237,6 @@ both single-rank and multi-rank `mpi_message_passing` runs (`newton pair on`,
 $T$-hop coordinate ghosts, zero `H1` MPI exchange). Stage resolution also checks
 the model shape, including the requirement for R1 channels to be a multiple of
 32. See the {doc}`/reference/execution_support_matrix` for qualification scope.
-The pair style's `dispersion d3` option serves eligible standard MACE models
-(including under `tile_mode tile-v4`) and refuses MACEField. Symmetrix-XL's D2
-and FourierD3 corrections are ASE calculator features.
 
 ### Spatial-tile streaming (`tile_mode tile-v4`)
 
@@ -294,6 +278,8 @@ pair_coeff * * MACE-POLAR-1-M.json H O
   `memory_budget_bytes` require `tile_mode tile-v4`. MH0 `tile-v4` does not
   require legacy whole-model R1/M0/R0 artifacts.
 
+### Prebuilt stage packages
+
 An optional source-free stage package can be prepared after a native build:
 
 ```bash
@@ -301,6 +287,21 @@ python tools/symmetrix_build.py stage-package \
     --model model.json --pipeline mh1 --target host \
     --output-root /path/to/stage-package --stage-jobs 4
 ```
+
+### Native two-body D3 dispersion in LAMMPS
+
+`pair_style symmetrix/mace/kk` (and `symmetrix/mace/float32/kk`) also supports
+native two-body DFT-D3 dispersion directly on eligible standard MACE models:
+
+```text
+pair_style symmetrix/mace/float32/kk streamed_edges direct &
+           dispersion d3 pbe bj 12.0 8.0 ...
+```
+
+Syntax: `dispersion d3 <functional> <damping> <pair_cutoff> <coordination_cutoff>`
+with `coordination_cutoff <= pair_cutoff` (lengths in Å). This option refuses
+`MACEField`, `MACE_Nonlinear`, and `pair_style hybrid`/`hybrid/overlay`. Symmetrix-XL's D2
+and FourierD3 corrections remain ASE calculator features.
 
 ## MACE Polar
 
@@ -340,13 +341,44 @@ pair_style symmetrix/mace/polar/float32/kk &
 pair_coeff * * /absolute/path/MACE-POLAR-1-M.json H O
 ```
 
-The optional settings are `total_charge`, `total_spin`, `fermi_level`,
-`electric_field EX EY EZ`, `polar_electrostatics`, and `head`. Select at most one prepared
-artifact with either `jit_host_artifact` or
-`jit_device_artifact`. With no artifact, the consumer uses the portable
-`pair_spline_v1` backbone. A matching artifact selects the generated/direct
-backbone. Supplying both artifact settings, or repeating one, is an error. The
-artifact must match the JSON, precision, backend, and JIT ABI.
+Set graph inputs with `total_charge`, `total_spin`, `fermi_level`, and
+`electric_field EX EY EZ`. Use `head` to select a prediction head and
+`polar_electrostatics` to select the solver. The sections below describe
+staged execution, node tiling and PME mesh options.
+
+For single-rank whole-module execution, select at most one prepared artifact with either `jit_host_artifact` or `jit_device_artifact`.
+With no artifact, the consumer uses the portable `pair_spline_v1` backbone. A
+matching artifact selects the generated/direct backbone. Supplying both
+artifact settings, or repeating one, is an error. The artifact must match the
+JSON, precision, backend, and JIT ABI.
+
+### Staged MACE Polar backbone
+
+Polar S, M, and L exports with a `native_tree_stage` block per interaction
+support staged execution in LAMMPS on host CPU,
+CUDA, and HIP builds (`sm_<arch>` / `gfx<arch>` derived from the loaded device)
+in both FP64 (`symmetrix/mace/polar/kk`) and FP32
+(`symmetrix/mace/polar/float32/kk`):
+
+```text
+pair_style symmetrix/mace/polar/float32/kk &
+           execution_stage_pipeline staged &
+           stage_compile_on_miss yes &
+           polar_electrostatics auto
+pair_coeff * * /absolute/path/MACE-POLAR-1-M.json H O
+```
+
+Staged Polar accepts `execution_stage_pipeline staged|whole-module`,
+`stage_prepare_request <path>`, `stage_package_root <dir>` (repeatable, or
+`SYMMETRIX_LAMMPS_STAGE_PACKAGE_ROOTS`), and
+`stage_compile_on_miss yes|no|package-only` (or
+`SYMMETRIX_LAMMPS_STAGE_COMPILE_ON_MISS`). Staged execution
+cannot be combined with `jit_host_artifact`, `jit_device_artifact`, or
+`jit_product_artifact`. On one rank, `use_tiled_execution yes` tiles the node
+programs. Set `polar_tile_rows` to a positive row count or leave it at zero
+for automatic selection.
+
+### Whole-module generated Polar backbone and electrostatics
 
 The generated backbone runs each interaction layer's product contraction from a
 separate M0 or M1 module. Give `jit_product_artifact LAYER PATH BLOCKS` once
@@ -376,6 +408,8 @@ This native Polar electrostatics is independent of LAMMPS `kspace_style`.
 Enabling the `KSPACE` package or selecting LAMMPS PPPM does not provide the
 family-owned Polar PME solver and must not be overlaid as if it were that model
 component.
+
+## Combining with other pair styles and GPU-aware MPI
 
 Package installation does not select the corrections at runtime. For example,
 the following illustrates a learned potential overlaid with explicit Coulomb
@@ -530,27 +564,14 @@ requires the bounding fences.
 modify a build directory. It prints one JSON document containing the resolved
 commands, selected environment, fingerprint, and provenance.
 
-For a quick diagnostic CPU run, prepare a host direct artifact first; there is
-no compiler-free route. The first-class production path is the direct example
-below. The atom-ID map and Newton pair setting are required:
+## Whole-module direct LAMMPS execution
 
-```text
-units metal
-atom_style atomic
-atom_modify map yes
-package kokkos neigh half newton on
-newton on
-pair_style symmetrix/mace/kk streamed_edges direct
-pair_coeff * * /absolute/path/srtio3-mace.json Sr Ti O
-run 0
-```
-
-The three element names map LAMMPS atom types 1, 2, and 3 to Sr, Ti, and O.
-They must match the atom types in the SrTiO3 data file and be supported by the
-model.
-
-LAMMPS does not compile direct artifacts. Prepare the matching artifact before
-a direct production run. A CPU/OpenMP direct run uses a host artifact:
+LAMMPS does not compile whole-module direct artifacts (unlike staged
+execution, which can compile missing stages during `pair_coeff` when
+`stage_compile_on_miss yes` is active). Prepare a matching host or device
+artifact before a whole-module two-layer direct run; single-layer models have
+no R1 stage and do not require an R1 artifact. The atom-ID map and Newton pair
+setting are required:
 
 ```bash
 jit_artifact=$(symmetrix_prepare_jit_host_artifact \
@@ -559,10 +580,20 @@ lmp -var jit_artifact "$jit_artifact" -in in.mace
 ```
 
 ```text
+units metal
+atom_style atomic
+atom_modify map yes
+package kokkos neigh half newton on
+newton on
 pair_style symmetrix/mace/float32/kk mpi_message_passing streamed_edges direct &
            profile capacity jit_host_artifact ${jit_artifact}
-pair_coeff * * srtio3-mace.json Sr Ti O
+pair_coeff * * /absolute/path/srtio3-mace.json Sr Ti O
+run 0
 ```
+
+The three element names map LAMMPS atom types 1, 2, and 3 to Sr, Ti, and O.
+They must match the atom types in the SrTiO₃ data file and be supported by the
+model.
 
 `profile capacity` is the default and matches ASE's capacity profile. Use
 `profile speed` to select the retained throughput plan. The deprecated
@@ -571,8 +602,10 @@ enables fixed workspace.
 `use_tiled_execution` defaults to `no`. Set it to `yes` only with
 `profile capacity` to permit bounded tiled workspace selection; it does not
 force that plan when another qualified capacity plan is preferred.
-Fixed-workspace plans run under `mpi_message_passing`;
-`no_domain_decomposition` refuses `use_tiled_execution yes`.
+Whole-module fixed-workspace plans run under `mpi_message_passing`;
+`no_domain_decomposition` refuses whole-module `use_tiled_execution yes`
+(whereas staged tiled execution runs on one rank under
+`no_domain_decomposition` as described above).
 Single-layer direct MPI does not require an R1 artifact. Its retained plan is
 backend-independent; its fixed-workspace plan requires CUDA or HIP.
 Dual-layer fixed-workspace MPI requires an ordinary two-layer standard-MACE

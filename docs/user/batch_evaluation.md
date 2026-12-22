@@ -1,0 +1,126 @@
+# Batch evaluation and molecular dynamics
+
+Choose the interface according to what changes from one evaluation to the next.
+
+| Task | Interface |
+|---|---|
+| Score a collection once | `calc.evaluate_batch` |
+| Advance independent trajectories with a shared calculator | `JoinedBatchEvaluator` |
+| Update a fixed set of periodic systems and get detached ASE snapshots | `SimulationBatch` |
+| Stop each optimization independently | {doc}`batch_relaxation` |
+| Evaluate several models on the same structure | {ref}`model-committees` |
+
+The examples use the `input.extxyz` and `model.json` described in
+{doc}`batch_relaxation`. They need ASE and Symmetrix. Installing
+`symmetrix-xl[neighbors]` adds matscipy for faster neighbor-list construction.
+The optimizer packages are optional.
+
+## Score structures once
+
+Use at least two structures. They may have different atom counts and cells.
+The returned dictionaries follow input order. Request stress only for cells
+with nonzero volume.
+
+```python
+from ase.io import read
+from symmetrix import Symmetrix
+
+cells = read("input.extxyz", index=":")
+calc = Symmetrix(
+    "model.json", dtype="float32", execution_pipeline="staged",
+    neighbor_skin=0.5, joined_neighbor_skin=0.5,
+)
+properties = ("energy", "forces", "stress")
+rows = calc.evaluate_batch(cells, properties=properties)
+for atoms, row in zip(cells, rows, strict=True):
+    print(len(atoms), row["energy"], row["forces"].shape, row["stress"])
+```
+
+For one structure, attach `calc` to the ASE object and use
+`atoms.get_forces()`. The {doc}`/reference/python_api` lists batch properties
+and restrictions for each model family, including field and dipole outputs.
+
+## Reuse neighbors across steps
+
+Continue with the calculator and cells above. Give each trajectory a distinct
+source token so its neighbor cache follows it across calls. Keep the same
+token when replacing a frame of that trajectory. A copy inherits its parent's
+token, so assign a new token when branching a replica.
+
+```python
+from symmetrix import JoinedBatchEvaluator
+from symmetrix.batch import SOURCE_KEY, Source
+
+batch = JoinedBatchEvaluator(calc)
+for atoms in cells:
+    atoms.info[SOURCE_KEY] = Source()
+
+before = batch.evaluate(cells, properties)
+cells[0].positions[0, 0] += 0.01
+after = batch.evaluate(cells, properties)
+print(after[0]["energy"] - before[0]["energy"])
+```
+
+Keep the order stable when possible. The evaluator checks geometry and
+rebuilds topology as needed. Without tokens a changed geometry needs a new
+exact-cutoff list. Keep `joined_neighbor_skin` at least as large as
+`neighbor_skin`. Before serializing a trajectory, remove the opaque token
+from a copy. For example, use `frame = cells[0].copy()` followed by
+`frame.info.pop(SOURCE_KEY, None)`.
+
+## Advance fixed-cell NVE trajectories
+
+Download {download}`mh0_batch_md.py <../../benchmarks/mh0_batch_md.py>`
+next to your script or use the helper in the checkout's `benchmarks`
+directory. Continue with `batch` and at least two unconstrained cells above.
+This initializes momenta at a nominal 300 K, then runs ten velocity Verlet
+steps of 0.5 fs without a thermostat.
+
+```python
+import numpy as np
+from ase import units
+from mh0_batch_md import joined_nve
+
+rng = np.random.default_rng(42)
+for atoms in cells:
+    scale = np.sqrt(atoms.get_masses()[:, None] * units.kB * 300)
+    atoms.set_momenta(rng.normal(size=atoms.positions.shape) * scale)
+
+for step, rows in enumerate(joined_nve(batch, cells, steps=10, dt=0.5 * units.fs), 1):
+    totals = [r["energy"] + a.get_kinetic_energy()
+              for a, r in zip(cells, rows, strict=True)]
+    print(step, totals)
+```
+
+The helper updates positions and momenta in place. Keep the group, atom
+ordering and cells fixed. Copy each frame and its results before advancing
+if you need trajectory history. Check energy drift for your own timestep
+and model.
+
+## Update a fixed group with SimulationBatch
+
+Use `SimulationBatch` for one or more unconstrained, fully periodic systems
+with a staged FP32 MH-0 model. An external program supplies the new positions
+and cells. The Python interface evaluates those geometries and returns
+snapshots. It does not advance an integrator.
+
+```python
+from ase.io import read
+from symmetrix.simulation import SimulationBatch
+
+systems = read("input.extxyz", index=":")
+with SimulationBatch("model.json", systems, skin=0.5) as run:
+    initial = run.results()
+    systems[0].positions[0, 0] += 0.01
+    run.update_geometry(systems)
+    updated = run.results()
+
+for row in updated:
+    print(row["id"], row["energy"], row["atoms"].get_forces(), row["builds"])
+```
+
+Keep the same systems, periodicity, species and atom ordering on every update.
+By default IDs are the zero-based input indices. Pass `ids=` with one unique
+nonnegative signed 64-bit integer per system to supply your own. The detached
+ASE snapshots retain single-point energies, forces and stresses after the
+context closes.

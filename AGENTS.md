@@ -83,11 +83,11 @@ and the Python dispatch chain in
 | Family / surface | Python entry | Native owner | Mode |
 |---|---|---|---|
 | MH0 whole-module `direct` (ASE default) | `Symmetrix` → `MACEKokkos` | `mace_kokkos_{evaluate,first_interaction,h1_phi1,second_interaction,model,runtime,factorized_*}.cpp` | build-time monolithic; optional R1/M0/M1 JIT modules and Metal |
-| MH0 staged foundation | `Symmetrix(execution_pipeline="staged")` or `Pipeline` → `FoundationPipelineCursor` over `MACEKokkos<float>` | `mace_kokkos_foundation_pipeline.cpp` (admission/loaders/transitions, not stage bodies), `foundation_pipeline_*`, `jit_stage_render_{m,r0,r1,readout}.cpp` | rendered stages (host `.so` / `sm_120` NVRTC), always loaded, FP32; a rejected bundle load rolls back to whole-module and names the refusal in `foundation_pipeline_report()["rejection_reason"]` |
+| MH0 staged foundation | `Symmetrix(execution_pipeline="staged")` or `Pipeline` → `FoundationPipelineCursor` over `MACEKokkos<Precision>` | `mace_kokkos_foundation_pipeline.cpp` (admission/loaders/transitions, not stage bodies), `foundation_pipeline_*`, `jit_stage_render_{m,r0,r1,readout}.cpp` | rendered FP32 stages on host, CUDA and qualified HIP targets, plus FP64 for standard MACE on host and CUDA. A failed native bundle load records `foundation_pipeline_report["rejection_reason"]` on the evaluator. Explicit staged calculator construction raises on refusal |
 | MH1 whole-module (calculator default) | `execution_pipeline='whole-module'` → `MaceNonlinearKokkosT` | `mace_nonlinear_kokkos_impl.tpp` and `mace_nonlinear_*` split TUs | monolithic plus rendered whole-module plugins (host v7 / CUDA v5 from `mace_nonlinear_jit_codegen.py`) |
 | MH1 staged via `pipeline.py` | route `mh1` → `_Mh1PipelineCursor` over `MaceBackboneKokkosT::execute_mh1_pipeline_forward` | `mh1_pipeline_*`, `jit_stage_render_mh1_{r,h,m,c,readout}.cpp` | 17 rendered stages (host `.so` / `sm_120` NVRTC); lockstep/qualification/benchmark surface |
-| MH1 staged via calculator | `execution_pipeline='staged'` | same native machinery | 17 rendered stages; host and the loaded device's own `sm_<arch>` (`sm_120` is the runtime-qualified reference) |
-| Polar | `extract_mace_polar` → `MacePolarKokkosT`; `execution_pipeline='staged'` → the same class driven by the polar whole-model transaction | `mace_polar_*`; the MH1 stage set for the staged route | whole-module default; staged route on host, CUDA and HIP mounting the MH1 stage set (`polar-mh1-backbone-bundle`) with the target following the loaded device, two-layer contracts only — the released single-layer contract has no MH-1 node program to stage, and a gfx architecture outside the qualified set fails closed |
+| MH1 staged via calculator | `execution_pipeline='staged'` | same native machinery | 9, 17, or 25 stages for one, two, or three interactions on the native walk. The Python reference walk requires two interactions |
+| Polar | `extract_mace_polar` → `MacePolarKokkosT`; `execution_pipeline='staged'` → the same class driven by the polar whole-model transaction | `mace_polar_*`; the MH1 stage set for the staged route | whole-module default; staged route on host, CUDA and HIP mounting the MH1 stage set (`polar-mh1-backbone-bundle`) with the target following the loaded device. Polar S, M, and L use 9, 17, and 25 stages respectively and require a `native_tree_stage` block per interaction |
 | LES | `MACELESKokkos : MACEKokkos` | `mace_les_*` | whole-module default; `execution_pipeline='staged'` installs the MH0 foundation bundle while the LES terms stay native and read the row-sorted staged slabs through `node_to_row` |
 
 Declared direction (2026-12-03): staged execution is the intended production
@@ -108,7 +108,7 @@ Name traps:
 - `mh1_pipeline_executor.cpp` is a test harness, not production.
 - The generated host spline branch is structurally dead: `generated_spline_r_program` is `false` and never assigned.
 - `pair_spline_v1_staged_device_v5` and siblings are runtime backend labels from `execution_mh1_execution_backend()`, not routes.
-- "Upstream v0.3.0" comparisons use an external task-scoped checkout, not a tag in this repo; this repo's tags stop at `v0.2.0`. Record the checkout path per task.
+- "Upstream v0.3.0" comparisons use an external task-scoped checkout, not a tag in this repo; record the checkout path per task.
 
 ## Stateful pipeline development
 

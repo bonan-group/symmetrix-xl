@@ -1,37 +1,54 @@
 # Troubleshooting
 
-Use `symmetrix backend list` to identify installed backends and `symmetrix
-doctor` to inspect the selected runtime. Run both commands in the exact Python
-environment used for evaluation.
+Start every diagnosis in the exact Python environment used for evaluation:
 
 ```bash
 symmetrix backend list
-symmetrix backend show
+symmetrix backend show --probe
 symmetrix doctor --json
 ```
 
-On CPU/OpenMP, `doctor --json` must report one expected loaded OpenMP runtime
-and an actual worker team. CUDA/HIP checks verify the visible device and launch
-a sentinel kernel; they do not replace a model-specific numerical test.
+On CPU/OpenMP, `doctor --json` must report one loaded OpenMP runtime and an
+active worker team. On CUDA/HIP, it verifies the visible device and launches a
+sentinel kernel (which does not replace a model-specific numerical test).
 
-For direct execution failures, preserve the execution-plan report, model hash,
-backend information, precision, atom and directed-edge counts, cutoff, and
-skin. See {doc}`/reference/execution_support_matrix` for the public support
-boundary and {doc}`/streamed_edge_execution` for architecture and diagnostics.
+## Common issues and fixes
 
-For an unsupported or failed direct artifact, retain the error and reproduce
-the reference energy, forces, and stress with mace-torch:
+| Symptom | What to check | Fix |
+|---|---|---|
+| Multiple OpenMP runtimes or nested-team error on CPU | `symmetrix doctor --json` (`runtime.host_blas` and OpenMP checks) | Set `OMP_MAX_ACTIVE_LEVELS=1` and avoid mixing Intel/LLVM and GNU OpenMP runtimes; see {doc}`installation`. |
+| Slow CPU throughput with OpenBLAS pthread warning | `symmetrix backend show --probe` | Link or build an OpenMP-threaded OpenBLAS (`USE_OPENMP=1`); see {doc}`installation`. |
+| Staged execution refuses to load | Read the exception raised during construction. Check admission with `symmetrix prepare MODEL --stages --backend BACKEND --precision PRECISION --dry-run`. | Check the family, precision, and target in {doc}`/reference/execution_support_matrix`. A refused staged request raises before a calculator is returned. |
+| JIT cache permission error (`writable by other users` or foreign owner) | `ls -ld "${SYMMETRIX_JIT_CACHE:-$HOME/.cache/symmetrix/execution-jit}"` | Restrict cache permissions (`chmod 700`) or set `SYMMETRIX_JIT_CACHE` to a private directory; sharing another user's cache explicitly requires `SYMMETRIX_JIT_TRUST_SHARED_CACHE=1`. |
+| JIT publish error on Lustre / parallel filesystem (`EXDEV` or unsupported `renameat2`) | Error mentions atomic publish / `RENAME_NOREPLACE` | Set `SYMMETRIX_JIT_PUBLISH=lock-fallback` (see {doc}`execution`). |
+| Missing cuFFT for `FourierD3Correction` or Polar PME | `symmetrix doctor --json` FFT probe | Reinstall the CUDA wheel with default dependencies (`nvidia-cufft` / `nvidia-cufft-cu12`) or set `SYMMETRIX_CUFFT_LIBRARY=/abs/path/to/libcufft.so.<11\|12>`. |
+| Legacy format-1 or format-2 JSON rejected | Error names `symmetrix_format_version` | Format-1 files must be re-exported from the checkpoint with `symmetrix_extract_mace`. Format-2 compact files can be migrated in place with `symmetrix_recompose_mace_json --input old.json --output new.json`. |
+| Source checkout edits not taking effect | `python tools/symmetrix_build.py verify` | Reinstall or run `develop` if `source_content_sha256` or `native_source_content_sha256` mismatches the worktree. |
+
+On a successfully constructed calculator, `calc.staged_selection_reason`
+describes the selected recipe. For a failed bundle load on an existing
+native MH-0 evaluator, inspect
+`evaluator.foundation_pipeline_report["rejection_reason"]`.
+
+## Reporting execution or numerical issues
+
+For direct or staged execution failures, collect:
+
+- the output of `symmetrix backend list`, `symmetrix version --probe`, and `symmetrix doctor --json`,
+- `SYMMETRIX_BACKEND`, `SYMMETRIX_JIT_CACHE`, and compiler/toolkit versions,
+- the execution-plan or staged report, model hash, precision, atom and directed-edge counts, cutoff, and skin.
+
+To compare energies, forces, and stress against the `mace-torch` reference
+implementation:
 
 ```python
-from mace.calculators import mace_mp
+from mace.calculators import MACECalculator
 
-reference = mace_mp(model="srtio3-mace.model")
+reference = MACECalculator(model_paths="srtio3-mace.model", device="cpu")
 ```
 
-Also record `SYMMETRIX_BACKEND`, `SYMMETRIX_JIT_CACHE`, compiler/toolkit
-version, and the output of `backend list`. Symmetrix serves only the prepared
-direct route; mace-torch is the reference implementation.
-
+See {doc}`/reference/execution_support_matrix` for the public support boundary
+and {doc}`/streamed_edge_execution` for architecture and diagnostics.
 
 ## First-call performance and repeated species sets
 

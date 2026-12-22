@@ -8,15 +8,40 @@ for the target environment.
 
 | Command | Purpose |
 |---|---|
-| `detect` | Resolve a CPU, CUDA, or HIP target and print or write its manifest. |
-| `preflight` | Validate the requested target and toolchain without compiling. |
-| `verify` | Check that the active environment is bound to this worktree's source; exits non-zero when it is stale or another checkout's copy. |
-| `install` | Build and install the selected frontend/backend into the active Python environment. |
-| `develop` | Incrementally rebuild and replace only an already installed native runtime. |
-| `wheel` | Build one backend-specific wheel into a required output directory. |
+| `detect` | Resolve a CPU, CUDA, or HIP target and print or write its manifest (`--json`, `--output`). |
+| `preflight` | Validate the requested target and toolchain without compiling (`--json`, `--output`). |
+| `verify` | Check that the active environment is bound to this worktree's source (`--worktree`, `--backend`, `--json`); exits non-zero on drift or foreign checkout. |
+| `install` | Build and install the selected frontend/backend into the active Python environment (`--jobs`, `--dry-run`). |
+| `develop` | Incrementally rebuild and replace only an already installed native runtime (`--jobs`, `--dry-run`). |
+| `wheel` | Build one backend-specific wheel into a required `--wheel-dir` (`--jobs`, `--dry-run`). |
 | `wheel-matrix` | Build repeated `--target` release specifications in isolated child processes. |
-| `sdist` | Stage a self-contained source distribution at the pinned submodule commits. |
-| `lammps` | Integrate `pair_symmetrix` with a specified LAMMPS source and install prefix. |
+| `sdist` | Stage a self-contained source distribution at the pinned submodule commits (`--output-dir`, `--staging-root`, `--allow-dirty`, `--dry-run`). |
+| `stage-package` | Prepare a standalone source-free stage package after a native build, optionally injecting it into a wheel (requires `--build-root` or `--prepare-executable`; plus `--model`, `--pipeline {mh0,mh1}`, `--target` (see below), `--precision`, `--output-root`, `--cache-root`, `--stage-jobs`, `--host-target`, `--host-flags`, `--abi-header`, `--wheel`, `--output-wheel`, `--dry-run`). |
+| `plan-artifacts` | Emit the deterministic prebuilt operator-artifact plan for a target manifest (`--manifest`, `--mode {off,r0,full}`, `--backend {host,cuda,hip}`, `--target`, `--source-content-sha256`, `--floating-point-policy`). |
+| `lammps` | Integrate `pair_symmetrix` with a local LAMMPS source checkout and install prefix (`--source`, `--prefix`, `--mpi {auto,on,off}`, `--mpi-cxx`, `--lammps-package`, `--lammps-cmake-define`, `--require-gpu-aware-mpi`, `--install-python-module`, `--dry-run`). |
+
+`stage-package --target` accepts `host`, `sm_120`, or a HIP build target
+(`gfx906`, `gfx908`, `gfx90a`, `gfx940`, `gfx942`, `gfx1030`, `gfx1100`,
+`gfx1103`, `gfx1151`, `gfx1201`). See {doc}`execution_support_matrix` for
+runtime qualification by model family.
+
+## Common target and build flags
+
+| Flag | Values / Notes |
+|---|---|
+| `--backend` | `auto`, `cpu`, `cuda`, `hip` |
+| `--arch` | Explicit GPU target (e.g., `sm80`, `sm120`, `gfx1151`) |
+| `--cpu-target` | `native`, `x86-64-v3`, `x86-64-v4`, `none` |
+| `--cuda-root` / `--rocm-root` | Explicit CUDA or ROCm toolkit root (auto-probe checks `PATH` and `/usr/local/cuda/bin/nvcc`) |
+| `--cxx` / `--host-cxx` / `--generator` | Explicit C++ compiler, CUDA host compiler, and CMake generator |
+| `--blas` | `auto`, `openblas`, `mkl`, `mkl-sequential` (with `--openblas-root`, `--mkl-root`, `--accelerator-blas-root`) |
+| `--cufft-linkage` | `runtime` (default) or `direct` for CUDA source builds |
+| `--particle-mesh` | `auto`, `on`, `off` (replaces deprecated `--fourier-d3`) |
+| `--prebuilt-operator-artifacts` | `off`, `r0` (default), `full` |
+| `--target-manifest` | Replay a saved JSON target manifest from `detect --output` |
+
+Relevant environment variables include `SYMMETRIX_BACKEND` (used by `verify`),
+`SYMMETRIX_RELEASE_SOURCE_COMMIT`, and `MKLROOT`.
 
 For accelerator LAMMPS builds, `--require-gpu-aware-mpi` implies `--mpi on` and
 requires the selected wrapper to pass the CUDA or ROCm `MPIX` provider query
@@ -44,8 +69,8 @@ For release qualification, use a fresh virtual environment and a separate
 `--build-root` for every backend and architecture. For ordinary development,
 the CPU frontend and architecture-qualified accelerator add-ons may share one
 task environment as long as their build roots remain separate. Before
-diagnosing CUDA as unavailable, check the
-toolkit at `/usr/local/cuda-13.3/bin/nvcc` (and other configured toolkit roots)
+diagnosing CUDA as unavailable, check `PATH`, `/usr/local/cuda/bin/nvcc`, and
+any versioned toolkit install (passing `--cuda-root` for versioned prefixes),
 and run `nvidia-smi` from an unsandboxed shell. A failed sandboxed GPU probe is
 not evidence that the host has no CUDA device. `wheel-matrix` target specifications include forms
 such as `cpu:x86-64-v3`, `cuda:13:sm120`, and `hip:7:gfx1151`. Direct CMake
@@ -119,8 +144,8 @@ value to CMake, and backend loading rejects descriptor/native disagreement.
 
 ## Prebuilt generated operators
 
-Every `detect`, `preflight`, `install`, `wheel`, and `wheel-matrix` target
-manifest records `prebuilt_operator_artifacts`.
+Every `detect`, `preflight`, `install`, `develop`, `wheel`, `wheel-matrix`,
+and `lammps` target manifest records `prebuilt_operator_artifacts`.
 Select the MACE bundle with `--prebuilt-operator-artifacts`:
 
 - `off` installs no generated operator catalog;

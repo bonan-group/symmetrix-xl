@@ -800,7 +800,7 @@ FAMILY_CAPABILITIES: Mapping[str, tuple[CapabilityRow, ...]] = {
             "stress",
             "qualified",
             "released M FP32/FP64 EFS: exact-zero isolated stress and composed periodic stress",
-            "CPU and CUDA sm120; HIP gfx1151 source-build/runtime evidence covers Polar S/M/L FP32/FP64 direct molecule, slab, and bulk energy/forces/stress; HIP wheels, other HIP architectures, multi-GPU/distributed execution, PME publication, and distributed Polar LAMMPS are excluded",
+            "CPU and CUDA sm120; HIP gfx1151 source-build/runtime evidence covers Polar S/M/L FP32/FP64 direct molecule, slab, and bulk energy/forces/stress; this HIP qualification excludes wheels, other HIP architectures, distributed execution and PME. Distributed Polar LAMMPS requires explicit PME on OpenMP or CUDA with an FFT provider",
         ),
         CapabilityRow(
             "field",
@@ -1112,7 +1112,7 @@ def render_matrix(entries: Sequence | None = None) -> str:
         "",
         (
             "Staged MH-1 requires an untiled native walk "
-            '(`mh1_pipeline_walk="native"`) and host-built neighbor lists '
+            '(`execution_staged={"pipeline_walk": "native"}`) and host-built neighbor lists '
             "(`SYMMETRIX_NEIGHBOR_BACKEND=automatic` or `host`). One retained "
             "cursor evaluates the joined graph in `float32` or `float64` "
             "where admitted. Each structure keeps its own periodic images, "
@@ -1338,9 +1338,10 @@ def render_matrix(entries: Sequence | None = None) -> str:
             "compact MACE walk with full retention on CPU and CUDA "
             "`sm_120` in FP64 or FP32. It trains readouts or the "
             "`easily-trainable-v1` subset in the coupled product basis. "
-            "Energy gradients use retained adjoints. Force and periodic "
-            "stress losses use separate fixed-graph directional differences. "
-            "Parameter reductions and optimizer updates run on the host. "
+            "Energy gradients use retained adjoints. Joint force and periodic "
+            "stress losses combine both directions in one fixed-graph "
+            "central-difference pair. Gradient accumulation and optimizer "
+            "updates run in the evaluator's Kokkos execution space. "
             "Single-layer, residual-first, field, LES, MH-1 and Polar "
             "training are unsupported."
         ),
