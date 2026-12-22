@@ -97,6 +97,35 @@ The `mace_les_parameters_sha256` and `mace_les_evaluator_fingerprint` values
 bind prepared artifacts and benchmark records to the selected MACELES
 parameters. `calculator.correction_diagnostics` is reserved for D2 and D3.
 
+## Periodic electrostatics and automatic PME switchover
+
+`Symmetrix` exposes three MACELES-only runtime options mirroring
+`polar_electrostatics` (refused on non-MACELES models):
+
+- `les_electrostatics`: `{"auto", "explicit_sum", "pme"}`, default `"auto"`.
+  - `"auto"` keeps non-periodic systems on the non-periodic solver and keeps
+    small periodic cells on `"explicit_sum"`, switching automatically to
+    particle-mesh Ewald (`"pme"`) on fully periodic cells when an FFT provider
+    (`FFTW3`, `cuFFT`, or `hipFFT`) is compiled in and the $O(1)$ analytic
+    atom-mode cost $N \cdot \frac{2\pi}{3}\frac{V}{d_\ell^3}$ reaches
+    `2,000,000` (roughly 800–1,000 water atoms at $d_\ell = 2.0\,\text{\AA}$).
+  - `"explicit_sum"` forces the explicit reciprocal sum on periodic cells.
+  - `"pme"` forces particle-mesh Ewald on fully periodic cells and fails closed
+    on non-periodic/mixed-PBC input or builds without an FFT provider.
+- `les_pme_mesh`: `None` (default, automatic per-cell sizing) or `(nx, ny, nz)`.
+  Automatic sizing chooses 7-smooth multiples of 8 ($\ge 16$) satisfying both
+  $\le d_\ell / 4$ grid spacing and strict Nyquist safety
+  (`mesh[axis] > 2 * floor(||a_axis|| / dl)`), including on skewed triclinic
+  cells, hitting the $O(1)$ analytic mesh-adequacy fast path so large boxes
+  scale without host Miller enumeration.
+- `les_pme_order`: cardinal B-spline order in `[2, 6]` (default `6`).
+
+`calculator.les_diagnostics` also reports `requested_solver`,
+`resolved_solver`, `solver_reason`, `pme_mesh`, `pme_order`,
+`auto_pme_atom_mode_threshold`, and `estimated_atom_mode_pairs`. The same
+policy applies identically across `whole-module`, untiled `staged`, and
+`tile-v4` MACELES evaluations.
+
 The native monopole diagnostics report `reciprocal_candidate_count`, the active
 `reciprocal_vector_count`, `logical_extent_bytes`, `allocated_capacity_bytes`,
 `active_index_capacity_bytes`, `index_pack_count`, `table_rebuilds`, and

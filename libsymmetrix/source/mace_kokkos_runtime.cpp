@@ -723,6 +723,8 @@ MACEKokkos<Precision>::~MACEKokkos()
 {
     Kokkos::fence();
 
+    tile_v4_state.reset();
+    tile_v4_active_edge_count_host = {};
     spherical_harmonics_state.reset();
     execution_prepared_xyz = decltype(execution_prepared_xyz)();
     execution_prepared_unit_direction =
@@ -2784,6 +2786,12 @@ bool MACEKokkos<Precision>::use_foundation_adjoint_reuse() const
 template <typename Precision>
 bool MACEKokkos<Precision>::foundation_pipeline_ghost_feature_graph() const
 {
+    // tile-v4 tiles are strictly self-contained with read-only local outer
+    // halo sources, never distributed ghost graphs; intra-tile adjoint reuse
+    // stays safe for standard 1- and 2-layer MACE while tile-v4 owns the
+    // prepared tile graph.
+    if (foundation_tile_v4_active || tile_v4_workspace_owned)
+        return false;
     // A ghost feature is a local feature without an owned row of its own. A
     // single-layer route keeps every staged slab receiver-owned and leaves the
     // ghost features beyond the prepared nodes; a two-layer distributed route

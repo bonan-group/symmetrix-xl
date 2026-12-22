@@ -400,6 +400,55 @@ def validate_alchemical_model(
             raise ValueError(f"Alchemical execution does not support {feature}.")
 
 
+def build_alchemical_tile_descriptors(
+    atoms,
+    alchemical: AlchemicalConfig | ElementMixture,
+    model_atomic_numbers: Sequence[int],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Build O(N) physical-atom virtual descriptors for lazy tile-v4 expansion.
+
+    Returns ``(atom_virtual_offsets, virtual_types, virtual_slots, slot_weights)``
+    matching :func:`expand_alchemical_topology` without constructing any global
+    edge list.
+    """
+
+    supported = [int(z) for z in model_atomic_numbers]
+    config = resolve_alchemical_config(alchemical, atoms.numbers, supported)
+    species = {z: idx for idx, z in enumerate(supported)}
+
+    num_atoms = len(atoms)
+    candidates_by_atom: list[dict[int, AlchemicalPair]] = [{} for _ in range(num_atoms)]
+    for slot, group in enumerate(config.groups):
+        for pair in group:
+            candidates_by_atom[pair.atom_index][slot] = pair
+
+    atom_virtual_offsets = np.empty(num_atoms + 1, dtype=np.int32)
+    virtual_types_list: list[int] = []
+    virtual_slots_list: list[int] = []
+    atom_numbers = np.asarray(atoms.numbers, dtype=np.int64).tolist()
+
+    for atom_index, atomic_number in enumerate(atom_numbers):
+        atom_virtual_offsets[atom_index] = len(virtual_types_list)
+        candidates = candidates_by_atom[atom_index]
+        if not candidates:
+            if atomic_number not in species:
+                raise ValueError(
+                    f"Atomic number {atomic_number} is not supported by this model."
+                )
+            virtual_types_list.append(species[atomic_number])
+            virtual_slots_list.append(-1)
+        else:
+            for slot, pair in candidates.items():
+                virtual_types_list.append(species[int(pair.atomic_number)])
+                virtual_slots_list.append(int(slot))
+    atom_virtual_offsets[num_atoms] = len(virtual_types_list)
+
+    virtual_types = np.ascontiguousarray(virtual_types_list, dtype=np.int32)
+    virtual_slots = np.ascontiguousarray(virtual_slots_list, dtype=np.int32)
+    slot_weights = np.ascontiguousarray(config.weights, dtype=np.float64)
+    return atom_virtual_offsets, virtual_types, virtual_slots, slot_weights
+
+
 def expand_alchemical_topology(
     *,
     atomic_numbers: Sequence[int],

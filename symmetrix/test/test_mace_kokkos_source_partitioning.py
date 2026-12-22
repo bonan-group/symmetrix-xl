@@ -18,6 +18,7 @@ OWNERS = (
     "mace_kokkos_runtime.cpp",
     "mace_kokkos_evaluate.cpp",
     "mace_kokkos_foundation_pipeline.cpp",
+    "mace_kokkos_tile_v4.cpp",
     "mace_kokkos_staged_training.cpp",
 )
 
@@ -94,6 +95,9 @@ def test_representative_methods_have_one_semantic_owner():
         "mace_kokkos_model.cpp": "MACEKokkos<Precision>::load_mace_backbone(",
         "mace_kokkos_foundation_pipeline.cpp": (
             "MACEKokkos<Precision>::load_foundation_pipeline_bundle("
+        ),
+        "mace_kokkos_tile_v4.cpp": (
+            "MACEKokkos<Precision>::compute_tile_v4_foundation_pipeline_evaluation("
         ),
     }
 

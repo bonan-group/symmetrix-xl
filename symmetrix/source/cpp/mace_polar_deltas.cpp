@@ -1290,6 +1290,8 @@ void bind_polar_delta_surface(py::class_<Evaluator>& cls)
                 diagnostics.particle_mesh_inverse_plan_builds;
             result["particle_mesh_inverse_plan_reuses"]=
                 diagnostics.particle_mesh_inverse_plan_reuses;
+            result["delta_chain_workspace_bytes"]=
+                diagnostics.delta_chain_workspace_bytes;
             result["backbone_fallback_count"]=
                 diagnostics.backbone_fallback_count;
             result["polar_fallback_count"]=
@@ -1326,6 +1328,146 @@ void bind_polar_delta_surface(py::class_<Evaluator>& cls)
         py::arg("pme_spline_order")=6,
         "Execute the complete prepared MACE Polar scientific transaction and "
         "return only public outputs plus compact execution diagnostics.");
+
+    cls.def("_evaluate_polar_tile_v4",
+        [] (Evaluator& evaluator,
+            const IntArray& node_types, const ByteArray& positions,
+            const ByteArray& cell, const IntArray& graph_pbc,
+            const std::vector<double>& total_charge,
+            const std::vector<double>& total_spin,
+            const ByteArray& external_potential,
+            const bool include_forces, const bool include_stress,
+            const bool include_dipole,
+            const std::string& polar_electrostatics,
+            const std::array<std::int64_t,3>& pme_mesh,
+            const std::int64_t pme_spline_order,
+            const std::int64_t tile_atoms,
+            const std::size_t memory_budget_bytes) {
+            evaluator.clear_layer_product_seed();
+            if(total_charge.size()!=1||total_spin.size()!=1
+                ||cell.size()!=9||graph_pbc.size()!=3
+                ||external_potential.size()!=4)
+                throw std::invalid_argument(
+                    "polar tile-v4 evaluation supports exactly one input "
+                    "system; mixed or multi-system batches are unsupported.");
+            TileV4EvaluationRequest request;
+            request.node_types=std::span<const int>(
+                node_types.data(),node_types.size());
+            request.positions=std::span<const double>(
+                positions.data(),positions.size());
+            request.cell=std::span<const double>(cell.data(),cell.size());
+            request.graph_pbc=std::span<const int>(
+                graph_pbc.data(),graph_pbc.size());
+            request.total_charge=total_charge.front();
+            request.total_spin=total_spin.front();
+            std::copy(external_potential.data(),
+                external_potential.data()+external_potential.size(),
+                request.external_potential.begin());
+            request.include_forces=include_forces;
+            request.include_stress=include_stress;
+            request.include_dipole=include_dipole;
+            request.solver_request=execution::long_range::
+                parse_long_range_solver_request(polar_electrostatics);
+            request.pme_mesh=pme_mesh;
+            request.pme_spline_order=pme_spline_order;
+            request.tile_atoms=tile_atoms;
+            request.memory_budget_bytes=memory_budget_bytes;
+
+            PreparedEvaluationResult evaluation;
+            {
+                py::gil_scoped_release release;
+                evaluation=evaluator.evaluate_tile_v4(request);
+            }
+            py::dict result;
+            result["energy"]=evaluation.energy;
+            result["free_energy"]=evaluation.free_energy;
+            if(include_forces)
+                result["forces"]=array_from_values(
+                    evaluation.forces,
+                    static_cast<int>(node_types.size()),3);
+            if(include_stress)
+                result["stress"]=array_from_values_1d(evaluation.stress);
+            if(include_dipole)
+                result["dipole"]=array_from_values_1d(evaluation.dipole);
+            const auto& diagnostics=evaluation.diagnostics;
+            result["requested_solver"]=std::string(
+                execution::long_range::to_string(
+                    diagnostics.requested_solver));
+            result["resolved_solver"]=std::string(
+                execution::long_range::to_string(
+                    diagnostics.resolved_solver));
+            result["solver_reason"]=diagnostics.solver_reason;
+            result["automatic_atom_count"]=diagnostics.automatic_atom_count;
+            result["automatic_reciprocal_mode_count"]=
+                diagnostics.automatic_reciprocal_mode_count;
+            result["automatic_reciprocal_mode_count_is_lower_bound"]=
+                diagnostics.automatic_reciprocal_mode_count_is_lower_bound;
+            result["automatic_atom_mode_pair_count"]=
+                diagnostics.automatic_atom_mode_pair_count;
+            result["automatic_atom_mode_pair_threshold"]=
+                diagnostics.automatic_atom_mode_pair_threshold;
+            result["n_k"]=diagnostics.n_k;
+            result["reciprocal_allocation_elements"]=
+                diagnostics.reciprocal_allocation_elements;
+            result["reciprocal_allocation_bytes"]=
+                diagnostics.reciprocal_allocation_bytes;
+            result["reciprocal_table_elements"]=
+                diagnostics.reciprocal_table_elements;
+            result["reciprocal_table_bytes"]=
+                diagnostics.reciprocal_allocation_bytes;
+            result["particle_mesh_active_bytes"]=
+                diagnostics.particle_mesh_active_bytes;
+            result["particle_mesh_capacity_bytes"]=
+                diagnostics.particle_mesh_capacity_bytes;
+            result["particle_mesh_volume"]=diagnostics.particle_mesh_volume;
+            result["particle_mesh_shape"]=diagnostics.particle_mesh_shape;
+            result["particle_mesh_rebuilds"]=diagnostics.particle_mesh_rebuilds;
+            result["particle_mesh_reuses"]=diagnostics.particle_mesh_reuses;
+            result["particle_mesh_forward_plan_builds"]=
+                diagnostics.particle_mesh_forward_plan_builds;
+            result["particle_mesh_forward_plan_reuses"]=
+                diagnostics.particle_mesh_forward_plan_reuses;
+            result["particle_mesh_inverse_plan_builds"]=
+                diagnostics.particle_mesh_inverse_plan_builds;
+            result["particle_mesh_inverse_plan_reuses"]=
+                diagnostics.particle_mesh_inverse_plan_reuses;
+            result["delta_chain_workspace_bytes"]=
+                diagnostics.delta_chain_workspace_bytes;
+            result["backbone_fallback_count"]=
+                diagnostics.backbone_fallback_count;
+            result["polar_fallback_count"]=
+                diagnostics.polar_fallback_count;
+            result["fallback_count"]=diagnostics.fallback_count;
+            result["reverse_strategy"]=diagnostics.reverse_strategy;
+            result["cumulative_transaction_count"]=
+                diagnostics.cumulative_transaction_count;
+            result["cumulative_polar_reverse_count"]=
+                diagnostics.cumulative_polar_reverse_count;
+            result["backbone_evaluation_count"]=
+                diagnostics.backbone_evaluation_count;
+            result["backbone_forward_layer_count"]=
+                diagnostics.backbone_forward_layer_count;
+            result["backbone_reverse_layer_count"]=
+                diagnostics.backbone_reverse_layer_count;
+            result["seeded_backbone_evaluation_count"]=
+                diagnostics.seeded_backbone_evaluation_count;
+            result["polar_reverse_count"]=diagnostics.polar_reverse_count;
+            result["reverse_executed"]=diagnostics.reverse_executed;
+            result["product_seed_cleared"]=
+                diagnostics.product_seed_cleared;
+            result["plan"]="polar-pipeline-v4-tiled";
+            return result;
+        },
+        py::arg("node_types"), py::arg("positions"), py::arg("cell"),
+        py::arg("graph_pbc"), py::arg("total_charge"), py::arg("total_spin"),
+        py::arg("external_potential"), py::arg("include_forces")=false,
+        py::arg("include_stress")=false, py::arg("include_dipole")=false,
+        py::arg("polar_electrostatics")="auto",
+        py::arg("pme_mesh")=std::array<std::int64_t,3>{64,64,64},
+        py::arg("pme_spline_order")=6,
+        py::arg("tile_atoms")=0, py::arg("memory_budget_bytes")=0,
+        "Execute barrier-partitioned rematerialized tile-v4 streaming for "
+        "staged MACE Polar S/M/L.");
 
     cls.def("_evaluate_polar_prepared_batch",
         [] (Evaluator& evaluator, const std::uint64_t graph_generation,

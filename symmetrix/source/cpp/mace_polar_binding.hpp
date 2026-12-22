@@ -114,6 +114,8 @@ inline py::dict polar_consumer_diagnostics_to_python(
         d.evaluation.particle_mesh_inverse_plan_builds;
     diagnostics["particle_mesh_inverse_plan_reuses"]=
         d.evaluation.particle_mesh_inverse_plan_reuses;
+    diagnostics["delta_chain_workspace_bytes"]=
+        d.evaluation.delta_chain_workspace_bytes;
     diagnostics["realspace_retained_elements"]=
         d.evaluation.realspace_retained_elements;
     diagnostics["realspace_retained_bytes"]=

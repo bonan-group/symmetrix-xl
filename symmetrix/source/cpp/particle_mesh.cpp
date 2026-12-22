@@ -440,19 +440,20 @@ public:
         const int density_max_l,
         const int feature_max_l,
         const int spin_channels,
-        const std::int64_t receiver_widths)
+        const std::int64_t receiver_widths,
+        const bool lane_chunked = false)
         : precision_(precision)
     {
         if (precision == k_float32) {
             engine_ = std::make_shared<
                 symmetrix::mace_polar::PolarParticleMeshWorkspaceT<float>>(
                     Kokkos::DefaultExecutionSpace{}, density_max_l, feature_max_l,
-                    spin_channels, receiver_widths);
+                    spin_channels, receiver_widths, /*graphs=*/1, lane_chunked);
         } else if (precision == k_float64) {
             engine_ = std::make_shared<
                 symmetrix::mace_polar::PolarParticleMeshWorkspaceT<double>>(
                     Kokkos::DefaultExecutionSpace{}, density_max_l, feature_max_l,
-                    spin_channels, receiver_widths);
+                    spin_channels, receiver_widths, /*graphs=*/1, lane_chunked);
         } else {
             throw std::invalid_argument(
                 "POLAR particle-mesh precision must be 'float32' or 'float64'.");
@@ -1104,7 +1105,10 @@ void bind_particle_mesh(py::module_& m)
         .def("radial_strain_work_items", &TransportSeam::radial_strain_work_items);
 
     py::class_<PolarWorkspaceSeam>(m, "_PolarParticleMeshWorkspace")
-        .def(py::init<std::string, int, int, int, std::int64_t>())
+        .def(py::init<std::string, int, int, int, std::int64_t, bool>(),
+            py::arg("precision"), py::arg("density_max_l"),
+            py::arg("feature_max_l"), py::arg("spin_channels"),
+            py::arg("receiver_widths"), py::arg("lane_chunked") = false)
         .def("layout", &PolarWorkspaceSeam::layout)
         .def("reserve", &PolarWorkspaceSeam::reserve)
         .def("usage", &PolarWorkspaceSeam::usage)

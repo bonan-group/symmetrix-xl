@@ -82,7 +82,13 @@ class _Override:
 # consumes them, so an explicitly supplied key is refused by name instead of
 # being accepted and ignored.
 _UNCONSUMED_STAGED_OPTIONS = frozenset(
-    ("pipeline_walk", "node_arena_policy", "scratch_budget_bytes")
+    (
+        "pipeline_walk",
+        "node_arena_policy",
+        "scratch_budget_bytes",
+        "tile_atoms",
+        "memory_budget_bytes",
+    )
 )
 
 
@@ -216,6 +222,12 @@ class Pipeline:
             # explicit request and does not warn.
             if value is None or (keyword == "mh1_l0_route" and value == "auto"):
                 continue
+            if keyword == "mh1_tile_mode" and self._route.cursor_family == "foundation":
+                raise ValueError(
+                    "family 'mace' declares no deprecated staged option "
+                    "'mh1_tile_mode'; pass 'tile_mode' through Symmetrix "
+                    "execution_staged instead."
+                )
             if canonical in request:
                 raise ValueError(
                     f"the staged option {canonical!r} was passed both through "
@@ -237,14 +249,15 @@ class Pipeline:
                 )
             if request.setdefault("tile_mode", "tiled") != "tiled":
                 raise ValueError(
-                    "use_tiled_execution=True conflicts with tile_mode='untiled'"
+                    "use_tiled_execution=True conflicts with "
+                    f"tile_mode={request['tile_mode']!r}"
                 )
         entry = family_registry.declared_registry().by_key(self._route.family_key)
         self._entry = entry
         resolved = resolve_staged_options(entry, request, aliases={})
         # ``request`` holds exactly the explicitly supplied keys -- the
         # mapping plus the folded deprecated keywords, never a default the
-        # table filled in.  The three keys below resolve through the family
+        # table filled in.  The keys below resolve through the family
         # table but no session this frontend prepares consumes them, so an
         # explicit one is refused by name instead of being accepted and
         # ignored.
@@ -255,6 +268,12 @@ class Pipeline:
                 f"the staged option {key!r} is not consumed by Pipeline; "
                 "pass it through the calculator's execution_staged mapping "
                 "to set it"
+            )
+        if resolved.get("tile_mode") in ("tile-v3", "tile-v4"):
+            raise ValueError(
+                f"tile_mode={resolved['tile_mode']!r} is not consumed by "
+                "Pipeline; pass it through Symmetrix(..., "
+                "execution_pipeline='staged', execution_staged=...) instead"
             )
         self._radial_variants = radial_schedule_variants(
             resolved.get("r1_schedule", "auto"),

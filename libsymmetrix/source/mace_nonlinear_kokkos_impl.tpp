@@ -4823,6 +4823,7 @@ void MaceBackboneKokkosT<Precision>::ensure_mh1_pipeline_walk_workspace(
     if(mh1_exchange_&&mh1_walk_tiled_)
         throw std::invalid_argument("MH1 halo exchange requires an untiled walk.");
     using namespace symmetrix::mh1_pipeline;
+    mh1_tile_v4_workspace_owned_ = false;
     if(!mh1_walk_plan_)
         throw std::logic_error("the MH1 walk workspace has no prepared plan");
     auto& plan=*mh1_walk_plan_;
@@ -5467,6 +5468,8 @@ void MaceBackboneKokkosT<Precision>::compute_mh1_pipeline_walk_geometry(
             +plan.reverse_report.message_proof_launches;
     }
 }
+
+#include "mace_nonlinear_tile_v4.tpp"
 
 template<typename Precision>
 void MaceBackboneKokkosT<Precision>::load_jit_mh1_host_plugin_v6(

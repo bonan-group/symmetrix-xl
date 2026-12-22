@@ -3,9 +3,12 @@
 #include <pybind11/stl.h>
 
 #include <algorithm>
+#include <cstring>
+#include <span>
 #include <stdexcept>
 #include <vector>
 
+#include "foundation_pipeline_cursor.hpp"
 #include "mace_kokkos_binding_helpers.hpp"
 #include "mace_les_kokkos.hpp"
 #include "utilities_kokkos.hpp"
@@ -29,6 +32,12 @@ void bind_mace_les_kokkos_type(py::module_& module, const char* name)
         .def(py::init<const std::string&, const std::string&>(),
              py::arg("filename"), py::arg("head") = "")
         .def_property_readonly("is_mace_les", &MACELESKokkos<Precision>::is_mace_les)
+        .def("configure_les_particle_mesh",
+            &MACELESKokkos<Precision>::configure_les_particle_mesh,
+            py::arg("nx"), py::arg("ny"), py::arg("nz"),
+            py::arg("spline_order"))
+        .def("use_explicit_les_periodic",
+            &MACELESKokkos<Precision>::use_explicit_les_periodic)
         .def("_configure_les_particle_mesh_for_testing",
             &MACELESKokkos<Precision>::configure_les_particle_mesh_for_testing,
             py::arg("nx"), py::arg("ny"), py::arg("nz"),
@@ -445,6 +454,20 @@ void bind_mace_les_kokkos_type(py::module_& module, const char* name)
                 result["execution_instance_id"] =
                     diagnostics.particle_mesh_execution_instance_id;
                 result["table_rebuilds"] = diagnostics.table_rebuilds;
+                result["testing_override_generation"] =
+                    self.les_.particle_mesh_testing_override_generation;
+                if (diagnostics.periodic_algorithm
+                    == symmetrix::les::LESPeriodicAlgorithm::particle_mesh) {
+                    py::list shape;
+                    shape.append(self.les_.particle_mesh_shape[0]);
+                    shape.append(self.les_.particle_mesh_shape[1]);
+                    shape.append(self.les_.particle_mesh_shape[2]);
+                    result["mesh_shape"] = shape;
+                    result["spline_order"] = self.les_.particle_mesh_spline_order;
+                } else {
+                    result["mesh_shape"] = py::none();
+                    result["spline_order"] = 0;
+                }
                 return result;
             })
         ;
@@ -454,4 +477,76 @@ void bind_mace_les_kokkos(py::module_& module)
 {
     bind_mace_les_kokkos_type<double>(module, "MACELESKokkos");
     bind_mace_les_kokkos_type<float>(module, "MACELESKokkosFloat");
+    module.def("compute_tile_v4_les_evaluation",
+        [] (py::object evaluator_object,
+            ContiguousDoubleArray positions,
+            ContiguousIntArray node_types,
+            ContiguousDoubleArray cell,
+            ContiguousIntArray pbc,
+            const std::int64_t tile_atoms,
+            const double volume,
+            const std::size_t memory_budget_bytes) {
+            const std::span<const double> pos_span(
+                positions.data(), static_cast<std::size_t>(positions.size()));
+            const std::span<const int> types_span(
+                node_types.data(), static_cast<std::size_t>(node_types.size()));
+            const std::span<const double> cell_span(
+                cell.data(), static_cast<std::size_t>(cell.size()));
+            const std::span<const int> pbc_span(
+                pbc.data(), static_cast<std::size_t>(pbc.size()));
+            using symmetrix::foundation_pipeline::
+                FoundationPipelineReducedResult;
+            const auto to_numpy = [] (const std::vector<double>& values) {
+                py::array_t<double> arr(
+                    static_cast<py::ssize_t>(values.size()));
+                if (!values.empty())
+                    std::memcpy(
+                        arr.mutable_data(), values.data(),
+                        values.size() * sizeof(double));
+                return arr;
+            };
+            const auto reduced_result_dict =
+                [&] (const FoundationPipelineReducedResult& result) {
+                    py::dict output;
+                    output["node_energies"] = to_numpy(result.node_energies);
+                    output["atom_forces"] = to_numpy(result.atom_forces);
+                    output["stress"] = to_numpy(result.stress);
+                    output["electric_field_adj"] =
+                        to_numpy(result.electric_field_adj);
+                    output["polarization"] = to_numpy(result.polarization);
+                    return output;
+                };
+            if (py::isinstance<MACELESKokkos<float>>(evaluator_object)) {
+                auto& native =
+                    evaluator_object.cast<MACELESKokkos<float>&>();
+                FoundationPipelineReducedResult result;
+                {
+                    py::gil_scoped_release release;
+                    result = native.compute_tile_v4_les_evaluation(
+                        pos_span, types_span, cell_span, pbc_span,
+                        tile_atoms, volume, memory_budget_bytes);
+                }
+                return reduced_result_dict(result);
+            }
+            if (py::isinstance<MACELESKokkos<double>>(evaluator_object)) {
+                auto& native =
+                    evaluator_object.cast<MACELESKokkos<double>&>();
+                FoundationPipelineReducedResult result;
+                {
+                    py::gil_scoped_release release;
+                    result = native.compute_tile_v4_les_evaluation(
+                        pos_span, types_span, cell_span, pbc_span,
+                        tile_atoms, volume, memory_budget_bytes);
+                }
+                return reduced_result_dict(result);
+            }
+            throw py::type_error(
+                "compute_tile_v4_les_evaluation requires a MACELESKokkos "
+                "evaluator");
+        },
+        py::arg("evaluator"), py::arg("positions"), py::arg("node_types"),
+        py::arg("cell"), py::arg("pbc"), py::arg("tile_atoms"),
+        py::arg("volume"), py::arg("memory_budget_bytes") = 0,
+        "Run tile-v4 barrier-partitioned rematerialized spatial-tile "
+        "streaming over staged MACELES.");
 }

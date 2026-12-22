@@ -153,6 +153,12 @@ public:
     {
         return workspace_replacement_count_;
     }
+    std::size_t workspace_bytes() const
+    {
+        return sizeof(Precision) * (packed_input_2_workspace_.size()
+            + mixed_workspace_.size() + left_workspace_.size()
+            + grad_input_2_workspace_.size());
+    }
     // out = tensor_product(input_1, input_2) * output_mask.  ``output`` is
     // overwritten (the oracle builds it from zeros and accumulates the paths).
     void evaluate(
@@ -292,6 +298,19 @@ public:
     // The gated nonlinearity itself, so its own adjoint is exercisable.
     PolarGateKokkosT<Precision>& gate() { return gate_; }
     void prepare(int nodes);
+    void set_linear_workspace(
+        std::shared_ptr<typename E3LinearKokkosT<Precision>::Workspace> ws)
+    {
+        linear_1_.set_workspace(ws);
+        linear_mid_.set_workspace(ws);
+        linear_2_.set_workspace(std::move(ws));
+    }
+    std::size_t workspace_bytes() const
+    {
+        return sizeof(Precision) * (hidden_.size() + gated_.size()
+            + gate_input_.size() + gate_output_.size()
+            + adjoint_a_.size() + adjoint_b_.size());
+    }
 
     void evaluate(
         Kokkos::View<const Precision**, Kokkos::LayoutRight> input,
@@ -328,6 +347,19 @@ public:
         return {&linear_1_,&linear_mid_,&linear_2_};
     }
     void prepare(int nodes);
+    void set_linear_workspace(
+        std::shared_ptr<typename E3LinearKokkosT<Precision>::Workspace> ws)
+    {
+        linear_1_.set_workspace(ws);
+        linear_mid_.set_workspace(ws);
+        linear_2_.set_workspace(std::move(ws));
+    }
+    std::size_t workspace_bytes() const
+    {
+        return sizeof(Precision) * (first_pre_.size() + first_activated_.size()
+            + second_pre_.size() + second_activated_.size()
+            + adjoint_a_.size() + adjoint_b_.size());
+    }
 
     void evaluate(
         Kokkos::View<const Precision**,Kokkos::LayoutRight> input,
@@ -399,6 +431,20 @@ public:
         return {&potential_linear_,&node_feats_linear_,&charge_embedding_};
     }
     void prepare(int nodes);
+    void set_linear_workspace(
+        std::shared_ptr<typename E3LinearKokkosT<Precision>::Workspace> ws)
+    {
+        potential_linear_.set_workspace(ws);
+        node_feats_linear_.set_workspace(ws);
+        charge_embedding_.set_workspace(std::move(ws));
+    }
+    std::size_t workspace_bytes() const
+    {
+        return sizeof(Precision) * (packed_input_.size() + packed_output_.size()
+            + potential_part_.size() + node_part_.size() + charge_part_.size()
+            + potential_part_adjoint_.size() + node_part_adjoint_.size()
+            + charge_part_adjoint_.size());
+    }
 
     void evaluate(
         Kokkos::View<const Precision**, Kokkos::LayoutRight> potential_features,
@@ -454,6 +500,27 @@ public:
         return result;
     }
     void prepare(int nodes);
+    void set_linear_workspace(
+        std::shared_ptr<typename E3LinearKokkosT<Precision>::Workspace> ws)
+    {
+        embedding_.set_linear_workspace(ws);
+        source_embedding_.set_workspace(ws);
+        readout_.set_linear_workspace(std::move(ws));
+    }
+    void clear_mlp_workspace() { nonlinearity_.clear_workspace(); }
+    std::size_t workspace_bytes() const
+    {
+        return sizeof(Precision) * (mixed_.size() + mixed_adjoint_.size()
+            + invariants_.size() + invariants_adjoint_.size()
+            + embedded_.size() + embedded_seed_.size()
+            + concatenated_.size() + mlp_input_.size()
+            + mlp_input_adjoint_.size() + mlp_output_.size()
+            + mlp_output_adjoint_.size() + new_features_.size()
+            + new_features_adjoint_.size() + readout_adjoint_.size())
+            + dot_products_.workspace_bytes() + tp_out_.workspace_bytes()
+            + readout_.workspace_bytes() + embedding_.workspace_bytes()
+            + nonlinearity_.workspace_bytes();
+    }
     std::size_t uvu_workspace_replacement_count() const
     {
         return dot_products_.workspace_replacement_count()
@@ -540,6 +607,25 @@ public:
     }
     AffineMLPKokkosT<Precision>& mlp() { return mlp_; }
     void prepare(int nodes);
+    void set_linear_workspace(
+        std::shared_ptr<typename E3LinearKokkosT<Precision>::Workspace> ws)
+    {
+        linear_up_q_.set_workspace(ws);
+        linear_up_v_.set_workspace(std::move(ws));
+    }
+    void clear_mlp_workspace() { mlp_.clear_workspace(); }
+    std::size_t workspace_bytes() const
+    {
+        return sizeof(Precision) * (charges_.size() + charges_seed_.size()
+            + charge_embedding_.size() + charge_embedding_adjoint_.size()
+            + field_embedding_.size() + field_embedding_adjoint_.size()
+            + invariants_.size() + invariants_adjoint_.size() + energy_.size()
+            + invariant_q_.size() + invariant_q_adjoint_.size()
+            + invariant_v_.size() + invariant_v_adjoint_.size())
+            + dot_products_q_.workspace_bytes()
+            + dot_products_v_.workspace_bytes()
+            + mlp_.workspace_bytes();
+    }
     std::size_t uvu_workspace_replacement_count() const
     {
         return dot_products_q_.workspace_replacement_count()
@@ -658,6 +744,10 @@ public:
         // Runtime/backend PME policy; never serialized into the model.
         std::array<std::int64_t, 3> pme_mesh{64, 64, 64};
         std::int64_t pme_spline_order = 6;
+        // Optional atom chunk size for the purely atom-local 1-body MLPs
+        // (field updates, local electron readout, Fukui map, heads, mixer).
+        // Zero preserves the monolithic full-N workspace layout.
+        int chunk_nodes = 0;
     };
 
     // The chain state the oracle records: the equilibrated spin-resolved
@@ -750,6 +840,20 @@ public:
         if (!particle_mesh_workspace_ || !collective || global_nodes <= 0)
             throw std::invalid_argument(
                 "Distributed Polar requires an FFT provider and a nonempty system.");
+        // Distributed multi-rank PME batches all lanes into one SlabPlan
+        // Alltoallv per FFT; switch from a single-rank lane-chunked workspace
+        // to a monolithic workspace before attaching the collective.
+        if (particle_mesh_workspace_->lane_chunked()) {
+            const auto& lr = contract_.long_range;
+            particle_mesh_workspace_ = std::make_shared<
+                PolarParticleMeshWorkspaceT<Precision>>(
+                    Kokkos::DefaultExecutionSpace{}, lr.density_max_l,
+                    lr.feature_max_l, lr.spin_channel_count,
+                    static_cast<std::int64_t>(
+                        lr.feature_smearing_widths.size()),
+                    /*graphs=*/1,
+                    /*lane_chunked=*/false);
+        }
         particle_mesh_workspace_->neutral_workspace().set_collective(collective);
         collective_ = std::move(collective);
         global_nodes_ = global_nodes;
@@ -923,6 +1027,8 @@ public:
     std::size_t workspace_nodes() const { return workspace_nodes_; }
     std::size_t workspace_graphs() const { return workspace_graphs_; }
     std::size_t workspace_n_k() const { return workspace_n_k_; }
+    int prepared_chunk_nodes() const { return chunk_nodes_; }
+    std::size_t delta_chain_workspace_bytes() const;
     std::size_t workspace_replacement_count() const
     {
         return workspace_replacement_count_;
@@ -1069,7 +1175,9 @@ private:
     // The shared cache and the per-step buffers the orchestration needs; the
     // chain keeps them so the reverse pass sees exactly what the forward
     // computed (the cache is one per evaluation, shared by both channels).
-    void prepare(const int nodes, const int graphs);
+    void prepare(
+        const int nodes, const int graphs, const int chunk_nodes = 0,
+        const bool external_node_features = false);
     void validate_inputs(const Inputs& inputs, int nodes, int graphs) const;
     void resolve_solver(const Inputs& inputs, int nodes, int graphs);
     std::array<std::int64_t, 3> automatic_pme_mesh(const Inputs& inputs) const;
@@ -1124,6 +1232,11 @@ private:
     int charges_dimension_ = 0, density_width_ = 0, field_dimension_ = 0,
         potential_dimension_ = 0;
     int nodes_ = 0, graphs_ = 0;
+    int chunk_nodes_ = 0;
+    bool chunked_workspace_ = false;
+    bool external_node_features_ = false;
+    std::shared_ptr<typename E3LinearKokkosT<Precision>::Workspace>
+        shared_linear_workspace_;
 
     std::vector<E3LinearKokkosT<Precision>> spin_source_heads_;
     std::vector<bool> spin_source_zero_charges_;
@@ -1227,7 +1340,8 @@ private:
     execution::long_range::LongRangeKernelVector<Precision>
         grad_volume_workspace_;
     std::size_t workspace_nodes_ = 0, workspace_graphs_ = 0,
-        workspace_n_k_ = 0;
+        workspace_n_k_ = 0, workspace_chunk_nodes_ = 0;
+    bool workspace_chunked_ = false;
     std::size_t workspace_replacement_count_ = 0, workspace_reuse_count_ = 0;
     std::size_t input_h2d_bytes_ = 0;
     std::size_t automatic_nodes_ = 0, automatic_reciprocal_modes_ = 0;

@@ -222,6 +222,11 @@ public:
         }
     }
 
+    [[nodiscard]] bool has_collective() const noexcept
+    {
+        return collective_ != nullptr;
+    }
+
     void transform_forward()
     {
         require_reserved("the forward transform");

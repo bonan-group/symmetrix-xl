@@ -59,6 +59,9 @@ template <typename Precision> class FoundationPipelineCursor;
 struct FoundationPipelineTopology;
 struct FoundationPipelineReducedResult;
 }
+namespace symmetrix::spatial_tiles {
+struct SpatialTileGraph;
+}
 
 // Declared topology of one evaluator's staged MH0 bundle: the qualified C128
 // shape is the default and admission derives it from the loaded model. Every
@@ -438,6 +441,47 @@ compute_tiled_foundation_pipeline_evaluation(
 void run_tiled_foundation_pipeline_evaluation(
     Kokkos::View<const double*> xyz, Kokkos::View<const double*> radii,
     std::int64_t tile_rows, double volume);
+// tile-v4 spatial-tile streaming (foundation-pipeline-v4-tiled):
+// Tile-v4 spatial-tile streaming (Plan 3): bounded-memory execution that
+// evaluates 1- and 2-layer MH0 models (standard, MACEField, and alchemical)
+// using Morton-sorted spatial tiles with self-contained T-shell halos so all
+// neural activations and edge-stream buffers stay bounded by tile size B
+// independent of N.
+struct TileV4EvaluationOptions {
+    // When >= 0, [0, num_owned_atoms) are owned tile candidates and
+    // [num_owned_atoms, N) are explicit halo-only ghost search candidates
+    // (requiring pbc == (0, 0, 0) when ghosts are present). Default -1 treats
+    // all N atoms as owned.
+    int num_owned_atoms = -1;
+    std::span<const double> electric_field;
+    double field_volume = 0.0;
+    bool compute_polarizability = false;
+    bool compute_becs = false;
+    double response_field_step = 1.6e-2;
+    double eps0 = 8.8541878128e-12 / 1.602176634e-19 / 1e10;
+    std::span<const int> atom_virtual_offsets;
+    std::span<const int> virtual_types;
+    std::span<const int> virtual_slots;
+    std::span<const double> slot_weights;
+
+    bool alchemical_active() const noexcept { return !atom_virtual_offsets.empty(); }
+};
+void set_tile_v4_options(
+    bool enabled, std::int64_t tile_atoms, std::size_t memory_budget_bytes);
+bool tile_v4_enabled() const { return tile_v4_plan_active; }
+std::int64_t tile_v4_tile_atoms() const { return tile_v4_tile_atoms_request; }
+std::size_t tile_v4_memory_budget() const { return tile_v4_memory_budget_bytes; }
+symmetrix::foundation_pipeline::FoundationPipelineReducedResult
+compute_tile_v4_foundation_pipeline_evaluation(
+    std::span<const double> positions,
+    std::span<const int> node_types,
+    std::span<const double> cell,
+    std::span<const int> pbc,
+    std::int64_t tile_atoms,
+    double volume,
+    std::size_t memory_budget_bytes = 0,
+    const TileV4EvaluationOptions& options = {});
+std::map<std::string, std::string> tile_v4_report() const;
 bool foundation_pipeline_ready() const;
 std::map<std::string, std::string> foundation_pipeline_report() const;
 // Exact candidate device bytes for `num_nodes` receiver rows over
@@ -1155,6 +1199,30 @@ std::string foundation_pipeline_last_rejection_reason;
 // by an explicit request; the flag is the one source of that selection
 // and both the plan report and the candidate list read it.
 bool foundation_pipeline_tiled_plan_active = false;
+// tile-v4 spatial-tile streaming state and last-evaluation diagnostics.
+struct TileV4RuntimeState;
+std::shared_ptr<TileV4RuntimeState> tile_v4_state;
+Kokkos::View<int*, Kokkos::SharedHostPinnedSpace> tile_v4_active_edge_count_host;
+bool foundation_tile_v4_active = false;
+bool foundation_tile_v4_tile_has_skin = false;
+bool tile_v4_workspace_owned = false;
+std::int64_t tile_v4_workspace_tile_atoms = 0;
+std::size_t tile_v4_workspace_budget = 0;
+bool tile_v4_workspace_reuse_adjoints = false;
+bool tile_v4_plan_active = false;
+std::int64_t tile_v4_tile_atoms_request = 0;
+std::size_t tile_v4_memory_budget_bytes = 0;
+std::size_t tile_v4_last_system_atoms = 0;
+std::int64_t tile_v4_last_tile_atoms = 0;
+std::size_t tile_v4_last_tile_count = 0;
+std::size_t tile_v4_last_max_tile_owned = 0;
+std::size_t tile_v4_last_max_tile_active_nodes = 0;
+std::size_t tile_v4_last_max_tile_feature_nodes = 0;
+std::size_t tile_v4_last_max_tile_edges = 0;
+std::size_t tile_v4_last_workspace_peak_bytes = 0;
+std::size_t tile_v4_last_persistent_bytes = 0;
+std::size_t tile_v4_topology_cache_hits = 0;
+std::size_t tile_v4_topology_cache_misses = 0;
 // True for a graph prepared while that plan was selected: it carries only
 // the arrays the staged tiled walk reads, so whole-module entries must not
 // evaluate it.
@@ -3045,6 +3113,72 @@ void staged_training_accumulate_gradients(
     double scale);
 void staged_training_read_gradients(
     bool readout_only, std::span<double> out_grad);
+
+// Public so NVCC extended __host__ __device__ lambdas inside these tile-v4
+// helpers compile under CUDA (NVCC forbids device lambdas in protected/private
+// member functions).
+TileV4RuntimeState& ensure_tile_v4_state();
+void prepare_tile_v4_active_types(std::span<const int> node_types_in);
+bool maybe_reset_tile_v4_workspace(
+    std::int64_t resolved_tile_atoms, std::size_t memory_budget_bytes);
+void validate_tile_v4_admission(
+    bool allow_les,
+    double volume,
+    std::span<const int> pbc,
+    bool alchemical_active = false) const;
+void reset_foundation_workspace_for_tile_v4();
+std::pair<std::size_t, std::size_t> tile_v4_per_unit_workspace_bytes() const;
+std::size_t tile_v4_current_workspace_bytes() const;
+void load_tile_v4_tile_graph(
+    const symmetrix::spatial_tiles::SpatialTileGraph& tile,
+    std::size_t staging_slot,
+    bool upload_shifts,
+    Kokkos::View<double*>& tile_xyz,
+    Kokkos::View<double*>& tile_radii,
+    Kokkos::View<int*>& tile_local_to_global);
+void refresh_tile_v4_single_tile_geometry(
+    std::span<const double> positions,
+    std::size_t staging_slot,
+    Kokkos::View<double*>& tile_xyz,
+    Kokkos::View<double*>& tile_radii,
+    Kokkos::View<int*>& tile_local_to_global);
+void run_tile_v4_tile_zbl(int num_owned, int num_total_edges);
+void begin_tile_v4_tile_cursor(
+    symmetrix::foundation_pipeline::FoundationPipelineCursor<Precision>& cursor,
+    int num_active);
+void run_tile_v4_tile_transitions(
+    symmetrix::foundation_pipeline::FoundationPipelineCursor<Precision>& cursor,
+    std::initializer_list<std::string_view> transitions,
+    bool owned_window,
+    int num_owned,
+    int num_owned_edges,
+    const std::vector<std::int32_t>& owned_offsets_host,
+    Kokkos::View<const double*> electric_field = {});
+void apply_tile_v4_density_coordinate_reverse(
+    int num_owned,
+    int num_active,
+    bool fold_a0,
+    bool fold_a1);
+void fold_tile_v4_tile_outputs(
+    int num_owned,
+    int num_active,
+    int num_active_edges,
+    bool fold_a0,
+    bool fold_a1,
+    double volume,
+    Kokkos::View<const int*> tile_local_to_global,
+    Kokkos::View<double*> global_forces,
+    Kokkos::View<double*> global_stress);
+void fold_tile_v4_tile_becs(
+    int num_owned,
+    int num_active,
+    int num_active_edges,
+    bool fold_a0,
+    bool fold_a1,
+    int field_axis,
+    double scale,
+    Kokkos::View<const int*> tile_local_to_global,
+    Kokkos::View<double*> global_becs);
 
 protected:
 MACEKokkos(

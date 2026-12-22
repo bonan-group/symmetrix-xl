@@ -101,6 +101,132 @@ std::vector<double> chain_long_range_values(
     return values;
 }
 
+template<typename Precision>
+void chunk_store_values_slice(
+    Kokkos::View<Precision**, Kokkos::LayoutRight> target,
+    const std::vector<double>& values, const std::size_t row_offset,
+    const char* label)
+{
+    const std::size_t rows = target.extent(0);
+    const std::size_t columns = target.extent(1);
+    if ((row_offset + rows) * columns > values.size())
+        throw std::invalid_argument(std::string("the polar chain's ") + label
+            + " buffer slice exceeds supplied values.");
+    auto mirror = Kokkos::create_mirror_view(target);
+    for (std::size_t row = 0; row < rows; ++row) {
+        const std::size_t base = (row_offset + row) * columns;
+        for (std::size_t column = 0; column < columns; ++column)
+            mirror(row, column) =
+                static_cast<Precision>(values[base + column]);
+    }
+    if (mirror.data() != target.data())
+        Kokkos::deep_copy(target, mirror);
+}
+
+template<typename Precision>
+void chunk_fill_one_hot_attrs(
+    Kokkos::View<const int*, Kokkos::LayoutRight> node_types,
+    const int begin, Kokkos::View<Precision**, Kokkos::LayoutRight> attrs)
+{
+    const int rows = static_cast<int>(attrs.extent(0));
+    Kokkos::deep_copy(Kokkos::DefaultExecutionSpace{}, attrs, Precision(0));
+    Kokkos::parallel_for("polar chain chunk one-hot node attrs",
+        Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(0, rows),
+        KOKKOS_LAMBDA(const int row) {
+            attrs(row, node_types(begin + row)) = Precision(1);
+        });
+}
+
+template<typename Precision>
+void chunk_zero_column0(Kokkos::View<Precision**, Kokkos::LayoutRight> view)
+{
+    const int rows = static_cast<int>(view.extent(0));
+    Kokkos::parallel_for("polar chain chunk zero column 0",
+        Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(0, rows),
+        KOKKOS_LAMBDA(const int row) { view(row, 0) = Precision(0); });
+}
+
+template<typename Precision>
+void chunk_add_2d(
+    Kokkos::View<Precision**, Kokkos::LayoutRight> dst,
+    Kokkos::View<const Precision**, Kokkos::LayoutRight> src)
+{
+    const std::size_t columns = dst.extent(1);
+    const std::size_t total = dst.extent(0) * columns;
+    Kokkos::parallel_for("polar chain chunk add 2d",
+        Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace,
+            Kokkos::IndexType<std::size_t>>(0, total),
+        KOKKOS_LAMBDA(const std::size_t flat) {
+            const std::size_t row = flat / columns;
+            const std::size_t col = flat % columns;
+            dst(row, col) += src(row, col);
+        });
+}
+
+template<typename Precision>
+void chunk_split_update(
+    Kokkos::View<const Precision**, Kokkos::LayoutRight> update_device,
+    Kokkos::View<const Precision**, Kokkos::LayoutRight> previous_device,
+    Kokkos::View<Precision**, Kokkos::LayoutRight> sources_device,
+    Kokkos::View<Precision**, Kokkos::LayoutRight> next_device,
+    Kokkos::View<Precision**, Kokkos::LayoutRight> raw_fukui_device,
+    const int charge_width)
+{
+    const int output_width = charge_width + 2;
+    const std::size_t total = update_device.extent(0)
+        * static_cast<std::size_t>(output_width);
+    Kokkos::parallel_for("polar chain chunk split update",
+        Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace,
+            Kokkos::IndexType<std::size_t>>(0, total),
+        KOKKOS_LAMBDA(const std::size_t flat) {
+            const int row = static_cast<int>(flat / output_width);
+            const int col = static_cast<int>(flat % output_width);
+            if (col < charge_width) {
+                const Precision value = update_device(row, col);
+                sources_device(row, col) = value;
+                next_device(row, col) = previous_device(row, col) + value;
+            } else {
+                raw_fukui_device(row, col - charge_width) =
+                    update_device(row, col);
+            }
+        });
+}
+
+template<typename Precision>
+void chunk_pack_update_seed(
+    Kokkos::View<const Precision**, Kokkos::LayoutRight> working,
+    Kokkos::View<const Precision**, Kokkos::LayoutRight> source_seed,
+    Kokkos::View<Precision**, Kokkos::LayoutRight> update_seed,
+    const int charge_width)
+{
+    const int rows = static_cast<int>(working.extent(0));
+    Kokkos::parallel_for("polar chain chunk pack update seed",
+        Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(0, rows),
+        KOKKOS_LAMBDA(const int row) {
+            for (int col = 0; col < charge_width; ++col)
+                update_seed(row, col) = working(row, col);
+            update_seed(row, charge_width) = source_seed(row, 0);
+            update_seed(row, charge_width + 1) = source_seed(row, 1);
+        });
+}
+
+template<typename Precision>
+void chunk_merge_update_identity(
+    Kokkos::View<Precision**, Kokkos::LayoutRight> previous_seed,
+    Kokkos::View<const Precision**, Kokkos::LayoutRight> working,
+    Kokkos::View<const Precision**, Kokkos::LayoutRight> local_seed)
+{
+    const int rows = static_cast<int>(working.extent(0));
+    const int cols = working.extent_int(1);
+    Kokkos::parallel_for("polar chain chunk update identity adjoint",
+        Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(0, rows),
+        KOKKOS_LAMBDA(const int row) {
+            for (int col = 0; col < cols; ++col)
+                previous_seed(row, col) += working(row, col)
+                    + local_seed(row, col);
+        });
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -192,16 +318,27 @@ void PolarFieldUpdateKokkosT<Precision>::evaluate(
     Kokkos::View<Precision**, Kokkos::LayoutRight> output)
 {
     require_rows<Precision>(output, output_dimension(), "field update output");
+    const std::size_t rows = output.extent(0);
+    if (rows == 0)
+        return;
+    if (rows > mixed_.extent(0))
+        throw std::logic_error(
+            "polar field update workspace was not prepared for the batch.");
+    const auto row_range = std::make_pair(std::size_t(0), rows);
+    auto mixed = Kokkos::subview(mixed_, row_range, Kokkos::ALL);
+    auto invariants = Kokkos::subview(invariants_, row_range, Kokkos::ALL);
+    auto embedded = Kokkos::subview(embedded_, row_range, Kokkos::ALL);
+    auto concatenated = Kokkos::subview(concatenated_, row_range, Kokkos::ALL);
+    auto mlp_input = Kokkos::subview(mlp_input_, row_range, Kokkos::ALL);
+    auto mlp_output = Kokkos::subview(mlp_output_, row_range, Kokkos::ALL);
+    auto new_features = Kokkos::subview(new_features_, row_range, Kokkos::ALL);
     embedding_.evaluate(
-        potential_features, node_features, local_charges, mixed_);
-    dot_products_.evaluate(node_features, mixed_, invariants_);
-    source_embedding_.evaluate(node_attrs, embedded_);
+        potential_features, node_features, local_charges, mixed);
+    dot_products_.evaluate(node_features, mixed, invariants);
+    source_embedding_.evaluate(node_attrs, embedded);
     // The oracle concatenates the invariants with the embedded source before
     // the MLP; the MLP kernel reads one contiguous batch, so the pair is
     // staged into one buffer.
-    auto concatenated = concatenated_;
-    auto invariants = invariants_;
-    auto embedded = embedded_;
     const int invariant_width = dot_products_.output_dimension();
     Kokkos::parallel_for(
         "polar update concatenate", concatenated.size(),
@@ -214,10 +351,10 @@ void PolarFieldUpdateKokkosT<Precision>::evaluate(
                 : embedded(row, column - invariant_width);
         });
     Kokkos::deep_copy(
-        Kokkos::DefaultExecutionSpace{}, mlp_input_, concatenated_);
-    nonlinearity_.evaluate(mlp_input_, mlp_output_);
-    tp_out_.evaluate(node_features, mlp_output_, new_features_);
-    readout_.evaluate(new_features_, output);
+        Kokkos::DefaultExecutionSpace{}, mlp_input, concatenated);
+    nonlinearity_.evaluate(mlp_input, mlp_output);
+    tp_out_.evaluate(node_features, mlp_output, new_features);
+    readout_.evaluate(new_features, output);
 }
 
 template<typename Precision>
@@ -236,6 +373,13 @@ void PolarFieldUpdateKokkosT<Precision>::reverse(
     (void)potential_features;
     (void)node_attrs;
     (void)local_charges;
+    const std::size_t rows = output_adjoint.extent(0);
+    if (rows == 0)
+        return;
+    if (rows > mixed_.extent(0))
+        throw std::logic_error(
+            "polar field update workspace was not prepared for the reverse "
+            "batch.");
     if (initialize_adjoints) {
         Kokkos::deep_copy(Kokkos::DefaultExecutionSpace{},
             node_features_adjoint, Precision(0));
@@ -246,23 +390,37 @@ void PolarFieldUpdateKokkosT<Precision>::reverse(
         Kokkos::deep_copy(Kokkos::DefaultExecutionSpace{},
             local_charges_adjoint, Precision(0));
     }
+    const auto row_range = std::make_pair(std::size_t(0), rows);
+    auto mixed = Kokkos::subview(mixed_, row_range, Kokkos::ALL);
+    auto mixed_adjoint =
+        Kokkos::subview(mixed_adjoint_, row_range, Kokkos::ALL);
+    auto invariant_seed =
+        Kokkos::subview(invariants_adjoint_, row_range, Kokkos::ALL);
+    auto embedded_seed =
+        Kokkos::subview(embedded_seed_, row_range, Kokkos::ALL);
+    auto mlp_input = Kokkos::subview(mlp_input_, row_range, Kokkos::ALL);
+    auto input_adjoint =
+        Kokkos::subview(mlp_input_adjoint_, row_range, Kokkos::ALL);
+    auto mlp_output = Kokkos::subview(mlp_output_, row_range, Kokkos::ALL);
+    auto mlp_output_adjoint =
+        Kokkos::subview(mlp_output_adjoint_, row_range, Kokkos::ALL);
+    auto new_features = Kokkos::subview(new_features_, row_range, Kokkos::ALL);
+    auto new_features_adjoint =
+        Kokkos::subview(new_features_adjoint_, row_range, Kokkos::ALL);
     // The block's own scratch is cleared here, so every stage below
     // accumulates and the caller's four views are the only accumulators it
     // has to reason about.
     Kokkos::deep_copy(Kokkos::DefaultExecutionSpace{},
-        mixed_adjoint_, Precision(0));
+        mixed_adjoint, Precision(0));
     Kokkos::deep_copy(Kokkos::DefaultExecutionSpace{},
-        mlp_output_adjoint_, Precision(0));
+        mlp_output_adjoint, Precision(0));
     // readout -> tp_out -> MLP -> source embedding -> the potential embedding,
     // the two node-feature seeds accumulating into one buffer.
-    readout_.reverse(output_adjoint, new_features_, new_features_adjoint_, true);
-    tp_out_.reverse(new_features_adjoint_, node_features, mlp_output_,
-        node_features_adjoint, mlp_output_adjoint_, false);
-    nonlinearity_.reverse(mlp_input_, mlp_output_adjoint_, mlp_input_adjoint_);
+    readout_.reverse(output_adjoint, new_features, new_features_adjoint, true);
+    tp_out_.reverse(new_features_adjoint, node_features, mlp_output,
+        node_features_adjoint, mlp_output_adjoint, false);
+    nonlinearity_.reverse(mlp_input, mlp_output_adjoint, input_adjoint);
     const int invariant_width = dot_products_.output_dimension();
-    auto input_adjoint = mlp_input_adjoint_;
-    auto invariant_seed = invariants_adjoint_;
-    auto embedded_seed = embedded_seed_;
     Kokkos::parallel_for(
         "polar update split adjoint", input_adjoint.size(),
         KOKKOS_LAMBDA(const std::size_t flat) {
@@ -274,9 +432,9 @@ void PolarFieldUpdateKokkosT<Precision>::reverse(
                 embedded_seed(row, column - invariant_width)
                     = input_adjoint(row, column);
         });
-    dot_products_.reverse(invariant_seed, node_features, mixed_,
-        node_features_adjoint, mixed_adjoint_, false);
-    embedding_.reverse(mixed_adjoint_, potential_features_adjoint,
+    dot_products_.reverse(invariant_seed, node_features, mixed,
+        node_features_adjoint, mixed_adjoint, false);
+    embedding_.reverse(mixed_adjoint, potential_features_adjoint,
         node_features_adjoint, local_charges_adjoint, false);
     source_embedding_.reverse(embedded_seed, node_attrs_adjoint, false);
 }
@@ -360,7 +518,23 @@ void PolarLocalElectronReadoutKokkosT<Precision>::evaluate(
     Kokkos::View<Precision**, Kokkos::LayoutRight> output)
 {
     require_rows<Precision>(output, 1, "local-electron energy");
-    auto charges = charges_;
+    const std::size_t rows = output.extent(0);
+    if (rows == 0)
+        return;
+    if (rows > charges_.extent(0))
+        throw std::logic_error(
+            "polar local-electron readout workspace was not prepared for the "
+            "batch.");
+    const auto row_range = std::make_pair(std::size_t(0), rows);
+    auto charges = Kokkos::subview(charges_, row_range, Kokkos::ALL);
+    auto charge_embedding =
+        Kokkos::subview(charge_embedding_, row_range, Kokkos::ALL);
+    auto field_embedding =
+        Kokkos::subview(field_embedding_, row_range, Kokkos::ALL);
+    auto invariant_q = Kokkos::subview(invariant_q_, row_range, Kokkos::ALL);
+    auto invariant_v = Kokkos::subview(invariant_v_, row_range, Kokkos::ALL);
+    auto concatenated = Kokkos::subview(invariants_, row_range, Kokkos::ALL);
+    auto energy = Kokkos::subview(energy_, row_range, Kokkos::ALL);
     auto induced = charges_induced;
     auto initial = charges_0;
     Kokkos::parallel_for(
@@ -370,13 +544,10 @@ void PolarLocalElectronReadoutKokkosT<Precision>::evaluate(
             const std::size_t column = flat % charges.extent(1);
             charges(row, column) = induced(row, column) + initial(row, column);
         });
-    linear_up_q_.evaluate(charges_, charge_embedding_);
-    linear_up_v_.evaluate(field_features, field_embedding_);
-    dot_products_q_.evaluate(node_features, charge_embedding_, invariant_q_);
-    dot_products_v_.evaluate(node_features, field_embedding_, invariant_v_);
-    auto concatenated = invariants_;
-    auto invariant_q = invariant_q_;
-    auto invariant_v = invariant_v_;
+    linear_up_q_.evaluate(charges, charge_embedding);
+    linear_up_v_.evaluate(field_features, field_embedding);
+    dot_products_q_.evaluate(node_features, charge_embedding, invariant_q);
+    dot_products_v_.evaluate(node_features, field_embedding, invariant_v);
     const int invariant_width = dot_products_q_.output_dimension();
     Kokkos::parallel_for(
         "polar local concatenate", concatenated.size(),
@@ -388,8 +559,8 @@ void PolarLocalElectronReadoutKokkosT<Precision>::evaluate(
                 ? invariant_q(row, column)
                 : invariant_v(row, column - invariant_width);
         });
-    mlp_.evaluate(invariants_, energy_);
-    Kokkos::deep_copy(Kokkos::DefaultExecutionSpace{}, output, energy_);
+    mlp_.evaluate(concatenated, energy);
+    Kokkos::deep_copy(Kokkos::DefaultExecutionSpace{}, output, energy);
 }
 
 template<typename Precision>
@@ -408,6 +579,13 @@ void PolarLocalElectronReadoutKokkosT<Precision>::reverse(
     (void)field_features;
     (void)charges_0;
     (void)charges_induced;
+    const std::size_t rows = output_adjoint.extent(0);
+    if (rows == 0)
+        return;
+    if (rows > charges_.extent(0))
+        throw std::logic_error(
+            "polar local-electron readout workspace was not prepared for the "
+            "reverse batch.");
     if (initialize_adjoints) {
         Kokkos::deep_copy(Kokkos::DefaultExecutionSpace{},
             node_features_adjoint, Precision(0));
@@ -418,11 +596,25 @@ void PolarLocalElectronReadoutKokkosT<Precision>::reverse(
         Kokkos::deep_copy(Kokkos::DefaultExecutionSpace{},
             charges_induced_adjoint, Precision(0));
     }
-    mlp_.reverse(invariants_, output_adjoint, invariants_adjoint_);
+    const auto row_range = std::make_pair(std::size_t(0), rows);
+    auto invariants = Kokkos::subview(invariants_, row_range, Kokkos::ALL);
+    auto invariants_seed =
+        Kokkos::subview(invariants_adjoint_, row_range, Kokkos::ALL);
+    auto q_seed =
+        Kokkos::subview(invariant_q_adjoint_, row_range, Kokkos::ALL);
+    auto v_seed =
+        Kokkos::subview(invariant_v_adjoint_, row_range, Kokkos::ALL);
+    auto charge_embedding =
+        Kokkos::subview(charge_embedding_, row_range, Kokkos::ALL);
+    auto charge_embedding_adjoint =
+        Kokkos::subview(charge_embedding_adjoint_, row_range, Kokkos::ALL);
+    auto field_embedding =
+        Kokkos::subview(field_embedding_, row_range, Kokkos::ALL);
+    auto field_embedding_adjoint =
+        Kokkos::subview(field_embedding_adjoint_, row_range, Kokkos::ALL);
+    auto charge_seed = Kokkos::subview(charges_seed_, row_range, Kokkos::ALL);
+    mlp_.reverse(invariants, output_adjoint, invariants_seed);
     const int invariant_width = dot_products_q_.output_dimension();
-    auto invariants_seed = invariants_adjoint_;
-    auto q_seed = invariant_q_adjoint_;
-    auto v_seed = invariant_v_adjoint_;
     Kokkos::parallel_for(
         "polar local split adjoint", invariants_seed.size(),
         KOKKOS_LAMBDA(const std::size_t flat) {
@@ -440,16 +632,15 @@ void PolarLocalElectronReadoutKokkosT<Precision>::reverse(
     // cleared here rather than carried over from an earlier reverse call (the
     // uvu's reverse adds into its input_2 adjoint).
     Kokkos::deep_copy(Kokkos::DefaultExecutionSpace{},
-        charge_embedding_adjoint_, Precision(0));
+        charge_embedding_adjoint, Precision(0));
     Kokkos::deep_copy(Kokkos::DefaultExecutionSpace{},
-        field_embedding_adjoint_, Precision(0));
-    dot_products_q_.reverse(q_seed, node_features, charge_embedding_,
-        node_features_adjoint, charge_embedding_adjoint_, false);
-    dot_products_v_.reverse(v_seed, node_features, field_embedding_,
-        node_features_adjoint, field_embedding_adjoint_, false);
-    linear_up_q_.reverse(charge_embedding_adjoint_, charges_seed_, true);
-    linear_up_v_.reverse(field_embedding_adjoint_, field_features_adjoint, false);
-    auto charge_seed = charges_seed_;
+        field_embedding_adjoint, Precision(0));
+    dot_products_q_.reverse(q_seed, node_features, charge_embedding,
+        node_features_adjoint, charge_embedding_adjoint, false);
+    dot_products_v_.reverse(v_seed, node_features, field_embedding,
+        node_features_adjoint, field_embedding_adjoint, false);
+    linear_up_q_.reverse(charge_embedding_adjoint, charge_seed, true);
+    linear_up_v_.reverse(field_embedding_adjoint, field_features_adjoint, false);
     auto induced_seed = charges_induced_adjoint;
     auto initial_seed = charges_0_adjoint;
     Kokkos::parallel_for(
@@ -685,31 +876,67 @@ PolarDeltaChainKokkosT<Precision>::validate_potential_adjoint_extents(
 
 template<typename Precision>
 void PolarDeltaChainKokkosT<Precision>::prepare(
-    const int nodes, const int graphs)
+    const int nodes, const int graphs, const int chunk_nodes,
+    const bool external_node_features)
 {
-    if (nodes < 0 || graphs < 0)
+    if (nodes < 0 || graphs < 0 || chunk_nodes < 0)
         throw std::invalid_argument(
             "the polar chain preparation extents must be non-negative.");
     // Validate every new staging product before the first workspace allocation.
     const auto potential_adjoint_extents = validate_potential_adjoint_extents(
         static_cast<std::size_t>(nodes), static_cast<std::size_t>(graphs));
     (void)potential_adjoint_extents;
-    if (nodes == nodes_ && graphs == graphs_ && !density_steps_.empty())
+    const bool chunked = chunk_nodes > 0;
+    const int effective_chunk = chunked ? std::min<int>(nodes, chunk_nodes)
+                                        : nodes;
+    const bool external_features = chunked && external_node_features;
+    if (nodes == nodes_ && graphs == graphs_
+        && chunk_nodes_ == effective_chunk
+        && chunked_workspace_ == chunked
+        && external_node_features_ == external_features
+        && !density_steps_.empty())
         return;
+    const bool reset_shared_sub_workspaces = !shared_linear_workspace_
+        || effective_chunk != chunk_nodes_
+        || chunked != chunked_workspace_;
     nodes_ = nodes;
     graphs_ = graphs;
+    chunk_nodes_ = effective_chunk;
+    chunked_workspace_ = chunked;
+    external_node_features_ = external_features;
     staged_node_types_.clear();
+    node_graph_index_.clear();
     graph_pbc_.clear();
     external_potential_.clear();
     total_charge_.clear();
     total_spin_.clear();
+    if (reset_shared_sub_workspaces) {
+        Kokkos::fence("Replace polar delta chain shared workspaces");
+        shared_linear_workspace_ =
+            std::make_shared<typename E3LinearKokkosT<Precision>::Workspace>();
+        for (auto& head : spin_source_heads_)
+            head.set_workspace(shared_linear_workspace_);
+        for (auto& mixer : feature_mixer_)
+            mixer.set_workspace(shared_linear_workspace_);
+        fukui_source_map_.set_linear_workspace(shared_linear_workspace_);
+        for (auto& update : field_updates_) {
+            update.set_linear_workspace(shared_linear_workspace_);
+            update.clear_mlp_workspace();
+        }
+        local_electron_readout_.set_linear_workspace(shared_linear_workspace_);
+        local_electron_readout_.clear_mlp_workspace();
+    }
     const int layers = contract_.interaction_count;
     const int width = contract_.node_feature_dimension;
     const int steps = this->steps();
-    node_features_ = Kokkos::View<Precision**, Kokkos::LayoutRight>(
-        "polar chain node features", nodes, layers * width);
+    if (external_features) {
+        node_features_ = {};
+    } else {
+        node_features_ = Kokkos::View<Precision**, Kokkos::LayoutRight>(
+            "polar chain node features", nodes, layers * width);
+    }
     node_attrs_ = Kokkos::View<Precision**, Kokkos::LayoutRight>(
-        "polar chain node attrs", nodes, contract_.num_elements);
+        "polar chain node attrs", effective_chunk, contract_.num_elements);
     node_types_ = Kokkos::View<int*, Kokkos::LayoutRight>(
         "polar chain node types", nodes);
     density_steps_.assign(static_cast<std::size_t>(steps + 1), {});
@@ -753,19 +980,24 @@ void PolarDeltaChainKokkosT<Precision>::prepare(
                 "polar chain potential seed step", nodes, potential_dimension_);
     }
     features_mixed_ = Kokkos::View<Precision**, Kokkos::LayoutRight>(
-        "polar chain mixed features", nodes, width);
+        "polar chain mixed features", effective_chunk, width);
     head_row_ = Kokkos::View<Precision**, Kokkos::LayoutRight>(
-        "polar chain head row", nodes, charges_dimension_);
+        "polar chain head row", effective_chunk, charges_dimension_);
     mixer_row_ = Kokkos::View<Precision**, Kokkos::LayoutRight>(
-        "polar chain mixer row", nodes, width);
+        "polar chain mixer row", effective_chunk, width);
     fukui_sources_ = Kokkos::View<Precision**, Kokkos::LayoutRight>(
-        "polar chain fukui sources", nodes, 2);
-    fukui_seed_ = Kokkos::View<Precision**, Kokkos::LayoutRight>(
-        "polar chain fukui seed", nodes, 2);
-    fukui_input_ = Kokkos::View<Precision**, Kokkos::LayoutRight>(
-        "polar chain fukui input", nodes, width);
+        "polar chain fukui sources", effective_chunk, 2);
+    if (chunked) {
+        fukui_seed_ = {};
+        fukui_input_ = {};
+    } else {
+        fukui_seed_ = Kokkos::View<Precision**, Kokkos::LayoutRight>(
+            "polar chain fukui seed", nodes, 2);
+        fukui_input_ = Kokkos::View<Precision**, Kokkos::LayoutRight>(
+            "polar chain fukui input", nodes, width);
+    }
     update_output_ = Kokkos::View<Precision**, Kokkos::LayoutRight>(
-        "polar chain update output", nodes, charges_dimension_ + 2);
+        "polar chain update output", effective_chunk, charges_dimension_ + 2);
     local_energy_ = Kokkos::View<Precision**, Kokkos::LayoutRight>(
         "polar chain local energy", nodes, 1);
     node_feature_seed_ = Kokkos::View<Precision**, Kokkos::LayoutRight>(
@@ -903,12 +1135,115 @@ void PolarDeltaChainKokkosT<Precision>::prepare(
         Kokkos::View<Precision**, Kokkos::LayoutRight>(
             "polar correction graph adjoint", graphs, 6);
     for (auto& update : field_updates_)
-        update.prepare(nodes);
-    local_electron_readout_.prepare(nodes);
-    fukui_source_map_.prepare(nodes);
+        update.prepare(effective_chunk);
+    local_electron_readout_.prepare(effective_chunk);
+    fukui_source_map_.prepare(effective_chunk);
     density_history_.assign(static_cast<std::size_t>(steps + 1), {});
     fukui_history_.assign(static_cast<std::size_t>(steps + 1), {});
     potential_features_history_.assign(static_cast<std::size_t>(steps), {});
+}
+
+template<typename Precision>
+std::size_t PolarDeltaChainKokkosT<Precision>::delta_chain_workspace_bytes() const
+{
+    std::size_t bytes = 0;
+    const auto add_p = [&bytes](const auto& view) {
+        bytes += sizeof(Precision) * view.size();
+    };
+    const auto add_d = [&bytes](const auto& view) {
+        bytes += sizeof(double) * view.size();
+    };
+    const auto add_i = [&bytes](const auto& view) {
+        bytes += sizeof(int) * view.size();
+    };
+    add_p(node_features_);
+    add_p(node_attrs_);
+    add_i(node_types_);
+    for (const auto& v : density_steps_) add_p(v);
+    for (const auto& v : fukui_raw_steps_) add_p(v);
+    for (const auto& v : fukui_steps_) add_p(v);
+    for (const auto& v : source_steps_) add_p(v);
+    for (const auto& v : potential_features_steps_) add_p(v);
+    for (const auto& v : density_seed_steps_) add_p(v);
+    for (const auto& v : fukui_seed_steps_) add_p(v);
+    for (const auto& v : potential_seed_steps_) add_p(v);
+    add_p(features_mixed_);
+    add_p(head_row_);
+    add_p(mixer_row_);
+    add_p(fukui_sources_);
+    add_p(fukui_input_);
+    add_p(fukui_seed_);
+    add_p(update_output_);
+    add_p(local_energy_);
+    add_p(node_feature_seed_);
+    add_p(graph_pair_sums_);
+    add_p(channel_density_);
+    add_p(graph_multipoles_);
+    add_p(barycenter_device_);
+    add_p(external_potential_device_);
+    add_i(graph_node_counts_device_);
+    add_i(graph_pbc_device_);
+    add_p(total_charge_device_);
+    add_p(total_spin_device_);
+    add_p(heads_density_device_);
+    add_p(composed_density_device_);
+    add_d(composed_graph_multipoles_device_);
+    add_d(composed_graph_outputs_device_);
+    add_d(composed_graph_seeds_device_);
+    add_d(composed_stress_device_);
+    add_d(realspace_position_seed_device_);
+    add_d(public_position_seed_device_);
+    add_d(realspace_barycenter_device_);
+    add_d(reporting_volumes_device_);
+    add_d(composed_energy_strain_device_);
+    add_p(realspace_graph_energy_seed_device_);
+    add_p(graph_reverse_sums_);
+    add_p(position_seed_device_);
+    add_p(external_seed_device_);
+    add_p(target_seed_device_);
+    add_p(correction_strain_device_);
+    add_p(channel_seed_);
+    add_p(projected_seed_);
+    add_p(multipole_seed_);
+    add_p(node_field_seed_);
+    add_p(external_node_adjoint_);
+    add_p(external_graph_adjoint_);
+    add_p(correction_node_adjoint_);
+    add_p(correction_graph_adjoint_);
+    add_p(attrs_seed_);
+    add_p(mixed_seed_);
+    add_p(row_seed_);
+    add_p(potential_seed_);
+    add_p(charge_seed_);
+    add_p(pre_loop_seed_);
+    add_p(update_seed_);
+    add_p(local_feature_seed_);
+    add_p(energy_seed_);
+    add_p(grad_cos_workspace_);
+    add_p(grad_sin_workspace_);
+    add_p(grad_k_workspace_);
+    add_p(grad_volume_workspace_);
+#if defined(SYMMETRIX_PARTICLE_MESH_AVAILABLE) && SYMMETRIX_PARTICLE_MESH_AVAILABLE
+    add_p(pme_forward_features_);
+    add_p(pme_feature_seeds_);
+    add_p(pme_source_adjoints_);
+    add_p(pme_energy_features_);
+    add_p(pme_energy_feature_seeds_);
+    add_p(pme_energy_source_adjoints_);
+    add_d(pme_position_adjoints_);
+    add_d(pme_channel_energies_);
+    add_d(pme_energy_seeds_);
+    add_d(pme_cell_adjoints_);
+    add_d(pme_energy_channel_energy_);
+    add_d(pme_energy_seed_);
+#endif
+    if (shared_linear_workspace_)
+        bytes += shared_linear_workspace_->bytes();
+    bytes += fukui_source_map_.workspace_bytes();
+    for (const auto& update : field_updates_)
+        bytes += update.workspace_bytes();
+    bytes += local_electron_readout_.workspace_bytes();
+    return bytes;
 }
 
 template<typename Precision>
@@ -1032,6 +1367,8 @@ void PolarDeltaChainKokkosT<Precision>::release_reciprocal_state()
     workspace_nodes_ = 0;
     workspace_graphs_ = 0;
     workspace_n_k_ = 0;
+    workspace_chunk_nodes_ = 0;
+    workspace_chunked_ = false;
 }
 
 template<typename Precision>
@@ -1083,7 +1420,7 @@ void PolarDeltaChainKokkosT<Precision>::resolve_solver(
     execution::long_range::LongRangeSolverCapabilities capabilities;
 #if defined(SYMMETRIX_PARTICLE_MESH_AVAILABLE) && SYMMETRIX_PARTICLE_MESH_AVAILABLE
     capabilities.pme_fft_provider_available = particle_mesh_workspace_ != nullptr;
-#if defined(KOKKOS_ENABLE_CUDA) || (defined(KOKKOS_ENABLE_OPENMP) && !defined(KOKKOS_ENABLE_HIP))
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_OPENMP)
     capabilities.pme_backend_qualified = particle_mesh_workspace_ != nullptr;
 #endif
 #endif
@@ -1254,32 +1591,42 @@ void PolarDeltaChainKokkosT<Precision>::prepare_long_range_workspace()
     const std::size_t nodes = cache_.n_nodes;
     const std::size_t graphs = cache_.n_graphs;
     const std::size_t n_k = cache_.n_k;
+    const std::size_t chunk_nodes = static_cast<std::size_t>(chunk_nodes_);
     if (workspace_nodes_ == nodes && workspace_graphs_ == graphs
-        && workspace_n_k_ == n_k && energy_seed_.data() != nullptr) {
+        && workspace_n_k_ == n_k && workspace_chunk_nodes_ == chunk_nodes
+        && workspace_chunked_ == chunked_workspace_
+        && energy_seed_.data() != nullptr) {
         ++workspace_reuse_count_;
         return;
     }
     workspace_nodes_ = nodes;
     workspace_graphs_ = graphs;
     workspace_n_k_ = n_k;
+    workspace_chunk_nodes_ = chunk_nodes;
+    workspace_chunked_ = chunked_workspace_;
     ++workspace_replacement_count_;
     const int width = contract_.node_feature_dimension;
     attrs_seed_ = Kokkos::View<Precision**, Kokkos::LayoutRight>(
-        "polar chain attrs seed", nodes, contract_.num_elements);
+        "polar chain attrs seed", chunk_nodes, contract_.num_elements);
     mixed_seed_ = Kokkos::View<Precision**, Kokkos::LayoutRight>(
-        "polar chain mixed seed", nodes, width);
+        "polar chain mixed seed", chunk_nodes, width);
     row_seed_ = Kokkos::View<Precision**, Kokkos::LayoutRight>(
-        "polar chain row seed", nodes, charges_dimension_);
-    potential_seed_ = Kokkos::View<Precision**, Kokkos::LayoutRight>(
-        "polar chain potential seed", nodes, potential_dimension_);
+        "polar chain row seed", chunk_nodes, charges_dimension_);
+    if (chunked_workspace_) {
+        potential_seed_ = {};
+        local_feature_seed_ = {};
+    } else {
+        potential_seed_ = Kokkos::View<Precision**, Kokkos::LayoutRight>(
+            "polar chain potential seed", nodes, potential_dimension_);
+        local_feature_seed_ = Kokkos::View<Precision**, Kokkos::LayoutRight>(
+            "polar chain local feature seed", nodes, potential_dimension_);
+    }
     charge_seed_ = Kokkos::View<Precision**, Kokkos::LayoutRight>(
         "polar chain charge seed", nodes, charges_dimension_);
     pre_loop_seed_ = Kokkos::View<Precision**, Kokkos::LayoutRight>(
         "polar chain pre-loop seed", nodes, charges_dimension_);
     update_seed_ = Kokkos::View<Precision**, Kokkos::LayoutRight>(
-        "polar chain update seed", nodes, charges_dimension_ + 2);
-    local_feature_seed_ = Kokkos::View<Precision**, Kokkos::LayoutRight>(
-        "polar chain local feature seed", nodes, potential_dimension_);
+        "polar chain update seed", chunk_nodes, charges_dimension_ + 2);
     energy_seed_ = Kokkos::View<Precision**, Kokkos::LayoutRight>(
         "polar chain energy seed", nodes, 1);
     grad_cos_workspace_ =
@@ -2947,10 +3294,18 @@ PolarDeltaChainKokkosT<Precision>::forward(
         inputs.node_graph_index.size(), inputs.total_charge.size());
     const int nodes = static_cast<int>(potential_adjoint_extents.nodes);
     const int graphs = static_cast<int>(potential_adjoint_extents.graphs);
+    if (inputs.chunk_nodes < 0)
+        throw std::invalid_argument(
+            "the polar chain chunk_nodes must be non-negative.");
+    if (inputs.chunk_nodes > 0 && materialize_public_state)
+        throw std::invalid_argument(
+            "chunked polar delta chain does not support "
+            "materialize_public_state=true.");
     validate_inputs(inputs, nodes, graphs);
     resolve_solver(inputs, nodes, graphs);
     const bool shape_changed = nodes_ != nodes || graphs_ != graphs;
-    prepare(nodes, graphs);
+    prepare(nodes, graphs, inputs.chunk_nodes,
+        !inputs.node_feature_views.empty());
     const bool node_graph_changed = shape_changed
         || node_graph_index_ != inputs.node_graph_index;
     const bool graph_channels_changed = graph_pbc_ != inputs.graph_pbc
@@ -3131,6 +3486,149 @@ PolarDeltaChainKokkosT<Precision>::forward(
     // The backbone's per-layer features and the model's node attributes.
     const int layers = contract_.interaction_count;
     const int width = contract_.node_feature_dimension;
+    const int charge_width = charges_dimension_;
+    const int steps = this->steps();
+    if (chunked_workspace_) {
+        if (!external_node_features_) {
+            chain_store_values<Precision>(node_features_, inputs.node_features,
+                "polar chain backbone features");
+        }
+        if (!inputs.node_types.empty()
+            && staged_node_types_ != inputs.node_types) {
+            Kokkos::View<const int*, Kokkos::LayoutRight, Kokkos::HostSpace,
+                Kokkos::MemoryTraits<Kokkos::Unmanaged>> host_node_types(
+                    inputs.node_types.data(), inputs.node_types.size());
+            Kokkos::deep_copy(node_types_, host_node_types);
+            record_input_h2d(
+                inputs.node_types.size(), sizeof(int), "node type");
+            staged_node_types_ = inputs.node_types;
+        }
+        const auto layer_chunk = [&](const int layer, const int begin,
+                                     const int end)
+            -> Kokkos::View<const Precision**, Kokkos::LayoutRight> {
+            const auto range = std::make_pair(begin, end);
+            if (external_node_features_) {
+                return Kokkos::subview(
+                    inputs.node_feature_views[static_cast<std::size_t>(layer)],
+                    range, Kokkos::ALL);
+            }
+            return Kokkos::subview(node_features_, range,
+                std::make_pair(layer * width, (layer + 1) * width));
+        };
+
+        auto density_state = density_steps_[0];
+        Kokkos::deep_copy(Kokkos::DefaultExecutionSpace{},
+            density_state, Precision(0));
+        for (int begin = 0; begin < nodes; begin += chunk_nodes_) {
+            const int end = std::min<int>(nodes, begin + chunk_nodes_);
+            const int rows = end - begin;
+            const auto global_range = std::make_pair(begin, end);
+            const auto local_range = std::make_pair(0, rows);
+            auto density_sub =
+                Kokkos::subview(density_state, global_range, Kokkos::ALL);
+            auto head_sub =
+                Kokkos::subview(head_row_, local_range, Kokkos::ALL);
+            for (int layer = 0; layer < layers; ++layer) {
+                const auto features_sub = layer_chunk(layer, begin, end);
+                spin_source_heads_[static_cast<std::size_t>(layer)].evaluate(
+                    features_sub, head_sub);
+                if (spin_source_zero_charges_[static_cast<std::size_t>(layer)])
+                    chunk_zero_column0<Precision>(head_sub);
+                chunk_add_2d<Precision>(density_sub, head_sub);
+            }
+            auto fukui_sub =
+                Kokkos::subview(fukui_sources_, local_range, Kokkos::ALL);
+            fukui_source_map_.evaluate(
+                layer_chunk(layers - 1, begin, end), fukui_sub);
+            Kokkos::deep_copy(Kokkos::DefaultExecutionSpace{},
+                Kokkos::subview(fukui_raw_steps_[0], global_range, Kokkos::ALL),
+                fukui_sub);
+        }
+        Kokkos::deep_copy(Kokkos::DefaultExecutionSpace{},
+            heads_density_device_, density_steps_[0]);
+        equilibrate_device(
+            fukui_raw_steps_[0], fukui_steps_[0], density_steps_[0]);
+
+        for (int step = 1; step <= steps; ++step) {
+            auto potential_device =
+                potential_features_steps_[static_cast<std::size_t>(step - 1)];
+            potential_features_device(
+                density_steps_[static_cast<std::size_t>(step - 1)],
+                potential_device);
+            auto sources_device = source_steps_[static_cast<std::size_t>(step)];
+            auto raw_fukui_device =
+                fukui_raw_steps_[static_cast<std::size_t>(step)];
+            auto previous_device =
+                density_steps_[static_cast<std::size_t>(step - 1)];
+            auto next_device = density_steps_[static_cast<std::size_t>(step)];
+            for (int begin = 0; begin < nodes; begin += chunk_nodes_) {
+                const int end = std::min<int>(nodes, begin + chunk_nodes_);
+                const int rows = end - begin;
+                const auto global_range = std::make_pair(begin, end);
+                const auto local_range = std::make_pair(0, rows);
+                auto mixed_sub =
+                    Kokkos::subview(features_mixed_, local_range, Kokkos::ALL);
+                auto mixer_sub =
+                    Kokkos::subview(mixer_row_, local_range, Kokkos::ALL);
+                Kokkos::deep_copy(Kokkos::DefaultExecutionSpace{},
+                    mixed_sub, Precision(0));
+                for (int layer = 0; layer < layers; ++layer) {
+                    feature_mixer_[static_cast<std::size_t>(layer)].evaluate(
+                        layer_chunk(layer, begin, end), mixer_sub);
+                    chunk_add_2d<Precision>(mixed_sub, mixer_sub);
+                }
+                auto attrs_sub =
+                    Kokkos::subview(node_attrs_, local_range, Kokkos::ALL);
+                if (!inputs.node_types.empty()) {
+                    chunk_fill_one_hot_attrs<Precision>(
+                        node_types_, begin, attrs_sub);
+                } else {
+                    chunk_store_values_slice<Precision>(
+                        attrs_sub, inputs.node_attrs,
+                        static_cast<std::size_t>(begin),
+                        "polar chain node attrs");
+                }
+                auto update_sub =
+                    Kokkos::subview(update_output_, local_range, Kokkos::ALL);
+                auto pot_sub =
+                    Kokkos::subview(potential_device, global_range, Kokkos::ALL);
+                auto prev_sub =
+                    Kokkos::subview(previous_device, global_range, Kokkos::ALL);
+                field_updates_[static_cast<std::size_t>(step - 1)].evaluate(
+                    mixed_sub, pot_sub, attrs_sub, prev_sub, update_sub);
+                chunk_split_update<Precision>(
+                    update_sub, prev_sub,
+                    Kokkos::subview(sources_device, global_range, Kokkos::ALL),
+                    Kokkos::subview(next_device, global_range, Kokkos::ALL),
+                    Kokkos::subview(raw_fukui_device, global_range, Kokkos::ALL),
+                    charge_width);
+            }
+            equilibrate_device(
+                raw_fukui_device,
+                fukui_steps_[static_cast<std::size_t>(step)], next_device);
+        }
+
+        for (int begin = 0; begin < nodes; begin += chunk_nodes_) {
+            const int end = std::min<int>(nodes, begin + chunk_nodes_);
+            const auto global_range = std::make_pair(begin, end);
+            local_electron_readout_.evaluate(
+                layer_chunk(layers - 1, begin, end),
+                Kokkos::subview(
+                    potential_features_steps_[static_cast<std::size_t>(steps - 1)],
+                    global_range, Kokkos::ALL),
+                Kokkos::subview(density_steps_[0], global_range, Kokkos::ALL),
+                Kokkos::subview(
+                    density_steps_[static_cast<std::size_t>(steps)],
+                    global_range, Kokkos::ALL),
+                Kokkos::subview(local_energy_, global_range, Kokkos::ALL));
+        }
+
+        State result;
+        result.nodes = static_cast<std::size_t>(nodes);
+        result.graphs = static_cast<std::size_t>(graphs);
+        return result;
+    }
+
     if (!inputs.node_feature_views.empty()) {
         for (int layer = 0; layer < layers; ++layer) {
             const auto destination = Kokkos::subview(node_features_,
@@ -3182,7 +3680,6 @@ PolarDeltaChainKokkosT<Precision>::forward(
         density_state, Precision(0));
     Kokkos::deep_copy(Kokkos::DefaultExecutionSpace{},
         features_mixed_, Precision(0));
-    const int charge_width = charges_dimension_;
     const int feature_width = width;
     for (int layer = 0; layer < layers; ++layer) {
         const auto features = layer_features(layer);
@@ -3243,7 +3740,6 @@ PolarDeltaChainKokkosT<Precision>::forward(
         heads_density_device_, density_steps_[0]);
     equilibrate_device(fukui_raw_steps_[0], fukui_steps_[0], density_steps_[0]);
 
-    const int steps = this->steps();
     for (int step = 1; step <= steps; ++step) {
         auto potential_device =
             potential_features_steps_[static_cast<std::size_t>(step - 1)];
@@ -3819,16 +4315,6 @@ PolarDeltaChainKokkosT<Precision>::reverse(
     Kokkos::deep_copy(
         Kokkos::DefaultExecutionSpace{}, mixed_seed_, Precision(0));
 
-    const auto layer_features = [this, width] (const int layer) {
-        return Kokkos::subview(node_features_, Kokkos::ALL,
-            std::make_pair(layer * width, (layer + 1) * width));
-    };
-    auto node_feature_seed = node_feature_seed_;
-    const auto layer_seed = [&node_feature_seed, width] (const int layer) {
-        return Kokkos::subview(node_feature_seed, Kokkos::ALL,
-            std::make_pair(layer * width, (layer + 1) * width));
-    };
-
     auto energy_seed = energy_seed_;
     if (use_resident_output_seeds)
         Kokkos::deep_copy(
@@ -3840,6 +4326,215 @@ PolarDeltaChainKokkosT<Precision>::reverse(
         pre_loop_seed_, Precision(0));
     Kokkos::deep_copy(Kokkos::DefaultExecutionSpace{},
         charge_seed_, Precision(0));
+
+    if (chunked_workspace_) {
+        if (materialize_learned_adjoints)
+            throw std::invalid_argument(
+                "chunked polar delta chain does not support "
+                "materialize_learned_adjoints=true.");
+        if (external_node_features_
+            && inputs.node_feature_views.size()
+                != static_cast<std::size_t>(layers))
+            throw std::invalid_argument(
+                "chunked polar delta chain reverse requires the same "
+                "node_feature_views supplied to forward.");
+        const auto layer_chunk = [&](const int layer, const int begin,
+                                     const int end)
+            -> Kokkos::View<const Precision**, Kokkos::LayoutRight> {
+            const auto range = std::make_pair(begin, end);
+            if (external_node_features_) {
+                return Kokkos::subview(
+                    inputs.node_feature_views[static_cast<std::size_t>(layer)],
+                    range, Kokkos::ALL);
+            }
+            return Kokkos::subview(node_features_, range,
+                std::make_pair(layer * width, (layer + 1) * width));
+        };
+        const auto layer_seed_chunk = [&](const int layer, const int begin,
+                                          const int end) {
+            return Kokkos::subview(node_feature_seed_,
+                std::make_pair(begin, end),
+                std::make_pair(layer * width, (layer + 1) * width));
+        };
+
+        for (int begin = 0; begin < nodes; begin += chunk_nodes_) {
+            const int end = std::min<int>(nodes, begin + chunk_nodes_);
+            const auto global_range = std::make_pair(begin, end);
+            const auto last_sub = layer_chunk(layers - 1, begin, end);
+            const auto pot_last_sub = Kokkos::subview(
+                potential_features_steps_.back(), global_range, Kokkos::ALL);
+            const auto density0_sub =
+                Kokkos::subview(density_steps_[0], global_range, Kokkos::ALL);
+            const auto density_last_sub = Kokkos::subview(
+                density_steps_.back(), global_range, Kokkos::ALL);
+            local_electron_readout_.evaluate(
+                last_sub, pot_last_sub, density0_sub, density_last_sub,
+                Kokkos::subview(local_energy_, global_range, Kokkos::ALL));
+            local_electron_readout_.reverse(
+                Kokkos::subview(energy_seed, global_range, Kokkos::ALL),
+                last_sub, pot_last_sub, density0_sub, density_last_sub,
+                layer_seed_chunk(layers - 1, begin, end),
+                Kokkos::subview(
+                    potential_seed_steps_.back(), global_range, Kokkos::ALL),
+                Kokkos::subview(pre_loop_seed_, global_range, Kokkos::ALL),
+                Kokkos::subview(charge_seed_, global_range, Kokkos::ALL),
+                false);
+        }
+        chunk_add_2d<Precision>(density_seed_steps_.back(), charge_seed_);
+
+        const int charge_width = charges_dimension_;
+        for (int step = steps; step >= 1; --step) {
+            const std::size_t index = static_cast<std::size_t>(step);
+            auto working = density_seed_steps_[index];
+            auto source_seed = fukui_seed_steps_[index];
+            auto unequilibrated = charge_seed_;
+            auto previous = density_steps_[index - 1];
+            auto update_source = source_steps_[index];
+            Kokkos::parallel_for("polar chain replay unequilibrated state",
+                Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(0, nodes),
+                KOKKOS_LAMBDA(const int node) {
+                    for (int column = 0; column < working.extent_int(1);
+                         ++column)
+                        unequilibrated(node, column) = previous(node, column)
+                            + update_source(node, column);
+                });
+            adjoint_equilibrate_device(fukui_steps_[index], unequilibrated,
+                working, source_seed, target_seed_device_);
+            adjoint_normalize_fukui_device(fukui_raw_steps_[index],
+                source_seed);
+
+            auto previous_seed = density_seed_steps_[index - 1];
+            for (int begin = 0; begin < nodes; begin += chunk_nodes_) {
+                const int end = std::min<int>(nodes, begin + chunk_nodes_);
+                const int rows = end - begin;
+                const auto global_range = std::make_pair(begin, end);
+                const auto local_range = std::make_pair(0, rows);
+                auto mixed_sub =
+                    Kokkos::subview(features_mixed_, local_range, Kokkos::ALL);
+                auto mixer_sub =
+                    Kokkos::subview(mixer_row_, local_range, Kokkos::ALL);
+                Kokkos::deep_copy(Kokkos::DefaultExecutionSpace{},
+                    mixed_sub, Precision(0));
+                for (int layer = 0; layer < layers; ++layer) {
+                    feature_mixer_[static_cast<std::size_t>(layer)].evaluate(
+                        layer_chunk(layer, begin, end), mixer_sub);
+                    chunk_add_2d<Precision>(mixed_sub, mixer_sub);
+                }
+                auto attrs_sub =
+                    Kokkos::subview(node_attrs_, local_range, Kokkos::ALL);
+                if (!inputs.node_types.empty()) {
+                    chunk_fill_one_hot_attrs<Precision>(
+                        node_types_, begin, attrs_sub);
+                } else {
+                    chunk_store_values_slice<Precision>(
+                        attrs_sub, inputs.node_attrs,
+                        static_cast<std::size_t>(begin),
+                        "polar chain node attrs");
+                }
+                auto pot_sub = Kokkos::subview(
+                    potential_features_steps_[index - 1],
+                    global_range, Kokkos::ALL);
+                auto prev_sub =
+                    Kokkos::subview(previous, global_range, Kokkos::ALL);
+                auto update_out_sub =
+                    Kokkos::subview(update_output_, local_range, Kokkos::ALL);
+                field_updates_[index - 1].evaluate(
+                    mixed_sub, pot_sub, attrs_sub, prev_sub, update_out_sub);
+
+                auto working_sub =
+                    Kokkos::subview(working, global_range, Kokkos::ALL);
+                auto source_seed_sub =
+                    Kokkos::subview(source_seed, global_range, Kokkos::ALL);
+                auto update_seed_sub =
+                    Kokkos::subview(update_seed_, local_range, Kokkos::ALL);
+                chunk_pack_update_seed<Precision>(
+                    working_sub, source_seed_sub, update_seed_sub,
+                    charge_width);
+
+                auto mixed_seed_sub =
+                    Kokkos::subview(mixed_seed_, local_range, Kokkos::ALL);
+                auto attrs_seed_sub =
+                    Kokkos::subview(attrs_seed_, local_range, Kokkos::ALL);
+                auto row_seed_sub =
+                    Kokkos::subview(row_seed_, local_range, Kokkos::ALL);
+                Kokkos::deep_copy(Kokkos::DefaultExecutionSpace{},
+                    mixed_seed_sub, Precision(0));
+                Kokkos::deep_copy(Kokkos::DefaultExecutionSpace{},
+                    attrs_seed_sub, Precision(0));
+                Kokkos::deep_copy(Kokkos::DefaultExecutionSpace{},
+                    row_seed_sub, Precision(0));
+                field_updates_[index - 1].reverse(
+                    update_seed_sub, mixed_sub, pot_sub, attrs_sub, prev_sub,
+                    mixed_seed_sub,
+                    Kokkos::subview(
+                        potential_seed_steps_[index - 1],
+                        global_range, Kokkos::ALL),
+                    attrs_seed_sub, row_seed_sub, false);
+                for (int layer = 0; layer < layers; ++layer) {
+                    feature_mixer_[static_cast<std::size_t>(layer)].reverse(
+                        mixed_seed_sub, layer_seed_chunk(layer, begin, end),
+                        false);
+                }
+                chunk_merge_update_identity<Precision>(
+                    Kokkos::subview(previous_seed, global_range, Kokkos::ALL),
+                    working_sub, row_seed_sub);
+            }
+            adjoint_potential_features_device(previous,
+                potential_seed_steps_[index - 1], previous_seed,
+                position_seed_device_, external_seed_device_,
+                correction_strain_device_, grad_cos, grad_sin, grad_k,
+                grad_volume, use_reference_potential_adjoint);
+        }
+
+        auto heads_seed = density_seed_steps_[0];
+        chunk_add_2d<Precision>(heads_seed, pre_loop_seed_);
+        auto initial_fukui_seed = fukui_seed_steps_[0];
+        adjoint_equilibrate_device(fukui_steps_[0], heads_density_device_,
+            heads_seed, initial_fukui_seed, target_seed_device_);
+        adjoint_normalize_fukui_device(fukui_raw_steps_[0],
+            initial_fukui_seed);
+        for (int begin = 0; begin < nodes; begin += chunk_nodes_) {
+            const int end = std::min<int>(nodes, begin + chunk_nodes_);
+            const int rows = end - begin;
+            const auto global_range = std::make_pair(begin, end);
+            const auto local_range = std::make_pair(0, rows);
+            auto heads_seed_sub =
+                Kokkos::subview(heads_seed, global_range, Kokkos::ALL);
+            auto head_row_sub =
+                Kokkos::subview(head_row_, local_range, Kokkos::ALL);
+            for (int layer = 0; layer < layers; ++layer) {
+                if (spin_source_zero_charges_[static_cast<std::size_t>(layer)]) {
+                    Kokkos::deep_copy(Kokkos::DefaultExecutionSpace{},
+                        head_row_sub, heads_seed_sub);
+                    chunk_zero_column0<Precision>(head_row_sub);
+                    spin_source_heads_[static_cast<std::size_t>(layer)].reverse(
+                        head_row_sub, layer_seed_chunk(layer, begin, end),
+                        false);
+                } else {
+                    spin_source_heads_[static_cast<std::size_t>(layer)].reverse(
+                        heads_seed_sub, layer_seed_chunk(layer, begin, end),
+                        false);
+                }
+            }
+            const auto last_sub = layer_chunk(layers - 1, begin, end);
+            auto fukui_sub =
+                Kokkos::subview(fukui_sources_, local_range, Kokkos::ALL);
+            fukui_source_map_.evaluate(last_sub, fukui_sub);
+            fukui_source_map_.reverse(
+                Kokkos::subview(initial_fukui_seed, global_range, Kokkos::ALL),
+                last_sub, layer_seed_chunk(layers - 1, begin, end), false);
+        }
+    } else {
+    const auto layer_features = [this, width] (const int layer) {
+        return Kokkos::subview(node_features_, Kokkos::ALL,
+            std::make_pair(layer * width, (layer + 1) * width));
+    };
+    auto node_feature_seed = node_feature_seed_;
+    const auto layer_seed = [&node_feature_seed, width] (const int layer) {
+        return Kokkos::subview(node_feature_seed, Kokkos::ALL,
+            std::make_pair(layer * width, (layer + 1) * width));
+    };
+
     local_electron_readout_.reverse(energy_seed, layer_features(layers - 1),
         potential_features_steps_.back(), density_steps_[0],
         density_steps_.back(), layer_seed(layers - 1),
@@ -3935,6 +4630,7 @@ PolarDeltaChainKokkosT<Precision>::reverse(
     }
     fukui_source_map_.reverse(initial_fukui_seed, fukui_input_,
         layer_seed(layers - 1), false);
+    }
 
     constexpr std::size_t stress_component_count = 9;
     if (static_cast<std::size_t>(graphs)

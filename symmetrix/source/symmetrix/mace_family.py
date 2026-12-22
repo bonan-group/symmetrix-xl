@@ -35,6 +35,7 @@ from .staged_options import validate_autotune, validate_r1_schedule
 # The MH-0 state-storage policies the staged surface accepts, in the same
 # spelling the native evaluator's predicate reads.
 _MH0_STATE_POLICIES = frozenset(("full-retention-v1", "reuse-adjoints-v1"))
+_MH0_TILE_MODES = frozenset(("untiled", "tile-v3", "tile-v4"))
 
 
 def _is_single_layer_compact_model(model_data: Mapping[str, Any]) -> bool:
@@ -112,6 +113,45 @@ def _validate_deterministic(deterministic: Any) -> Any:
     return deterministic
 
 
+def _validate_tile_mode(mode: Any) -> str:
+    """Normalize the MH-0 staged tiling mode request."""
+
+    if not isinstance(mode, str) or mode not in _MH0_TILE_MODES:
+        choices = ", ".join(repr(value) for value in sorted(_MH0_TILE_MODES))
+        raise ValueError(f"tile_mode must be one of {choices}.")
+    return mode
+
+
+def _validate_tile_atoms(tile_atoms: Any) -> int:
+    """Normalize the tile-v4 owned-atoms-per-tile request."""
+
+    if tile_atoms is None:
+        return 0
+    if (
+        isinstance(tile_atoms, bool)
+        or not isinstance(tile_atoms, int)
+        or tile_atoms < 0
+    ):
+        raise ValueError(
+            "tile_atoms must be a non-negative integer "
+            "(0 selects automatic tile planning)."
+        )
+    return tile_atoms
+
+
+def _validate_memory_budget_bytes(budget: Any) -> int:
+    """Normalize the tile-v4 workspace memory budget request."""
+
+    if budget is None:
+        return 0
+    if isinstance(budget, bool) or not isinstance(budget, int) or budget < 0:
+        raise ValueError(
+            "memory_budget_bytes must be a non-negative integer "
+            "(0 leaves the tile budget unset)."
+        )
+    return budget
+
+
 # The staged execution surface this family publishes.  The symbols name the
 # foundation cursor's own entry points lazily, so importing this declaration
 # never imports the pipeline, artifact, or stage modules; the option table
@@ -169,6 +209,21 @@ MH0_STAGED = StagedDeclaration(
             default=False,
             validate=_validate_deterministic,
             alias="execution_deterministic",
+        ),
+        StagedOption(
+            name="tile_mode",
+            default="untiled",
+            validate=_validate_tile_mode,
+        ),
+        StagedOption(
+            name="tile_atoms",
+            default=0,
+            validate=_validate_tile_atoms,
+        ),
+        StagedOption(
+            name="memory_budget_bytes",
+            default=0,
+            validate=_validate_memory_budget_bytes,
         ),
     ),
 )

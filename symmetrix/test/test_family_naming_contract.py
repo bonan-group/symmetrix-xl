@@ -225,6 +225,8 @@ NATIVE_UNPREFIXED = frozenset(
         "foundation_pipeline_packet.hpp",
         "foundation_pipeline_runtime.cpp",
         "foundation_pipeline_runtime.hpp",
+        "foundation_spatial_tiles.cpp",
+        "foundation_spatial_tiles.hpp",
         "foundation_stage_access.hpp",
         "pipeline_state.cpp",
         "pipeline_state.hpp",
@@ -743,6 +745,10 @@ SHARED_FAMILY_DEFERRED = {
         "the shared foundation stage launch-policy override; the mh1 file "
         "name it cites is provenance for the mirror it follows, while the "
         "policy declarations themselves are family-neutral"
+    ),
+    "foundation_spatial_tiles.hpp": (
+        "the shared family-agnostic spatial-tile engine header; its file-top "
+        "comment names MH1 only to list the staged model families that share it"
     ),
     "tree_product_core.hpp": (
         "the shared product-tree plan/emission core; the SYMMETRIX_MH1_TREE_* "

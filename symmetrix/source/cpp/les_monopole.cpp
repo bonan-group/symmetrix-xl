@@ -167,6 +167,13 @@ void bind_les_monopole(py::module_& module, const char* name)
             py::arg("spline_order"))
         .def("use_explicit_periodic_for_testing",
             &Operator::use_explicit_periodic_for_testing)
+        .def("_prepare_periodic_for_testing",
+            [] (Operator& self, const Array& cell) {
+                if (cell.ndim() != 2 || cell.shape(0) != 3 || cell.shape(1) != 3)
+                    throw std::invalid_argument("cell must have shape (3, 3).");
+                self.prepare_periodic(
+                    std::vector<double>(cell.data(), cell.data() + 9));
+            }, py::arg("cell"))
         .def_property_readonly("diagnostics", [] (const Operator& self) {
             const auto diagnostics = self.diagnostics();
             py::dict output;

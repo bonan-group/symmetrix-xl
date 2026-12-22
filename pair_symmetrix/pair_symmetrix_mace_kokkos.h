@@ -73,6 +73,8 @@ class PairSymmetrixMACEKokkos : public Pair, public KokkosBase {
   void unpack_reverse_comm_kokkos(int, DAT::tdual_int_1d, DAT::tdual_double_1d&) override;
   void compute_no_domain_decomposition(int, int);
   void compute_mpi_message_passing(int, int);
+  void compute_tile_v4_mh0(int, int);
+  void compute_tile_v4_mh1(int, int);
   // True on the staged two-layer `mpi_message_passing` arm: the angular H1
   // slabs are exchanged through LAMMPS's forward/reverse communication using
   // the native row helpers, not the legacy per-atom buffers.
@@ -107,6 +109,13 @@ class PairSymmetrixMACEKokkos : public Pair, public KokkosBase {
   bool low_memory_alias_set = false;
   bool low_memory_alias_value = false;
   bool use_tiled_execution = false;
+  bool use_tiled_execution_set = false;
+  std::string tile_mode = "untiled";
+  bool tile_mode_set = false;
+  std::int64_t tile_atoms = 0;
+  bool tile_atoms_set = false;
+  std::size_t memory_budget_bytes = 0;
+  bool memory_budget_bytes_set = false;
   std::string debug_execution_plan;
   // Whether this run command already printed the staged tiled plan line; the
   // first tiled evaluation prints it once on rank 0.
@@ -191,8 +200,14 @@ class PairSymmetrixMACEKokkos : public Pair, public KokkosBase {
   double execution_mpi_staged_packet_h2d_bytes = 0.0;
   double execution_mpi_staged_index_h2d_bytes = 0.0;
   bool electric_field_set;
+  std::array<double, 3> electric_field_host{0.0, 0.0, 0.0};
   std::unique_ptr<MACEKokkos<Precision>> mace;
   Kokkos::View<int*> mace_types;
+  std::vector<int> host_mace_types;
+  std::vector<double> tile_v4_positions_host;
+  std::vector<int> tile_v4_types_host;
+  Kokkos::View<double*, typename DeviceType::memory_space> tile_v4_forces_dev;
+  Kokkos::View<double*, typename DeviceType::memory_space> tile_v4_energies_dev;
   Kokkos::View<double*> electric_field;
   Kokkos::View<Precision***,Kokkos::LayoutRight> H1, H1_adj;
   std::unique_ptr<MaceNonlinearKokkosT<Precision>> mace_nonlinear;

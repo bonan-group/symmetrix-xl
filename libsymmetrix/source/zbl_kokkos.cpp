@@ -477,9 +477,8 @@ __global__ void zbl_foundation_warp_kernel(
     const ZBLKokkos zbl,
     const int* row_to_node,
     const int* node_types,
-    // The unweighted route reads source types by feature node (ghost
-    // sources live beyond the receivers); the weighted route reads node
-    // types. The pointer the route does not use is never dereferenced.
+    // Source types are indexed by feature node: a source may be a ghost
+    // beyond the receivers on both unweighted and weighted tiled graphs.
     const int* source_types,
     const int* atomic_numbers,
     const int* receiver_offsets,
@@ -510,11 +509,7 @@ __global__ void zbl_foundation_warp_kernel(
             Precision force = 0;
             if (zbl_enabled) {
                 const int source = neigh_indices[edge];
-                int Z_source;
-                if constexpr (Weighted)
-                    Z_source = atomic_numbers[node_types[source]];
-                else
-                    Z_source = atomic_numbers[source_types[source]];
+                const int Z_source = atomic_numbers[source_types[source]];
                 // The distance is read before the precision branch to keep
                 // the load order the Kokkos body relies on.
                 const Precision distance = geometry[4*edge+3];
@@ -715,6 +710,7 @@ void ZBLKokkos::compute_ZBL_foundation_weighted(
     const int num_rows,
     Kokkos::View<const int*> row_to_node,
     Kokkos::View<const int*> node_types,
+    Kokkos::View<const int*> source_types,
     Kokkos::View<const int*> atomic_numbers,
     Kokkos::View<const int*> receiver_offsets,
     Kokkos::View<const int*> neigh_indices,
@@ -726,12 +722,10 @@ void ZBLKokkos::compute_ZBL_foundation_weighted(
     const bool zbl_enabled)
 {
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
-    // The weighted route reads the source's node type, so node_types stands
-    // in for the unused source_types pointer.
     if (zbl_foundation_launch_warp<Kokkos::DefaultExecutionSpace, Precision,
             true>(
         execution_space, *this, num_rows, row_to_node.data(),
-        node_types.data(), node_types.data(), atomic_numbers.data(),
+        node_types.data(), source_types.data(), atomic_numbers.data(),
         receiver_offsets.data(), neigh_indices.data(), geometry.data(),
         edge_weights.data(), node_weights.data(), directed_forces.data(),
         node_energies.data(), zbl_enabled))
@@ -754,7 +748,7 @@ void ZBLKokkos::compute_ZBL_foundation_weighted(
                 Precision force = 0;
                 if (zbl_enabled) {
                     const int source = neigh_indices(edge);
-                    const int Z_source = atomic_numbers(node_types(source));
+                    const int Z_source = atomic_numbers(source_types(source));
                     const double edge_weight = edge_weights(edge);
                     // nvcc: an extended __host__ __device__ lambda cannot
                     // first-capture a view inside a constexpr-if branch, so
@@ -803,13 +797,15 @@ template void ZBLKokkos::compute_ZBL_foundation_weighted<float>(
     const Kokkos::DefaultExecutionSpace&, int,
     Kokkos::View<const int*>, Kokkos::View<const int*>,
     Kokkos::View<const int*>, Kokkos::View<const int*>,
-    Kokkos::View<const int*>, Kokkos::View<const float*>,
-    Kokkos::View<const double*>, Kokkos::View<const double*>,
-    Kokkos::View<float*>, Kokkos::View<double*>, bool);
+    Kokkos::View<const int*>, Kokkos::View<const int*>,
+    Kokkos::View<const float*>, Kokkos::View<const double*>,
+    Kokkos::View<const double*>, Kokkos::View<float*>,
+    Kokkos::View<double*>, bool);
 template void ZBLKokkos::compute_ZBL_foundation_weighted<double>(
     const Kokkos::DefaultExecutionSpace&, int,
     Kokkos::View<const int*>, Kokkos::View<const int*>,
     Kokkos::View<const int*>, Kokkos::View<const int*>,
-    Kokkos::View<const int*>, Kokkos::View<const double*>,
+    Kokkos::View<const int*>, Kokkos::View<const int*>,
     Kokkos::View<const double*>, Kokkos::View<const double*>,
-    Kokkos::View<double*>, Kokkos::View<double*>, bool);
+    Kokkos::View<const double*>, Kokkos::View<double*>,
+    Kokkos::View<double*>, bool);

@@ -2505,6 +2505,8 @@ void MACEKokkos<Precision>::set_direct_foundation_pipeline(const bool enabled)
     topology.readout_hidden = static_cast<int>(readout_hidden);
     foundation_stage_topology = topology;
     direct_foundation_pipeline_enabled = true;
+    if (tile_v4_plan_active)
+        foundation_pipeline_plan_id = "foundation-pipeline-v4-tiled";
 }
 
 template <typename Precision>
@@ -3627,6 +3629,20 @@ MACEKokkos<Precision>::foundation_pipeline_report() const
         report["measured_workspace_bytes"] = std::to_string(
             foundation_pipeline_tiled_measured_workspace_bytes());
     }
+    if (tile_v4_plan_active || tile_v4_last_tile_count > 0) {
+        report["tile_v4_tile_count"] = std::to_string(tile_v4_last_tile_count);
+        report["tile_v4_tile_atoms"] = std::to_string(tile_v4_last_tile_atoms);
+        report["tile_v4_max_tile_owned"] = std::to_string(tile_v4_last_max_tile_owned);
+        report["tile_v4_max_tile_active_nodes"] = std::to_string(
+            tile_v4_last_max_tile_active_nodes);
+        report["tile_v4_max_tile_feature_nodes"] = std::to_string(
+            tile_v4_last_max_tile_feature_nodes);
+        report["tile_v4_max_tile_edges"] = std::to_string(tile_v4_last_max_tile_edges);
+        report["tile_v4_workspace_peak_bytes"] = std::to_string(
+            tile_v4_last_workspace_peak_bytes);
+        report["tile_v4_persistent_bytes"] = std::to_string(
+            tile_v4_last_persistent_bytes);
+    }
     if (symmetrix::foundation_fp16x3::enabled()) {
         const auto& fused = symmetrix::foundation_fp16x3::stats();
         report["fused_fp16_gemm_mode"] =
@@ -4004,6 +4020,8 @@ void MACEKokkos<Precision>::prepare_foundation_pipeline_graph_state()
 {
     if (!direct_foundation_pipeline_enabled)
         return;
+    if (!foundation_tile_v4_active)
+        tile_v4_workspace_owned = false;
     // A graph rebuild invalidates a pending tile window: its rows and
     // edges named the previous graph's extents.
     foundation_pipeline_tile_row_begin = 0;
@@ -4597,7 +4615,9 @@ void MACEKokkos<Precision>::run_foundation_pipeline_zbl_tile(
                     static_cast<std::size_t>(tile.row_begin),
                     static_cast<std::size_t>(
                         tile.row_begin+tile.row_count))),
-            execution_prepared_node_types, atomic_numbers,
+            execution_prepared_node_types,
+            execution_prepared_feature_types,
+            atomic_numbers,
             tile_offsets,
             Kokkos::subview(foundation_pipeline_active_neigh_indices,
                 Kokkos::make_pair(
@@ -5229,6 +5249,8 @@ void MACEKokkos<Precision>::ensure_foundation_pipeline_workspace(
 {
     if (num_nodes < 0 || num_edges < 0)
         throw std::invalid_argument("Foundation pipeline graph extents are invalid.");
+    if (!foundation_tile_v4_active)
+        tile_v4_workspace_owned = false;
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
     seed_foundation_pipeline_team_scratch_pool(factorized_execution_space);
 #endif
@@ -6147,15 +6169,27 @@ void MACEKokkos<Precision>::prepare_foundation_pipeline_active_stream(
             });
         // Publish the active edge count once: every launch packet reads it
         // instead of mirroring receiver_offsets to the host per call.
-        {
-            auto active_edges_host = Kokkos::create_mirror_view(
-                Kokkos::HostSpace(),
-                Kokkos::subview(receiver_offsets, num_nodes));
-            Kokkos::deep_copy(execution_space, active_edges_host,
+        // For skin-free tile-v4 tiles, every candidate edge already satisfied
+        // strict 0 < r < r_cut, so the exact active edge count equals num_edges
+        // without a device-to-host copy or stream fence.
+        if (foundation_tile_v4_active && !positions_mode
+            && !foundation_tile_v4_tile_has_skin) {
+            foundation_pipeline_active_compact_edges =
+                static_cast<std::int64_t>(num_edges);
+            foundation_pipeline_stream_offsets_generation =
+                factorized_prepared_graph_generation;
+            foundation_pipeline_stream_offsets_epoch += 1;
+        } else {
+            if (tile_v4_active_edge_count_host.extent(0) == 0)
+                tile_v4_active_edge_count_host =
+                    Kokkos::View<int*, Kokkos::SharedHostPinnedSpace>(
+                        "Foundation compact edge count host", 1);
+            Kokkos::deep_copy(execution_space,
+                Kokkos::subview(tile_v4_active_edge_count_host, 0),
                 Kokkos::subview(receiver_offsets, num_nodes));
             execution_space.fence("Foundation pipeline compact edge count");
             foundation_pipeline_active_compact_edges =
-                static_cast<std::int64_t>(active_edges_host());
+                static_cast<std::int64_t>(tile_v4_active_edge_count_host(0));
             foundation_pipeline_stream_offsets_generation =
                 factorized_prepared_graph_generation;
             foundation_pipeline_stream_offsets_epoch += 1;

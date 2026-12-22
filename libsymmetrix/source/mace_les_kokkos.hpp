@@ -21,6 +21,12 @@ public:
         std::span<const std::int64_t> atom_offsets,
         std::span<const double> cells,
         std::span<const int> pbcs);
+    void configure_les_particle_mesh(
+        std::int64_t nx,
+        std::int64_t ny,
+        std::int64_t nz,
+        std::int64_t spline_order);
+    void use_explicit_les_periodic();
     void configure_les_particle_mesh_for_testing(
         std::int64_t nx,
         std::int64_t ny,
@@ -44,6 +50,15 @@ public:
     void add_les_segmented_explicit_stress(std::span<const double> volumes);
     std::size_t les_charge_workspace_active_bytes() const;
     std::size_t les_charge_workspace_capacity_bytes() const;
+    symmetrix::foundation_pipeline::FoundationPipelineReducedResult
+    compute_tile_v4_les_evaluation(
+        std::span<const double> positions,
+        std::span<const int> node_types,
+        std::span<const double> cell,
+        std::span<const int> pbc,
+        std::int64_t tile_atoms,
+        double volume,
+        std::size_t memory_budget_bytes = 0);
 
     MACELESState<Precision> les_;
 

@@ -718,6 +718,8 @@ if(SYMMETRIX_KOKKOS)
         source/mace_kokkos_runtime.cpp
         source/mace_kokkos_evaluate.cpp
         source/mace_kokkos_foundation_pipeline.cpp
+        source/foundation_spatial_tiles.cpp
+        source/mace_kokkos_tile_v4.cpp
         source/mace_kokkos_staged_training.cpp
         source/host_blocked_gemm.cpp
         source/foundation_pipeline_runtime.cpp
@@ -922,6 +924,8 @@ if(SYMMETRIX_KOKKOS)
         source/foundation_pipeline_cursor.cpp
         source/simulation.cpp
         source/mace_kokkos_foundation_pipeline.cpp
+        source/foundation_spatial_tiles.cpp
+        source/mace_kokkos_tile_v4.cpp
         source/mace_kokkos_staged_training.cpp
         source/pipeline_state.cpp
         PROPERTIES COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off")

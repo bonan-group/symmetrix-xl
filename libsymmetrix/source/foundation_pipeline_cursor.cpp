@@ -564,7 +564,9 @@ FoundationPipelineStep FoundationPipelineCursor<Precision>::step()
             evaluator_.zbl.template compute_ZBL_foundation_weighted<Precision>(
                 evaluator_.factorized_execution_space, num_nodes_,
                 evaluator_.foundation_pipeline_row_to_node,
-                evaluator_.execution_prepared_node_types, evaluator_.atomic_numbers,
+                evaluator_.execution_prepared_node_types,
+                evaluator_.execution_prepared_feature_types,
+                evaluator_.atomic_numbers,
                 evaluator_.foundation_pipeline_receiver_offsets,
                 evaluator_.foundation_pipeline_active_neigh_indices,
                 evaluator_.foundation_pipeline_geometry,
@@ -1268,6 +1270,7 @@ void MACEKokkos<Precision>::foundation_pipeline_begin(
     if (alchemical_weights_active())
         zbl.template compute_ZBL_foundation_weighted<Precision>(factorized_execution_space, num_nodes,
             foundation_pipeline_row_to_node, execution_prepared_node_types,
+            execution_prepared_feature_types,
             atomic_numbers, foundation_pipeline_receiver_offsets,
             foundation_pipeline_active_neigh_indices, foundation_pipeline_geometry,
             foundation_pipeline_edge_weights, foundation_pipeline_node_weights,

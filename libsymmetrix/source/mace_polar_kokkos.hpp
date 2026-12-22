@@ -53,6 +53,30 @@ struct PreparedEvaluationRequest {
     std::int64_t pme_spline_order=6;
 };
 
+struct TileV4EvaluationRequest {
+    std::span<const int> node_types;
+    std::span<const double> positions;
+    std::span<const double> cell;
+    std::span<const int> graph_pbc;
+    double total_charge=0.0;
+    double total_spin=0.0;
+    std::array<double,4> external_potential{0.0,0.0,0.0,0.0};
+    bool include_forces=false;
+    bool include_stress=false;
+    bool include_dipole=false;
+    execution::long_range::LongRangeSolverRequest solver_request=
+        execution::long_range::LongRangeSolverRequest::automatic;
+    std::array<std::int64_t,3> pme_mesh{64,64,64};
+    std::int64_t pme_spline_order=6;
+    std::int64_t tile_atoms=0;
+    std::size_t memory_budget_bytes=0;
+    // When >= 0, [0, num_owned_atoms) are owned atoms evaluated by this rank's
+    // tiles and PME solver, while [num_owned_atoms, N) are explicit T-hop
+    // short-range ghosts materialized by LAMMPS (spatial tiling uses pbc=(0,0,0)
+    // while Polar PME keeps graph_pbc). Default -1 treats all N atoms as owned.
+    int num_owned_atoms=-1;
+};
+
 struct PreparedEvaluationDiagnostics {
     execution::long_range::LongRangeSolverRequest requested_solver=
         execution::long_range::LongRangeSolverRequest::automatic;
@@ -79,6 +103,7 @@ struct PreparedEvaluationDiagnostics {
     std::uint64_t particle_mesh_forward_plan_reuses=0;
     std::uint64_t particle_mesh_inverse_plan_builds=0;
     std::uint64_t particle_mesh_inverse_plan_reuses=0;
+    std::uint64_t delta_chain_workspace_bytes=0;
     std::size_t realspace_retained_elements=0;
     std::size_t realspace_retained_bytes=0;
     std::size_t diagnostic_materialization_count=0;
@@ -195,7 +220,7 @@ class MacePolarKokkosT final : public MaceBackboneKokkosT<Precision> {
 #if defined(SYMMETRIX_PARTICLE_MESH_AVAILABLE) && SYMMETRIX_PARTICLE_MESH_AVAILABLE
         result.pme_fft_provider_available=
             polar_state_.particle_mesh_workspace!=nullptr;
-#if defined(KOKKOS_ENABLE_CUDA) || (defined(KOKKOS_ENABLE_OPENMP) && !defined(KOKKOS_ENABLE_HIP))
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP) || defined(KOKKOS_ENABLE_OPENMP)
         result.pme_backend_qualified=
             polar_state_.particle_mesh_workspace!=nullptr;
 #endif
@@ -210,8 +235,55 @@ public:
     {
         if (owned <= 0 || owned > global || !exchange)
             throw std::invalid_argument("Invalid Polar ownership partition.");
+#if defined(SYMMETRIX_PARTICLE_MESH_AVAILABLE) && SYMMETRIX_PARTICLE_MESH_AVAILABLE
+        if (polar_state_.particle_mesh_workspace
+            && polar_state_.particle_mesh_workspace->lane_chunked()
+            && polar_state_.long_range_contract.has_value()) {
+            const auto& contract = *polar_state_.long_range_contract;
+            polar_state_.particle_mesh_workspace = std::make_shared<
+                symmetrix::mace_polar::PolarParticleMeshWorkspaceT<Precision>>(
+                    Kokkos::DefaultExecutionSpace{}, contract.density_max_l,
+                    contract.feature_max_l, contract.spin_channel_count,
+                    static_cast<std::int64_t>(
+                        contract.feature_smearing_widths.size()),
+                    /*graphs=*/1,
+                    /*lane_chunked=*/false);
+            polar_deltas().set_particle_mesh_workspace(
+                polar_state_.particle_mesh_workspace);
+        }
+#endif
         polar_deltas().set_pme_collective(std::move(collective),global);
         this->set_mh1_halo(owned,std::move(exchange));
+        polar_owned_=static_cast<std::size_t>(owned);
+    }
+    // Distributed partition for tile-v4: attaches the multi-rank PME collective
+    // (switching to the monolithic collective PME workspace) while leaving the
+    // short-range MH-1 halo exchange unset because tile-v4 streams T-hop ghosts
+    // locally without inter-layer H1/H2 MPI exchanges.
+    void set_polar_tile_v4_partition(int owned, int global,
+        std::shared_ptr<symmetrix::particle_mesh::MeshCollective<Precision>> collective)
+    {
+        if (owned <= 0 || owned > global || !collective)
+            throw std::invalid_argument("Invalid Polar tile-v4 ownership partition.");
+#if defined(SYMMETRIX_PARTICLE_MESH_AVAILABLE) && SYMMETRIX_PARTICLE_MESH_AVAILABLE
+        if (polar_state_.particle_mesh_workspace
+            && polar_state_.particle_mesh_workspace->lane_chunked()
+            && polar_state_.long_range_contract.has_value()) {
+            const auto& contract = *polar_state_.long_range_contract;
+            polar_state_.particle_mesh_workspace = std::make_shared<
+                symmetrix::mace_polar::PolarParticleMeshWorkspaceT<Precision>>(
+                    Kokkos::DefaultExecutionSpace{}, contract.density_max_l,
+                    contract.feature_max_l, contract.spin_channel_count,
+                    static_cast<std::int64_t>(
+                        contract.feature_smearing_widths.size()),
+                    /*graphs=*/1,
+                    /*lane_chunked=*/false);
+            polar_deltas().set_particle_mesh_workspace(
+                polar_state_.particle_mesh_workspace);
+        }
+#endif
+        polar_deltas().set_pme_collective(std::move(collective),global);
+        this->set_mh1_halo(0,{});
         polar_owned_=static_cast<std::size_t>(owned);
     }
     double polar_cutoff() const { return this->r_cut; }
@@ -298,6 +370,8 @@ public:
 
     symmetrix::mace_polar::PreparedEvaluationResult evaluate_prepared(
         const symmetrix::mace_polar::PreparedEvaluationRequest& request);
+    symmetrix::mace_polar::PreparedEvaluationResult evaluate_tile_v4(
+        const symmetrix::mace_polar::TileV4EvaluationRequest& request);
     symmetrix::mace_polar::PreparedBatchEvaluationResult evaluate_prepared_batch(
         const symmetrix::mace_polar::PreparedBatchEvaluationRequest& request);
     symmetrix::mace_polar::PreparedDeviceEvaluationResult
@@ -460,7 +534,9 @@ void MacePolarKokkosT<Precision>::set_polar_long_range_contract(
                 Kokkos::DefaultExecutionSpace{},contract.density_max_l,
                 contract.feature_max_l,contract.spin_channel_count,
                 static_cast<std::int64_t>(
-                    contract.feature_smearing_widths.size()));
+                    contract.feature_smearing_widths.size()),
+                /*graphs=*/1,
+                /*lane_chunked=*/polar_owned_==0);
     } else {
         polar_state_.particle_mesh_workspace.reset();
     }
@@ -786,6 +862,10 @@ MacePolarKokkosT<Precision>::evaluate_prepared_device(
                 request.external_potential.end());
             inputs.pme_mesh=request.pme_mesh;
             inputs.pme_spline_order=request.pme_spline_order;
+            inputs.chunk_nodes=owned>0
+                ?static_cast<int>(
+                    std::min<std::size_t>(owned,std::size_t{2048}))
+                :0;
 
             const auto composed=chain.forward_composed_energy(
                 inputs,/*materialize_public_state=*/false,
@@ -902,6 +982,8 @@ MacePolarKokkosT<Precision>::evaluate_prepared_device(
             result.diagnostics.particle_mesh_inverse_plan_reuses=
                 mesh.inverse_plan_reuses;
         }
+        result.diagnostics.delta_chain_workspace_bytes=
+            static_cast<std::uint64_t>(chain.delta_chain_workspace_bytes());
         result.diagnostics.realspace_retained_elements=realspace.elements;
         result.diagnostics.realspace_retained_bytes=realspace.bytes;
         result.diagnostics.diagnostic_materialization_count=
@@ -975,6 +1057,281 @@ MacePolarKokkosT<Precision>::evaluate_prepared(
                 +device.layout.dipole_elements);
     result.diagnostics=device.diagnostics;
     return result;
+}
+
+template<typename Precision>
+symmetrix::mace_polar::PreparedEvaluationResult
+MacePolarKokkosT<Precision>::evaluate_tile_v4(
+    const symmetrix::mace_polar::TileV4EvaluationRequest& request)
+{
+    using namespace symmetrix::mace_polar;
+    this->clear_layer_product_seed();
+    const std::size_t nodes=request.node_types.size();
+    const std::size_t owned=(request.num_owned_atoms>=0)
+        ?static_cast<std::size_t>(request.num_owned_atoms)
+        :(polar_owned_?polar_owned_:nodes);
+    const bool distributed_partition=(polar_owned_!=0)||(owned<nodes);
+    if(owned==0||owned>nodes)
+        throw std::invalid_argument(
+            "polar tile-v4 owned atom count must be in [1, total_nodes].");
+    if(distributed_partition&&(polar_owned_==0||owned!=polar_owned_))
+        throw std::invalid_argument(
+            "polar tile-v4 distributed evaluation requires a matching "
+            "set_polar_tile_v4_partition(owned, global, collective).");
+    const bool invalid_position_extent=
+        nodes>std::numeric_limits<std::size_t>::max()/3
+        ||request.positions.size()!=3*nodes;
+    if(nodes==0||invalid_position_extent
+        ||request.cell.size()!=9||request.graph_pbc.size()!=3)
+        throw std::invalid_argument(
+            "polar tile-v4 request extents are inconsistent with exactly one "
+            "input system.");
+    const auto finite=[](const double value) { return std::isfinite(value); };
+    if(!std::all_of(request.positions.begin(),request.positions.end(),finite)
+        ||!std::all_of(request.cell.begin(),request.cell.end(),finite)
+        ||!std::all_of(request.external_potential.begin(),
+            request.external_potential.end(),finite)
+        ||!finite(request.total_charge)||!finite(request.total_spin))
+        throw std::invalid_argument(
+            "polar tile-v4 request contains a non-finite input.");
+    for(const int flag : request.graph_pbc)
+        if(flag!=0&&flag!=1)
+            throw std::invalid_argument(
+                "polar tile-v4 PBC flags must be zero or one.");
+
+    auto& chain=this->polar_deltas();
+    const std::array<int,3> pbc{
+        request.graph_pbc[0],request.graph_pbc[1],request.graph_pbc[2]};
+    const auto& long_range=chain.contract().long_range;
+    const auto route=symmetrix::execution::long_range::resolve_long_range_solver(
+        request.solver_request,pbc,long_range.density_max_l,
+        long_range.feature_max_l,polar_solver_capabilities());
+    if(!route.accepted)
+        throw std::invalid_argument(route.error);
+    if(distributed_partition
+        &&route.resolved!=symmetrix::execution::long_range::LongRangeSolver::pme)
+        throw std::invalid_argument(
+            "polar tile-v4 multi-rank distributed evaluation requires "
+            "polar_electrostatics='pme'.");
+    const bool periodic_route=route.resolved
+            ==symmetrix::execution::long_range::LongRangeSolver::direct_reciprocal
+        ||route.resolved
+            ==symmetrix::execution::long_range::LongRangeSolver::pme;
+    const bool zero_isolated_stress=request.include_stress
+        &&route.resolved
+            ==symmetrix::execution::long_range::LongRangeSolver::realspace;
+    const double det=
+        request.cell[0]*(request.cell[4]*request.cell[8]-request.cell[5]*request.cell[7])
+        -request.cell[1]*(request.cell[3]*request.cell[8]-request.cell[5]*request.cell[6])
+        +request.cell[2]*(request.cell[3]*request.cell[7]-request.cell[4]*request.cell[6]);
+    const double cell_volume=std::abs(det);
+    if(periodic_route&&(!std::isfinite(cell_volume)||!(cell_volume>0.0)))
+        throw std::invalid_argument(
+            "polar tile-v4 periodic evaluation requires a positive finite cell volume.");
+    const bool need_backbone_stress=request.include_stress&&!zero_isolated_stress;
+    const double reporting_volume=need_backbone_stress?cell_volume:1.0;
+
+    ++whole_model_transaction_count_;
+    try {
+        const std::size_t polar_fallback_before=
+            chain.e3linear_diagnostics().fallback_count;
+        const std::size_t polar_reverse_before=chain.resident_reverse_count();
+        const bool reverse=request.include_forces||need_backbone_stress;
+        const std::size_t feature_dim=
+            static_cast<std::size_t>(chain.contract().node_feature_dimension);
+        std::vector<int> node_graph_index(owned,0);
+
+        const auto barrier=[&](
+            const std::vector<
+                Kokkos::View<const Precision**,Kokkos::LayoutRight>>& features,
+            bool& run_pass2) -> Kokkos::View<const Precision**,Kokkos::LayoutRight> {
+            symmetrix::profiling::PhaseTimer polar_timer("polar");
+            typename symmetrix::mace_polar::PolarDeltaChainKokkosT<Precision>::Inputs
+                inputs;
+            inputs.solver_request=request.solver_request;
+            inputs.node_feature_views=features;
+            inputs.node_types.assign(
+                request.node_types.begin(),request.node_types.begin()+owned);
+            inputs.positions.assign(
+                request.positions.begin(),request.positions.begin()+3*owned);
+            inputs.cell.assign(request.cell.begin(),request.cell.end());
+            inputs.graph_pbc.assign(
+                request.graph_pbc.begin(),request.graph_pbc.end());
+            inputs.node_graph_index=node_graph_index;
+            inputs.total_charge={request.total_charge};
+            inputs.total_spin={request.total_spin};
+            inputs.external_potential.assign(
+                request.external_potential.begin(),
+                request.external_potential.end());
+            inputs.pme_mesh=request.pme_mesh;
+            inputs.pme_spline_order=request.pme_spline_order;
+            const std::int64_t active_tile=
+                this->mh1_tile_v4_active_workspace_tile_atoms();
+            const std::int64_t chunk_cap=active_tile>0
+                ?std::min<std::int64_t>(active_tile,2048)
+                :(request.tile_atoms>0
+                    ?std::min<std::int64_t>(request.tile_atoms,2048):2048);
+            inputs.chunk_nodes=static_cast<int>(
+                std::max<std::int64_t>(
+                    1,std::min<std::int64_t>(
+                        static_cast<std::int64_t>(owned),chunk_cap)));
+
+            const auto composed=chain.forward_composed_energy(
+                inputs,/*materialize_public_state=*/false,
+                /*materialize_outputs=*/false);
+            if(reverse) {
+                (void)chain.reverse_composed_energy(
+                    inputs,composed.state,
+                    /*materialize_learned_adjoints=*/false,
+                    /*materialize_input_adjoints=*/false);
+                ++whole_model_reverse_count_;
+                run_pass2=true;
+                return chain.node_feature_seed();
+            }
+            run_pass2=false;
+            return {};
+        };
+
+        // When running under distributed multi-rank MPI, LAMMPS already
+        // materialized all periodic and cross-rank images into [owned, nodes),
+        // so spatial tiling uses pbc=(0,0,0) even if a rank happens to have
+        // zero ghosts (owned == nodes), while Polar PME retains graph_pbc.
+        const std::array<int,3> spatial_pbc=
+            distributed_partition?std::array<int,3>{0,0,0}:pbc;
+        const auto backbone=this->compute_mh1_tile_v4_with_barrier(
+            request.positions,request.node_types,request.cell,
+            spatial_pbc,request.tile_atoms,reporting_volume,
+            request.memory_budget_bytes,request.include_forces,
+            need_backbone_stress,"polar-pipeline-v4-tiled",feature_dim,
+            barrier,static_cast<int>(owned));
+
+        const auto polar_outputs_host=Kokkos::create_mirror_view_and_copy(
+            Kokkos::HostSpace(),chain.composed_graph_outputs_device());
+        PreparedEvaluationResult result;
+        double energy=static_cast<double>(polar_outputs_host(0,0));
+        for(const double site_e : backbone.node_energies)
+            energy+=site_e;
+        result.energy=energy;
+        result.free_energy=energy;
+
+        if(request.include_forces) {
+            const auto polar_pos_host=Kokkos::create_mirror_view_and_copy(
+                Kokkos::HostSpace(),chain.position_adjoint_device());
+            result.forces.resize(3*nodes);
+            for(std::size_t i=0;i<nodes;++i)
+                for(int c=0;c<3;++c)
+                    result.forces[3*i+c]=backbone.atom_forces[3*i+c]
+                        -((i<owned&&i<polar_pos_host.extent(0))
+                            ?static_cast<double>(polar_pos_host(i,c)):0.0);
+        }
+        if(request.include_stress) {
+            result.stress.assign(6,0.0);
+            if(!zero_isolated_stress) {
+                const auto polar_stress_host=Kokkos::create_mirror_view_and_copy(
+                    Kokkos::HostSpace(),chain.composed_stress_device());
+                const double* b=backbone.stress.data();
+                result.stress[0]=b[0]+static_cast<double>(polar_stress_host(0,0));
+                result.stress[1]=b[4]+static_cast<double>(polar_stress_host(0,4));
+                result.stress[2]=b[8]+static_cast<double>(polar_stress_host(0,8));
+                result.stress[3]=0.5*(b[5]+b[7]
+                    +static_cast<double>(polar_stress_host(0,5))
+                    +static_cast<double>(polar_stress_host(0,7)));
+                result.stress[4]=0.5*(b[2]+b[6]
+                    +static_cast<double>(polar_stress_host(0,2))
+                    +static_cast<double>(polar_stress_host(0,6)));
+                result.stress[5]=0.5*(b[1]+b[3]
+                    +static_cast<double>(polar_stress_host(0,1))
+                    +static_cast<double>(polar_stress_host(0,3)));
+            }
+        }
+        if(request.include_dipole) {
+            result.dipole={
+                static_cast<double>(polar_outputs_host(0,5)),
+                static_cast<double>(polar_outputs_host(0,6)),
+                static_cast<double>(polar_outputs_host(0,7))};
+        }
+
+        const auto& decision=chain.solver_decision();
+        const auto reciprocal=chain.reciprocal_allocation_usage();
+        const auto realspace=chain.realspace_retained_allocation_usage();
+        result.diagnostics.requested_solver=decision.requested;
+        result.diagnostics.resolved_solver=decision.resolved;
+        result.diagnostics.solver_reason=decision.reason;
+        result.diagnostics.automatic_atom_count=chain.automatic_nodes();
+        result.diagnostics.automatic_reciprocal_mode_count=
+            chain.automatic_reciprocal_modes();
+        result.diagnostics.automatic_reciprocal_mode_count_is_lower_bound=
+            chain.automatic_reciprocal_modes_are_lower_bound();
+        result.diagnostics.automatic_atom_mode_pair_count=
+            result.diagnostics.automatic_atom_count
+            *result.diagnostics.automatic_reciprocal_mode_count;
+        result.diagnostics.n_k=chain.workspace_n_k();
+        result.diagnostics.reciprocal_allocation_elements=reciprocal.elements;
+        result.diagnostics.reciprocal_allocation_bytes=reciprocal.bytes;
+        result.diagnostics.reciprocal_table_elements=
+            result.diagnostics.n_k*nodes;
+        if(decision.resolved
+            ==symmetrix::execution::long_range::LongRangeSolver::pme) {
+            const auto mesh=chain.particle_mesh_usage();
+            const auto adapter=chain.particle_mesh_adapter_allocation_usage();
+            const auto adapter_bytes=static_cast<std::uint64_t>(adapter.bytes);
+            result.diagnostics.particle_mesh_active_bytes=
+                mesh.active_bytes+adapter_bytes;
+            result.diagnostics.particle_mesh_capacity_bytes=
+                mesh.capacity_bytes+adapter_bytes;
+            std::uint64_t mesh_volume=1;
+            for(const auto extent : mesh.mesh)
+                mesh_volume*=static_cast<std::uint64_t>(extent);
+            result.diagnostics.particle_mesh_volume=mesh_volume;
+            result.diagnostics.particle_mesh_shape=chain.effective_pme_mesh();
+            result.diagnostics.particle_mesh_rebuilds=mesh.rebuilds;
+            result.diagnostics.particle_mesh_reuses=mesh.reuses;
+            result.diagnostics.particle_mesh_forward_plan_builds=
+                mesh.forward_plan_builds;
+            result.diagnostics.particle_mesh_forward_plan_reuses=
+                mesh.forward_plan_reuses;
+            result.diagnostics.particle_mesh_inverse_plan_builds=
+                mesh.inverse_plan_builds;
+            result.diagnostics.particle_mesh_inverse_plan_reuses=
+                mesh.inverse_plan_reuses;
+        }
+        result.diagnostics.delta_chain_workspace_bytes=
+            static_cast<std::uint64_t>(chain.delta_chain_workspace_bytes());
+        result.diagnostics.realspace_retained_elements=realspace.elements;
+        result.diagnostics.realspace_retained_bytes=realspace.bytes;
+        result.diagnostics.diagnostic_materialization_count=
+            chain.diagnostic_state_materialization_count();
+        result.diagnostics.public_output_elements=
+            1+(request.include_forces?3*nodes:0)
+            +(request.include_stress?6:0)+(request.include_dipole?3:0);
+        result.diagnostics.backbone_fallback_count=0;
+        result.diagnostics.polar_fallback_count=
+            chain.e3linear_diagnostics().fallback_count-polar_fallback_before;
+        result.diagnostics.fallback_count=
+            result.diagnostics.polar_fallback_count;
+        result.diagnostics.reverse_strategy=
+            std::string(chain.realspace_reverse_strategy_resolved());
+        result.diagnostics.cumulative_transaction_count=
+            whole_model_transaction_count_;
+        result.diagnostics.cumulative_polar_reverse_count=
+            whole_model_reverse_count_;
+        result.diagnostics.backbone_evaluation_count=1;
+        result.diagnostics.backbone_forward_layer_count=
+            this->mh1_layer_count();
+        result.diagnostics.backbone_reverse_layer_count=
+            reverse?this->mh1_layer_count():0;
+        result.diagnostics.seeded_backbone_evaluation_count=reverse?1:0;
+        result.diagnostics.polar_reverse_count=
+            chain.resident_reverse_count()-polar_reverse_before;
+        result.diagnostics.reverse_executed=reverse;
+        this->clear_layer_product_seed();
+        result.diagnostics.product_seed_cleared=!this->has_layer_product_seed();
+        return result;
+    } catch(...) {
+        this->clear_layer_product_seed();
+        ++whole_model_failure_count_;
+        throw;
+    }
 }
 
 template<typename Precision>
@@ -1119,6 +1476,10 @@ MacePolarKokkosT<Precision>::evaluate_prepared_batch(
                     request.external_potentials.begin()+4*stop);
                 inputs.pme_mesh=request.pme_mesh;
                 inputs.pme_spline_order=request.pme_spline_order;
+                inputs.chunk_nodes=seg_nodes>0
+                    ?static_cast<int>(
+                        std::min<std::size_t>(seg_nodes,std::size_t{2048}))
+                    :0;
 
                 const auto composed=chain.forward_composed_energy(
                     inputs,/*materialize_public_state=*/false,

@@ -1411,6 +1411,225 @@ def test_polar_l1_pme_self_policies_match_direct(
     assert result["energy"] == pytest.approx(reference_energy, abs=2e-5)
 
 
+@pytest.mark.parametrize("precision", ["float64", "float32"])
+@pytest.mark.parametrize(
+    ("density_max_l", "feature_max_l", "receiver_sigmas"),
+    [
+        (1, 1, [0.6, 1.1]),
+        (1, 1, [0.5, 0.9, 1.4]),
+        (0, 0, [0.6, 1.1]),
+        (1, 0, [0.6, 1.1]),
+        (0, 1, [0.6, 1.1]),
+    ],
+)
+def test_polar_lane_chunked_pme_matches_monolithic_and_cuts_memory(
+    native, precision, density_max_l, feature_max_l, receiver_sigmas
+):
+    rng = np.random.default_rng(12345 + density_max_l * 10 + feature_max_l)
+    nodes = 7
+    cell = np.array(
+        [[11.2, 0.8, -0.4], [0.5, 10.6, 0.9], [-0.3, 0.6, 11.8]], dtype=np.float64
+    )
+    frac = rng.uniform(0.05, 0.95, size=(nodes, 3))
+    positions = frac @ cell
+    source_comp = (density_max_l + 1) ** 2
+    recv_comp = (feature_max_l + 1) ** 2
+    source_lanes = 2 * source_comp
+    feature_lanes = 2 * len(receiver_sigmas) * recv_comp
+
+    sources = rng.normal(scale=0.35, size=(nodes, source_lanes))
+    sources[:, 0] -= np.mean(sources[:, 0])
+    sources[:, source_comp] -= np.mean(sources[:, source_comp])
+    feature_seeds = rng.normal(scale=0.3, size=(nodes, feature_lanes))
+    energy_seeds = np.array([0.7, -0.4], dtype=np.float64)
+    mesh = [24, 24, 24]
+    order = 6
+    source_sigma = 0.7
+
+    full_ws = native._PolarParticleMeshWorkspace(
+        precision, density_max_l, feature_max_l, 2, len(receiver_sigmas), False
+    )
+    chunked_ws = native._PolarParticleMeshWorkspace(
+        precision, density_max_l, feature_max_l, 2, len(receiver_sigmas), True
+    )
+    assert chunked_ws.layout()["transform_lanes"] == max(source_comp, recv_comp)
+    assert full_ws.layout()["transform_lanes"] == max(source_lanes, feature_lanes)
+
+    fwd_full = full_ws.forward_channels(
+        positions,
+        sources,
+        cell,
+        [True, True, True],
+        source_sigma,
+        receiver_sigmas,
+        mesh,
+        order,
+        include_feature_self_interaction=False,
+        include_energy_self_interaction=False,
+    )
+    fwd_chunk = chunked_ws.forward_channels(
+        positions,
+        sources,
+        cell,
+        [True, True, True],
+        source_sigma,
+        receiver_sigmas,
+        mesh,
+        order,
+        include_feature_self_interaction=False,
+        include_energy_self_interaction=False,
+    )
+
+    rev_full = full_ws.reverse_channels(
+        positions,
+        sources,
+        feature_seeds,
+        energy_seeds,
+        cell,
+        [True, True, True],
+        source_sigma,
+        receiver_sigmas,
+        mesh,
+        order,
+        include_feature_self_interaction=False,
+        include_energy_self_interaction=False,
+    )
+    rev_chunk = chunked_ws.reverse_channels(
+        positions,
+        sources,
+        feature_seeds,
+        energy_seeds,
+        cell,
+        [True, True, True],
+        source_sigma,
+        receiver_sigmas,
+        mesh,
+        order,
+        include_feature_self_interaction=False,
+        include_energy_self_interaction=False,
+    )
+
+    rtol, atol = (1e-11, 1e-11) if precision == "float64" else (2e-4, 2e-4)
+    np.testing.assert_allclose(
+        fwd_chunk["features"], fwd_full["features"], rtol=rtol, atol=atol
+    )
+    np.testing.assert_allclose(
+        fwd_chunk["energies"], fwd_full["energies"], rtol=rtol, atol=atol
+    )
+    np.testing.assert_allclose(
+        rev_chunk["source_multipole_adjoints"],
+        rev_full["source_multipole_adjoints"],
+        rtol=rtol,
+        atol=atol,
+    )
+    np.testing.assert_allclose(
+        rev_chunk["position_adjoints"],
+        rev_full["position_adjoints"],
+        rtol=rtol,
+        atol=atol,
+    )
+    np.testing.assert_allclose(
+        rev_chunk["cell_adjoints"],
+        rev_full["cell_adjoints"],
+        rtol=rtol,
+        atol=atol,
+    )
+
+    full_usage = full_ws.usage()
+    chunk_usage = chunked_ws.usage()
+    chunk_buffers = {b["name"]: b for b in chunk_usage["buffers"]}
+    assert chunk_buffers["cell_bin_adjoints"]["active_bytes"] == 0
+    assert chunk_buffers["cell_bin_adjoints"]["capacity_bytes"] == 0
+    assert chunk_usage["active_bytes"] < 0.55 * full_usage["active_bytes"]
+
+
+def test_polar_lane_chunked_pme_self_policies_and_mesh_growth_after_reverse(native):
+    rng = np.random.default_rng(9876)
+    nodes = 5
+    cell = np.array(
+        [[10.5, 0.4, -0.2], [0.3, 10.2, 0.5], [-0.2, 0.4, 10.8]], dtype=np.float64
+    )
+    positions = rng.uniform(0.05, 0.95, size=(nodes, 3)) @ cell
+    sources = rng.normal(scale=0.3, size=(nodes, 8))
+    sources[:, 0] -= np.mean(sources[:, 0])
+    sources[:, 4] -= np.mean(sources[:, 4])
+    feature_seeds = rng.normal(scale=0.2, size=(nodes, 16))
+    energy_seeds = np.array([0.5, 0.9], dtype=np.float64)
+    receiver_sigmas = [0.6, 1.0]
+
+    full_ws = native._PolarParticleMeshWorkspace("float64", 1, 1, 2, 2, False)
+    chunk_ws = native._PolarParticleMeshWorkspace("float64", 1, 1, 2, 2, True)
+
+    rev_full = full_ws.reverse_channels(
+        positions,
+        sources,
+        feature_seeds,
+        energy_seeds,
+        cell,
+        [True, True, True],
+        0.7,
+        receiver_sigmas,
+        [16, 16, 16],
+        6,
+        include_feature_self_interaction=True,
+        include_energy_self_interaction=True,
+    )
+    rev_chunk = chunk_ws.reverse_channels(
+        positions,
+        sources,
+        feature_seeds,
+        energy_seeds,
+        cell,
+        [True, True, True],
+        0.7,
+        receiver_sigmas,
+        [16, 16, 16],
+        6,
+        include_feature_self_interaction=True,
+        include_energy_self_interaction=True,
+    )
+    for key in ("source_multipole_adjoints", "position_adjoints", "cell_adjoints"):
+        np.testing.assert_allclose(
+            rev_chunk[key], rev_full[key], rtol=1e-11, atol=1e-11
+        )
+
+    # Growing the mesh on a subsequent forward-only call must drop undersized
+    # reverse-only buffers cleanly so usage() remains valid and never throws.
+    fwd_grown = chunk_ws.forward_channels(
+        positions,
+        sources,
+        cell,
+        [True, True, True],
+        0.7,
+        receiver_sigmas,
+        [24, 24, 24],
+        6,
+        include_feature_self_interaction=True,
+        include_energy_self_interaction=True,
+    )
+    fwd_full_grown = full_ws.forward_channels(
+        positions,
+        sources,
+        cell,
+        [True, True, True],
+        0.7,
+        receiver_sigmas,
+        [24, 24, 24],
+        6,
+        include_feature_self_interaction=True,
+        include_energy_self_interaction=True,
+    )
+    np.testing.assert_allclose(
+        fwd_grown["features"], fwd_full_grown["features"], rtol=1e-11, atol=1e-11
+    )
+    np.testing.assert_allclose(
+        fwd_grown["energies"], fwd_full_grown["energies"], rtol=1e-11, atol=1e-11
+    )
+    grown_usage = chunk_ws.usage()
+    assert grown_usage["active_bytes"] <= grown_usage["capacity_bytes"]
+    assert full_ws.usage()["active_bytes"] <= full_ws.usage()["capacity_bytes"]
+
+
 @pytest.mark.parametrize("precision", ["float32", "float64"])
 @pytest.mark.parametrize(("density_l", "feature_l"), [(1, 0), (0, 1)])
 def test_polar_pme_mixed_angular_self_correction(

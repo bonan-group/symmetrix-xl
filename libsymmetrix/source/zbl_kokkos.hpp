@@ -121,6 +121,8 @@ void compute_ZBL_foundation_weighted(
     const int num_rows,
     Kokkos::View<const int*> row_to_node,
     Kokkos::View<const int*> node_types,
+    // Indexed by feature node: a source may be a ghost beyond the receivers.
+    Kokkos::View<const int*> source_types,
     Kokkos::View<const int*> atomic_numbers,
     Kokkos::View<const int*> receiver_offsets,
     Kokkos::View<const int*> neigh_indices,

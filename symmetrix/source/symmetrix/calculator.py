@@ -8,6 +8,7 @@ work for the U. S. Government, and is not subject to copyright.
 import hashlib
 import json
 import logging
+import math
 import operator
 import os
 import sys
@@ -47,6 +48,7 @@ from .staged_options import (
 )
 from .staged_session import StagedSession
 from .mace_alchemical import (
+    build_alchemical_tile_descriptors,
     expand_alchemical_topology,
     normalize_alchemical,
     resolve_alchemical_config,
@@ -70,6 +72,11 @@ _FIELD_RESPONSE_PROPERTIES = ["polarization", "becs", "polarizability"]
 _FIELD_NOT_SET = object()
 _LOW_MEMORY_UNSET = object()
 _POLAR_OPTION_UNSET = object()
+_LES_OPTION_UNSET = object()
+_LES_ELECTROSTATICS_OPTIONS = frozenset(("auto", "explicit_sum", "pme"))
+_LES_AUTO_PME_ATOM_MODE_THRESHOLD = 2_000_000
+_LES_PME_MIN_ORDER = 2
+_LES_PME_MAX_ORDER = 6
 # The deprecated staged keywords share one sentinel so their default can never
 # be read as an explicit request: only a value the caller actually passed
 # reaches the family's option table, and an unpassed keyword takes the
@@ -100,6 +107,103 @@ def _positive_runtime_integer(value, option):
     if normalized <= 0:
         raise ValueError(f"{option} must be a positive integer")
     return normalized
+
+
+def _validate_les_electrostatics(value):
+    if not isinstance(value, str) or value not in _LES_ELECTROSTATICS_OPTIONS:
+        raise ValueError(
+            "les_electrostatics must be one of 'auto', 'explicit_sum', or 'pme'."
+        )
+    return value
+
+
+def _validate_les_pme_mesh(value):
+    if value is None:
+        return None
+    if isinstance(value, (str, bytes)):
+        raise ValueError("les_pme_mesh must be None or three positive integers")
+    try:
+        mesh = tuple(
+            _positive_runtime_integer(extent, "les_pme_mesh extent") for extent in value
+        )
+    except TypeError as error:
+        raise ValueError(
+            "les_pme_mesh must be None or three positive integers"
+        ) from error
+    if len(mesh) != 3:
+        raise ValueError("les_pme_mesh must be None or three positive integers")
+    return mesh
+
+
+def _validate_les_pme_order(value):
+    order = _positive_runtime_integer(value, "les_pme_order")
+    if order < _LES_PME_MIN_ORDER or order > _LES_PME_MAX_ORDER:
+        raise ValueError(
+            f"les_pme_order must be between {_LES_PME_MIN_ORDER} and "
+            f"{_LES_PME_MAX_ORDER}"
+        )
+    return order
+
+
+def _next_fft_smooth_extent(minimum: int) -> int:
+    """Return the smallest 7-smooth multiple of 8 at least ``max(16, minimum)``."""
+
+    candidate = max(16, int(minimum))
+    candidate = ((candidate + 7) // 8) * 8
+    while True:
+        reduced = candidate
+        for prime in (2, 3, 5, 7):
+            while reduced % prime == 0:
+                reduced //= prime
+        if reduced == 1:
+            return candidate
+        candidate += 8
+
+
+def _auto_les_pme_mesh(cell: np.ndarray, dl: float, order: int) -> tuple[int, int, int]:
+    """Compute an O(1) Nyquist-safe, FFT-friendly LES PME mesh for ``cell``.
+
+    For every lattice vector ``a_axis`` (including skewed triclinic cells),
+    Cauchy-Schwarz bounds every active Miller index ``|n_a| <= floor(||a_a|| / dl)``.
+    Sizing each axis to at least ``max(16, order, ceil(4 * ||a_a|| / dl), 2 * count + 2)``
+    rounded to a 7-smooth multiple of 8 guarantees smooth B-spline accuracy
+    (<= dl / 4 spacing) and unconditionally satisfies the O(1) adequacy fast path.
+    """
+
+    if not (math.isfinite(dl) and dl > 0.0):
+        raise ValueError("LES reciprocal spacing dl must be finite and positive.")
+    extents = []
+    for axis in range(3):
+        norm = float(np.linalg.norm(cell[axis]))
+        if not (math.isfinite(norm) and norm > 0.0):
+            raise ValueError(
+                "LES particle-mesh requires finite positive lattice vector norms."
+            )
+        ratio = norm / dl
+        scaled = 4.0 * ratio
+        if not (math.isfinite(ratio) and math.isfinite(scaled)):
+            raise ValueError(
+                f"LES reciprocal spacing ratio is non-finite on axis {axis}."
+            )
+        count = max(1, int(math.floor(ratio)))
+        raw = max(16, int(order), int(math.ceil(scaled)), 2 * count + 2)
+        extents.append(_next_fft_smooth_extent(raw))
+    return (extents[0], extents[1], extents[2])
+
+
+def _estimate_les_reciprocal_mode_count(cell: np.ndarray, dl: float) -> float:
+    """Estimate active half-space reciprocal vectors in O(1): (2*pi/3) * V / dl^3."""
+
+    if not (math.isfinite(dl) and dl > 0.0):
+        return 0.0
+    volume = abs(float(np.linalg.det(cell)))
+    if not (math.isfinite(volume) and volume > 0.0):
+        return 0.0
+    try:
+        estimate = (2.0 * math.pi / 3.0) * (volume / dl) / (dl * dl)
+    except OverflowError:
+        return float("inf")
+    return estimate if math.isfinite(estimate) else float("inf")
 
 
 # ``streamed_edges`` distinguishes an unset default from an explicit request:
@@ -1298,6 +1402,22 @@ class Symmetrix(Calculator):
         separate from the solver-neutral model artifact.
     polar_pme_order : int, default=6
         Runtime cardinal B-spline interpolation order for forced PME.
+    les_electrostatics : {"auto", "explicit_sum", "pme"}, default="auto"
+        Runtime MACELES periodic electrostatics solver policy. ``"auto"``
+        switches fully periodic systems from ``"explicit_sum"`` to ``"pme"``
+        when a particle-mesh FFT provider is available and the analytic
+        atom-mode cost reaches the crossover threshold; non-periodic systems
+        continue using the non-periodic solver. ``"explicit_sum"`` forces the
+        explicit reciprocal sum on periodic systems. ``"pme"`` forces
+        particle-mesh Ewald and fails closed on non-periodic/mixed-PBC input or
+        builds without an FFT provider. Explicit LES options are rejected on
+        non-MACELES models.
+    les_pme_mesh : sequence of 3 int or None, default=None
+        Optional explicit MACELES PME grid extents ``(nx, ny, nz)``. ``None``
+        sizes the grid automatically per cell from ``||a_axis|| / dl`` with
+        Nyquist-safe, FFT-friendly extents.
+    les_pme_order : int, default=6
+        MACELES PME cardinal B-spline interpolation order (between 2 and 6).
     head : str or None, default=None
         Prediction head selected from a multi-head Symmetrix JSON or MACE
         checkpoint. ``None`` uses the JSON's declared default head.
@@ -1424,6 +1544,9 @@ class Symmetrix(Calculator):
         polar_electrostatics=_POLAR_OPTION_UNSET,
         polar_pme_mesh=_POLAR_OPTION_UNSET,
         polar_pme_order=_POLAR_OPTION_UNSET,
+        les_electrostatics=_LES_OPTION_UNSET,
+        les_pme_mesh=_LES_OPTION_UNSET,
+        les_pme_order=_LES_OPTION_UNSET,
         head=None,
         total_charge=_POLAR_OPTION_UNSET,
         total_spin=_POLAR_OPTION_UNSET,
@@ -1449,6 +1572,15 @@ class Symmetrix(Calculator):
                 ("fermi_level", fermi_level),
             )
             if value is not _POLAR_OPTION_UNSET
+        }
+        explicit_les_options = {
+            name
+            for name, value in (
+                ("les_electrostatics", les_electrostatics),
+                ("les_pme_mesh", les_pme_mesh),
+                ("les_pme_order", les_pme_order),
+            )
+            if value is not _LES_OPTION_UNSET
         }
         if "electric_field" in kwargs:
             explicit_polar_options.add("electric_field")
@@ -1526,6 +1658,15 @@ class Symmetrix(Calculator):
         if len(polar_pme_mesh) != 3:
             raise ValueError("polar_pme_mesh must contain three positive integers")
         polar_pme_order = _positive_runtime_integer(polar_pme_order, "polar_pme_order")
+        if les_electrostatics is _LES_OPTION_UNSET:
+            les_electrostatics = "auto"
+        if les_pme_mesh is _LES_OPTION_UNSET:
+            les_pme_mesh = None
+        if les_pme_order is _LES_OPTION_UNSET:
+            les_pme_order = 6
+        les_electrostatics = _validate_les_electrostatics(les_electrostatics)
+        les_pme_mesh = _validate_les_pme_mesh(les_pme_mesh)
+        les_pme_order = _validate_les_pme_order(les_pme_order)
         # ``use_kokkos`` was the third positional argument and is retired: there
         # is one evaluator stack, and the routing is expressed through
         # ``streamed_edges``.  Both legacy forms are rejected explicitly rather
@@ -1864,6 +2005,21 @@ class Symmetrix(Calculator):
         self._fermi_level = fermi_level
         self._polar_graph_inputs = None
         self._explicit_polar_options = frozenset(explicit_polar_options)
+        self._explicit_les_options = frozenset(explicit_les_options)
+        self._les_testing_override_generation = 0
+        self._les_testing_override_active = False
+        self.les_electrostatics = les_electrostatics
+        self.les_pme_mesh = les_pme_mesh
+        self.les_pme_order = les_pme_order
+        self._les_solver_diagnostics = {
+            "requested_solver": les_electrostatics,
+            "resolved_solver": "unresolved",
+            "solver_reason": "not_evaluated",
+            "pme_mesh": list(les_pme_mesh) if les_pme_mesh is not None else None,
+            "pme_order": les_pme_order,
+            "auto_pme_atom_mode_threshold": _LES_AUTO_PME_ATOM_MODE_THRESHOLD,
+            "estimated_atom_mode_pairs": 0,
+        }
         self.polar_electrostatics = polar_electrostatics
         self.polar_pme_mesh = polar_pme_mesh
         self.polar_pme_order = polar_pme_order
@@ -1891,6 +2047,7 @@ class Symmetrix(Calculator):
             "particle_mesh_forward_plan_reuses": 0,
             "particle_mesh_inverse_plan_builds": 0,
             "particle_mesh_inverse_plan_reuses": 0,
+            "delta_chain_workspace_bytes": 0,
         }
         identity_model_data = self._read_json_model(model_file)
         if identity_model_data is not None and (
@@ -2088,6 +2245,15 @@ class Symmetrix(Calculator):
             raise ValueError(
                 f"Unsupported Symmetrix model_type {self._native_model_type!r}."
             )
+        if (
+            self._family_entry.key == "MACE"
+            and "execution_mh1_tile_mode" in staged_aliases
+        ):
+            raise ValueError(
+                "family 'mace' declares no deprecated staged option "
+                "'execution_mh1_tile_mode'; pass 'tile_mode' through "
+                "execution_staged instead."
+            )
         staged_options = {}
         for staged_entry in family_registry.declared_entries():
             if staged_entry.staged is None:
@@ -2113,9 +2279,12 @@ class Symmetrix(Calculator):
         for staged_entry, declared_aliases in alias_declarations:
             if staged_entry is self._family_entry:
                 continue
-            staged_options.update(
-                resolve_staged_options(staged_entry, None, aliases=declared_aliases)
+            other_resolved = resolve_staged_options(
+                staged_entry, None, aliases=declared_aliases
             )
+            for option in staged_entry.staged.options:
+                if option.alias in declared_aliases:
+                    staged_options[option.name] = other_resolved[option.name]
         # The keys the caller explicitly supplied: ``execution_staged``
         # membership plus the deprecated aliases, never a default the table
         # filled in.  The admission knobs above are derived from the model's
@@ -2141,7 +2310,12 @@ class Symmetrix(Calculator):
         self._stage_autotune = staged_options["autotune"]
         self.execution_mh1_node_state_policy = staged_options["node_state_policy"]
         self.execution_mh1_node_arena_policy = staged_options["node_arena_policy"]
-        self.execution_mh1_tile_mode = staged_options["tile_mode"]
+        self.execution_tile_mode = staged_options["tile_mode"]
+        self.execution_mh1_tile_mode = (
+            staged_options["tile_mode"]
+            if self._native_model_type in ("MACE_Nonlinear", "MACE_Polar")
+            else "untiled"
+        )
         self.execution_mh1_tile_rows = staged_options["tile_rows"]
         self.execution_mh1_l0_route = staged_options["l0_route"]
         self._execution_mh0_state_policy_explicit = (
@@ -2152,6 +2326,28 @@ class Symmetrix(Calculator):
             if staged_options["state_policy"] is not None
             else "full-retention-v1"
         )
+        self.execution_tile_atoms = int(staged_options["tile_atoms"])
+        self.execution_memory_budget_bytes = int(staged_options["memory_budget_bytes"])
+        self._supplied_staged_keys = frozenset(supplied_staged_keys)
+        if self.execution_tile_mode != "tile-v4" and (
+            self.execution_tile_atoms != 0 or self.execution_memory_budget_bytes != 0
+        ):
+            raise ValueError(
+                "execution_staged options 'tile_atoms' and 'memory_budget_bytes' "
+                "require tile_mode='tile-v4'."
+            )
+        if (
+            self._native_model_type in ("MACE_Nonlinear", "MACE_Polar")
+            and self.execution_tile_mode == "tile-v4"
+            and (
+                self.execution_mh1_tile_rows != 0 or "tile_rows" in supplied_staged_keys
+            )
+        ):
+            raise ValueError(
+                "execution_staged option 'tile_rows' conflicts with "
+                "tile_mode='tile-v4'; use 'tile_atoms' or "
+                "'memory_budget_bytes' instead."
+            )
         unsupported_family_options = set(self._explicit_polar_options)
         if self._has_native_field_coupling():
             unsupported_family_options.discard("electric_field")
@@ -2159,6 +2355,12 @@ class Symmetrix(Calculator):
             names = ", ".join(sorted(unsupported_family_options))
             raise ValueError(
                 f"Polar-only MACE_Polar option(s) {names} were supplied to "
+                f"model family {self._native_model_type!r}"
+            )
+        if not self._is_mace_les and self._explicit_les_options:
+            names = ", ".join(sorted(self._explicit_les_options))
+            raise ValueError(
+                f"LES-only MACELES option(s) {names} were supplied to "
                 f"model family {self._native_model_type!r}"
             )
         # The selection-policy cell is data. This port reports it and carries
@@ -2245,9 +2447,30 @@ class Symmetrix(Calculator):
                 and self.execution_mh1_tile_mode != "tiled"
             ):
                 raise ValueError(
-                    "use_tiled_execution=True conflicts with tile_mode='untiled'"
+                    "use_tiled_execution=True conflicts with "
+                    f"tile_mode={self.execution_mh1_tile_mode!r}"
                 )
             self.execution_mh1_tile_mode = "tiled"
+            self.execution_tile_mode = "tiled"
+        mh0_staged_v3_request = (
+            self.execution_pipeline == _EXECUTION_PIPELINE_STAGED
+            and self._native_model_type in ("MACE", "MACELES", "MACEField")
+            and (self.use_tiled_execution or self.execution_tile_mode == "tile-v3")
+        )
+        if mh0_staged_v3_request:
+            if (
+                self.use_tiled_execution
+                and "tile_mode" in supplied_staged_keys
+                and self.execution_tile_mode != "tile-v3"
+            ):
+                raise ValueError(
+                    "use_tiled_execution=True conflicts with "
+                    f"tile_mode={self.execution_tile_mode!r}; pass "
+                    "tile_mode='tile-v3' or omit tile_mode for "
+                    "foundation-pipeline-v3-tiled."
+                )
+            self.execution_tile_mode = "tile-v3"
+            self.use_tiled_execution = True
         self._configure_staged_pipeline_selection(jit_model_data)
         if (
             self._native_model_type == "MACE_Nonlinear"
@@ -2478,6 +2701,24 @@ class Symmetrix(Calculator):
             fixed_workspace_setter(True)
         elif callable(fixed_workspace_setter):
             fixed_workspace_setter(False)
+        tile_v4_setter = getattr(self.evaluator, "_set_tile_v4_options", None)
+        if self.execution_tile_mode == "tile-v4":
+            if self.execution_pipeline != _EXECUTION_PIPELINE_STAGED:
+                raise ValueError(
+                    "tile_mode='tile-v4' requires execution_pipeline='staged'."
+                )
+            if self._native_model_type in ("MACE", "MACELES", "MACEField"):
+                if not callable(tile_v4_setter):
+                    raise RuntimeError(
+                        "tile_mode='tile-v4' requires a compatible MH0 Kokkos evaluator."
+                    )
+                tile_v4_setter(
+                    True,
+                    self.execution_tile_atoms,
+                    self.execution_memory_budget_bytes,
+                )
+        elif callable(tile_v4_setter):
+            tile_v4_setter(False, 0, 0)
         native_plan_request = getattr(
             self.evaluator, "_set_execution_plan_request", None
         )
@@ -2765,6 +3006,14 @@ class Symmetrix(Calculator):
                     "execution_pipeline='staged' or leave "
                     "execution_deterministic unset."
                 )
+            if (
+                self._native_model_type in ("MACE", "MACELES", "MACEField")
+                and self.execution_tile_mode != "untiled"
+            ) or self.execution_tile_mode == "tile-v4":
+                raise ValueError(
+                    f"tile_mode={self.execution_tile_mode!r} requires "
+                    "execution_pipeline='staged'."
+                )
             return
         family = self._native_model_type
         model_data = jit_model_data
@@ -2791,6 +3040,22 @@ class Symmetrix(Calculator):
                 if self.mh1_pipeline_walk != _MH1_WALK_NATIVE:
                     raise ValueError("Tiled Polar requires the native MH1 walk")
                 self.execution_mh1_l0_route = "legacy"
+            if self.execution_tile_mode == "tile-v4":
+                if self.mh1_pipeline_walk != _MH1_WALK_NATIVE:
+                    raise ValueError("tile_mode='tile-v4' requires the native MH1 walk")
+                if self.alchemical is not None:
+                    raise PolicyAdmissionError(
+                        "tile_mode='tile-v4' does not support alchemical "
+                        "weight-mixing evaluations."
+                    )
+                num_interactions = len(model_data.get("interactions", ()))
+                if num_interactions not in (1, 2, 3):
+                    raise PolicyAdmissionError(
+                        f"tile_mode='tile-v4' serves 1-, 2-, and 3-layer "
+                        f"{family} models only."
+                    )
+                if family == "MACE_Polar":
+                    self.execution_mh1_l0_route = "legacy"
             if self.execution_deterministic:
                 # The MH-1 stage set has no deterministic variants, and the
                 # ordered finalize/stress fold is an MH-0 staged selection.
@@ -2910,6 +3175,69 @@ class Symmetrix(Calculator):
             # layout over the staged route's implied reuse default.
             self.execution_mh0_state_policy = "full-retention-v1"
             self._execution_mh0_state_policy_explicit = True
+        if self.execution_tile_mode == "tile-v4":
+            if tiled_request:
+                raise ValueError(
+                    "tile_mode='tile-v4' conflicts with "
+                    "use_tiled_execution=True / foundation-pipeline-v3-tiled."
+                )
+            if self.execution_deterministic:
+                raise ValueError(
+                    "execution_deterministic=True does not support "
+                    "tile_mode='tile-v4': tile force folds accumulate "
+                    "through atomics."
+                )
+            has_field = bool(model_data.get("has_field_coupling", False))
+            num_interactions = model_data.get("num_interactions", 2)
+            if family not in ("MACE", "MACEField", "MACELES"):
+                raise PolicyAdmissionError(
+                    "tile_mode='tile-v4' serves MACE (1- or 2-layer), "
+                    "MACEField (2-layer), and MACELES (2-layer) models only."
+                )
+            if (has_field or family == "MACEField") and (
+                not has_field
+                or family not in ("MACE", "MACEField")
+                or num_interactions != 2
+                or model_data.get("h1_affine_mode") != "pre_linear_up"
+            ):
+                raise PolicyAdmissionError(
+                    "tile_mode='tile-v4' MACEField requires a two-layer "
+                    "pre-linear-up field-coupled model."
+                )
+            if family == "MACE" and num_interactions not in (1, 2):
+                raise PolicyAdmissionError(
+                    "tile_mode='tile-v4' serves one- and two-layer MACE " "models only."
+                )
+            if family == "MACELES" and num_interactions != 2:
+                raise PolicyAdmissionError(
+                    "tile_mode='tile-v4' requires a two-layer MACELES model."
+                )
+            if self.alchemical is not None:
+                if (
+                    family not in ("MACE", "MACEField")
+                    or num_interactions != 2
+                    or model_data.get("single_layer_readout", False)
+                    or model_data.get("first_interaction_residual", False)
+                    or (
+                        not has_field
+                        and model_data.get("h1_affine_mode") == "pre_linear_up"
+                    )
+                ):
+                    raise PolicyAdmissionError(
+                        "tile_mode='tile-v4' alchemical weight mixing serves "
+                        "two-layer MACE and MACEField models only."
+                    )
+            if family == "MACELES":
+                if self._execution_mh0_state_policy_explicit and (
+                    self.execution_mh0_state_policy != "full-retention-v1"
+                ):
+                    raise PolicyAdmissionError(
+                        "tile_mode='tile-v4' on MACELES requires "
+                        "full-retention-v1; leave execution_mh0_state_policy "
+                        "unset or pass 'full-retention-v1'."
+                    )
+                self.execution_mh0_state_policy = "full-retention-v1"
+                self._execution_mh0_state_policy_explicit = True
         if family == "MACELES":
             from .pipeline_artifacts import RouteInfo
 
@@ -5124,6 +5452,79 @@ class Symmetrix(Calculator):
             f"model family {self._native_model_type!r}"
         )
 
+    def _validate_les_input_mutation(self, name: str):
+        if not hasattr(self, "_is_mace_les"):
+            return
+        if self._is_mace_les:
+            return
+        raise ValueError(
+            f"LES-only MACELES option {name} cannot be assigned to "
+            f"model family {self._native_model_type!r}"
+        )
+
+    def _reset_les_solver_diagnostics_after_mutation(self):
+        self._les_testing_override_active = False
+        if hasattr(self, "evaluator") and getattr(self, "_is_mace_les", False):
+            pm_diag = self.evaluator._les_particle_mesh_diagnostics_for_testing
+            self._les_testing_override_generation = int(
+                pm_diag.get("testing_override_generation", 0)
+            )
+        if hasattr(self, "_les_solver_diagnostics"):
+            self._les_solver_diagnostics = {
+                "requested_solver": self._les_electrostatics,
+                "resolved_solver": "unresolved",
+                "solver_reason": "not_evaluated",
+                "pme_mesh": (
+                    list(self._les_pme_mesh) if self._les_pme_mesh is not None else None
+                ),
+                "pme_order": self._les_pme_order,
+                "auto_pme_atom_mode_threshold": _LES_AUTO_PME_ATOM_MODE_THRESHOLD,
+                "estimated_atom_mode_pairs": 0,
+            }
+        if hasattr(self, "results"):
+            self.results.clear()
+        if hasattr(self, "evaluator") and getattr(self, "_is_mace_les", False):
+            self._refresh_diagnostics()
+
+    @property
+    def les_electrostatics(self):
+        """Runtime periodic electrostatics policy for MACELES."""
+
+        return self._les_electrostatics
+
+    @les_electrostatics.setter
+    def les_electrostatics(self, value):
+        normalized = _validate_les_electrostatics(value)
+        self._validate_les_input_mutation("les_electrostatics")
+        self._les_electrostatics = normalized
+        self._reset_les_solver_diagnostics_after_mutation()
+
+    @property
+    def les_pme_mesh(self):
+        """Runtime PME mesh dimensions for MACELES (or None for automatic sizing)."""
+
+        return self._les_pme_mesh
+
+    @les_pme_mesh.setter
+    def les_pme_mesh(self, value):
+        mesh = _validate_les_pme_mesh(value)
+        self._validate_les_input_mutation("les_pme_mesh")
+        self._les_pme_mesh = mesh
+        self._reset_les_solver_diagnostics_after_mutation()
+
+    @property
+    def les_pme_order(self):
+        """Runtime PME cardinal B-spline interpolation order for MACELES."""
+
+        return self._les_pme_order
+
+    @les_pme_order.setter
+    def les_pme_order(self, value):
+        order = _validate_les_pme_order(value)
+        self._validate_les_input_mutation("les_pme_order")
+        self._les_pme_order = order
+        self._reset_les_solver_diagnostics_after_mutation()
+
     @property
     def polar_electrostatics(self):
         """Runtime electrostatics policy for the MACE Polar family."""
@@ -5409,6 +5810,7 @@ class Symmetrix(Calculator):
             "particle_mesh_forward_plan_reuses",
             "particle_mesh_inverse_plan_builds",
             "particle_mesh_inverse_plan_reuses",
+            "delta_chain_workspace_bytes",
         )
         # Staged programs can report the selected solver without allocating a
         # particle mesh.  Merge the workspace and call result per field rather
@@ -5430,6 +5832,7 @@ class Symmetrix(Calculator):
             "particle_mesh_forward_plan_reuses": 0,
             "particle_mesh_inverse_plan_builds": 0,
             "particle_mesh_inverse_plan_reuses": 0,
+            "delta_chain_workspace_bytes": 0,
         }
         solver_diagnostics = {
             key: diagnostic_source.get(key, particle_mesh_defaults[key])
@@ -6622,7 +7025,9 @@ class Symmetrix(Calculator):
             self._native_model_type in _STAGE_BUNDLE_MOUNTED_FAMILIES
         )
         self._mh1_pipeline_active = (
-            not self._polar_pipeline_active and packet_extents["layers"] == 2
+            not self._polar_pipeline_active
+            and packet_extents["layers"] == 2
+            and getattr(self, "execution_tile_mode", "untiled") != "tile-v4"
         )
         self._mh1_pipeline_records = prepared["stages"]
         self._mh1_pipeline_model_data = model_data
@@ -6650,6 +7055,12 @@ class Symmetrix(Calculator):
             if self.execution_mh1_tile_mode == "tiled":
                 self.evaluator._configure_mh1_walk_tiling(
                     self.execution_mh1_tile_rows, self.execution_mh1_node_state_policy
+                )
+            elif self.execution_tile_mode == "tile-v4":
+                self.evaluator._set_mh1_tile_v4_options(
+                    True,
+                    self.execution_tile_atoms,
+                    self.execution_memory_budget_bytes,
                 )
             if self.evaluator.mh1_pipeline_walk != _MH1_WALK_NATIVE:
                 raise RuntimeError(
@@ -7955,6 +8366,16 @@ class Symmetrix(Calculator):
 
         if self._mh0_staged_pipeline is None:
             raise RuntimeError("no staged foundation route is admitted")
+        if self.execution_tile_mode == "tile-v4":
+            if getattr(self.evaluator, "factorized_observer_enabled", False):
+                raise PolicyAdmissionError(
+                    "tile_mode='tile-v4' refuses execution observers."
+                )
+            if getattr(self.evaluator, "execution_parameter_gradients_enabled", False):
+                raise PolicyAdmissionError(
+                    "tile_mode='tile-v4' refuses execution parameter gradients."
+                )
+            return self._calculate_staged_tile_v4(atoms, properties)
         if (
             self.use_tiled_execution
             or self._debug_execution_plan == "foundation-pipeline-v3-tiled"
@@ -8090,6 +8511,289 @@ class Symmetrix(Calculator):
         observer = getattr(self.evaluator, "foundation_pipeline_observer", {})
         if observer:
             results["factorized_observer"] = observer
+        self._refresh_diagnostics()
+        return results
+
+    def _tile_v4_inputs(self, atoms, properties):
+        """Extract system coordinates, species indices, cell, PBC, and volume."""
+
+        lut = getattr(self, "_tile_v4_species_lut", None)
+        if lut is None:
+            atomic_numbers = [int(z) for z in self.evaluator.atomic_numbers]
+            max_z = max(atomic_numbers) if atomic_numbers else 0
+            lut = np.full(max(max_z + 1, 128), -1, dtype=np.int32)
+            for idx, z in enumerate(atomic_numbers):
+                if 0 <= z < lut.shape[0]:
+                    lut[z] = idx
+            self._tile_v4_species_lut = lut
+        numbers = np.asarray(atoms.numbers, dtype=np.int64)
+        if numbers.size == 0:
+            node_types = np.empty(0, dtype=np.int32)
+        else:
+            if np.any(numbers < 0) or np.any(numbers >= lut.shape[0]):
+                bad = int(numbers[(numbers < 0) | (numbers >= lut.shape[0])][0])
+                raise ValueError(f"Atomic number {bad} is not supported by this model.")
+            node_types = lut[numbers]
+            if np.any(node_types < 0):
+                bad = int(numbers[node_types < 0][0])
+                raise ValueError(f"Atomic number {bad} is not supported by this model.")
+            node_types = np.ascontiguousarray(node_types, dtype=np.int32)
+        positions = np.ascontiguousarray(atoms.positions, dtype=np.float64).reshape(-1)
+        cell = np.ascontiguousarray(atoms.cell.array, dtype=np.float64).reshape(-1)
+        pbc = np.ascontiguousarray(atoms.pbc, dtype=np.int32).reshape(-1)
+        if atoms.cell.rank == 3:
+            eval_volume = float(atoms.get_volume())
+        elif "stress" in properties:
+            eval_volume = float(_mace_stress_volume(atoms, self.cutoff))
+        else:
+            eval_volume = 0.0
+        return positions, node_types, cell, pbc, eval_volume
+
+    def _calculate_staged_tile_v4(self, atoms, properties):
+        """Evaluate MH0 (standard MACE, MACEField, alchemical) via tile-v4."""
+
+        alchemical_kwargs = {}
+        alchemical_desc = None
+        if self.alchemical is not None:
+            (
+                atom_virtual_offsets,
+                virtual_types,
+                virtual_slots,
+                slot_weights,
+            ) = build_alchemical_tile_descriptors(
+                atoms, self.alchemical, self.evaluator.atomic_numbers
+            )
+            alchemical_desc = (
+                atom_virtual_offsets,
+                virtual_types,
+                virtual_slots,
+                slot_weights,
+            )
+            alchemical_kwargs = {
+                "atom_virtual_offsets": atom_virtual_offsets,
+                "virtual_types": virtual_types,
+                "virtual_slots": virtual_slots,
+                "slot_weights": slot_weights,
+            }
+            positions = np.ascontiguousarray(atoms.positions, dtype=np.float64).reshape(
+                -1
+            )
+            cell = np.ascontiguousarray(atoms.cell.array, dtype=np.float64).reshape(-1)
+            pbc = np.ascontiguousarray(atoms.pbc, dtype=np.int32).reshape(-1)
+            if atoms.cell.rank == 3:
+                eval_volume = float(atoms.get_volume())
+            elif "stress" in properties:
+                eval_volume = float(_mace_stress_volume(atoms, self.cutoff))
+            else:
+                eval_volume = 0.0
+            if len(atoms) == 0:
+                node_types = np.empty(0, dtype=np.int32)
+            else:
+                node_types = np.ascontiguousarray(
+                    virtual_types[atom_virtual_offsets[:-1]], dtype=np.int32
+                )
+        else:
+            positions, node_types, cell, pbc, eval_volume = self._tile_v4_inputs(
+                atoms, properties
+            )
+        field_coupling = self._has_native_field_coupling()
+        electric_field = None
+        field_volume = 0.0
+        compute_polarizability = False
+        compute_becs = False
+        if field_coupling:
+            electric_field = np.ascontiguousarray(
+                self._resolve_electric_field(atoms), dtype=np.float64
+            ).reshape(3)
+            if atoms.cell.rank == 3:
+                raw_volume = float(atoms.get_volume())
+                field_volume = raw_volume if raw_volume > 0.0 else 1.0
+            else:
+                field_volume = 1.0
+            compute_polarizability = "polarizability" in properties
+            compute_becs = "becs" in properties
+
+        reduced = dict(
+            symmetrix.compute_tile_v4_foundation_pipeline_evaluation(
+                self.evaluator,
+                positions,
+                node_types,
+                cell,
+                pbc,
+                self.execution_tile_atoms,
+                eval_volume,
+                self.execution_memory_budget_bytes,
+                electric_field=electric_field,
+                field_volume=field_volume,
+                compute_polarizability=compute_polarizability,
+                compute_becs=compute_becs,
+                response_field_step=float(_STAGED_RESPONSE_FIELD_STEP),
+                eps0=float(self._macefield_eps0),
+                **alchemical_kwargs,
+            )
+        )
+        node_energies = np.asarray(reduced["node_energies"], dtype=np.float64)
+        atom_forces = np.asarray(reduced["atom_forces"], dtype=np.float64).reshape(
+            (-1, 3)
+        )
+        total_energy = float(np.sum(node_energies, dtype=np.float64))
+        results = {
+            "energy": total_energy,
+            "free_energy": total_energy,
+            "energies": node_energies,
+            "forces": atom_forces,
+        }
+        if field_coupling:
+            atomic_energies = np.asarray(self.evaluator.atomic_energies, dtype=float)
+            if alchemical_desc is not None:
+                (
+                    atom_virtual_offsets,
+                    virtual_types,
+                    virtual_slots,
+                    slot_weights,
+                ) = alchemical_desc
+                if len(atoms) == 0:
+                    reference_energies = np.empty(0, dtype=np.float64)
+                else:
+                    if slot_weights.size > 0:
+                        safe_slots = np.maximum(virtual_slots, 0)
+                        node_weights_virt = np.where(
+                            virtual_slots < 0, 1.0, slot_weights[safe_slots]
+                        )
+                    else:
+                        node_weights_virt = np.ones(
+                            virtual_types.size, dtype=np.float64
+                        )
+                    reference_energies = np.add.reduceat(
+                        node_weights_virt * atomic_energies[virtual_types],
+                        atom_virtual_offsets[:-1],
+                    )
+            else:
+                reference_energies = atomic_energies[node_types]
+            results["node_energy"] = node_energies - reference_energies
+            if "polarization" in properties:
+                results["polarization"] = np.asarray(
+                    reduced["polarization"], dtype=np.float64
+                ).reshape(3)
+            if compute_polarizability:
+                results["polarizability"] = np.asarray(
+                    reduced["polarizability"], dtype=np.float64
+                ).reshape(9)
+            if compute_becs:
+                results["becs"] = np.asarray(reduced["becs"], dtype=np.float64).reshape(
+                    (len(atoms), 9)
+                )
+            self._macefield_electric_field = np.array(electric_field, copy=True)
+        if self.alchemical is not None:
+            self._alchemical_evaluated_version = self.alchemical.version
+        if "stress" in properties:
+            stress_tensor = np.asarray(reduced["stress"], dtype=np.float64).reshape(
+                (3, 3)
+            )
+            effective_volume = _mace_stress_volume(atoms, self.cutoff)
+            if eval_volume > 0.0 and effective_volume > 0.0:
+                stress_tensor = stress_tensor * (eval_volume / effective_volume)
+            results["stress"] = full_3x3_to_voigt_6_stress(stress_tensor)
+        self._refresh_diagnostics()
+        return results
+
+    def _calculate_staged_tile_v4_les(self, atoms, properties):
+        """Evaluate staged MACELES via barrier-partitioned rematerialized tile-v4."""
+
+        if getattr(self.evaluator, "factorized_observer_enabled", False):
+            raise PolicyAdmissionError(
+                "tile_mode='tile-v4' refuses execution observers."
+            )
+        if getattr(self.evaluator, "execution_parameter_gradients_enabled", False):
+            raise PolicyAdmissionError(
+                "tile_mode='tile-v4' refuses execution parameter gradients."
+            )
+        self._configure_les_electrostatics_for_atoms(atoms)
+        positions, node_types, cell, pbc, eval_volume = self._tile_v4_inputs(
+            atoms, properties
+        )
+        reduced = dict(
+            symmetrix.compute_tile_v4_les_evaluation(
+                self.evaluator,
+                positions,
+                node_types,
+                cell,
+                pbc,
+                self.execution_tile_atoms,
+                eval_volume,
+                self.execution_memory_budget_bytes,
+            )
+        )
+        node_energies = np.asarray(reduced["node_energies"], dtype=np.float64)
+        atom_forces = np.asarray(reduced["atom_forces"], dtype=np.float64).reshape(
+            (-1, 3)
+        )
+        total_energy = float(np.sum(node_energies, dtype=np.float64))
+        results = {
+            "energy": total_energy,
+            "free_energy": total_energy,
+            "energies": node_energies,
+            "forces": atom_forces,
+        }
+        if "stress" in properties:
+            stress_tensor = np.asarray(reduced["stress"], dtype=np.float64).reshape(
+                (3, 3)
+            )
+            effective_volume = _mace_stress_volume(atoms, self.cutoff)
+            if eval_volume > 0.0 and effective_volume > 0.0:
+                stress_tensor = stress_tensor * (eval_volume / effective_volume)
+            results["stress"] = full_3x3_to_voigt_6_stress(stress_tensor)
+        self.results = results
+        self._publish_les_results(atoms)
+        return self.results
+
+    def _calculate_staged_tile_v4_mh1(self, atoms, properties):
+        """Evaluate staged MH1 (1L/2L/3L) via tile-v4 spatial-tile streaming."""
+
+        if getattr(self.evaluator, "factorized_observer_enabled", False) or getattr(
+            self.evaluator, "execution_parameter_gradients_enabled", False
+        ):
+            raise ValueError(
+                "MH1 tile-v4 does not support factorized observers or "
+                "parameter gradients."
+            )
+        positions, node_types, cell, pbc, eval_volume = self._tile_v4_inputs(
+            atoms, properties
+        )
+        include_forces = "forces" in properties
+        include_stress = "stress" in properties
+        reduced = dict(
+            self.evaluator._compute_mh1_tile_v4_evaluation(
+                positions,
+                node_types,
+                cell,
+                pbc,
+                self.execution_tile_atoms,
+                eval_volume,
+                self.execution_memory_budget_bytes,
+                include_forces,
+                include_stress,
+            )
+        )
+        node_energies = np.asarray(reduced["node_energies"], dtype=np.float64)
+        total_energy = float(np.sum(node_energies, dtype=np.float64))
+        results = {
+            "energy": total_energy,
+            "free_energy": total_energy,
+            "energies": node_energies,
+        }
+        if include_forces:
+            results["forces"] = np.asarray(
+                reduced["atom_forces"], dtype=np.float64
+            ).reshape((-1, 3))
+        if include_stress:
+            stress_tensor = np.asarray(reduced["stress"], dtype=np.float64).reshape(
+                (3, 3)
+            )
+            effective_volume = _mace_stress_volume(atoms, self.cutoff)
+            if eval_volume > 0.0 and effective_volume > 0.0:
+                stress_tensor = stress_tensor * (eval_volume / effective_volume)
+            results["stress"] = full_3x3_to_voigt_6_stress(stress_tensor)
         self._refresh_diagnostics()
         return results
 
@@ -8370,14 +9074,166 @@ class Symmetrix(Calculator):
                     "workspace": dict(self.evaluator.les_charge_workspace_diagnostics),
                 }
             )
+            if hasattr(self, "_les_solver_diagnostics"):
+                native_diagnostics.update(dict(self._les_solver_diagnostics))
             self.les_diagnostics = native_diagnostics
         else:
             self.les_diagnostics = None
         self.correction_diagnostics = self._correction_pipeline.diagnostics()
 
+    def _configure_les_electrostatics_for_atoms(self, atoms):
+        if not self._is_mace_les:
+            return
+        pbc = tuple(bool(flag) for flag in atoms.pbc)
+        fully_periodic = all(pbc)
+        fully_nonperiodic = not any(pbc)
+        requested = self._les_electrostatics
+
+        if not fully_periodic and not fully_nonperiodic:
+            if requested == "pme":
+                raise ValueError(
+                    "les_electrostatics='pme' requires fully periodic input "
+                    "(pbc=(True, True, True))."
+                )
+            return
+
+        if fully_nonperiodic:
+            if requested == "pme":
+                raise ValueError(
+                    "les_electrostatics='pme' requires fully periodic input "
+                    "(pbc=(True, True, True))."
+                )
+            self._les_solver_diagnostics = {
+                "requested_solver": requested,
+                "resolved_solver": "nonperiodic",
+                "solver_reason": "nonperiodic_input",
+                "pme_mesh": None,
+                "pme_order": self._les_pme_order,
+                "auto_pme_atom_mode_threshold": _LES_AUTO_PME_ATOM_MODE_THRESHOLD,
+                "estimated_atom_mode_pairs": 0,
+            }
+            return
+
+        # Respect direct native test-hook overrides unless the caller changes
+        # public les_electrostatics / les_pme_mesh / les_pme_order afterward.
+        pm_diag = self.evaluator._les_particle_mesh_diagnostics_for_testing
+        override_gen = int(pm_diag.get("testing_override_generation", 0))
+        if override_gen != self._les_testing_override_generation:
+            self._les_testing_override_generation = override_gen
+            self._les_testing_override_active = True
+
+        cell = np.ascontiguousarray(atoms.cell.array, dtype=np.float64)
+        dl = float(self.evaluator.les_diagnostics["dl"])
+        est_pairs_float = len(atoms) * _estimate_les_reciprocal_mode_count(cell, dl)
+        est_pairs = (
+            int(round(est_pairs_float))
+            if math.isfinite(est_pairs_float)
+            else _LES_AUTO_PME_ATOM_MODE_THRESHOLD
+        )
+
+        if self._les_testing_override_active:
+            algo = pm_diag.get("periodic_algorithm", "explicit_sum")
+            mesh_shape = pm_diag.get("mesh_shape")
+            spline_order = int(pm_diag.get("spline_order", 0))
+            self._les_solver_diagnostics = {
+                "requested_solver": requested,
+                "resolved_solver": (
+                    "pme" if algo == "particle_mesh" else "explicit_sum"
+                ),
+                "solver_reason": "native_override",
+                "pme_mesh": list(mesh_shape) if mesh_shape is not None else None,
+                "pme_order": spline_order if spline_order > 0 else self._les_pme_order,
+                "auto_pme_atom_mode_threshold": _LES_AUTO_PME_ATOM_MODE_THRESHOLD,
+                "estimated_atom_mode_pairs": est_pairs,
+            }
+            return
+
+        pm_capability = symmetrix._particle_mesh_capability()
+        fft_available = bool(pm_capability.get("available", False))
+
+        if requested == "explicit_sum":
+            self.evaluator.use_explicit_les_periodic()
+            self._les_solver_diagnostics = {
+                "requested_solver": requested,
+                "resolved_solver": "explicit_sum",
+                "solver_reason": "explicit_sum_requested",
+                "pme_mesh": None,
+                "pme_order": self._les_pme_order,
+                "auto_pme_atom_mode_threshold": _LES_AUTO_PME_ATOM_MODE_THRESHOLD,
+                "estimated_atom_mode_pairs": est_pairs,
+            }
+            return
+
+        if requested == "pme":
+            if not fft_available:
+                reason = pm_capability.get("reason", "unavailable")
+                raise RuntimeError(
+                    "les_electrostatics='pme' is unavailable because this build "
+                    f"lacks a particle-mesh FFT provider ({reason})."
+                )
+            mesh = (
+                self._les_pme_mesh
+                if self._les_pme_mesh is not None
+                else _auto_les_pme_mesh(cell, dl, self._les_pme_order)
+            )
+            self.evaluator.configure_les_particle_mesh(*mesh, self._les_pme_order)
+            self._les_solver_diagnostics = {
+                "requested_solver": requested,
+                "resolved_solver": "pme",
+                "solver_reason": "explicit_pme",
+                "pme_mesh": list(mesh),
+                "pme_order": self._les_pme_order,
+                "auto_pme_atom_mode_threshold": _LES_AUTO_PME_ATOM_MODE_THRESHOLD,
+                "estimated_atom_mode_pairs": est_pairs,
+            }
+            return
+
+        # requested == "auto"
+        if est_pairs >= _LES_AUTO_PME_ATOM_MODE_THRESHOLD:
+            if fft_available:
+                mesh = (
+                    self._les_pme_mesh
+                    if self._les_pme_mesh is not None
+                    else _auto_les_pme_mesh(cell, dl, self._les_pme_order)
+                )
+                self.evaluator.configure_les_particle_mesh(*mesh, self._les_pme_order)
+                self._les_solver_diagnostics = {
+                    "requested_solver": requested,
+                    "resolved_solver": "pme",
+                    "solver_reason": "auto_above_threshold",
+                    "pme_mesh": list(mesh),
+                    "pme_order": self._les_pme_order,
+                    "auto_pme_atom_mode_threshold": _LES_AUTO_PME_ATOM_MODE_THRESHOLD,
+                    "estimated_atom_mode_pairs": est_pairs,
+                }
+                return
+            self.evaluator.use_explicit_les_periodic()
+            self._les_solver_diagnostics = {
+                "requested_solver": requested,
+                "resolved_solver": "explicit_sum",
+                "solver_reason": "auto_pme_unavailable",
+                "pme_mesh": None,
+                "pme_order": self._les_pme_order,
+                "auto_pme_atom_mode_threshold": _LES_AUTO_PME_ATOM_MODE_THRESHOLD,
+                "estimated_atom_mode_pairs": est_pairs,
+            }
+            return
+
+        self.evaluator.use_explicit_les_periodic()
+        self._les_solver_diagnostics = {
+            "requested_solver": requested,
+            "resolved_solver": "explicit_sum",
+            "solver_reason": "auto_below_threshold",
+            "pme_mesh": None,
+            "pme_order": self._les_pme_order,
+            "auto_pme_atom_mode_threshold": _LES_AUTO_PME_ATOM_MODE_THRESHOLD,
+            "estimated_atom_mode_pairs": est_pairs,
+        }
+
     def _set_current_les_geometry(self, atoms):
         if not self._is_mace_les:
             return
+        self._configure_les_electrostatics_for_atoms(atoms)
         self._les_geometry_setter(
             np.ascontiguousarray(atoms.positions, dtype=np.float64),
             np.ascontiguousarray(atoms.cell.array, dtype=np.float64),
@@ -8467,6 +9323,44 @@ class Symmetrix(Calculator):
                 self.atoms,
                 evaluation_properties,
                 neighbor_graph.neighbor_backend_request(),
+            )
+            self._publish_correction_results(requested_properties)
+            return
+        if (
+            getattr(self, "_is_mace_les", False)
+            and getattr(self, "execution_pipeline", None) == _EXECUTION_PIPELINE_STAGED
+            and getattr(self, "execution_tile_mode", "untiled") == "tile-v4"
+        ):
+            self.results = self._calculate_staged_tile_v4_les(
+                self.atoms, evaluation_properties
+            )
+            self._publish_correction_results(requested_properties)
+            return
+        if (
+            getattr(self, "_native_model_type", None) == "MACE_Nonlinear"
+            and getattr(self, "execution_pipeline", None) == _EXECUTION_PIPELINE_STAGED
+            and getattr(self, "execution_tile_mode", "untiled") == "tile-v4"
+        ):
+            self.results = self._calculate_staged_tile_v4_mh1(
+                self.atoms, requested_properties
+            )
+            self._publish_correction_results(requested_properties)
+            return
+        if (
+            getattr(self, "_native_model_type", None) == "MACE_Polar"
+            and getattr(self, "execution_pipeline", None) == _EXECUTION_PIPELINE_STAGED
+            and getattr(self, "execution_tile_mode", "untiled") == "tile-v4"
+            and family_frontend_adapter is not None
+        ):
+            if getattr(self.evaluator, "factorized_observer_enabled", False) or getattr(
+                self.evaluator, "execution_parameter_gradients_enabled", False
+            ):
+                raise ValueError(
+                    "Polar tile-v4 does not support factorized observers or "
+                    "parameter gradients."
+                )
+            self.results = family_frontend_adapter.evaluate_tile_v4(
+                self, self.atoms, requested_properties
             )
             self._publish_correction_results(requested_properties)
             return

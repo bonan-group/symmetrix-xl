@@ -226,6 +226,13 @@ struct PolarStagePipelineSettings {
   std::string execution_stage_pipeline = "whole-module";
   bool execution_stage_pipeline_set = false;
   bool use_tiled_execution = false;
+  bool use_tiled_execution_set = false;
+  std::string tile_mode = "untiled";
+  bool tile_mode_set = false;
+  std::int64_t tile_atoms = 0;
+  bool tile_atoms_set = false;
+  std::size_t memory_budget_bytes = 0;
+  bool memory_budget_bytes_set = false;
   int tile_rows = 0;
   std::string stage_compile_policy = "prepare-on-miss";
   bool stage_compile_on_miss_set = false;
@@ -244,12 +251,47 @@ inline void validate_polar_stage_pipeline_settings(
     throw std::invalid_argument(
       "pair_style symmetrix/mace/polar/kk execution_stage_pipeline requires "
       "staged or whole-module");
-  if (staged.use_tiled_execution && staged.execution_stage_pipeline != "staged")
+  if (staged.tile_mode != "untiled" && staged.tile_mode != "tiled" &&
+      staged.tile_mode != "tile-v4")
+    throw std::invalid_argument(
+      "pair_style symmetrix/mace/polar/kk tile_mode requires untiled, tiled, "
+      "or tile-v4");
+  if (staged.tile_mode == "tile-v4") {
+    if (staged.execution_stage_pipeline != "staged")
+      throw std::invalid_argument(
+        "Polar tile_mode tile-v4 requires execution_stage_pipeline staged");
+    if (staged.use_tiled_execution)
+      throw std::invalid_argument(
+        "Polar tile_mode tile-v4 conflicts with use_tiled_execution yes");
+    if (staged.tile_rows != 0)
+      throw std::invalid_argument(
+        "Polar tile_mode tile-v4 conflicts with polar_tile_rows");
+  }
+  if (staged.tile_mode == "tiled" && staged.execution_stage_pipeline != "staged")
+    throw std::invalid_argument(
+      "Polar tile_mode tiled requires execution_stage_pipeline staged");
+  if (staged.tile_mode_set && staged.tile_mode == "untiled" &&
+      staged.use_tiled_execution)
+    throw std::invalid_argument(
+      "Polar tile_mode untiled conflicts with use_tiled_execution yes");
+  if ((staged.tile_atoms_set || staged.memory_budget_bytes_set) &&
+      staged.tile_mode != "tile-v4")
+    throw std::invalid_argument(
+      "Polar tile_atoms and memory_budget_bytes require tile_mode tile-v4");
+  if (staged.tile_atoms_set && staged.tile_atoms <= 0)
+    throw std::invalid_argument("Polar tile_atoms must be a positive integer");
+  if (staged.memory_budget_bytes_set && staged.memory_budget_bytes == 0)
+    throw std::invalid_argument(
+      "Polar memory_budget_bytes must be a positive integer");
+  const bool node_grid_tiled =
+    staged.use_tiled_execution || staged.tile_mode == "tiled";
+  if (node_grid_tiled && staged.execution_stage_pipeline != "staged")
     throw std::invalid_argument(
       "Polar use_tiled_execution yes requires execution_stage_pipeline staged");
-  if (staged.tile_rows < 0 || (staged.tile_rows && !staged.use_tiled_execution))
+  if (staged.tile_rows < 0 || (staged.tile_rows && !node_grid_tiled))
     throw std::invalid_argument(
-      "polar_tile_rows requires use_tiled_execution yes and a nonnegative row count");
+      "polar_tile_rows requires use_tiled_execution yes or tile_mode tiled "
+      "and a nonnegative row count");
   if ((staged.stage_prepare_request_set || staged.stage_package_roots_set ||
        staged.stage_compile_on_miss_set) &&
       staged.execution_stage_pipeline != "staged")

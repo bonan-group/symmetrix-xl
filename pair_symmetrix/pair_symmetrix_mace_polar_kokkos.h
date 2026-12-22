@@ -94,6 +94,10 @@ class PairSymmetrixMACEPolarKokkos : public Pair, public KokkosBase {
   Kokkos::View<Precision*,typename DeviceType::memory_space> dipole_;
   Kokkos::View<double*,typename DeviceType::memory_space> virial_device_;
   Kokkos::View<int*,typename DeviceType::memory_space> type_atomic_numbers_;
+  std::vector<int> type_atomic_numbers_host_;
+  std::vector<double> tile_v4_positions_host_;
+  std::vector<int> tile_v4_atomic_numbers_host_;
+  Kokkos::View<double*,typename DeviceType::memory_space> tile_v4_forces_dev_;
   Kokkos::View<int,typename DeviceType::memory_space> invalid_mapping_;
   int prepared_nodes_=0;
   int prepared_edges_=0;
