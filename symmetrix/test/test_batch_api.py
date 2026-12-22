@@ -396,12 +396,16 @@ def test_evaluate_batch_refuses_mismatched_family_property(prop, match):
         calculator.evaluate_batch(_two_cu_atoms(), ("energy", prop))
 
 
-def test_evaluate_batch_refuses_dispersion():
+def test_native_simulation_refuses_corrections():
+    from symmetrix.simulation import SimulationBatch
+
     calculator = _bare_calculator(
-        _BatchEvaluator(), _correction_configurations=(object(),)
+        _BatchEvaluator(),
+        _native_model_type="MACE",
+        _correction_configurations=(object(),),
     )
-    with pytest.raises(ValueError, match="dispersion"):
-        calculator.evaluate_batch(_two_cu_atoms(), ("energy",))
+    reason = SimulationBatch._calculator_rejection_reason(calculator, route="staged")
+    assert "D3" in reason
 
 
 def test_evaluate_batch_refuses_fixed_workspace_tiled_plan():

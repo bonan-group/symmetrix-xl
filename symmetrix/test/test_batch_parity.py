@@ -911,6 +911,41 @@ def test_mace_polar_batch_matches_single_structure(polar_batch_model_path, dtype
             _assert_polar_field(result[key], expected[key], dtype, key)
 
 
+def test_mace_polar_batch_adds_d3_as_single_structures_do(polar_batch_model_path):
+    from symmetrix.corrections import D3Correction
+
+    props = ("energy", "forces", "stress", "dipole")
+
+    def make_calc(**options):
+        return Symmetrix(
+            str(polar_batch_model_path),
+            dtype="float64",
+            streamed_edges="direct",
+            execution_pipeline="whole-module",
+            polar_electrostatics="direct_reciprocal",
+            **options,
+        )
+
+    structures = _polar_structures()
+    corrected = make_calc(corrections=[D3Correction()]).evaluate_batch(
+        structures, props
+    )
+    bare = make_calc().evaluate_batch(structures, props)
+    reference = make_calc(corrections=[D3Correction()])
+    for result, model, atoms in zip(corrected, bare, structures, strict=True):
+        expected = _single_reference(reference, atoms, props)
+        for key in props:
+            # The added D3 terms round differently at forces near 1,000.
+            scale = max(1.0, float(np.max(np.abs(expected[key]))))
+            np.testing.assert_allclose(
+                result[key], expected[key], rtol=0.0, atol=1e-12 * scale, err_msg=key
+            )
+        assert result["free_energy"] == result["energy"]
+        # D3 changes the energy and leaves the dipole to the model.
+        assert abs(result["energy"] - model["energy"]) > 1e-6
+        np.testing.assert_array_equal(result["dipole"], model["dipole"])
+
+
 @pytest.mark.parametrize("dtype", ("float32", "float64"))
 def test_mace_polar_staged_batch_matches_single_structure(
     polar_batch_model_path, dtype
