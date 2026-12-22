@@ -3524,86 +3524,9 @@ MACELESKokkos<Precision>::compute_tile_v4_les_evaluation(
     return result;
 }
 
-template typename MACEKokkos<float>::TileV4RuntimeState&
-MACEKokkos<float>::ensure_tile_v4_state();
-template typename MACEKokkos<double>::TileV4RuntimeState&
-MACEKokkos<double>::ensure_tile_v4_state();
-template void MACEKokkos<float>::prepare_tile_v4_active_types(std::span<const int>);
-template void MACEKokkos<double>::prepare_tile_v4_active_types(std::span<const int>);
-template bool MACEKokkos<float>::maybe_reset_tile_v4_workspace(std::int64_t, std::size_t);
-template bool MACEKokkos<double>::maybe_reset_tile_v4_workspace(std::int64_t, std::size_t);
-template void MACEKokkos<float>::set_tile_v4_options(bool, std::int64_t, std::size_t);
-template void MACEKokkos<double>::set_tile_v4_options(bool, std::int64_t, std::size_t);
-template void MACEKokkos<float>::validate_tile_v4_admission(
-    bool, double, std::span<const int>, bool) const;
-template void MACEKokkos<double>::validate_tile_v4_admission(
-    bool, double, std::span<const int>, bool) const;
-template void MACEKokkos<float>::reset_foundation_workspace_for_tile_v4();
-template void MACEKokkos<double>::reset_foundation_workspace_for_tile_v4();
-template std::pair<std::size_t, std::size_t>
-MACEKokkos<float>::tile_v4_per_unit_workspace_bytes() const;
-template std::pair<std::size_t, std::size_t>
-MACEKokkos<double>::tile_v4_per_unit_workspace_bytes() const;
-template std::size_t MACEKokkos<float>::tile_v4_current_workspace_bytes() const;
-template std::size_t MACEKokkos<double>::tile_v4_current_workspace_bytes() const;
-template void MACEKokkos<float>::load_tile_v4_tile_graph(
-    const symmetrix::spatial_tiles::SpatialTileGraph&,
-    std::size_t, bool,
-    Kokkos::View<double*>&, Kokkos::View<double*>&, Kokkos::View<int*>&);
-template void MACEKokkos<double>::load_tile_v4_tile_graph(
-    const symmetrix::spatial_tiles::SpatialTileGraph&,
-    std::size_t, bool,
-    Kokkos::View<double*>&, Kokkos::View<double*>&, Kokkos::View<int*>&);
-template void MACEKokkos<float>::refresh_tile_v4_single_tile_geometry(
-    std::span<const double>, std::size_t,
-    Kokkos::View<double*>&, Kokkos::View<double*>&, Kokkos::View<int*>&);
-template void MACEKokkos<double>::refresh_tile_v4_single_tile_geometry(
-    std::span<const double>, std::size_t,
-    Kokkos::View<double*>&, Kokkos::View<double*>&, Kokkos::View<int*>&);
-template void MACEKokkos<float>::run_tile_v4_tile_zbl(int, int);
-template void MACEKokkos<double>::run_tile_v4_tile_zbl(int, int);
-template void MACEKokkos<float>::begin_tile_v4_tile_cursor(
-    symmetrix::foundation_pipeline::FoundationPipelineCursor<float>&, int);
-template void MACEKokkos<double>::begin_tile_v4_tile_cursor(
-    symmetrix::foundation_pipeline::FoundationPipelineCursor<double>&, int);
-template void MACEKokkos<float>::run_tile_v4_tile_transitions(
-    symmetrix::foundation_pipeline::FoundationPipelineCursor<float>&,
-    std::initializer_list<std::string_view>, bool, int, int,
-    const std::vector<std::int32_t>&, Kokkos::View<const double*>);
-template void MACEKokkos<double>::run_tile_v4_tile_transitions(
-    symmetrix::foundation_pipeline::FoundationPipelineCursor<double>&,
-    std::initializer_list<std::string_view>, bool, int, int,
-    const std::vector<std::int32_t>&, Kokkos::View<const double*>);
-template void MACEKokkos<float>::apply_tile_v4_density_coordinate_reverse(
-    int, int, bool, bool);
-template void MACEKokkos<double>::apply_tile_v4_density_coordinate_reverse(
-    int, int, bool, bool);
-template void MACEKokkos<float>::fold_tile_v4_tile_outputs(
-    int, int, int, bool, bool, double, Kokkos::View<const int*>,
-    Kokkos::View<double*>, Kokkos::View<double*>);
-template void MACEKokkos<double>::fold_tile_v4_tile_outputs(
-    int, int, int, bool, bool, double, Kokkos::View<const int*>,
-    Kokkos::View<double*>, Kokkos::View<double*>);
-template void MACEKokkos<float>::fold_tile_v4_tile_becs(
-    int, int, int, bool, bool, int, double, Kokkos::View<const int*>,
-    Kokkos::View<double*>);
-template void MACEKokkos<double>::fold_tile_v4_tile_becs(
-    int, int, int, bool, bool, int, double, Kokkos::View<const int*>,
-    Kokkos::View<double*>);
-template std::map<std::string, std::string>
-MACEKokkos<float>::tile_v4_report() const;
-template std::map<std::string, std::string>
-MACEKokkos<double>::tile_v4_report() const;
-template symmetrix::foundation_pipeline::FoundationPipelineReducedResult
-MACEKokkos<float>::compute_tile_v4_foundation_pipeline_evaluation(
-    std::span<const double>, std::span<const int>, std::span<const double>,
-    std::span<const int>, std::int64_t, double, std::size_t,
-    const MACEKokkos<float>::TileV4EvaluationOptions&);
-template symmetrix::foundation_pipeline::FoundationPipelineReducedResult
-MACEKokkos<double>::compute_tile_v4_foundation_pipeline_evaluation(
-    std::span<const double>, std::span<const int>, std::span<const double>,
-    std::span<const int>, std::int64_t, double, std::size_t,
-    const MACEKokkos<double>::TileV4EvaluationOptions&);
+template class MACEKokkos<float>;
+template class MACEKokkos<double>;
+
 template symmetrix::foundation_pipeline::FoundationPipelineReducedResult
 MACELESKokkos<float>::compute_tile_v4_les_evaluation(
     std::span<const double>, std::span<const int>, std::span<const double>,

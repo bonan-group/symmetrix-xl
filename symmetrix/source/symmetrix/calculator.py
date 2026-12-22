@@ -7027,7 +7027,7 @@ class Symmetrix(Calculator):
         self._mh1_pipeline_active = (
             not self._polar_pipeline_active
             and packet_extents["layers"] == 2
-            and self.execution_tile_mode != "tile-v4"
+            and getattr(self, "execution_tile_mode", "untiled") != "tile-v4"
         )
         self._mh1_pipeline_records = prepared["stages"]
         self._mh1_pipeline_model_data = model_data
@@ -9327,9 +9327,9 @@ class Symmetrix(Calculator):
             self._publish_correction_results(requested_properties)
             return
         if (
-            self._is_mace_les
-            and self.execution_pipeline == _EXECUTION_PIPELINE_STAGED
-            and self.execution_tile_mode == "tile-v4"
+            getattr(self, "_is_mace_les", False)
+            and getattr(self, "execution_pipeline", None) == _EXECUTION_PIPELINE_STAGED
+            and getattr(self, "execution_tile_mode", "untiled") == "tile-v4"
         ):
             self.results = self._calculate_staged_tile_v4_les(
                 self.atoms, evaluation_properties
@@ -9337,9 +9337,9 @@ class Symmetrix(Calculator):
             self._publish_correction_results(requested_properties)
             return
         if (
-            self._native_model_type == "MACE_Nonlinear"
-            and self.execution_pipeline == _EXECUTION_PIPELINE_STAGED
-            and self.execution_tile_mode == "tile-v4"
+            getattr(self, "_native_model_type", None) == "MACE_Nonlinear"
+            and getattr(self, "execution_pipeline", None) == _EXECUTION_PIPELINE_STAGED
+            and getattr(self, "execution_tile_mode", "untiled") == "tile-v4"
         ):
             self.results = self._calculate_staged_tile_v4_mh1(
                 self.atoms, requested_properties
@@ -9347,9 +9347,9 @@ class Symmetrix(Calculator):
             self._publish_correction_results(requested_properties)
             return
         if (
-            self._native_model_type == "MACE_Polar"
-            and self.execution_pipeline == _EXECUTION_PIPELINE_STAGED
-            and self.execution_tile_mode == "tile-v4"
+            getattr(self, "_native_model_type", None) == "MACE_Polar"
+            and getattr(self, "execution_pipeline", None) == _EXECUTION_PIPELINE_STAGED
+            and getattr(self, "execution_tile_mode", "untiled") == "tile-v4"
             and family_frontend_adapter is not None
         ):
             if getattr(self.evaluator, "factorized_observer_enabled", False) or getattr(
