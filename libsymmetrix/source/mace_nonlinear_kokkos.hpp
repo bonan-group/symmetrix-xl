@@ -494,6 +494,22 @@ public:
     void compute_prepared_factorized_positions(
         std::uint64_t graph_generation,
         std::span<const double> positions);
+    // Evaluations end after the node energies and skip the reverse pass
+    // (forces, stress, and retained adjoints are not produced). Models with
+    // ZBL repulsion still run the full evaluation.
+    void compute_prepared_factorized_positions_forward(
+        std::uint64_t graph_generation,
+        std::span<const double> positions)
+    {
+        forward_only_evaluation_=true;
+        try {
+            compute_prepared_factorized_positions(graph_generation,positions);
+        } catch(...) {
+            forward_only_evaluation_=false;
+            throw;
+        }
+        forward_only_evaluation_=false;
+    }
     void reduce_node_forces(
         int num_nodes,
         Kokkos::View<const int*> edge_receivers,
@@ -1149,6 +1165,7 @@ private:
     bool factorized_prepared_geometry_segmented=false;
     bool factorized_geometry_prepare_failure_armed_=false;
     std::uint64_t factorized_completed_evaluation_graph_generation=0;
+    bool forward_only_evaluation_=false;
     std::size_t factorized_prepared_graphs=0;
     std::size_t factorized_prepared_evaluations=0;
     std::size_t factorized_topology_validations=0;

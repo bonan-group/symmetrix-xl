@@ -891,7 +891,9 @@ MacePolarKokkosT<Precision>::evaluate_prepared_device(
                 this->compute_prepared_positions_with_consumer(
                     request.graph_generation,request.positions,evaluate_polar);
             } else {
-                this->compute_prepared_factorized_positions(
+                // The chain needs the retained features only. With forces, the
+                // backbone is evaluated again below with the chain's seed.
+                this->compute_prepared_factorized_positions_forward(
                     request.graph_generation,request.positions);
                 if(evaluate_polar())
                     this->compute_prepared_factorized_positions(
@@ -1550,7 +1552,9 @@ MacePolarKokkosT<Precision>::evaluate_prepared_batch(
             this->compute_prepared_positions_with_consumer(
                 request.graph_generation,request.positions,evaluate_polar_batch);
         } else {
-            this->compute_prepared_factorized_positions(
+            // The chain needs the retained features only. With forces, the
+            // backbone is evaluated again below with the chain's seed.
+            this->compute_prepared_factorized_positions_forward(
                 request.graph_generation,request.positions);
             if(evaluate_polar_batch())
                 this->compute_prepared_factorized_positions(

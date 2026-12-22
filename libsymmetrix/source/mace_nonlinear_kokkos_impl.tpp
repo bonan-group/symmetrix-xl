@@ -12543,6 +12543,15 @@ void MaceBackboneKokkosT<Precision>::compute_node_energies_forces(int num_featur
     Kokkos::parallel_for("scale nonlinear energies",num_nodes,KOKKOS_LAMBDA(int node) {
         energies(node)=e0(node_types(node))+energy_scale*energies(node)+energy_shift;
     });
+    if(forward_only_evaluation_&&!has_zbl) {
+        // The caller needs the node energies and the retained layer features
+        // only; the reverse pass would produce forces nobody reads. No
+        // completed-evaluation token is set, so force and stress reductions
+        // refuse this evaluation.
+        factorized_execution_space.fence(
+            "MH-1 Execution forward-only evaluation");
+        return;
+    }
 
     ensure_view(harmonic_adjoints,harmonic_adjoints_storage,edges,num_lm);
     ordered_kokkos_deep_copy(harmonic_adjoints,Precision(0));
