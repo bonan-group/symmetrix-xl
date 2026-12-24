@@ -907,7 +907,8 @@ void bind_mace_kokkos(py::module_ &m, const char* class_name)
             &MACEKokkos<Precision>::set_tile_v4_options,
             py::arg("enabled"),
             py::arg("tile_atoms") = 0,
-            py::arg("memory_budget_bytes") = 0)
+            py::arg("memory_budget_bytes") = 0,
+            py::arg("neighbor_skin") = 0.0)
         .def_property_readonly("tile_v4_enabled",
             &MACEKokkos<Precision>::tile_v4_enabled)
         .def_property_readonly("tile_v4_tile_atoms",

@@ -2716,9 +2716,10 @@ class Symmetrix(Calculator):
                     True,
                     self.execution_tile_atoms,
                     self.execution_memory_budget_bytes,
+                    self.neighbor_skin,
                 )
         elif callable(tile_v4_setter):
-            tile_v4_setter(False, 0, 0)
+            tile_v4_setter(False, 0, 0, 0.0)
         native_plan_request = getattr(
             self.evaluator, "_set_execution_plan_request", None
         )

@@ -181,6 +181,10 @@ bool symmetrix_metal_device_ready(std::string& reason);
 // the workspace estimate's deterministic-route accounting.
 constexpr int foundation_stress_block_threads = 128;
 
+namespace symmetrix::spatial_tiles {
+class KokkosSpatialTileSearch;
+}
+
 template <typename Precision>
 class MACEKokkos {
     KokkosLiveObjectGuard kokkos_live_object_guard;
@@ -467,7 +471,10 @@ struct TileV4EvaluationOptions {
     bool alchemical_active() const noexcept { return !atom_virtual_offsets.empty(); }
 };
 void set_tile_v4_options(
-    bool enabled, std::int64_t tile_atoms, std::size_t memory_budget_bytes);
+    bool enabled,
+    std::int64_t tile_atoms,
+    std::size_t memory_budget_bytes,
+    double neighbor_skin = 0.0);
 bool tile_v4_enabled() const { return tile_v4_plan_active; }
 std::int64_t tile_v4_tile_atoms() const { return tile_v4_tile_atoms_request; }
 std::size_t tile_v4_memory_budget() const { return tile_v4_memory_budget_bytes; }
@@ -1212,6 +1219,8 @@ bool tile_v4_workspace_reuse_adjoints = false;
 bool tile_v4_plan_active = false;
 std::int64_t tile_v4_tile_atoms_request = 0;
 std::size_t tile_v4_memory_budget_bytes = 0;
+double tile_v4_neighbor_skin = 0.0;
+std::string tile_v4_spatial_search_backend = "host";
 std::size_t tile_v4_last_system_atoms = 0;
 std::int64_t tile_v4_last_tile_atoms = 0;
 std::size_t tile_v4_last_tile_count = 0;
@@ -3135,13 +3144,22 @@ void load_tile_v4_tile_graph(
     bool upload_shifts,
     Kokkos::View<double*>& tile_xyz,
     Kokkos::View<double*>& tile_radii,
-    Kokkos::View<int*>& tile_local_to_global);
+    Kokkos::View<int*>& tile_local_to_global,
+    symmetrix::spatial_tiles::KokkosSpatialTileSearch* device_search = nullptr);
 void refresh_tile_v4_single_tile_geometry(
     std::span<const double> positions,
     std::size_t staging_slot,
     Kokkos::View<double*>& tile_xyz,
     Kokkos::View<double*>& tile_radii,
     Kokkos::View<int*>& tile_local_to_global);
+void refresh_tile_v4_multi_tile_verlet_tile(
+    std::size_t tile_idx,
+    const Kokkos::View<const double*>& global_positions,
+    Kokkos::View<double*>& tile_xyz,
+    Kokkos::View<double*>& tile_radii,
+    Kokkos::View<int*>& tile_local_to_global,
+    int& out_active_edges,
+    int& out_owned_edges);
 void run_tile_v4_tile_zbl(int num_owned, int num_total_edges);
 void begin_tile_v4_tile_cursor(
     symmetrix::foundation_pipeline::FoundationPipelineCursor<Precision>& cursor,

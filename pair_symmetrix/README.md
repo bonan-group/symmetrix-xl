@@ -211,12 +211,13 @@ LAMMPS's explicit coordinate ghosts with zero inter-layer `H1`/`H2` MPI
 exchanges (`comm_forward = comm_reverse = 0`), scattering forces onto owned and
 ghost atoms for LAMMPS's standard reverse communication. Multi-rank `MACE_Polar`
 `tile-v4` requires `mpi_message_passing` and `polar_electrostatics pme`, reusing
-the distributed PME collective while skipping `H1`/`H2` MPI exchanges.
-`tile-v4` builds spatial tiles with a host worker pool capped by the rank's
-CPU affinity mask (up to 8 threads); when launching multi-rank OpenMPI jobs,
-give each rank multiple CPU cores (e.g., `mpirun --bind-to none` or
-`--map-by slot:PE=8 --bind-to core`) rather than single-core `--bind-to core`
-binding for full multi-GPU scaling.
+the distributed PME collective while skipping `H1`/`H2` MPI exchanges. On CUDA
+and HIP builds, `tile-v4` defaults to Kokkos device-resident spatial neighbor
+search (`SYMMETRIX_TILE_V4_SPATIAL_SEARCH=auto|device|host`) with zero edge
+H2D/D2H round-trips; on CPU builds or with `SYMMETRIX_TILE_V4_SPATIAL_SEARCH=host`,
+the host worker pool is capped by the rank's CPU affinity mask (up to 8
+threads), so giving each rank multiple CPU cores (e.g., `mpirun --bind-to none`
+or `--map-by slot:PE=8 --bind-to core`) avoids single-core host stalls.
 `tile_mode tile-v4` refuses `whole-module`, `use_tiled_execution yes`,
 `polar_tile_rows`, `execution_deterministic yes`, and per-atom virials
 (`vflag_atom`) by name.

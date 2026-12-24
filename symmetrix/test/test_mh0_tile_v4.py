@@ -1501,3 +1501,166 @@ def test_tile_v4_host_worker_count_respects_cpu_affinity():
     if len(original) >= 2:
         assert _probe(original[:2]) == 2
         assert _probe(original[:2], {"OMP_NUM_THREADS": "1"}) == 1
+
+
+def test_tile_v4_device_spatial_search_and_multi_tile_verlet_cache(
+    two_layer_model_path, monkeypatch
+):
+    """Verify Kokkos device spatial search vs. host oracle and multi-tile
+    Verlet-skin cache (hits, cutoff crossings, and rebuilds) on GPU, plus
+    fail-closed refusal of explicit device search on host CPU builds."""
+    space = _init_kokkos()
+    is_gpu = space in ("Cuda", "HIP", "Hip")
+
+    # Build a 24-atom periodic box so tile_atoms=8 yields 3 balanced tiles.
+    rng = np.random.default_rng(101)
+    positions = []
+    symbols = []
+    for ix in range(2):
+        for iy in range(2):
+            for iz in range(2):
+                ox, oy, oz = (ix + 0.3) * 4.5, (iy + 0.3) * 4.5, (iz + 0.3) * 4.5
+                s = rng.uniform(-0.1, 0.1, size=3)
+                symbols.extend(["O", "H", "H"])
+                positions.extend(
+                    [
+                        [ox + s[0], oy + s[1], oz + s[2]],
+                        [ox + s[0] + 0.96, oy + s[1] + 0.10, oz + s[2]],
+                        [ox + s[0] - 0.24, oy + s[1] + 0.93, oz + s[2] + 0.08],
+                    ]
+                )
+    atoms = Atoms(symbols=symbols, positions=positions, cell=[9.0, 9.0, 9.0], pbc=True)
+
+    if not is_gpu:
+        monkeypatch.setenv("SYMMETRIX_TILE_V4_SPATIAL_SEARCH", "device")
+        calc_err = Symmetrix(
+            str(two_layer_model_path),
+            dtype="float32",
+            execution_pipeline="staged",
+            execution_staged={"tile_mode": "tile-v4", "tile_atoms": 8},
+        )
+        try:
+            with pytest.raises(ValueError, match="CUDA or HIP"):
+                calc_err.calculate(atoms, ["energy", "forces", "stress"], [])
+        finally:
+            _release(calc_err)
+        monkeypatch.setenv("SYMMETRIX_TILE_V4_SPATIAL_SEARCH", "auto")
+        calc_host = Symmetrix(
+            str(two_layer_model_path),
+            dtype="float32",
+            execution_pipeline="staged",
+            execution_staged={"tile_mode": "tile-v4", "tile_atoms": 8},
+        )
+        try:
+            calc_host.calculate(atoms, ["energy", "forces", "stress"], [])
+            assert (
+                calc_host.evaluator.tile_v4_report["spatial_search_backend"] == "host"
+            )
+        finally:
+            _release(calc_host)
+        return
+
+    # GPU: compare explicit host search vs. default device search (no skin).
+    monkeypatch.setenv("SYMMETRIX_TILE_V4_SPATIAL_SEARCH", "host")
+    calc_host = Symmetrix(
+        str(two_layer_model_path),
+        dtype="float32",
+        execution_pipeline="staged",
+        execution_staged={"tile_mode": "tile-v4", "tile_atoms": 8},
+    )
+    try:
+        calc_host.calculate(atoms, ["energy", "forces", "stress"], [])
+        host_results = {k: copy.deepcopy(v) for k, v in calc_host.results.items()}
+        assert calc_host.evaluator.tile_v4_report["spatial_search_backend"] == "host"
+    finally:
+        _release(calc_host)
+
+    monkeypatch.setenv("SYMMETRIX_TILE_V4_SPATIAL_SEARCH", "auto")
+    calc_dev = Symmetrix(
+        str(two_layer_model_path),
+        dtype="float32",
+        execution_pipeline="staged",
+        execution_staged={"tile_mode": "tile-v4", "tile_atoms": 8},
+    )
+    try:
+        calc_dev.calculate(atoms, ["energy", "forces", "stress"], [])
+        assert calc_dev.evaluator.tile_v4_report["spatial_search_backend"] == "device"
+        _assert_efs_match(
+            calc_dev.results,
+            host_results,
+            dtype="float32",
+            check_stress=True,
+            label="device-vs-host-spatial-search",
+        )
+    finally:
+        _release(calc_dev)
+
+    # GPU multi-tile Verlet-skin cache (neighbor_skin=0.5, B=8 < N=24):
+    # step 0 rebuild -> step 1 hit -> step 2 hit -> step 3 large move rebuild.
+    calc_verlet = Symmetrix(
+        str(two_layer_model_path),
+        dtype="float32",
+        neighbor_skin=0.5,
+        execution_pipeline="staged",
+        execution_staged={"tile_mode": "tile-v4", "tile_atoms": 8},
+    )
+    try:
+        calc_verlet.calculate(atoms, ["energy", "forces", "stress"], [])
+        rep0 = calc_verlet.evaluator.tile_v4_report
+        assert rep0["spatial_search_backend"] == "device"
+        assert int(rep0["tile_count"]) == 3
+        assert int(rep0["topology_cache_misses"]) == 1
+        assert int(rep0["topology_cache_hits"]) == 0
+        _assert_efs_match(
+            calc_verlet.results,
+            host_results,
+            dtype="float32",
+            check_stress=True,
+            label="multi-tile-verlet-step0",
+        )
+
+        # Step 1: small perturbation (< skin/2 = 0.25 A) -> cache hit!
+        atoms1 = atoms.copy()
+        atoms1.positions += rng.uniform(-0.08, 0.08, size=atoms1.positions.shape)
+        calc_verlet.calculate(atoms1, ["energy", "forces", "stress"], [])
+        rep1 = calc_verlet.evaluator.tile_v4_report
+        assert int(rep1["topology_cache_hits"]) == 1
+        assert int(rep1["topology_cache_misses"]) == 1
+        ref1, _, _, _ = _eval_staged(
+            two_layer_model_path,
+            atoms1,
+            dtype="float32",
+            tile_v4=False,
+            properties=("energy", "forces", "stress"),
+        )
+        _assert_efs_match(
+            calc_verlet.results,
+            ref1,
+            dtype="float32",
+            check_stress=True,
+            label="multi-tile-verlet-step1-hit",
+        )
+
+        # Step 2: larger displacement (> skin/2 = 0.25 A) -> automatic rebuild!
+        atoms2 = atoms.copy()
+        atoms2.positions[0] += np.array([0.35, 0.0, 0.0])
+        calc_verlet.calculate(atoms2, ["energy", "forces", "stress"], [])
+        rep2 = calc_verlet.evaluator.tile_v4_report
+        assert int(rep2["topology_cache_hits"]) == 1
+        assert int(rep2["topology_cache_misses"]) == 2
+        ref2, _, _, _ = _eval_staged(
+            two_layer_model_path,
+            atoms2,
+            dtype="float32",
+            tile_v4=False,
+            properties=("energy", "forces", "stress"),
+        )
+        _assert_efs_match(
+            calc_verlet.results,
+            ref2,
+            dtype="float32",
+            check_stress=True,
+            label="multi-tile-verlet-step2-rebuild",
+        )
+    finally:
+        _release(calc_verlet)

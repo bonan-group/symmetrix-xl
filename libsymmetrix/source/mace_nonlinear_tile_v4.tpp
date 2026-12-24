@@ -10,6 +10,7 @@
 // `mace_nonlinear_kokkos_impl.tpp`.
 
 #include "foundation_spatial_tiles.hpp"
+#include "foundation_spatial_tiles_device.hpp"
 
 #if defined(KOKKOS_ENABLE_HIP)
 #include <hip/hip_runtime.h>
@@ -431,6 +432,7 @@ struct MaceBackboneKokkosT<Precision>::Mh1TileV4RuntimeState {
     Kokkos::View<double*, Kokkos::SharedHostPinnedSpace> pin_out_stress;
 
     // Persistent high-water device buffers.
+    symmetrix::spatial_tiles::KokkosSpatialTileSearch device_search;
     Kokkos::View<int*> dev_global_types;
     Kokkos::View<int*> dev_feature_types;
     Kokkos::View<int*> dev_num_neigh;
@@ -585,6 +587,7 @@ MaceBackboneKokkosT<Precision>::mh1_tile_v4_report() const
             std::to_string(mh1_tile_v4_last_workspace_peak_bytes_)},
         {"persistent_bytes",
             std::to_string(mh1_tile_v4_last_persistent_bytes_)},
+        {"spatial_search_backend", mh1_tile_v4_spatial_search_backend_},
     };
 }
 
@@ -841,7 +844,8 @@ void MaceBackboneKokkosT<Precision>::mh1_tile_v4_execute_tile(
     const Kokkos::View<const Precision**, Kokkos::LayoutRight>*
         polar_global_seed,
     std::size_t& stage_launches_out,
-    std::size_t& peak_workspace_bytes_out)
+    std::size_t& peak_workspace_bytes_out,
+    symmetrix::spatial_tiles::KokkosSpatialTileSearch* const device_search)
 {
     using namespace symmetrix::mh1_pipeline;
     using namespace symmetrix_mh1_tile_v4_detail;
@@ -877,25 +881,32 @@ void MaceBackboneKokkosT<Precision>::mh1_tile_v4_execute_tile(
         tile_num_neigh, tile.num_neigh.data(), n_active, strict_budget,
         "mh1 tile_v4 num_neigh", "mh1 tile_v4 pin num_neigh");
     upload_pinned_to_subview(
-        exec, state.dev_neigh_indices, state.pin_neigh_indices[staging_slot],
-        tile_neigh_indices, tile.neigh_indices.data(), n_edges, strict_budget,
-        "mh1 tile_v4 neigh_indices", "mh1 tile_v4 pin neigh_indices");
-    upload_pinned_to_subview(
-        exec, state.dev_neigh_types, state.pin_neigh_types[staging_slot],
-        tile_neigh_types, tile.neigh_types.data(), n_edges, strict_budget,
-        "mh1 tile_v4 neigh_types", "mh1 tile_v4 pin neigh_types");
-    upload_pinned_to_subview(
-        exec, state.dev_xyz, state.pin_xyz[staging_slot],
-        tile_xyz, tile.xyz.data(), 3 * n_edges, strict_budget,
-        "mh1 tile_v4 xyz", "mh1 tile_v4 pin xyz");
-    upload_pinned_to_subview(
-        exec, state.dev_radii, state.pin_radii[staging_slot],
-        tile_radii, tile.radii.data(), n_edges, strict_budget,
-        "mh1 tile_v4 radii", "mh1 tile_v4 pin radii");
-    upload_pinned_to_subview(
         exec, state.dev_local_to_global, state.pin_local_to_global[staging_slot],
         tile_local_to_global, tile.local_to_global.data(), n_feat, strict_budget,
         "mh1 tile_v4 local_to_global", "mh1 tile_v4 pin local_to_global");
+    if (device_search != nullptr && tile.neigh_indices.empty()) {
+        device_search->materialize_tile_edges(
+            exec, tile_local_to_global, n_edges, strict_budget,
+            state.dev_neigh_indices, state.dev_neigh_types,
+            tile_neigh_indices, tile_neigh_types, tile_xyz, tile_radii);
+    } else {
+        upload_pinned_to_subview(
+            exec, state.dev_neigh_indices, state.pin_neigh_indices[staging_slot],
+            tile_neigh_indices, tile.neigh_indices.data(), n_edges, strict_budget,
+            "mh1 tile_v4 neigh_indices", "mh1 tile_v4 pin neigh_indices");
+        upload_pinned_to_subview(
+            exec, state.dev_neigh_types, state.pin_neigh_types[staging_slot],
+            tile_neigh_types, tile.neigh_types.data(), n_edges, strict_budget,
+            "mh1 tile_v4 neigh_types", "mh1 tile_v4 pin neigh_types");
+        upload_pinned_to_subview(
+            exec, state.dev_xyz, state.pin_xyz[staging_slot],
+            tile_xyz, tile.xyz.data(), 3 * n_edges, strict_budget,
+            "mh1 tile_v4 xyz", "mh1 tile_v4 pin xyz");
+        upload_pinned_to_subview(
+            exec, state.dev_radii, state.pin_radii[staging_slot],
+            tile_radii, tile.radii.data(), n_edges, strict_budget,
+            "mh1 tile_v4 radii", "mh1 tile_v4 pin radii");
+    }
     state.mark_slot(exec, staging_slot);
 
     // 2. Ensure tile-bounded MH1 workspace.
@@ -1165,9 +1176,11 @@ void MaceBackboneKokkosT<Precision>::mh1_tile_v4_execute_tile(
         zbl_graph.num_nodes = n_active;
         zbl_graph.num_edges = n_edges;
         zbl_graph.node_types = tile.feature_types.data();
-        zbl_graph.neigh_types = n_edges > 0 ? tile.neigh_types.data() : nullptr;
+        zbl_graph.neigh_types =
+            (n_edges > 0 && !tile.neigh_types.empty()) ? tile.neigh_types.data() : nullptr;
         zbl_graph.num_neigh = tile.num_neigh.data();
-        zbl_graph.sources = n_edges > 0 ? tile.neigh_indices.data() : nullptr;
+        zbl_graph.sources =
+            (n_edges > 0 && !tile.neigh_indices.empty()) ? tile.neigh_indices.data() : nullptr;
         zbl_graph.harmonics_extent = static_cast<std::size_t>(num_lm);
         zbl_graph.compact_prepared = true;
         zbl_graph.device =
@@ -1508,19 +1521,34 @@ MaceBackboneKokkosT<Precision>::compute_mh1_tile_v4_evaluation(
         Mh1TileV4RuntimeState& s;
         ~PendingEventsGuard() noexcept { s.wait_all_slots(); }
     } pending_events_guard{state};
+    const auto search_mode = resolve_spatial_search_mode();
+    const bool use_device_search = (search_mode == SpatialSearchMode::device);
+    mh1_tile_v4_spatial_search_backend_ = spatial_search_mode_name(search_mode);
+    if (use_device_search) {
+        state.device_search.prepare(
+            exec, state.cell_list, /*record_shifts=*/false, strict_budget);
+    }
     const auto build_tile_into = [&](const std::size_t t, const std::size_t slot,
                                      const bool allow_par) {
         const std::size_t b = state.partition.tile_offsets[t];
         const std::size_t e = state.partition.tile_offsets[t + 1];
         const std::span<const int> owned_slice(
             state.partition.ordered_atoms.data() + b, e - b);
-        build_spatial_tile_graph(
-            state.cell_list, owned_slice, depth, state.tile_scratch[slot],
-            state.tile_buf[slot], /*record_shifts=*/false, allow_par);
+        if (use_device_search) {
+            state.device_search.begin_tile(exec, /*record_shifts=*/false);
+            build_spatial_tile_graph(
+                state.cell_list, owned_slice, depth, state.tile_scratch[slot],
+                state.tile_buf[slot], /*record_shifts=*/false, false,
+                &state.device_search);
+        } else {
+            build_spatial_tile_graph(
+                state.cell_list, owned_slice, depth, state.tile_scratch[slot],
+                state.tile_buf[slot], /*record_shifts=*/false, allow_par);
+        }
     };
 
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
-    if (num_tiles > 1) {
+    if (!use_device_search && num_tiles > 1) {
         build_tile_into(0, 0, true);
         for (std::size_t t = 0; t < num_tiles; ++t) {
             const std::size_t cur_slot = t & 1u;
@@ -1568,7 +1596,8 @@ MaceBackboneKokkosT<Precision>::compute_mh1_tile_v4_evaluation(
                 /*scatter_energies=*/true, /*scatter_polar_features=*/false,
                 /*inject_polar_seed=*/false, include_forces, include_stress,
                 volume, global_node_energies, global_atom_forces, global_stress,
-                nullptr, nullptr, total_stage_launches, peak_workspace);
+                nullptr, nullptr, total_stage_launches, peak_workspace,
+                use_device_search ? &state.device_search : nullptr);
         }
     }
 
@@ -1793,15 +1822,31 @@ MaceBackboneKokkosT<Precision>::compute_mh1_tile_v4_with_barrier(
     std::size_t peak_workspace = 0;
     std::size_t total_stage_launches = 0;
 
+    const auto search_mode = resolve_spatial_search_mode();
+    const bool use_device_search = (search_mode == SpatialSearchMode::device);
+    mh1_tile_v4_spatial_search_backend_ = spatial_search_mode_name(search_mode);
+    if (use_device_search) {
+        state.device_search.prepare(
+            exec, state.cell_list, /*record_shifts=*/false, strict_budget);
+    }
+
     const auto build_tile_into = [&](const std::size_t t, const std::size_t slot,
                                      const bool allow_par) {
         const std::size_t b = state.partition.tile_offsets[t];
         const std::size_t e = state.partition.tile_offsets[t + 1];
         const std::span<const int> owned_slice(
             state.partition.ordered_atoms.data() + b, e - b);
-        build_spatial_tile_graph(
-            state.cell_list, owned_slice, depth, state.tile_scratch[slot],
-            state.tile_buf[slot], /*record_shifts=*/false, allow_par);
+        if (use_device_search) {
+            state.device_search.begin_tile(exec, /*record_shifts=*/false);
+            build_spatial_tile_graph(
+                state.cell_list, owned_slice, depth, state.tile_scratch[slot],
+                state.tile_buf[slot], /*record_shifts=*/false, false,
+                &state.device_search);
+        } else {
+            build_spatial_tile_graph(
+                state.cell_list, owned_slice, depth, state.tile_scratch[slot],
+                state.tile_buf[slot], /*record_shifts=*/false, allow_par);
+        }
     };
 
     // 4. Pass 1: Forward sweep over spatial tiles (scatter owned SR energies
@@ -1812,7 +1857,7 @@ MaceBackboneKokkosT<Precision>::compute_mh1_tile_v4_with_barrier(
         ~PendingEventsGuard() noexcept { s.wait_all_slots(); }
     } pending_events_guard{state};
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
-    if (num_tiles > 1) {
+    if (!use_device_search && num_tiles > 1) {
         build_tile_into(0, 0, true);
         for (std::size_t t = 0; t < num_tiles; ++t) {
             const std::size_t cur_slot = t & 1u;
@@ -1864,7 +1909,8 @@ MaceBackboneKokkosT<Precision>::compute_mh1_tile_v4_with_barrier(
                 /*include_forces=*/false, /*include_stress=*/false, volume,
                 global_node_energies, global_atom_forces, global_stress,
                 &global_feature_views, nullptr, total_stage_launches,
-                peak_workspace);
+                peak_workspace,
+                use_device_search ? &state.device_search : nullptr);
         }
     }
     exec.fence("Polar tile-v4 forward sweep before global electrostatic barrier");
@@ -1882,7 +1928,7 @@ MaceBackboneKokkosT<Precision>::compute_mh1_tile_v4_with_barrier(
                 "Polar tile-v4 barrier returned an invalid global product seed.");
         state.wait_all_slots();
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
-        if (num_tiles > 1) {
+        if (!use_device_search && num_tiles > 1) {
             build_tile_into(0, 0, true);
             for (std::size_t t = 0; t < num_tiles; ++t) {
                 const std::size_t cur_slot = t & 1u;
@@ -1917,7 +1963,8 @@ MaceBackboneKokkosT<Precision>::compute_mh1_tile_v4_with_barrier(
 #endif
         {
             for (std::size_t t = 0; t < num_tiles; ++t) {
-                // Single-tile case already has tile_buf[0] resident from Pass 1.
+                // Single-tile case already has tile_buf[0] (and device_search
+                // edges) resident from Pass 1.
                 if (num_tiles > 1)
                     build_tile_into(t, 0, true);
                 const auto& tile = state.tile_buf[0];
@@ -1928,7 +1975,8 @@ MaceBackboneKokkosT<Precision>::compute_mh1_tile_v4_with_barrier(
                     /*inject_polar_seed=*/true, include_forces, include_stress,
                     volume, global_node_energies, global_atom_forces,
                     global_stress, nullptr, &global_seed, total_stage_launches,
-                    peak_workspace);
+                    peak_workspace,
+                    use_device_search ? &state.device_search : nullptr);
             }
         }
     }

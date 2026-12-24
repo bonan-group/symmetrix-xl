@@ -62,6 +62,10 @@ struct Mh1TileV4Result {
 };
 }
 
+namespace symmetrix::spatial_tiles {
+class KokkosSpatialTileSearch;
+}
+
 template<typename Precision>
 class MaceBackboneKokkosT {
     KokkosLiveObjectGuard kokkos_live_object_guard;
@@ -809,7 +813,8 @@ public:
         const Kokkos::View<const Precision**, Kokkos::LayoutRight>*
             polar_global_seed,
         std::size_t& stage_launches_out,
-        std::size_t& peak_workspace_bytes_out);
+        std::size_t& peak_workspace_bytes_out,
+        symmetrix::spatial_tiles::KokkosSpatialTileSearch* device_search = nullptr);
     std::string mh1_pipeline_walk() const;
     // Opt-in native stage timing. The construction default follows
     // `SYMMETRIX_MH1_STAGE_TIMING` (any value whose first character is neither
@@ -1591,6 +1596,7 @@ private:
     std::int64_t mh1_tile_v4_workspace_tile_atoms_ = 0;
     std::size_t mh1_tile_v4_workspace_budget_ = 0;
     std::string mh1_tile_v4_last_plan_id_;
+    std::string mh1_tile_v4_spatial_search_backend_ = "host";
     std::size_t mh1_tile_v4_last_system_atoms_ = 0;
     std::int64_t mh1_tile_v4_last_tile_atoms_ = 0;
     std::size_t mh1_tile_v4_last_tile_count_ = 0;

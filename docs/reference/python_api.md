@@ -153,9 +153,13 @@ execution engine:
   differences for `MACEField` `polarizability` and `becs`, lazy per-tile
   virtual expansion for two-layer alchemical message mixing
   (`AlchemicalConfig` and `ElementMixture`, including `MACEField` +
-  alchemical), persistent high-water tile workspaces with pinned H2D overlap,
-  and single-tile Verlet-skin geometry refresh. Pairwise Born effective charge
-  ($\mathbf{Z}^*_{\text{pair}}$) contractions and multi-GPU NCCL tile
+  alchemical), persistent high-water tile workspaces, Kokkos device-resident
+  spatial neighbor search on CUDA/HIP (`SYMMETRIX_TILE_V4_SPATIAL_SEARCH=auto|device|host`,
+  defaulting to `device` on GPU builds with zero edge H2D/D2H round-trips),
+  single-tile Verlet-skin geometry refresh, and device-resident multi-tile
+  Verlet-skin caching with balanced periodic bisection and inactive halo
+  receiver pruning when `neighbor_skin > 0` on MH-0. Pairwise Born effective
+  charge ($\mathbf{Z}^*_{\text{pair}}$) contractions and multi-GPU NCCL tile
   distribution are not part of `tile-v4`.
 - **Plan IDs**: `foundation-pipeline-v4-tiled` (MH-0 `MACE` 1L/2L,
   `MACEField` 2L, two-layer alchemical `MACE`/`MACEField`, and `MACELES` 2L),
