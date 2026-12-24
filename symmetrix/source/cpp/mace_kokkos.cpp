@@ -18,6 +18,7 @@
 #include "utilities_kokkos.hpp"
 #include "mace_kokkos.hpp"
 #include "foundation_pipeline_cursor.hpp"
+#include "foundation_spatial_tiles.hpp"
 
 #include "nlohmann/json.hpp"
 
@@ -4219,6 +4220,10 @@ void bind_mace_kokkos(py::module_ &m)
         py::arg("slot_weights") = py::none(),
         "Run tile-v4 memory-bounded spatial-tile streaming over the MH0 "
         "staged foundation pipeline using self-contained T-shell halo tiles.");
+    m.def("_spatial_tile_host_worker_count",
+        &symmetrix::spatial_tiles::spatial_tile_host_worker_count,
+        "Return the host worker-thread count selected for spatial-tile "
+        "construction after CPU affinity and thread-env caps.");
     // Device-view testing entries: the run stages the array-likes into
     // views in the evaluator's execution space and leaves the walk's
     // results on the device; the reader fences and copies those views

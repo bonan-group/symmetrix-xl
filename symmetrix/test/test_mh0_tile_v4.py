@@ -20,6 +20,9 @@ from __future__ import annotations
 import copy
 import gc
 import json
+import os
+import subprocess
+import sys
 
 import numpy as np
 import pytest
@@ -1464,3 +1467,37 @@ def test_tile_v4_tight_budget_forces_multitile_and_empty_atoms(
         assert calc_empty.results["forces"].shape == (0, 3)
     finally:
         _release(calc_empty)
+
+
+def test_tile_v4_host_worker_count_respects_cpu_affinity():
+    if not hasattr(os, "sched_getaffinity") or not hasattr(os, "sched_setaffinity"):
+        pytest.skip("CPU affinity syscalls are unavailable on this platform")
+    original = sorted(os.sched_getaffinity(0))
+    if not original:
+        pytest.skip("process CPU affinity mask is empty")
+
+    def _probe(cpus: list[int], extra_env: dict[str, str] | None = None) -> int:
+        env = dict(os.environ)
+        env.pop("OMP_NUM_THREADS", None)
+        env.pop("KOKKOS_NUM_THREADS", None)
+        if extra_env:
+            env.update(extra_env)
+        code = (
+            "import os\n"
+            f"os.sched_setaffinity(0, set({cpus!r}))\n"
+            "from symmetrix import symmetrix as native\n"
+            "print(native._spatial_tile_host_worker_count())\n"
+        )
+        res = subprocess.run(
+            [sys.executable, "-c", code],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        return int(res.stdout.strip().splitlines()[-1])
+
+    assert _probe([original[0]]) == 1
+    if len(original) >= 2:
+        assert _probe(original[:2]) == 2
+        assert _probe(original[:2], {"OMP_NUM_THREADS": "1"}) == 1

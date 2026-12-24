@@ -13,6 +13,10 @@
 #include <string>
 #include <thread>
 
+#if defined(__linux__)
+#include <sched.h>
+#endif
+
 namespace symmetrix::spatial_tiles {
 namespace {
 
@@ -31,11 +35,43 @@ std::size_t parse_env_positive_int(const char* name) noexcept
     return static_cast<std::size_t>(val);
 }
 
+std::size_t available_affinity_cpus() noexcept
+{
+#if defined(__linux__)
+    cpu_set_t mask;
+    CPU_ZERO(&mask);
+    if (sched_getaffinity(0, sizeof(mask), &mask) == 0) {
+        const int count = CPU_COUNT(&mask);
+        if (count > 0)
+            return static_cast<std::size_t>(count);
+    }
+    // Fallback for hosts with more than CPU_SETSIZE (1024) logical CPUs.
+    for (int ncpus = 2048; ncpus <= 65536; ncpus *= 2) {
+        cpu_set_t* dyn = CPU_ALLOC(ncpus);
+        if (dyn == nullptr)
+            break;
+        const std::size_t bytes = CPU_ALLOC_SIZE(ncpus);
+        CPU_ZERO_S(bytes, dyn);
+        const int rc = sched_getaffinity(0, bytes, dyn);
+        const int count = (rc == 0) ? CPU_COUNT_S(bytes, dyn) : 0;
+        CPU_FREE(dyn);
+        if (rc == 0) {
+            if (count > 0)
+                return static_cast<std::size_t>(count);
+            break;
+        }
+    }
+#endif
+    return 0;
+}
+
 std::size_t compute_worker_count() noexcept
 {
     const std::size_t hw = std::max<std::size_t>(
         1, static_cast<std::size_t>(std::thread::hardware_concurrency()));
     std::size_t limit = std::min<std::size_t>(hw, 8u);
+    if (const std::size_t affinity = available_affinity_cpus(); affinity > 0)
+        limit = std::min(limit, affinity);
     if (const std::size_t omp = parse_env_positive_int("OMP_NUM_THREADS");
         omp > 0)
         limit = std::min(limit, omp);

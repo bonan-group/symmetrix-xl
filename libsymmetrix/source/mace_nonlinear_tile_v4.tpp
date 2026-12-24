@@ -619,7 +619,7 @@ void MaceBackboneKokkosT<Precision>::validate_mh1_tile_v4_admission(
 }
 
 template <typename Precision>
-std::pair<std::size_t, std::size_t>
+std::array<std::size_t, 2>
 MaceBackboneKokkosT<Precision>::mh1_tile_v4_per_unit_workspace_bytes() const
 {
     using namespace symmetrix_mh1_tile_v4_detail;

@@ -212,6 +212,11 @@ exchanges (`comm_forward = comm_reverse = 0`), scattering forces onto owned and
 ghost atoms for LAMMPS's standard reverse communication. Multi-rank `MACE_Polar`
 `tile-v4` requires `mpi_message_passing` and `polar_electrostatics pme`, reusing
 the distributed PME collective while skipping `H1`/`H2` MPI exchanges.
+`tile-v4` builds spatial tiles with a host worker pool capped by the rank's
+CPU affinity mask (up to 8 threads); when launching multi-rank OpenMPI jobs,
+give each rank multiple CPU cores (e.g., `mpirun --bind-to none` or
+`--map-by slot:PE=8 --bind-to core`) rather than single-core `--bind-to core`
+binding for full multi-GPU scaling.
 `tile_mode tile-v4` refuses `whole-module`, `use_tiled_execution yes`,
 `polar_tile_rows`, `execution_deterministic yes`, and per-atom virials
 (`vflag_atom`) by name.

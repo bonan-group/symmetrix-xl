@@ -154,6 +154,11 @@ struct SpatialCellList {
 std::uint64_t spatial_morton_encode_3d(
     std::uint32_t x, std::uint32_t y, std::uint32_t z) noexcept;
 
+// Compute the host worker-thread budget used by the spatial-tile builder,
+// bounded by hardware concurrency, Linux CPU affinity (sched_getaffinity),
+// OMP_NUM_THREADS, KOKKOS_NUM_THREADS, and the internal pool cap (8).
+std::size_t spatial_tile_host_worker_count() noexcept;
+
 // Build an O(N) spatial cell list into reusable storage `out`, supporting
 // non-periodic, mixed-PBC, and arbitrary triclinic / small periodic cells
 // (including periodic self-images). When `num_owned_atoms >= 0`, atoms

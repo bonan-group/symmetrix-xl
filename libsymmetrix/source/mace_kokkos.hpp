@@ -3127,7 +3127,7 @@ void validate_tile_v4_admission(
     std::span<const int> pbc,
     bool alchemical_active = false) const;
 void reset_foundation_workspace_for_tile_v4();
-std::pair<std::size_t, std::size_t> tile_v4_per_unit_workspace_bytes() const;
+std::array<std::size_t, 2> tile_v4_per_unit_workspace_bytes() const;
 std::size_t tile_v4_current_workspace_bytes() const;
 void load_tile_v4_tile_graph(
     const symmetrix::spatial_tiles::SpatialTileGraph& tile,
