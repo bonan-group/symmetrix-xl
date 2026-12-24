@@ -3001,7 +3001,7 @@ void MaceBackboneKokkosT<Precision>::load_mh1_pipeline_bundle(
                 if(found==declared.end()||!found->is_string())
                     reject_stage(std::string("topology parameter '")+name
                         +"' is missing or not a string");
-                const auto value=found->get<std::string>();
+                const auto value=found->template get<std::string>();
                 if(value!=expected)
                     reject_stage(std::string("topology '")+name+"': '"+value
                         +"' != '"+expected+"'");
