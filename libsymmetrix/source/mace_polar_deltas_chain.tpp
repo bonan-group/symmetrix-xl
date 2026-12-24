@@ -1467,29 +1467,26 @@ void PolarDeltaChainKokkosT<Precision>::resolve_solver(
     using execution::long_range::LongRangeSolver;
     using execution::long_range::LongRangeSolverDecision;
     using execution::long_range::LongRangeSolverRequest;
-    using execution::long_range::resolve_long_range_solver;
 
     automatic_nodes_ = 0;
     automatic_reciprocal_modes_ = 0;
     automatic_reciprocal_modes_are_lower_bound_ = false;
 
-    bool compatible_batch = graphs > 1 && graphs <= max_pme_batch_graphs
-        && inputs.solver_request == LongRangeSolverRequest::pme && !collective_;
-    if (compatible_batch) {
-        for (int graph = 0; graph < graphs; ++graph) {
-            compatible_batch = compatible_batch
-                && std::all_of(inputs.graph_pbc.begin() + 3 * graph,
-                    inputs.graph_pbc.begin() + 3 * graph + 3,
-                    [](int pbc) { return pbc == 1; });
-        }
-    }
-    if (graphs != 1 && !compatible_batch) {
+    const bool pme_batch = graphs > 1
+        && inputs.solver_request == LongRangeSolverRequest::pme;
+    if (graphs > 1
+        && (collective_
+            || (pme_batch
+                && (graphs > max_pme_batch_graphs
+                    || !std::all_of(inputs.graph_pbc.begin(),
+                        inputs.graph_pbc.end(),
+                        [](int pbc) { return pbc == 1; }))))) {
         solver_decision_ = LongRangeSolverDecision{};
         solver_decision_.requested = inputs.solver_request;
         solver_decision_.reason = "single_system_required";
         solver_decision_.error =
-            "POLAR electrostatics supports exactly one input system; mixed "
-            "or multi-system batches are unsupported.";
+            "POLAR electrostatics supports exactly one input system for this "
+            "solver and partition.";
         release_reciprocal_state();
         throw std::invalid_argument(solver_decision_.error);
     }
@@ -1504,8 +1501,53 @@ void PolarDeltaChainKokkosT<Precision>::resolve_solver(
         release_reciprocal_state();
         throw std::invalid_argument(solver_decision_.error);
     }
-    const std::array<int, 3> pbc{
-        inputs.graph_pbc[0], inputs.graph_pbc[1], inputs.graph_pbc[2]};
+    std::vector<std::size_t> graph_nodes(static_cast<std::size_t>(graphs), 0);
+    for (const int graph : inputs.node_graph_index)
+        ++graph_nodes[static_cast<std::size_t>(graph)];
+    const auto solve = [&](const int graph) {
+        return resolve_graph_solver(inputs.solver_request,
+            inputs.graph_pbc.data() + 3 * graph,
+            inputs.cell.data() + 9 * static_cast<std::size_t>(graph),
+            graph_nodes[static_cast<std::size_t>(graph)]);
+    };
+    const GraphSolver first = solve(0);
+    solver_decision_ = first.decision;
+    automatic_nodes_ = first.automatic_nodes;
+    automatic_reciprocal_modes_ = first.automatic_modes;
+    automatic_reciprocal_modes_are_lower_bound_ =
+        first.automatic_modes_are_lower_bound;
+    // One decision drives the whole call, so every graph must resolve the
+    // solver it would use alone. Automatic PME sizes its mesh from one cell.
+    if (solver_decision_.accepted && graphs > 1 && !pme_batch) {
+        bool shared = solver_decision_.resolved != LongRangeSolver::pme;
+        for (int graph = 1; shared && graph < graphs; ++graph)
+            shared = std::equal(inputs.graph_pbc.begin(),
+                         inputs.graph_pbc.begin() + 3,
+                         inputs.graph_pbc.begin() + 3 * graph)
+                && solve(graph).decision.resolved == solver_decision_.resolved;
+        if (!shared) {
+            solver_decision_.accepted = false;
+            solver_decision_.reason = "mixed_solver_batch";
+            solver_decision_.error =
+                "a POLAR batch requires one PBC pattern and one long-range "
+                "solver for all of its systems.";
+        }
+    }
+    if (!solver_decision_.accepted) {
+        release_reciprocal_state();
+        throw std::invalid_argument(solver_decision_.error);
+    }
+}
+
+template<typename Precision>
+typename PolarDeltaChainKokkosT<Precision>::GraphSolver
+PolarDeltaChainKokkosT<Precision>::resolve_graph_solver(
+    const execution::long_range::LongRangeSolverRequest request,
+    const int* pbc_row, const double* cell_row, const std::size_t nodes) const
+{
+    using execution::long_range::LongRangeSolverRequest;
+    GraphSolver result;
+    const std::array<int, 3> pbc{pbc_row[0], pbc_row[1], pbc_row[2]};
     execution::long_range::LongRangeSolverCapabilities capabilities;
 #if defined(SYMMETRIX_PARTICLE_MESH_AVAILABLE) && SYMMETRIX_PARTICLE_MESH_AVAILABLE
     capabilities.pme_fft_provider_available = particle_mesh_workspace_ != nullptr;
@@ -1513,32 +1555,72 @@ void PolarDeltaChainKokkosT<Precision>::resolve_solver(
     capabilities.pme_backend_qualified = particle_mesh_workspace_ != nullptr;
 #endif
 #endif
-    if (inputs.solver_request == LongRangeSolverRequest::automatic
+    if (request == LongRangeSolverRequest::automatic
         && pbc == std::array<int, 3>{1, 1, 1}
         && capabilities.pme_fft_provider_available
-        && capabilities.pme_backend_qualified
-        && inputs.cell.size() == 9) {
+        && capabilities.pme_backend_qualified) {
         const execution::long_range::LongRangeConstTensor3<double> cell(
-            inputs.cell.data(), 1, 3, 3);
-        capabilities.automatic_nodes = static_cast<std::size_t>(nodes);
+            cell_row, 1, 3, 3);
         const std::size_t required_modes =
-            execution::long_range::automatic_pme_required_modes(
-                capabilities.automatic_nodes);
+            execution::long_range::automatic_pme_required_modes(nodes);
+        capabilities.automatic_nodes = nodes;
         capabilities.automatic_reciprocal_modes =
             ops_.reciprocal_mode_count_up_to(cell, required_modes);
-        automatic_nodes_ = capabilities.automatic_nodes;
-        automatic_reciprocal_modes_ =
-            capabilities.automatic_reciprocal_modes;
-        automatic_reciprocal_modes_are_lower_bound_ =
-            automatic_reciprocal_modes_ == required_modes;
+        result.automatic_nodes = nodes;
+        result.automatic_modes = capabilities.automatic_reciprocal_modes;
+        result.automatic_modes_are_lower_bound =
+            result.automatic_modes == required_modes;
     }
-    solver_decision_ = resolve_long_range_solver(
-        inputs.solver_request, pbc, contract_.long_range.density_max_l,
+    result.decision = execution::long_range::resolve_long_range_solver(
+        request, pbc, contract_.long_range.density_max_l,
         contract_.long_range.feature_max_l, capabilities);
-    if (!solver_decision_.accepted) {
-        release_reciprocal_state();
-        throw std::invalid_argument(solver_decision_.error);
+    return result;
+}
+
+template<typename Precision>
+std::size_t PolarDeltaChainKokkosT<Precision>::batch_end(
+    const execution::long_range::LongRangeSolverRequest request,
+    const std::span<const int> graph_pbcs, const std::span<const double> cells,
+    const std::span<const std::int64_t> atom_offsets, const std::size_t begin,
+    const std::size_t pair_limit) const
+{
+    using execution::long_range::LongRangeSolver;
+    const std::size_t graphs = atom_offsets.size() - 1;
+    const auto nodes = [&](const std::size_t graph) {
+        return static_cast<std::size_t>(
+            atom_offsets[graph + 1] - atom_offsets[graph]);
+    };
+    const auto solver = [&](const std::size_t graph) {
+        return resolve_graph_solver(request, graph_pbcs.data() + 3 * graph,
+            cells.data() + 9 * graph, nodes(graph)).decision;
+    };
+    const auto first = solver(begin);
+    if (collective_ || !first.accepted
+        || first.resolved == LongRangeSolver::pme)
+        return begin + 1;
+    // The solvers tabulate every node of the call against every reciprocal
+    // mode (or against every node, for isolated systems), including pairs
+    // from different graphs, so the extent grows with the square of the
+    // group. Bounding the pairs bounds the workspace.
+    std::size_t group_nodes = 0, group_columns = 0, end = begin;
+    for (; end < graphs; ++end) {
+        if (end != begin
+            && (!std::equal(graph_pbcs.begin() + 3 * begin,
+                    graph_pbcs.begin() + 3 * begin + 3,
+                    graph_pbcs.begin() + 3 * end)
+                || solver(end).resolved != first.resolved))
+            break;
+        group_nodes += nodes(end);
+        group_columns += first.resolved == LongRangeSolver::realspace
+            ? nodes(end)
+            : ops_.reciprocal_mode_count_up_to(
+                execution::long_range::LongRangeConstTensor3<double>(
+                    cells.data() + 9 * end, 1, 3, 3),
+                pair_limit / group_nodes + 1);
+        if (end != begin && group_columns > pair_limit / group_nodes)
+            break;
     }
+    return end;
 }
 
 template<typename Precision>

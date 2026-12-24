@@ -1621,6 +1621,7 @@ class _JoinedBatch:
             polar_electrostatics=calculator.polar_electrostatics,
             pme_mesh=calculator.polar_pme_mesh,
             pme_spline_order=calculator.polar_pme_order,
+            share_batches=calculator.polar_shared_batches,
         )
         energies = np.asarray(native_result["energies"], dtype=np.float64)
         forces_2d = (

@@ -588,7 +588,7 @@ BATCH_FAMILIES: tuple[BatchFamilyRow, ...] = (
         dtypes="`float32`, `float64`",
         qualified_backend="host CPU/OpenMP, CUDA `sm_120`",
         parity=(
-            "joined backbone + per-segment polar delta chain: "
+            "joined backbone + polar delta chain shared by compatible segments: "
             "`dE 9.7e-07 eV`, `dF 2.3e-06 eV/A`, `dS 4.2e-09`, "
             "`dmu 1.9e-06` (float32); `dE 9.1e-13 eV`, `dF 4.4e-15 eV/A`, "
             "`dS 4.3e-18`, `dmu 2.2e-16` (float64)"

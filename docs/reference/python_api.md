@@ -35,8 +35,8 @@ Symmetrix(
     neighbor_skin=0.5, joined_neighbor_skin=None,
     head=None, alchemical=None,
     polar_electrostatics="auto", polar_pme_mesh=(64, 64, 64),
-    polar_pme_order=6, total_charge=None, total_spin=None,
-    fermi_level=None,
+    polar_pme_order=6, polar_shared_batches=False,
+    total_charge=None, total_spin=None, fermi_level=None,
     les_electrostatics="auto", les_pme_mesh=None, les_pme_order=6,
     corrections=None,
     dispersion=False, dispersion_damping="bj", dispersion_xc="pbe",
@@ -440,7 +440,13 @@ Admitted routes are:
   particle-mesh FFT batch at the configured mesh dimensions, spline order,
   and precision. Each segment retains its own cell geometry, reciprocal
   vectors, mesh amplitudes and energy/force/stress reductions. Other solver
-  requests continue to evaluate the Polar delta chain per segment.
+  requests evaluate the Polar delta chain per segment by default. With
+  `polar_shared_batches=True`, consecutive segments that have the same PBC
+  pattern and resolve the same direct-reciprocal or real-space solver share
+  one evaluation, up to a fixed number of atom-mode (or atom-atom) pairs.
+  Batches of small cells run much faster on GPUs, and results differ from
+  separate evaluation by rounding. Segments for which `auto` selects PME are
+  still evaluated one at a time.
 
 `joined_neighbor_skin=None` uses at least 1 Angstrom of topology reserve for
 source-keyed trajectories while leaving ordinary single-structure calculations
@@ -487,7 +493,7 @@ Useful properties, attributes, and methods on `Symmetrix` include:
 - **Model & inputs**: read-only `head`, `available_heads`, `alchemical`,
   `polar_electrostatics_diagnostics`; read-write properties `electric_field`,
   `total_charge`, `total_spin`, `fermi_level`, `polar_electrostatics`,
-  `polar_pme_mesh`, `polar_pme_order`.
+  `polar_pme_mesh`, `polar_pme_order`, `polar_shared_batches`.
 - **Post-evaluation diagnostics** (populated after the first `calculate()`):
   `correction_diagnostics`, `les_diagnostics`.
 - **Apple Metal**: read-only `metal_status`, `metal_device`, `metal_stages`,

@@ -1402,6 +1402,11 @@ class Symmetrix(Calculator):
         separate from the solver-neutral model artifact.
     polar_pme_order : int, default=6
         Runtime cardinal B-spline interpolation order for forced PME.
+    polar_shared_batches : bool, default=False
+        Evaluate the direct-reciprocal or real-space electrostatics of
+        compatible batch structures in shared calls. Batches of small
+        structures run much faster on GPUs, but results differ from separate
+        evaluation by rounding.
     les_electrostatics : {"auto", "explicit_sum", "pme"}, default="auto"
         Runtime MACELES periodic electrostatics solver policy. ``"auto"``
         switches fully periodic systems from ``"explicit_sum"`` to ``"pme"``
@@ -1544,6 +1549,7 @@ class Symmetrix(Calculator):
         polar_electrostatics=_POLAR_OPTION_UNSET,
         polar_pme_mesh=_POLAR_OPTION_UNSET,
         polar_pme_order=_POLAR_OPTION_UNSET,
+        polar_shared_batches=_POLAR_OPTION_UNSET,
         les_electrostatics=_LES_OPTION_UNSET,
         les_pme_mesh=_LES_OPTION_UNSET,
         les_pme_order=_LES_OPTION_UNSET,
@@ -1567,6 +1573,7 @@ class Symmetrix(Calculator):
                 ("polar_electrostatics", polar_electrostatics),
                 ("polar_pme_mesh", polar_pme_mesh),
                 ("polar_pme_order", polar_pme_order),
+                ("polar_shared_batches", polar_shared_batches),
                 ("total_charge", total_charge),
                 ("total_spin", total_spin),
                 ("fermi_level", fermi_level),
@@ -1631,6 +1638,8 @@ class Symmetrix(Calculator):
             polar_pme_mesh = (64, 64, 64)
         if polar_pme_order is _POLAR_OPTION_UNSET:
             polar_pme_order = 6
+        if polar_shared_batches is _POLAR_OPTION_UNSET:
+            polar_shared_batches = False
         if total_charge is _POLAR_OPTION_UNSET:
             total_charge = None
         if total_spin is _POLAR_OPTION_UNSET:
@@ -2023,6 +2032,7 @@ class Symmetrix(Calculator):
         self.polar_electrostatics = polar_electrostatics
         self.polar_pme_mesh = polar_pme_mesh
         self.polar_pme_order = polar_pme_order
+        self.polar_shared_batches = polar_shared_batches
         self.polar_electrostatics_diagnostics = {
             "requested_solver": polar_electrostatics,
             "resolved_solver": "unresolved",
@@ -5612,6 +5622,21 @@ class Symmetrix(Calculator):
         order = _positive_runtime_integer(value, "polar_pme_order")
         self._validate_family_input_mutation("polar_pme_order")
         self._polar_pme_order = order
+        if hasattr(self, "results"):
+            self.results.clear()
+
+    @property
+    def polar_shared_batches(self):
+        """Whether compatible Polar batch structures share electrostatics calls."""
+
+        return self._polar_shared_batches
+
+    @polar_shared_batches.setter
+    def polar_shared_batches(self, value):
+        if not isinstance(value, bool):
+            raise ValueError("polar_shared_batches must be True or False")
+        self._validate_family_input_mutation("polar_shared_batches")
+        self._polar_shared_batches = value
         if hasattr(self, "results"):
             self.results.clear()
 

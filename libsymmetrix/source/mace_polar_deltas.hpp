@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -1079,6 +1080,13 @@ public:
     {
         return solver_decision_;
     }
+    // End of the largest run of graphs, starting at `begin`, that one direct
+    // or real-space call evaluates within `pair_limit` tabulated pairs.
+    std::size_t batch_end(
+        execution::long_range::LongRangeSolverRequest request,
+        std::span<const int> graph_pbcs, std::span<const double> cells,
+        std::span<const std::int64_t> atom_offsets, std::size_t begin,
+        std::size_t pair_limit) const;
     std::size_t automatic_nodes() const { return automatic_nodes_; }
     std::size_t automatic_reciprocal_modes() const
     {
@@ -1208,6 +1216,15 @@ private:
         const bool external_node_features = false);
     void validate_inputs(const Inputs& inputs, int nodes, int graphs) const;
     void resolve_solver(const Inputs& inputs, int nodes, int graphs);
+    struct GraphSolver {
+        execution::long_range::LongRangeSolverDecision decision;
+        std::size_t automatic_nodes = 0, automatic_modes = 0;
+        bool automatic_modes_are_lower_bound = false;
+    };
+    // The solver of one graph evaluated alone.
+    GraphSolver resolve_graph_solver(
+        execution::long_range::LongRangeSolverRequest request,
+        const int* pbc, const double* cell, std::size_t nodes) const;
     std::array<std::int64_t, 3> automatic_pme_mesh(const Inputs& inputs) const;
     void release_reciprocal_state();
     void build_geometry_cache(const Inputs& inputs);

@@ -1033,6 +1033,11 @@ void bind_polar_delta_surface(py::class_<Evaluator>& cls)
             const std::vector<double>& total_spin,
             const ByteArray& external_potential,
             const std::string& polar_electrostatics) {
+            // Batches are evaluated through _evaluate_polar_prepared_batch.
+            if (total_charge.size() != 1 || total_spin.size() != 1)
+                throw std::invalid_argument(
+                    "the granular polar program supports exactly one input "
+                    "system.");
             Chain& chain = evaluator.polar_deltas();
             typename Chain::Inputs inputs;
             inputs.solver_request = execution::long_range::
@@ -1108,6 +1113,11 @@ void bind_polar_delta_surface(py::class_<Evaluator>& cls)
             const ByteArray& external_potential,
             const bool compute_reverse,
             const std::string& polar_electrostatics) {
+            // Batches are evaluated through _evaluate_polar_prepared_batch.
+            if (total_charge.size() != 1 || total_spin.size() != 1)
+                throw std::invalid_argument(
+                    "the granular polar program supports exactly one input "
+                    "system.");
             Chain& chain = evaluator.polar_deltas();
             typename Chain::Inputs inputs;
             inputs.solver_request = execution::long_range::
@@ -1483,7 +1493,8 @@ void bind_polar_delta_surface(py::class_<Evaluator>& cls)
             const bool include_dipole,
             const std::string& polar_electrostatics,
             const std::array<std::int64_t,3>& pme_mesh,
-            const std::int64_t pme_spline_order) {
+            const std::int64_t pme_spline_order,
+            const bool share_batches) {
             PreparedBatchEvaluationRequest request;
             request.graph_generation=graph_generation;
             request.node_types=std::span<const int>(
@@ -1508,6 +1519,7 @@ void bind_polar_delta_surface(py::class_<Evaluator>& cls)
                 parse_long_range_solver_request(polar_electrostatics);
             request.pme_mesh=pme_mesh;
             request.pme_spline_order=pme_spline_order;
+            request.share_batches=share_batches;
 
             PreparedBatchEvaluationResult evaluation;
             {
@@ -1538,6 +1550,7 @@ void bind_polar_delta_surface(py::class_<Evaluator>& cls)
         py::arg("polar_electrostatics")="auto",
         py::arg("pme_mesh")=std::array<std::int64_t,3>{64,64,64},
         py::arg("pme_spline_order")=6,
+        py::arg("share_batches")=false,
         "Execute a joined-backbone MACE Polar batch over segmented systems.");
     // The MLP has ~10^5 parameters; NumPy arrays cross the binding with one
     // copy, where std::vector would convert element by element through a list.
@@ -1591,6 +1604,8 @@ void bind_polar_delta_surface(py::class_<Evaluator>& cls)
 
     cls.def_property_readonly("polar_pme_batch_groups", &Evaluator::pme_batch_groups);
     cls.def("_set_polar_pme_batch_limit", &Evaluator::set_pme_batch_limit);
+    cls.def_property_readonly("polar_batch_groups", &Evaluator::batch_groups);
+    cls.def("_set_polar_batch_pair_limit", &Evaluator::set_batch_pair_limit);
     cls.def_property_readonly("polar_whole_model_transaction_count",
         &Evaluator::whole_model_transaction_count);
     cls.def_property_readonly("polar_whole_model_reverse_count",

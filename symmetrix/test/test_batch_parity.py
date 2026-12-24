@@ -995,6 +995,72 @@ def test_mace_polar_staged_batch_matches_single_structure(
 
 @pytest.mark.parametrize("dtype", ["float32", "float64"])
 @pytest.mark.parametrize("pipeline", ["whole-module", "staged"])
+def test_polar_batch_groups_direct_and_isolated_structures(
+    polar_batch_model_path, dtype, pipeline
+):
+    def make_calc(solver):
+        return Symmetrix(
+            str(polar_batch_model_path),
+            dtype=dtype,
+            streamed_edges="direct",
+            execution_pipeline=pipeline,
+            polar_electrostatics=solver,
+        )
+
+    def check(actual, expected, key):
+        if dtype == "float32":
+            _assert_polar_field(actual, expected, dtype, key)
+            return
+        # Grouping changes reduction order, so FP64 rounding follows the
+        # largest value of the field.
+        atol = 1e-12 * max(1.0, float(np.max(np.abs(expected))))
+        np.testing.assert_allclose(actual, expected, rtol=0.0, atol=atol, err_msg=key)
+
+    a, b = _polar_structures()
+    a.info["electric_field"] = [0.02, -0.01, 0.03]
+    b.info.update(total_charge=1.0, total_spin=1.0)
+    # Different cells give the structures different reciprocal grids.
+    c = b.copy()
+    c.set_cell(np.asarray(b.cell) * [[1.3], [1.1], [0.9]] + 0.2)
+    periodic = [a, b, c, a.copy()]
+    for atoms in periodic:
+        atoms.pbc = True
+    # FP32 evaluates the isolated SiH2 molecule only to about 3e-4 of its
+    # forces, whether or not it is batched, so FP64 covers that structure.
+    isolated = [(c if dtype == "float32" else a).copy(), b.copy()]
+    for atoms in isolated:
+        atoms.pbc = False
+    properties = ("energy", "forces", "stress", "dipole")
+
+    for solver, structures, groups in (
+        ("direct_reciprocal", periodic, [4]),
+        ("auto", periodic + isolated, [4, 2]),
+        ("auto", [periodic[0], *isolated, periodic[1]], [1, 2, 1]),
+    ):
+        calc, separate, single = (make_calc(solver) for _ in range(3))
+        assert separate.polar_shared_batches is False
+        calc.polar_shared_batches = True
+        rows = calc.evaluate_batch(structures, properties)
+        assert calc.evaluator.polar_batch_groups == groups
+        separate_rows = separate.evaluate_batch(structures, properties)
+        assert separate.evaluator.polar_batch_groups == [1] * len(structures)
+        for row, alone, atoms in zip(rows, separate_rows, structures, strict=True):
+            expected = _single_reference(single, atoms, properties)
+            for key in properties:
+                check(row[key], alone[key], key)
+                check(row[key], expected[key], key)
+
+    calc = make_calc("direct_reciprocal")
+    calc.polar_shared_batches = True
+    pairs = sum(map(len, periodic)) ** 2
+    calc.evaluator._set_polar_batch_pair_limit(pairs)
+    calc.evaluate_batch(periodic * 3, ("energy",))
+    split = calc.evaluator.polar_batch_groups
+    assert sum(split) == 12 and len(split) > 1
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+@pytest.mark.parametrize("pipeline", ["whole-module", "staged"])
 def test_polar_pme_batch_independent_grids(polar_batch_model_path, dtype, pipeline):
     from symmetrix import load_backend
 

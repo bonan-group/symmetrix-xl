@@ -6,6 +6,8 @@ All notable changes to Symmetrix-XL are documented in this file.
 
 - Added staged LAMMPS execution for Polar S, M, and L, single-rank Polar
   node tiling, distributed Polar PME, and multi-GPU MH-1 halo exchange.
+- Joined `MACE_Polar` batches now evaluate the direct-reciprocal and
+  real-space electrostatics of compatible structures in shared calls.
 - Added [joined MH-0 examples](benchmarks/README.md#four-way-mh0-molecular-dynamics)
   for molecular dynamics and fixed-cell FIRE relaxation.
 

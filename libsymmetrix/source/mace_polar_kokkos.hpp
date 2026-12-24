@@ -149,6 +149,9 @@ struct PreparedBatchEvaluationRequest {
         execution::long_range::LongRangeSolverRequest::automatic;
     std::array<std::int64_t,3> pme_mesh{64,64,64};
     std::int64_t pme_spline_order=6;
+    // Evaluate compatible directly summed structures in shared chain calls.
+    // Matrix products of another shape round differently, so this is opt-in.
+    bool share_batches=false;
 };
 
 struct PreparedBatchEvaluationResult {
@@ -208,7 +211,11 @@ class MacePolarKokkosT final : public MaceBackboneKokkosT<Precision> {
 
     MacePolarFamilyState<Precision> polar_state_;
     std::size_t whole_model_transaction_count_=0;
-    std::vector<std::size_t> pme_batch_groups_;
+    std::vector<std::size_t> pme_batch_groups_, batch_groups_;
+    // A shared call tabulates no more atom-mode pairs than automatic routing
+    // admits for one directly summed structure.
+    std::size_t batch_pair_limit_ = symmetrix::execution::long_range::
+        automatic_pme_atom_mode_pair_threshold;
     std::size_t pme_batch_limit_ = symmetrix::mace_polar::max_pme_batch_graphs;
     std::size_t whole_model_reverse_count_=0;
     std::size_t whole_model_failure_count_=0;
@@ -409,6 +416,15 @@ public:
     const std::vector<std::size_t>& pme_batch_groups() const
     {
         return pme_batch_groups_;
+    }
+    // Structures evaluated by each long-range call of the last batch.
+    const std::vector<std::size_t>& batch_groups() const
+    {
+        return batch_groups_;
+    }
+    void set_batch_pair_limit(std::size_t limit)
+    {
+        batch_pair_limit_ = limit;
     }
     void set_pme_batch_limit(std::size_t limit)
     {
@@ -1428,6 +1444,7 @@ MacePolarKokkosT<Precision>::evaluate_prepared_batch(
 
     ++whole_model_transaction_count_;
     pme_batch_groups_.clear();
+    batch_groups_.clear();
     std::vector<double> polar_energies(graphs,0.0);
     std::vector<double> polar_dipoles(request.include_dipole?3*graphs:0,0.0);
     std::vector<double> polar_stresses(request.include_stress?9*graphs:0,0.0);
@@ -1459,6 +1476,10 @@ MacePolarKokkosT<Precision>::evaluate_prepared_batch(
                             [](int pbc) { return pbc == 1; })) {
                         ++stop;
                     }
+                } else if (request.share_batches) {
+                    stop = chain.batch_end(request.solver_request,
+                        request.graph_pbcs, request.cells,
+                        request.atom_offsets, g, batch_pair_limit_);
                 }
                 const std::size_t begin=static_cast<std::size_t>(
                     request.atom_offsets[g]);
@@ -1556,6 +1577,7 @@ MacePolarKokkosT<Precision>::evaluate_prepared_batch(
                     whole_model_reverse_count_ += stop - g;
                 }
                 if (pme) pme_batch_groups_.push_back(stop - g);
+                batch_groups_.push_back(stop - g);
                 g = stop;
             }
             if(reverse) {
