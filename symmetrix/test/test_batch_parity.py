@@ -946,6 +946,38 @@ def test_mace_polar_batch_adds_d3_as_single_structures_do(polar_batch_model_path
         np.testing.assert_array_equal(result["dipole"], model["dipole"])
 
 
+def test_corrected_batch_drops_unrequested_uncorrected_fields():
+    from types import SimpleNamespace
+
+    from symmetrix import load_backend
+    from symmetrix.batch import _add_corrections
+    from symmetrix.corrections import CorrectionPipeline, D3Correction
+
+    atoms = _polar_structures()[0]
+    pipeline = CorrectionPipeline(
+        (D3Correction(),), native=load_backend(), dtype="float64"
+    )
+    calculator = SimpleNamespace(_correction_pipeline=pipeline)
+    d3 = pipeline.calculate(atoms, ("energy", "forces"))
+
+    def joined():
+        return {
+            "energy": 1.0,
+            "free_energy": 1.0,
+            "energies": np.zeros(3),
+            "forces": np.zeros((3, 3)),
+            "dipole": np.ones(3),
+        }
+
+    (result,) = _add_corrections(calculator, [atoms], [joined()], ("energy",))
+    assert set(result) == {"energy", "free_energy", "dipole"}
+    assert result["energy"] == result["free_energy"]
+    assert result["energy"] == pytest.approx(1.0 + d3["energy"], abs=1e-12)
+    (result,) = _add_corrections(calculator, [atoms], [joined()], ("forces",))
+    assert set(result) == {"forces", "dipole"}
+    np.testing.assert_allclose(result["forces"], d3["forces"], atol=1e-12)
+
+
 @pytest.mark.parametrize("dtype", ("float32", "float64"))
 def test_mace_polar_staged_batch_matches_single_structure(
     polar_batch_model_path, dtype

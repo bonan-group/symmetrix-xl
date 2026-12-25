@@ -440,14 +440,21 @@ def _add_corrections(calculator, structures, results, properties):
     """Add the calculator's corrections, such as D3, to joined results.
 
     The joined path evaluates the model only. Each structure's corrections
-    are added as calculate() adds them to a single evaluation.
+    are added as calculate() adds them to a single evaluation. Additive
+    fields that were not requested would lack them and are dropped.
     """
 
     pipeline = getattr(calculator, "_correction_pipeline", None)
     if not pipeline:
         return results
     additive = [name for name in properties if name in _FIELD_ADDITIVE_PROPERTIES]
+    kept = set(additive)
+    if kept & {"energy", "free_energy"}:
+        kept |= {"energy", "free_energy"}
     for atoms, result in zip(structures, results):
+        for name in _FIELD_ADDITIVE_PROPERTIES:
+            if name not in kept:
+                result.pop(name, None)
         pipeline.add_results(atoms, result, additive)
     return results
 
