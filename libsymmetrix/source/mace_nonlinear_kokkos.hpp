@@ -62,6 +62,10 @@ struct Mh1TileV4Result {
 };
 }
 
+namespace symmetrix::spatial_tiles {
+class KokkosSpatialTileSearch;
+}
+
 template<typename Precision>
 class MaceBackboneKokkosT {
     KokkosLiveObjectGuard kokkos_live_object_guard;
@@ -740,7 +744,8 @@ public:
     // Public so NVCC extended __host__ __device__ lambdas compile under CUDA.
     struct Mh1TileV4RuntimeState;
     void set_mh1_tile_v4_options(
-        bool enabled, std::int64_t tile_atoms, std::size_t memory_budget_bytes);
+        bool enabled, std::int64_t tile_atoms,
+        std::size_t memory_budget_bytes, double neighbor_skin = 0.0);
     bool mh1_tile_v4_enabled() const { return mh1_tile_v4_plan_active_; }
     std::int64_t mh1_tile_v4_tile_atoms() const {
         return mh1_tile_v4_tile_atoms_request_;
@@ -784,7 +789,7 @@ public:
     Mh1TileV4RuntimeState& ensure_mh1_tile_v4_state();
     void validate_mh1_tile_v4_admission(
         double volume, std::span<const int> pbc, bool include_stress) const;
-    std::pair<std::size_t, std::size_t>
+    std::array<std::size_t, 2>
     mh1_tile_v4_per_unit_workspace_bytes() const;
     bool maybe_reset_mh1_tile_v4_workspace(
         std::int64_t resolved_tile_atoms, std::size_t memory_budget_bytes);
@@ -808,6 +813,62 @@ public:
             polar_global_features,
         const Kokkos::View<const Precision**, Kokkos::LayoutRight>*
             polar_global_seed,
+        std::size_t& stage_launches_out,
+        std::size_t& peak_workspace_bytes_out,
+        symmetrix::spatial_tiles::KokkosSpatialTileSearch* device_search = nullptr);
+    void mh1_tile_v4_execute_loaded_tile(
+        std::size_t n_own,
+        std::size_t n_active,
+        std::size_t n_feat,
+        std::size_t n_edges,
+        const std::array<int, 3>& layer_active_nodes,
+        const std::array<int, 3>& layer_edge_counts,
+        const int* host_feature_types,
+        const int* host_num_neigh,
+        const int* host_neigh_indices,
+        const int* host_neigh_types,
+        Kokkos::View<int*> tile_feature_types,
+        Kokkos::View<int*> tile_num_neigh,
+        Kokkos::View<int*> tile_neigh_indices,
+        Kokkos::View<int*> tile_neigh_types,
+        Kokkos::View<double*> tile_xyz,
+        Kokkos::View<double*> tile_radii,
+        Kokkos::View<int*> tile_local_to_global,
+        bool strict_budget,
+        bool run_reverse,
+        bool scatter_energies,
+        bool scatter_polar_features,
+        bool inject_polar_seed,
+        bool include_forces,
+        bool include_stress,
+        double volume,
+        Kokkos::View<double*> global_energies,
+        Kokkos::View<double*> global_forces,
+        Kokkos::View<double*> global_stress,
+        const std::vector<Kokkos::View<Precision**, Kokkos::LayoutRight>>*
+            polar_global_features,
+        const Kokkos::View<const Precision**, Kokkos::LayoutRight>*
+            polar_global_seed,
+        std::size_t& stage_launches_out,
+        std::size_t& peak_workspace_bytes_out);
+    void mh1_tile_v4_execute_verlet_tile(
+        std::size_t tile_idx,
+        bool reuse_resident_compacted,
+        bool run_reverse,
+        bool scatter_energies,
+        bool scatter_polar_features,
+        bool inject_polar_seed,
+        bool include_forces,
+        bool include_stress,
+        double volume,
+        Kokkos::View<double*> global_energies,
+        Kokkos::View<double*> global_forces,
+        Kokkos::View<double*> global_stress,
+        const std::vector<Kokkos::View<Precision**, Kokkos::LayoutRight>>*
+            polar_global_features,
+        const Kokkos::View<const Precision**, Kokkos::LayoutRight>*
+            polar_global_seed,
+        std::size_t& active_edges_out,
         std::size_t& stage_launches_out,
         std::size_t& peak_workspace_bytes_out);
     std::string mh1_pipeline_walk() const;
@@ -1587,10 +1648,14 @@ private:
     bool mh1_tile_v4_plan_active_ = false;
     std::int64_t mh1_tile_v4_tile_atoms_request_ = 0;
     std::size_t mh1_tile_v4_memory_budget_bytes_ = 0;
+    double mh1_tile_v4_neighbor_skin_ = 0.0;
     bool mh1_tile_v4_workspace_owned_ = false;
     std::int64_t mh1_tile_v4_workspace_tile_atoms_ = 0;
     std::size_t mh1_tile_v4_workspace_budget_ = 0;
     std::string mh1_tile_v4_last_plan_id_;
+    std::string mh1_tile_v4_spatial_search_backend_ = "host";
+    std::uint64_t mh1_tile_v4_verlet_hits_ = 0;
+    std::uint64_t mh1_tile_v4_verlet_misses_ = 0;
     std::size_t mh1_tile_v4_last_system_atoms_ = 0;
     std::int64_t mh1_tile_v4_last_tile_atoms_ = 0;
     std::size_t mh1_tile_v4_last_tile_count_ = 0;

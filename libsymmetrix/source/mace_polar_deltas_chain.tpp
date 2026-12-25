@@ -4204,7 +4204,8 @@ PolarDeltaChainKokkosT<Precision>::reverse(
     const bool materialize_learned_adjoints,
     const bool use_resident_output_seeds,
     const bool use_reference_potential_adjoint,
-    const bool materialize_input_adjoints)
+    const bool materialize_input_adjoints,
+    const bool reuse_field_update_intermediates)
 {
     if (!ready_ || density_steps_.empty())
         throw std::invalid_argument(
@@ -4338,6 +4339,12 @@ PolarDeltaChainKokkosT<Precision>::reverse(
             throw std::invalid_argument(
                 "chunked polar delta chain reverse requires the same "
                 "node_feature_views supplied to forward.");
+        // Each field update, the readout, and the Fukui source map retain
+        // their own forward intermediates, but multi-chunk passes overwrite
+        // those buffers across chunks. Only an immediate single-chunk reverse
+        // can reuse them without replaying forward evaluations.
+        const bool reuse_chunk =
+            reuse_field_update_intermediates && chunk_nodes_ == nodes;
         const auto layer_chunk = [&](const int layer, const int begin,
                                      const int end)
             -> Kokkos::View<const Precision**, Kokkos::LayoutRight> {
@@ -4367,9 +4374,10 @@ PolarDeltaChainKokkosT<Precision>::reverse(
                 Kokkos::subview(density_steps_[0], global_range, Kokkos::ALL);
             const auto density_last_sub = Kokkos::subview(
                 density_steps_.back(), global_range, Kokkos::ALL);
-            local_electron_readout_.evaluate(
-                last_sub, pot_last_sub, density0_sub, density_last_sub,
-                Kokkos::subview(local_energy_, global_range, Kokkos::ALL));
+            if (!reuse_chunk)
+                local_electron_readout_.evaluate(
+                    last_sub, pot_last_sub, density0_sub, density_last_sub,
+                    Kokkos::subview(local_energy_, global_range, Kokkos::ALL));
             local_electron_readout_.reverse(
                 Kokkos::subview(energy_seed, global_range, Kokkos::ALL),
                 last_sub, pot_last_sub, density0_sub, density_last_sub,
@@ -4438,8 +4446,9 @@ PolarDeltaChainKokkosT<Precision>::reverse(
                     Kokkos::subview(previous, global_range, Kokkos::ALL);
                 auto update_out_sub =
                     Kokkos::subview(update_output_, local_range, Kokkos::ALL);
-                field_updates_[index - 1].evaluate(
-                    mixed_sub, pot_sub, attrs_sub, prev_sub, update_out_sub);
+                if (!reuse_chunk)
+                    field_updates_[index - 1].evaluate(
+                        mixed_sub, pot_sub, attrs_sub, prev_sub, update_out_sub);
 
                 auto working_sub =
                     Kokkos::subview(working, global_range, Kokkos::ALL);
@@ -4519,7 +4528,8 @@ PolarDeltaChainKokkosT<Precision>::reverse(
             const auto last_sub = layer_chunk(layers - 1, begin, end);
             auto fukui_sub =
                 Kokkos::subview(fukui_sources_, local_range, Kokkos::ALL);
-            fukui_source_map_.evaluate(last_sub, fukui_sub);
+            if (!reuse_chunk)
+                fukui_source_map_.evaluate(last_sub, fukui_sub);
             fukui_source_map_.reverse(
                 Kokkos::subview(initial_fukui_seed, global_range, Kokkos::ALL),
                 last_sub, layer_seed_chunk(layers - 1, begin, end), false);
@@ -4568,9 +4578,10 @@ PolarDeltaChainKokkosT<Precision>::reverse(
             working, source_seed, target_seed_device_);
         adjoint_normalize_fukui_device(fukui_raw_steps_[index], source_seed);
 
-        field_updates_[index - 1].evaluate(features_mixed_,
-            potential_features_steps_[index - 1], node_attrs_, previous,
-            update_output_);
+        if (!reuse_field_update_intermediates)
+            field_updates_[index - 1].evaluate(features_mixed_,
+                potential_features_steps_[index - 1], node_attrs_, previous,
+                update_output_);
         auto update_seed = update_seed_;
         Kokkos::parallel_for("polar chain pack update seed",
             Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(0, nodes),
@@ -4827,7 +4838,8 @@ typename PolarDeltaChainKokkosT<Precision>::ComposedReverseResult
 PolarDeltaChainKokkosT<Precision>::reverse_composed_energy(
     const Inputs& inputs, const State& state,
     const bool materialize_learned_adjoints,
-    const bool materialize_input_adjoints)
+    const bool materialize_input_adjoints,
+    const bool reuse_field_update_intermediates)
 {
     if (state.nodes != static_cast<std::size_t>(nodes_)
         || state.graphs != static_cast<std::size_t>(graphs_))
@@ -4962,7 +4974,8 @@ PolarDeltaChainKokkosT<Precision>::reverse_composed_energy(
             materialize_learned_adjoints,
             /*use_resident_output_seeds=*/true,
             /*use_reference_potential_adjoint=*/false,
-            materialize_input_adjoints);
+            materialize_input_adjoints,
+            reuse_field_update_intermediates);
         if (materialize_input_adjoints) {
             const auto host = Kokkos::create_mirror_view_and_copy(
                 Kokkos::HostSpace(), composed_stress_device_);
@@ -5052,7 +5065,8 @@ PolarDeltaChainKokkosT<Precision>::reverse_composed_energy(
             materialize_learned_adjoints,
             /*use_resident_output_seeds=*/true,
             /*use_reference_potential_adjoint=*/false,
-            materialize_input_adjoints);
+            materialize_input_adjoints,
+            reuse_field_update_intermediates);
         if (materialize_input_adjoints) {
             const auto host = Kokkos::create_mirror_view_and_copy(
                 Kokkos::HostSpace(), composed_stress_device_);
@@ -5211,7 +5225,8 @@ PolarDeltaChainKokkosT<Precision>::reverse_composed_energy(
         materialize_learned_adjoints,
         /*use_resident_output_seeds=*/true,
         /*use_reference_potential_adjoint=*/false,
-        materialize_input_adjoints);
+        materialize_input_adjoints,
+        reuse_field_update_intermediates);
 
     if (materialize_input_adjoints) {
         const auto host = Kokkos::create_mirror_view_and_copy(

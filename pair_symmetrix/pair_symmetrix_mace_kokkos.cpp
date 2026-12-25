@@ -2517,6 +2517,52 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::compute_no_domain_decomposi
   // The retained-geometry route needs the reference vectors once per topology
   // rebuild and never again; a stable topology skips the kernel entirely.
   if (!positions_route || rebuild_topology) {
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
+  if (stable_execution && num_nodes > 0) {
+    // Warp-per-atom (4 atoms/block, 32 lanes/atom) builder when every
+    // candidate neighbor is retained unconditionally under stable_execution.
+    using EdgeTeamPolicy = Kokkos::TeamPolicy<DeviceType>;
+    using EdgeTeamMember = typename EdgeTeamPolicy::member_type;
+    const int num_teams = (num_nodes + 3) / 4;
+    Kokkos::parallel_for(edge_kernel_label,
+      EdgeTeamPolicy(num_teams, 128),
+      KOKKOS_LAMBDA (const EdgeTeamMember& team) {
+        const int tid = team.team_rank();
+        const int ii = team.league_rank() * 4 + (tid >> 5);
+        const int lane = tid & 31;
+        if (ii >= num_nodes)
+          return;
+        const int i = d_ilist(ii);
+        const double x_i = x(i,0);
+        const double y_i = x(i,1);
+        const double z_i = x(i,2);
+        const int jnum = d_numneigh(i);
+        const int base = first_neigh(ii);
+        for (int jj = lane; jj < jnum; jj += 32) {
+          const int ij = base + jj;
+          const int j = (d_neighbors(i,jj) & NEIGHMASK);
+          const double dx = x(j,0) - x_i;
+          const double dy = x(j,1) - y_i;
+          const double dz = x(j,2) - z_i;
+          const double r_squared = dx*dx + dy*dy + dz*dz;
+          const double distance = std::sqrt(r_squared);
+          const double scale =
+            !positions_route && distance >= r_cut
+            ? r_cut/distance : 1.0;
+          if (rebuild_topology) {
+            const int j_local = AtomKokkos::map_kokkos<DeviceType>(
+              tag(j),map_style,k_map_array,k_map_hash);
+            neigh_indices(ij) = node_of_atom(j_local);
+            neigh_types(ij) = mace_types(type(j)-1);
+          }
+          xyz(3*ij) = scale*dx;
+          xyz(3*ij+1) = scale*dy;
+          xyz(3*ij+2) = scale*dz;
+          r(ij) = scale*distance;
+        }
+    });
+  } else
+#endif
   Kokkos::parallel_for(edge_kernel_label,
     num_nodes,
     KOKKOS_LAMBDA (const int ii) {
