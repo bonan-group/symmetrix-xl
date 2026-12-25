@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import copy
 import json
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -278,3 +279,72 @@ def test_steps_reuse_each_structures_neighbor_list(polar_model_path):
     for _ in range(3):
         trainer.step(structures)
     assert trainer._batch.joined_graph_prepare_count == 1
+
+
+def test_references_are_read_from_attached_calculators(polar_model_path):
+    from ase.calculators.singlepoint import SinglePointCalculator
+
+    from symmetrix.mace_polar_training import MacePolarTrainer
+
+    labelled = _labelled(polar_model_path, 2)
+    attached = []
+    for atoms in labelled:
+        other = atoms.copy()
+        energy = other.info.pop("REF_energy")
+        forces = other.arrays.pop("REF_forces")
+        other.calc = SinglePointCalculator(other, energy=energy, forces=forces)
+        attached.append(other)
+    trainer = MacePolarTrainer(polar_model_path)
+    assert trainer.loss(attached) == trainer.loss(labelled)
+    assert all(atoms.calc is not None for atoms in attached)
+
+
+def test_one_structure_gives_the_loss_gradient(polar_model_path):
+    from symmetrix.mace_polar_training import MacePolarTrainer
+
+    trainer = MacePolarTrainer(polar_model_path)
+    atoms = _labelled(polar_model_path, 2)[0]
+    losses, gradient = trainer.loss_and_gradient([atoms])
+    # Both terms average over the batch, so a repeated structure changes neither.
+    pair_losses, pair_gradient = trainer.loss_and_gradient([atoms, atoms.copy()])
+    assert losses["loss"] == pytest.approx(pair_losses["loss"], rel=1e-9)
+    np.testing.assert_allclose(gradient, pair_gradient, rtol=1e-6, atol=1e-10)
+    trainer.step([atoms])
+    with pytest.raises(ValueError, match="at least one structure"):
+        trainer.step([])
+
+
+def test_new_parameters_invalidate_cached_results(polar_model_path):
+    from symmetrix.mace_polar_training import MacePolarTrainer
+
+    trainer = MacePolarTrainer(polar_model_path)
+    atoms = _structures()["periodic"]
+    atoms.calc = trainer.calculator
+    before = atoms.get_potential_energy()
+    trainer.set_parameters(trainer.parameters * 1.1)
+    after = atoms.get_potential_energy()
+    assert after != before
+    fresh = atoms.copy()
+    fresh.calc = trainer.calculator
+    assert fresh.get_potential_energy() == pytest.approx(after, abs=1e-10)
+
+
+def test_save_model_after_checkpoint_conversion(
+    polar_model_path, tmp_path, monkeypatch
+):
+    from symmetrix import extract_mace_data as extraction
+    from symmetrix.mace_polar_training import MacePolarTrainer
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    data = json.loads(Path(polar_model_path).read_text())
+    monkeypatch.setattr(extraction, "extract_mace_data", lambda *_, **__: data)
+    monkeypatch.setattr(Symmetrix, "_raise_if_macefield_checkpoint", lambda *_: None)
+    checkpoint = tmp_path / "polar.model"
+    checkpoint.write_bytes(b"PK\x03\x04 not a JSON model")
+    trainer = MacePolarTrainer(checkpoint)
+    path = tmp_path / "trained.json"
+    trainer.save_model(path)
+    atoms = _structures()["periodic"]
+    assert _energy(str(path), atoms) == pytest.approx(
+        _energy(str(polar_model_path), atoms), abs=1e-10
+    )

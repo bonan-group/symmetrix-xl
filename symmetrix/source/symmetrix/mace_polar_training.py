@@ -30,6 +30,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 import numpy as np
+from ase.calculators.calculator import all_changes
 
 from .batch import JoinedBatchEvaluator, Source
 from .calculator import _ATOMBATCH_SOURCE_KEY, Symmetrix
@@ -126,9 +127,15 @@ class MacePolarTrainer:
             raise ValueError("Parameter vector has the wrong shape.")
         self._parameters = parameters.copy()
         self.evaluator._set_local_electron_mlp_parameters(self._parameters)
+        # Results cached for the previous weights are stale.
+        self.calculator.reset()
 
     def _evaluate(self, structures, properties):
-        return self._batch.evaluate(structures, properties)
+        if len(structures) > 1:
+            return self._batch.evaluate(structures, properties)
+        # Joined batches need at least two structures.
+        self.calculator.calculate(structures[0], list(properties), all_changes)
+        return [dict(self.calculator.results)]
 
     def _source(self, atoms):
         entry = self._sources.get(id(atoms))
@@ -151,11 +158,10 @@ class MacePolarTrainer:
         and the gradient is ``None``.
         """
         want_gradient = gradient
+        if len(structures) == 0:
+            raise ValueError("Training needs at least one structure.")
 
-        sources = [self._source(atoms) for atoms in structures]
-        structures = [atoms.copy() for atoms in structures]
-        for atoms, source in zip(structures, sources):
-            atoms.info[_ATOMBATCH_SOURCE_KEY] = source
+        # Atoms.copy() drops an attached calculator and its stored results.
         references = [
             (
                 float(_reference(atoms, self.energy_key, "info")),
@@ -163,8 +169,10 @@ class MacePolarTrainer:
             )
             for atoms in structures
         ]
-        for atoms in structures:
-            atoms.calc = None
+        sources = [self._source(atoms) for atoms in structures]
+        structures = [atoms.copy() for atoms in structures]
+        for atoms, source in zip(structures, sources):
+            atoms.info[_ATOMBATCH_SOURCE_KEY] = source
         batch_size = len(structures)
         total_atoms = sum(len(atoms) for atoms in structures)
         gradient = np.zeros_like(self._parameters)
@@ -253,7 +261,10 @@ class MacePolarTrainer:
     def save_model(self, path: str | Path) -> None:
         """Write the model JSON with the trained MLP parameters."""
 
-        model = json.loads(self.model_file.read_text())
+        # A PyTorch checkpoint was converted to a JSON file by the calculator.
+        source = getattr(self.calculator, "_extracted_model_file", None)
+        source = source or self.model_file
+        model = json.loads(Path(source).read_text())
         trained = copy.deepcopy(model)
         layers = trained["polar"]["local_electron_energy"]["mlp"]["layers"]
         offset = 0
