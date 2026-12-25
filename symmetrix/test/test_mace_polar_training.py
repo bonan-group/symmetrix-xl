@@ -21,6 +21,9 @@ from test_mace_polar_frontend import (  # noqa: F401 (pytest fixtures)
     polar_models,
 )
 
+# The synthetic Polar models behind these fixtures are built with mace-torch.
+pytest.importorskip("mace")
+
 
 def _structures():
     rng = np.random.default_rng(7)
