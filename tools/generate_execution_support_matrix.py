@@ -588,7 +588,7 @@ BATCH_FAMILIES: tuple[BatchFamilyRow, ...] = (
         dtypes="`float32`, `float64`",
         qualified_backend="host CPU/OpenMP, CUDA `sm_120`",
         parity=(
-            "joined backbone + polar delta chain shared by compatible segments: "
+            "joined backbone + per-segment polar delta chain: "
             "`dE 9.7e-07 eV`, `dF 2.3e-06 eV/A`, `dS 4.2e-09`, "
             "`dmu 1.9e-06` (float32); `dE 9.1e-13 eV`, `dF 4.4e-15 eV/A`, "
             "`dS 4.3e-18`, `dmu 2.2e-16` (float64)"
@@ -1141,7 +1141,7 @@ def render_matrix(entries: Sequence | None = None) -> str:
             "family-mismatched properties (`polarization`, `dipole`, "
             "`latent_charges`); `MACE_Polar` evaluators without configured "
             "polar deltas or empty structures; mixed-axis PBC on `MACELES`; "
-            "a configured dispersion correction; a selected fixed-workspace "
+            "a selected fixed-workspace "
             "tiled plan (`use_tiled_execution=True`); a missing evaluator "
             "batch surface (the message names the missing surface); a "
             "non-polar structure carrying `atoms.info` keys `total_charge`, "
@@ -1343,7 +1343,9 @@ def render_matrix(entries: Sequence | None = None) -> str:
             "central-difference pair. Gradient accumulation and optimizer "
             "updates run in the evaluator's Kokkos execution space. "
             "Single-layer, residual-first, field, LES, MH-1 and Polar "
-            "training are unsupported."
+            "models are unsupported. `MacePolarTrainer` separately trains "
+            "the local-electron-energy MLP of `MACE_Polar` on energies and "
+            "forces."
         ),
         "",
         "## Staged parameter gradients",
