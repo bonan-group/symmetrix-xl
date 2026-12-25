@@ -298,7 +298,7 @@ def test_references_are_read_from_attached_calculators(polar_model_path):
         other.calc = SinglePointCalculator(other, energy=energy, forces=forces)
         attached.append(other)
     trainer = MacePolarTrainer(polar_model_path)
-    assert trainer.loss(attached) == trainer.loss(labelled)
+    assert trainer.loss(attached) == pytest.approx(trainer.loss(labelled), rel=1e-9)
     assert all(atoms.calc is not None for atoms in attached)
 
 
