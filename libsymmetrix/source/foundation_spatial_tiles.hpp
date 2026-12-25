@@ -154,6 +154,11 @@ struct SpatialCellList {
 std::uint64_t spatial_morton_encode_3d(
     std::uint32_t x, std::uint32_t y, std::uint32_t z) noexcept;
 
+// Compute the host worker-thread budget used by the spatial-tile builder,
+// bounded by hardware concurrency, Linux CPU affinity (sched_getaffinity),
+// OMP_NUM_THREADS, KOKKOS_NUM_THREADS, and the internal pool cap (8).
+std::size_t spatial_tile_host_worker_count() noexcept;
+
 // Build an O(N) spatial cell list into reusable storage `out`, supporting
 // non-periodic, mixed-PBC, and arbitrary triclinic / small periodic cells
 // (including periodic self-images). When `num_owned_atoms >= 0`, atoms
@@ -207,6 +212,13 @@ SpatialTilePartition partition_spatial_morton_tiles(
     const SpatialCellList& cell_list,
     std::int64_t tile_atoms);
 
+// Partition a periodic cell into balanced low-halo spatial regions by recursive
+// bisection along the longest lattice face normal height (handles skew cells).
+void partition_periodic_verlet_tiles_into(
+    const SpatialCellList& cell_list,
+    std::int64_t tile_atoms,
+    SpatialTilePartition& out);
+
 // Reusable scratch buffers for O(tile) halo discovery with zero O(N) per-tile
 // resets (monotonic stamp generation) and zero steady-state heap allocations.
 struct SpatialTileBuilderScratch {
@@ -236,11 +248,35 @@ struct SpatialTileBuilderScratch {
     std::size_t bytes() const noexcept;
 };
 
+// A batched search appends ordered edges directly to a tile or retains edges
+// on device while returning unique halo source IDs in `out.neigh_indices`.
+struct SpatialTileSearch {
+    virtual ~SpatialTileSearch() = default;
+    // When true, `append_shell` appends only unique halo candidate global IDs
+    // into `out.neigh_indices` and exact per-receiver counts into `degrees`,
+    // keeping full edge records resident in the search implementation.
+    virtual bool keeps_edges() const noexcept { return false; }
+    virtual void append_shell(
+        const SpatialCellList& cells,
+        std::span<const int> receivers,
+        std::vector<int>& degrees,
+        SpatialTileGraph& out) = 0;
+};
+
+// Verify a single shell's host edge records against the exact host oracle.
+void check_spatial_shell(
+    const SpatialCellList& cells,
+    std::span<const int> receivers,
+    std::span<const int> degrees,
+    std::size_t edge,
+    const SpatialTileGraph& tile);
+
 // Construct one self-contained T-shell halo tile subgraph (T = 1, 2, or 3).
 // When `record_shifts == true`, populates `out.edge_shifts` and
 // `out.edge_receivers` for exact on-device Verlet-skin geometry refresh.
 // When `allow_parallel == true`, uses the internal C++ worker pool for large
-// tiles while preserving bit-identical output order.
+// tiles while preserving bit-identical output order. When `search != nullptr`,
+// delegates per-shell neighbor discovery to `search`.
 void build_spatial_tile_graph(
     const SpatialCellList& cell_list,
     std::span<const int> owned_atoms,
@@ -248,7 +284,8 @@ void build_spatial_tile_graph(
     SpatialTileBuilderScratch& scratch,
     SpatialTileGraph& out,
     bool record_shifts = false,
-    bool allow_parallel = true);
+    bool allow_parallel = true,
+    SpatialTileSearch* search = nullptr);
 
 // Lazily expand a physical-atom tile subgraph `phys` into a virtual-node
 // alchemical tile subgraph `out` in O(tile) time and memory, preserving

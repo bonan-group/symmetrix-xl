@@ -227,6 +227,8 @@ NATIVE_UNPREFIXED = frozenset(
         "foundation_pipeline_runtime.hpp",
         "foundation_spatial_tiles.cpp",
         "foundation_spatial_tiles.hpp",
+        "foundation_spatial_tiles_device.cpp",
+        "foundation_spatial_tiles_device.hpp",
         "foundation_stage_access.hpp",
         "pipeline_state.cpp",
         "pipeline_state.hpp",

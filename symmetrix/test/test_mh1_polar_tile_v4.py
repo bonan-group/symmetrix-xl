@@ -1088,3 +1088,123 @@ def test_polar_untiled_chunks_delta_chain_past_2048_cap(tmp_path_factory, dtype)
             tol=large_n_tol,
             label=f"polar-S N=2268 {dtype} tile-v4 B=512 vs untiled {key}",
         )
+
+
+def test_mh1_tile_v4_multi_tile_verlet_cache_across_depths(mh1_model):
+    """Verify multi-tile Verlet cache (miss -> hit -> rebuild) and cascading
+    1L/2L/3L halo pruning against untiled staged MH1 on skewed periodic cells."""
+    backend = _require_staged_backend("MACE_Nonlinear")
+    is_gpu = backend in ("cuda", "hip")
+    model_path, depth, species = mh1_model
+    atoms0 = _make_skewed_periodic(species, repeats=2)
+    props = ["energy", "forces", "stress"]
+    tols = _parity_tolerances("float64")
+
+    untiled = symmetrix.Symmetrix(
+        str(model_path),
+        dtype="float64",
+        execution_pipeline="staged",
+        execution_staged={"tile_mode": "untiled"},
+    )
+    tiled = symmetrix.Symmetrix(
+        str(model_path),
+        dtype="float64",
+        neighbor_skin=0.5,
+        execution_pipeline="staged",
+        execution_staged={"tile_mode": "tile-v4", "tile_atoms": 8},
+    )
+
+    rng = np.random.default_rng(70 + depth)
+    # Step 0: initial build (miss); Step 1: small displacement < skin/2 (hit);
+    # Step 2: large displacement >= skin/2 (invalidation + rebuild).
+    step_disps = [
+        np.zeros((len(atoms0), 3), dtype=np.float64),
+        rng.uniform(-0.08, 0.08, size=(len(atoms0), 3)),
+        rng.uniform(-0.40, 0.40, size=(len(atoms0), 3)),
+    ]
+    for step_idx, disp in enumerate(step_disps):
+        atoms = atoms0.copy()
+        atoms.positions = atoms0.positions + disp
+        untiled.calculate(atoms, properties=props)
+        tiled.calculate(atoms, properties=props)
+        for key in props:
+            _assert_close(
+                tiled.results[key],
+                untiled.results[key],
+                tol=tols[key],
+                label=f"mh1-{depth}L verlet step {step_idx} {key}",
+            )
+        report = tiled.evaluator.mh1_tile_v4_report
+        if is_gpu:
+            assert report["spatial_search_backend"] == "device"
+            if step_idx == 0:
+                assert int(report["verlet_cache_misses"]) == 1
+                assert int(report["verlet_cache_hits"]) == 0
+            elif step_idx == 1:
+                assert int(report["verlet_cache_misses"]) == 1
+                assert int(report["verlet_cache_hits"]) == 1
+            else:
+                assert int(report["verlet_cache_misses"]) == 2
+                assert int(report["verlet_cache_hits"]) == 1
+
+
+def test_polar_tile_v4_multi_tile_verlet_cache_and_intermediate_reuse(polar_model):
+    """Verify Polar S/M/L multi-tile Verlet cache across Pass 1 + Pass 2 and
+    single-chunk field-update/readout intermediate reuse against untiled PME."""
+    backend = _require_staged_backend("MACE_Polar")
+    is_gpu = backend in ("cuda", "hip")
+    model_path, depth, variant, species = polar_model
+    atoms0 = _make_skewed_periodic(species, repeats=2)
+    props = ["energy", "forces", "stress", "dipole"]
+    tols = _parity_tolerances("float64")
+    pme_common = dict(
+        dtype="float64",
+        polar_electrostatics="pme",
+        polar_pme_mesh=(16, 16, 16),
+        polar_pme_order=6,
+    )
+
+    untiled = symmetrix.Symmetrix(
+        str(model_path),
+        execution_pipeline="staged",
+        execution_staged={"tile_mode": "untiled"},
+        **pme_common,
+    )
+    tiled = symmetrix.Symmetrix(
+        str(model_path),
+        neighbor_skin=0.5,
+        execution_pipeline="staged",
+        execution_staged={"tile_mode": "tile-v4", "tile_atoms": 8},
+        **pme_common,
+    )
+
+    rng = np.random.default_rng(170 + depth)
+    step_disps = [
+        np.zeros((len(atoms0), 3), dtype=np.float64),
+        rng.uniform(-0.08, 0.08, size=(len(atoms0), 3)),
+        rng.uniform(-0.40, 0.40, size=(len(atoms0), 3)),
+    ]
+    for step_idx, disp in enumerate(step_disps):
+        atoms = atoms0.copy()
+        atoms.positions = atoms0.positions + disp
+        untiled.calculate(atoms, properties=props)
+        tiled.calculate(atoms, properties=props)
+        for key in props:
+            _assert_close(
+                tiled.results[key],
+                untiled.results[key],
+                tol=tols[key],
+                label=f"polar-{variant} verlet step {step_idx} {key}",
+            )
+        report = tiled.evaluator.mh1_tile_v4_report
+        if is_gpu:
+            assert report["spatial_search_backend"] == "device"
+            if step_idx == 0:
+                assert int(report["verlet_cache_misses"]) == 1
+                assert int(report["verlet_cache_hits"]) == 0
+            elif step_idx == 1:
+                assert int(report["verlet_cache_misses"]) == 1
+                assert int(report["verlet_cache_hits"]) == 1
+            else:
+                assert int(report["verlet_cache_misses"]) == 2
+                assert int(report["verlet_cache_hits"]) == 1

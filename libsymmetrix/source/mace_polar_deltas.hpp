@@ -969,7 +969,8 @@ public:
         bool materialize_learned_adjoints = true,
         bool use_resident_output_seeds = false,
         bool use_reference_potential_adjoint = false,
-        bool materialize_input_adjoints = true);
+        bool materialize_input_adjoints = true,
+        bool reuse_field_update_intermediates = false);
 
     // Production reverse of the complete polar energy contribution.  The
     // energy, correction, dipole, and chain adjoints are scheduled here so
@@ -979,7 +980,8 @@ public:
     ComposedReverseResult reverse_composed_energy(
         const Inputs& inputs, const State& state,
         bool materialize_learned_adjoints = true,
-        bool materialize_input_adjoints = true);
+        bool materialize_input_adjoints = true,
+        bool reuse_field_update_intermediates = false);
 
     // The production reverse keeps this flat per-layer seed in the kernel
     // space.  Its owner can adopt it directly on the backbone reverse; only
