@@ -931,6 +931,13 @@ class _JoinedBatch:
     # -- evaluation ------------------------------------------------------
 
     def evaluate_joined(self, structures, properties, arm):
+        """Evaluate one joined batch, including the calculator's corrections."""
+
+        structures = list(structures)
+        results = self._evaluate_joined_model(structures, properties, arm)
+        return _add_corrections(self.calculator, structures, results, properties)
+
+    def _evaluate_joined_model(self, structures, properties, arm):
         if self.calculator.alchemical is not None:
             # Also callable directly, without evaluate()'s admission.
             if arm != _admit_route(self.calculator):
@@ -2042,12 +2049,7 @@ class JoinedBatchEvaluator(_JoinedBatch):
             results[index] = self._single(structures[index], properties)
         if joined:
             joined_structures = [structures[index] for index in joined]
-            joined_results = _add_corrections(
-                self.calculator,
-                joined_structures,
-                self.evaluate_joined(joined_structures, properties, arm),
-                properties,
-            )
+            joined_results = self.evaluate_joined(joined_structures, properties, arm)
             for index, result in zip(joined, joined_results):
                 results[index] = result
         return results
@@ -2104,7 +2106,6 @@ def evaluate_batch(calculator, structures, properties=("energy", "forces")):
     arm = _admit_route(calculator)
     if calculator.alchemical is None:
         _admit_structures(calculator, arm, structures, properties)
-    results = _JoinedBatch(calculator, neighbor_cache_size=0).evaluate_joined(
+    return _JoinedBatch(calculator, neighbor_cache_size=0).evaluate_joined(
         structures, properties, arm
     )
-    return _add_corrections(calculator, structures, results, properties)

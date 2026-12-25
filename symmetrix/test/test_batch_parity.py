@@ -945,6 +945,16 @@ def test_mace_polar_batch_adds_d3_as_single_structures_do(polar_batch_model_path
         assert abs(result["energy"] - model["energy"]) > 1e-6
         np.testing.assert_array_equal(result["dipole"], model["dipole"])
 
+    # Drivers that admit a group once call evaluate_joined directly.
+    evaluator = JoinedBatchEvaluator(make_calc(corrections=[D3Correction()]))
+    direct = evaluator.evaluate_joined(structures, props, "polar")
+    for result, expected in zip(direct, corrected, strict=True):
+        for key in props:
+            scale = max(1.0, float(np.max(np.abs(expected[key]))))
+            np.testing.assert_allclose(
+                result[key], expected[key], rtol=0.0, atol=1e-12 * scale, err_msg=key
+            )
+
 
 def test_corrected_batch_drops_unrequested_uncorrected_fields():
     from types import SimpleNamespace
