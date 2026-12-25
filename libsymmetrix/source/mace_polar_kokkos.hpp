@@ -874,7 +874,8 @@ MacePolarKokkosT<Precision>::evaluate_prepared_device(
                 const auto reverse_result=chain.reverse_composed_energy(
                     inputs,composed.state,
                     /*materialize_learned_adjoints=*/false,
-                    /*materialize_input_adjoints=*/false);
+                    /*materialize_input_adjoints=*/false,
+                    /*reuse_field_update_intermediates=*/true);
                 (void)reverse_result;
                 Kokkos::View<const Precision**,Kokkos::LayoutRight> flat_seed=
                     chain.node_feature_seed();
@@ -1183,7 +1184,8 @@ MacePolarKokkosT<Precision>::evaluate_tile_v4(
                 (void)chain.reverse_composed_energy(
                     inputs,composed.state,
                     /*materialize_learned_adjoints=*/false,
-                    /*materialize_input_adjoints=*/false);
+                    /*materialize_input_adjoints=*/false,
+                    /*reuse_field_update_intermediates=*/true);
                 ++whole_model_reverse_count_;
                 run_pass2=true;
                 return chain.node_feature_seed();
@@ -1498,7 +1500,8 @@ MacePolarKokkosT<Precision>::evaluate_prepared_batch(
                     const auto reverse_result=chain.reverse_composed_energy(
                         inputs,composed.state,
                         /*materialize_learned_adjoints=*/false,
-                        /*materialize_input_adjoints=*/false);
+                        /*materialize_input_adjoints=*/false,
+                        /*reuse_field_update_intermediates=*/true);
                     (void)reverse_result;
                     const auto seg_seed=chain.node_feature_seed();
                     if(batch_seed.extent(0)==0) {

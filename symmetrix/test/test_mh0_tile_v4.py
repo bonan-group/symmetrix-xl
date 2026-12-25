@@ -1482,10 +1482,13 @@ def test_tile_v4_host_worker_count_respects_cpu_affinity():
         env.pop("KOKKOS_NUM_THREADS", None)
         if extra_env:
             env.update(extra_env)
+        # Set affinity after loading the native extension (and any BLAS library
+        # constructors such as Debian/Ubuntu libopenblas-pthread that pin the
+        # main thread during dlopen) and before the lazy host pool initializes.
         code = (
             "import os\n"
-            f"os.sched_setaffinity(0, set({cpus!r}))\n"
             "from symmetrix import symmetrix as native\n"
+            f"os.sched_setaffinity(0, set({cpus!r}))\n"
             "print(native._spatial_tile_host_worker_count())\n"
         )
         res = subprocess.run(
