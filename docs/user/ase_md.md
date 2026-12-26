@@ -192,11 +192,30 @@ For anisotropic cell fluctuations, ASE's `MelchionnaNPT` (from
 explicit `mask` and `pfactor`; note that those integrators require the cell to
 be in upper-triangular form.
 
-## Large cells on one GPU (`tile-v4` spatial-tile streaming)
+## Large cells on one GPU (`tile-v3` and `tile-v4`)
 
-When a large periodic cell exceeds untiled device memory in ASE, enable
-memory-bounded spatial-tile streaming (`tile_mode="tile-v4"`) alongside
-`execution_pipeline="staged"`:
+When a standard MACE (MH-0) periodic cell **just exceeds untiled GPU memory**
+(for example ~0.5M–3.6M SrTiO₃ atoms on a 32 GB GPU), enable staged row tiling
+(`tile-v3`) first via `use_tiled_execution=True`:
+
+```python
+calc = Symmetrix(
+    "model.json",
+    dtype="float32",
+    execution_pipeline="staged",
+    neighbor_skin=0.5,
+    use_tiled_execution=True,   # staged tile-v3 (foundation-pipeline-v3-tiled)
+)
+```
+
+`tile-v3` keeps graph-wide `h1`/`h1_adj` without 2-hop halo recomputation,
+giving substantially higher throughput than `tile-v4` (for example ~0.70 vs.
+~1.1–1.4 µs/atom on RTX 5090 for MACE-OMAT-0 medium) as long as the cell fits
+within ~7.2 KB/atom.
+
+When a cell exceeds `tile-v3` memory—or for `MACE_Nonlinear`, `MACE_Polar`,
+`MACEField`, or `MACELES`—enable memory-bounded spatial-tile streaming
+(`tile_mode="tile-v4"`) alongside `execution_pipeline="staged"`:
 
 ```python
 calc = Symmetrix(

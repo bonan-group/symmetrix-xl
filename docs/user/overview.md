@@ -93,17 +93,24 @@ on one NVIDIA GeForce RTX 5090 (32 GB, driver 610.43.02, CUDA 13.3):
 | Symmetrix-XL whole-module untiled (paper) | 1,250,235 | 486,680 | Paper LAMMPS `direct` streaming (`skin=0.5`) |
 | Symmetrix-XL staged untiled (`v2`) | — | 425,920 (LAMMPS) / 476,100 (ASE) | `d5bead55`, `foundation-pipeline-v2-active-csr` (`44³` / `46×46×45`, `skin=0.5`) |
 | Symmetrix-XL whole-module tiled (paper) | 11,240,455 | 4,152,920 | Paper LAMMPS `use_tiled_execution yes` (`skin=0.5`) |
+| **Symmetrix-XL staged `tile-v3`** | — | **1,945,085 (LAMMPS)** / **3,645,000 (ASE)** | `d5bead55`, `use_tiled_execution` (`73³` / `90³`, `skin=0.5`); warm ASE E/F/S `0.698 µs/atom` (1.43M atoms/s) at 3.65M |
 | **Symmetrix-XL staged `tile-v4` (`skin=0.5`)** | — | **31,658,125 (LAMMPS)** / **5,306,040 (ASE)** | `d5bead55`, `tile_atoms 8192`; LAMMPS `185³` passed in 47.3 s and OOMed at `190³` (34.30M, dominated by LAMMPS neighbor storage); ASE `102³` caches all-tile Verlet edges in VRAM |
 | **Symmetrix-XL staged `tile-v4` (`skin=0.0` streaming)** | — | **250,536,240** (native Python API) | `d5bead55`, `369×369×368`, `tile_atoms 8192`, 275.0 s (`1.098 µs/atom`), 30.1 GiB VRAM (1.08 GB tile workspace), 61.8 GiB host RAM HWM |
 
-Tiled streaming (`tile-v4` and `use_tiled_execution`) is an explicitly enabled
-capacity mode; untiled streaming remains the default. These extreme single-GPU
-probes demonstrate memory capacity rather than practical single-GPU MD
-workloads: at ~1.1–1.5 µs/atom, tens to hundreds of millions of atoms on one
-GPU take tens of seconds to several minutes per step, so multi-GPU MPI LAMMPS
-({doc}`lammps_md`) is the practical route for large-scale production MD. On 64
-A800 GPUs, whole-module tiled streaming weak-scaled to 703.04 million atoms at
-93.81% efficiency.
+Tiled streaming (`tile-v3`, `tile-v4`, and whole-module `use_tiled_execution`)
+is an explicitly enabled capacity mode; untiled streaming remains the default.
+When a standard MACE (MH-0) simulation just exceeds untiled GPU memory,
+**start with staged `tile-v3` (`use_tiled_execution=True` / `use_tiled_execution yes`)**
+for substantially higher throughput (`0.698 µs/atom` vs. `~1.1–1.4 µs/atom`
+for `tile-v4`) while staying within ~2–3.6M atoms on 32 GB; use **`tile-v4`**
+above that ceiling, for other families (`MH-1`, `MACE_Polar`, `MACEField`,
+`MACELES`), or for zero-`H1`-exchange multi-GPU MPI LAMMPS. The extreme
+single-GPU `tile-v4` probes demonstrate memory capacity rather than practical
+single-GPU MD workloads: at ~1.1–1.5 µs/atom, tens to hundreds of millions of
+atoms on one GPU take tens of seconds to several minutes per step, so multi-GPU
+MPI LAMMPS ({doc}`lammps_md`) is the practical route for large-scale production
+MD. On 64 A800 GPUs, whole-module tiled streaming weak-scaled to 703.04 million
+atoms at 93.81% efficiency.
 
 ## Backend Support Levels
 
