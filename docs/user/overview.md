@@ -82,21 +82,36 @@ In summary:
 
 ## Demonstrated Scale
 
-The paper's FP32 single-GPU LAMMPS capacity benchmark uses the MACE-OMAT-0
-medium checkpoint on cubic SrTiO₃, with a 6.0 Å model cutoff and a 0.5 Å
-neighbor-list skin:
+Single-GPU capacity probes on cubic SrTiO₃ using MACE-OMAT-0 medium (FP32,
+6.0 Å model cutoff, 0.5 Å neighbor-list skin). Paper baselines use
+whole-module LAMMPS execution; current `main` (`d5bead55`) rows were measured
+on one NVIDIA GeForce RTX 5090 (32 GB, driver 610.43.02, CUDA 13.3):
 
-| Execution | A100 80 GB atoms | RTX 5090 32 GB atoms |
-|---|---:|---:|
-| ML-IAP + cuEquivariance | 24,565 | 8,640 |
-| Symmetrix-XL standard streaming | 1,250,235 | 486,680 |
-| Symmetrix-XL tiled streaming | 11,240,455 | 4,152,920 |
+| Execution | A100 80 GB atoms | RTX 5090 32 GB atoms | Notes |
+|---|---:|---:|---|
+| ML-IAP + cuEquivariance (paper) | 24,565 | 8,640 | Paper baseline |
+| Symmetrix-XL whole-module untiled (paper) | 1,250,235 | 486,680 | Paper LAMMPS `direct` streaming |
+| Symmetrix-XL staged untiled (`v2`) | — | 425,920 (LAMMPS) / 476,100 (ASE) | `d5bead55`, `foundation-pipeline-v2-active-csr` (`44³` / `46×46×45`) |
+| Symmetrix-XL whole-module tiled (paper) | 11,240,455 | 4,152,920 | Paper LAMMPS `use_tiled_execution yes` |
+| **Symmetrix-XL staged `tile-v4`** | — | **≥ 31,658,125 (LAMMPS)** / **5,306,040 (ASE Verlet cache)** | `d5bead55`, `tile_mode tile-v4` (`tile_atoms 8192`); `185³` LAMMPS probe completed in 47.3 s without VRAM OOM (ASE `skin=0.0` uses 2.4 GiB at 5.0M atoms) |
 
-Tiled streaming is an explicitly enabled capacity mode; standard streaming
-remains the default. These are capacity-boundary probes under the stated
-protocol, not general capacity guarantees or sustained 20-step MD results. On
-64 A800 GPUs, tiled streaming weak-scaled to 703.04 million atoms at 93.81%
-efficiency.
+Tiled streaming (`tile-v4` and `use_tiled_execution`) is an explicitly enabled
+capacity mode; untiled streaming remains the default. These are
+capacity-boundary probes under the stated protocol, not general capacity
+guarantees or sustained 20-step MD results. On 64 A800 GPUs, whole-module
+tiled streaming weak-scaled to 703.04 million atoms at 93.81% efficiency.
+
+## Backend Support Levels
+
+| Backend / platform | Support level | Distribution | Scope |
+|---|---|---|---|
+| **Linux x86-64 CPU (OpenMP)** | **Qualified** | PyPI wheels (`x86-64-v3`) & source builds | All 5 families, `tile-v4`, D2/D3/FourierD3 (FFTW), TorchSim/AtomBatch, LAMMPS + MPI |
+| **NVIDIA CUDA (`sm_80`, `sm_120`, other `sm_<arch>`)** | **Qualified** (`sm_80`, `sm_120` reference) | Architecture wheels & source builds | All 5 families, `tile-v4` device spatial search & Verlet cache, D2/D3/FourierD3 (cuFFT), TorchSim native DLPack GPU bridge, AtomBatch, multi-GPU MPI LAMMPS (NCCL / GPU-aware MPI / Polar distributed PME) |
+| **AMD ROCm / HIP (`gfx1151`)** | **Source-build qualified** | Source builds only | MH-0 (`MACE`, `MACEField`, `MACELES`), staged MH-1 (legacy L0), single-device Polar S/M/L + `hipFFT` PME, `tile-v4`, FourierD3 (`hipFFT`), single-GPU LAMMPS |
+| **Apple Silicon (Metal)** | **Qualified (narrow scope)** | Source builds on macOS | Whole-module FP32 two-layer standard `MACE` in ASE only |
+
+See {doc}`/reference/execution_support_matrix` for exact per-family and
+per-precision contracts.
 
 ## Demonstrated Speed
 
