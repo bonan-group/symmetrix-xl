@@ -38,18 +38,24 @@ available for custom targets and backend development.
   shared neutral backbone engine with its own native electrostatic transaction.
   One solver-neutral JSON evaluates non-periodic systems in real space and
   periodic systems with direct reciprocal electrostatics. Fully periodic
-  systems can use PME with FFTW on OpenMP or cuFFT on CUDA. The ASE
-  calculator and the `symmetrix/mace/polar/kk` LAMMPS style share the native
-  evaluator. For multiple MPI ranks, select PME explicitly in {doc}`lammps`.
+  systems can use PME with FFTW on OpenMP, cuFFT on CUDA, or hipFFT on HIP
+  (`gfx1151` source builds). The ASE calculator and the
+  `symmetrix/mace/polar/kk` LAMMPS style share the native evaluator. For
+  multiple MPI ranks, select explicit PME on OpenMP or CUDA in {doc}`lammps_md`.
 - **MACELES**: combines the two-interaction MACE backbone and fitted scalar
   monopole LES stage in one model, publishing `les_energy`, `mace_les_energy`,
-  and `latent_charges` alongside energy, forces, and stress.
+  and `latent_charges` alongside energy, forces, and stress, with automatic
+  periodic PME switchover (`les_electrostatics="auto"`) when an FFT provider is
+  compiled in.
 - **Native additive corrections**: `D2Correction`, `D3Correction`, and
   reciprocal `FourierD3Correction` run natively alongside ASE calculators (and
   native two-body `dispersion d3` is also available in `pair_symmetrix`).
-- **Batched evaluation**: `Symmetrix.evaluate_batch` and
-  `JoinedBatchEvaluator` evaluate multiple independent structures across all
-  five model families on admitted whole-module and staged routes.
+- **Batched evaluation, small-cell MD, and high-throughput relaxation**:
+  `Symmetrix.evaluate_batch`, `JoinedBatchEvaluator`, `SimulationBatch`, and
+  `symmetrix.torchsim` (`TorchSimModel` and in-flight `relax`) drive multiple
+  independent structures across all five model families on admitted
+  whole-module and staged routes, alongside AtomBatch integration (see
+  {doc}`batch_md` and {doc}`batch_relaxation`).
 
 ### Model and backend coverage
 
