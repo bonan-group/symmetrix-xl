@@ -392,7 +392,7 @@ before splitting the results back per structure:
   contract). `native_atoms` optionally routes structures at or above that atom
   count through `calculator.calculate()`.
 
-Each returned dict carries `energy` (the FP64 sum of that structure's node
+Without corrections, each returned dict carries `energy` (the FP64 sum of that structure's node
 energies, plus the polar long-range energy for `MACE_Polar`), `free_energy`
 (the same float), `energies` (per-atom, shape `(n,)`, for non-polar families),
 and `forces` (shape `(n, 3)`); `stress` (ASE Voigt 6) is present only when
@@ -452,9 +452,14 @@ Admitted routes are:
 source-keyed trajectories while leaving ordinary single-structure calculations
 at `neighbor_skin`; an explicit value must be at least `neighbor_skin`.
 
-Corrections configured with `corrections=`, such as `D3Correction`, are added to
-each structure's joined result as `calculate()` adds them. They are evaluated
-one structure at a time.
+With `corrections=`, the calculator evaluates corrections such as `D3Correction`
+one structure at a time. Both routes return the same additive fields for the
+same request, regardless of `native_atoms`. The default request returns
+`energy`, `free_energy` (equal to the corrected energy), and `forces`.
+An energy-only request returns both energy fields. A forces-only request
+returns just `forces`. Request `stress` to include corrected stress. Family-specific
+outputs follow the same rules as without corrections. The batch API omits
+per-atom `energies` because it only applies the energy correction to the total.
 
 Every other route refuses by name with a `ValueError`: the staged MH-1
 Python reference walk or an explicit Kokkos neighbor request on staged MH-1,

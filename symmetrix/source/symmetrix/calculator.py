@@ -9318,20 +9318,22 @@ class Symmetrix(Calculator):
         """Evaluate ``structures`` as one joined batch and split the results.
 
         Returns a ``list`` of ``dict``, one per input structure in input order.
-        Each dict carries ``energy``, ``free_energy``, ``energies`` and
-        ``forces``; ``stress`` (ASE Voigt 6) is present only when requested,
+        Each dict carries ``energy``, ``free_energy``, ``energies`` (except for
+        MACE_Polar) and ``forces``; ``stress`` (ASE Voigt 6) is present only
+        when requested,
         and family-specific outputs (``polarization`` / ``node_energy`` for
         ``MACEField``, ``les_energy`` / ``mace_les_energy`` / ``latent_charges``
         for ``MACELES``, and ``dipole`` for ``MACE_Polar``) are published for
         those families. Caller ``Atoms`` are never mutated and never retain
-        batch state.
+        batch state. With corrections, only requested additive fields are
+        returned, with ``free_energy`` alongside ``energy``.
 
         Serves whole-module direct and staged routes across MH-0 ``MACE``,
         MH-1 ``MACE_Nonlinear`` (untiled staged ``mh1-bundle`` on host and
         CUDA ``sm_120``), ``MACEField``, ``MACELES``, and ``MACE_Polar``
         (joined backbone with per-segment polar delta chain, including
         per-structure charge, spin, fermi level, and electric field).
-        Alchemical models, dispersion corrections, fixed-workspace tiled plans,
+        Fixed-workspace tiled plans,
         ``polarizability`` / ``becs`` requests, and incompatible multi-graph
         configurations refuse by name.
         """

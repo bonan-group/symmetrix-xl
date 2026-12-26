@@ -751,6 +751,39 @@ def test_joined_batch_native_atoms_routes_large_structures(
         np.testing.assert_allclose(result["stress"], expected["stress"], atol=1e-5)
 
 
+@pytest.mark.parametrize("pipeline", ["whole-module", "staged"])
+@pytest.mark.parametrize(
+    "properties, expected_keys",
+    [
+        (("energy",), {"energy", "free_energy"}),
+        (("forces",), {"forces"}),
+        (("energy", "forces"), {"energy", "free_energy", "forces"}),
+        (("energy", "forces", "stress"), {"energy", "free_energy", "forces", "stress"}),
+    ],
+)
+def test_corrected_batch_keys_match_across_native_atoms_cutoff(
+    foundation_model_path, pipeline, properties, expected_keys
+):
+    from symmetrix.corrections import D3Correction
+
+    structures = _water_structures(3, seed=23)
+    calculator = Symmetrix(
+        str(foundation_model_path),
+        dtype="float32",
+        execution_pipeline=pipeline,
+        corrections=[D3Correction()],
+    )
+    batcher = JoinedBatchEvaluator(calculator, native_atoms=5)
+    results = batcher.evaluate(structures, properties)
+    for result, atoms in zip(results, structures, strict=True):
+        assert result.keys() == expected_keys
+        if "energy" in properties:
+            assert result["free_energy"] == result["energy"]
+        expected = _reference_results(calculator, atoms, properties)
+        for key in properties:
+            np.testing.assert_allclose(result[key], expected[key], atol=1e-4)
+
+
 def test_ase_neighbor_list_warns_on_evaluator_construction(
     foundation_model_path, monkeypatch
 ):

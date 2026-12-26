@@ -1983,7 +1983,9 @@ class JoinedBatchEvaluator(_JoinedBatch):
     plus ``stress`` (ASE Voigt order, normalized by the calculator's own stress
     volume) when requested, ``polarization`` and ``node_energy`` for
     ``MACEField``, ``les_energy``/``mace_les_energy``/``latent_charges`` for
-    ``MACELES``, and ``dipole`` for ``MACE_Polar``.
+    ``MACELES``, and ``dipole`` for ``MACE_Polar``. With corrections, only
+    requested additive fields are returned, with ``free_energy`` alongside
+    ``energy``, regardless of the ``native_atoms`` cutoff.
 
     A structure carrying ``Atoms.info[SOURCE_KEY]`` (a :class:`Source`) keeps
     one neighbor cache per trajectory, so the joined candidate topology is
@@ -2062,7 +2064,7 @@ class JoinedBatchEvaluator(_JoinedBatch):
         is_polar = getattr(calculator, "_family_frontend_adapter", None) is not None
         is_les = bool(getattr(calculator, "_is_mace_les", False))
         is_field = bool(calculator._has_native_field_coupling())
-        keys = ["energy", "free_energy"]
+        keys = ["energy"]
         if not is_polar:
             keys.append("energies")
         keys.append("forces")
@@ -2077,13 +2079,18 @@ class JoinedBatchEvaluator(_JoinedBatch):
             keys.extend(("les_energy", "mace_les_energy", "latent_charges"))
         if is_polar and "dipole" in properties:
             keys.append("dipole")
-        return {
+        result = {
             key: float(calculator.results[key])
-            if key in ("energy", "free_energy", "les_energy", "mace_les_energy")
+            if key in ("energy", "les_energy", "mace_les_energy")
             else np.array(calculator.results[key], copy=True)
             for key in keys
             if key in calculator.results
         }
+        # calculate() filters unrequested fields after corrections. The batch
+        # API always pairs free_energy with the final, corrected energy.
+        if "energy" in result:
+            result["free_energy"] = result["energy"]
+        return result
 
 
 def evaluate_batch(calculator, structures, properties=("energy", "forces")):
@@ -2094,8 +2101,9 @@ def evaluate_batch(calculator, structures, properties=("energy", "forces")):
     ``forces``, plus ``stress`` (ASE Voigt 6) when requested and family-specific
     outputs (``polarization``/``node_energy`` for ``MACEField``,
     ``les_energy``/``mace_les_energy``/``latent_charges`` for ``MACELES``,
-    ``dipole`` for ``MACE_Polar``). Caller ``Atoms`` are never mutated and
-    never retain batch state.
+    ``dipole`` for ``MACE_Polar``). With corrections, only requested additive
+    fields are returned, with ``free_energy`` alongside ``energy``.
+    Caller ``Atoms`` are never mutated and never retain batch state.
     """
 
     properties = _normalize_properties(properties, calculator)
