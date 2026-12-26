@@ -936,5 +936,210 @@ void AffineMLPKokkosT<Precision>::reverse_from_tape_impl(
     ordered_kokkos_deep_copy(input_adjoint,adjoints(0));
 }
 
+template<typename Precision>
+std::size_t AffineMLPKokkosT<Precision>::parameter_count() const
+{
+    return packed_runtime_parameter_storage.extent(0);
+}
+
+template<typename Precision>
+void AffineMLPKokkosT<Precision>::set_parameters(
+    Kokkos::View<const Precision*> packed)
+{
+    if(packed.extent(0)!=parameter_count())
+        throw std::invalid_argument(
+            "Kokkos affine MLP parameter vector has the wrong size.");
+    std::size_t offset=0;
+    for(int layer=0;layer<types.extent_int(0);++layer) {
+        if(types(layer)==SiLU) continue;
+        auto weight=weights(layer);
+        auto bias=biases(layer);
+        const std::size_t weight_count=weight.size();
+        Kokkos::View<const Precision**,Kokkos::LayoutRight,
+            Kokkos::MemoryUnmanaged> weight_source(
+                packed.data()+offset,weight.extent(0),weight.extent(1));
+        Kokkos::deep_copy(weight,weight_source);
+        offset+=weight_count;
+        Kokkos::deep_copy(bias,Kokkos::subview(
+            packed,Kokkos::make_pair(offset,offset+bias.extent(0))));
+        offset+=bias.extent(0);
+    }
+    Kokkos::deep_copy(packed_runtime_parameter_storage,packed);
+    // Derived copies of the first and last Linear weights are rebuilt on
+    // their next use.
+    conditioned_input_size=-1;
+    final_linear_weight_phi_major_input_size=-1;
+    Kokkos::fence("Replace affine MLP parameters");
+}
+
+template<typename Precision>
+void AffineMLPKokkosT<Precision>::accumulate_parameter_gradients(
+    Kokkos::View<const Precision**,Kokkos::LayoutRight> input,
+    Kokkos::View<const Precision**,Kokkos::LayoutRight> output_adjoint,
+    Kokkos::View<Precision*> gradients)
+{
+    const int layer_count=types.extent_int(0);
+    if(gradients.extent(0)!=parameter_count())
+        throw std::invalid_argument(
+            "Kokkos affine MLP gradient size does not match its parameters.");
+    if(output_adjoint.extent(0)!=input.extent(0)
+        ||output_adjoint.extent(1)
+            !=static_cast<std::size_t>(output_size()))
+        throw std::invalid_argument(
+            "Kokkos affine MLP output adjoint dimensions are inconsistent.");
+    forward(input);
+    if(tape_input_size!=input_size())
+        throw std::logic_error(
+            "Kokkos affine MLP parameter gradients need the full input.");
+    const int rows=input.extent_int(0);
+
+    // The forward pass fuses LayerNorm with a following SiLU and leaves the
+    // LayerNorm output unwritten; the SiLU reverse below needs it.
+    for(int layer=0;layer+1<layer_count;++layer) {
+        if(types(layer)!=LayerNorm||types(layer+1)!=SiLU) continue;
+        auto source=values(layer);
+        auto target=values(layer+1);
+        auto gamma=weights(layer);
+        auto beta=biases(layer);
+        const Precision epsilon=eps(layer);
+        const int width=output_sizes(layer);
+        Kokkos::parallel_for("affine layer norm output for gradients",rows,
+            KOKKOS_LAMBDA(int sample) {
+                Precision m=Precision(0);
+                for(int i=0;i<width;++i) m+=source(sample,i);
+                m/=width;
+                Precision variance=Precision(0);
+                for(int i=0;i<width;++i) {
+                    const Precision delta=source(sample,i)-m;
+                    variance+=delta*delta;
+                }
+                variance/=width;
+                const Precision inv=Precision(1)/Kokkos::sqrt(variance+epsilon);
+                for(int i=0;i<width;++i)
+                    target(sample,i)=(source(sample,i)-m)*inv*gamma(0,i)
+                        +beta(i);
+            });
+    }
+
+    // Offsets of every layer's parameters in the packed order.
+    std::vector<std::size_t> offsets(layer_count+1,0);
+    for(int layer=0;layer<layer_count;++layer) {
+        std::size_t count=0;
+        if(types(layer)==Linear)
+            count=static_cast<std::size_t>(output_sizes(layer))
+                *input_sizes(layer)+output_sizes(layer);
+        else if(types(layer)==LayerNorm)
+            count=2*static_cast<std::size_t>(output_sizes(layer));
+        offsets[layer+1]=offsets[layer]+count;
+    }
+
+    ordered_kokkos_deep_copy(adjoints(layer_count),output_adjoint);
+    for(int layer=layer_count-1;layer>=0;--layer) {
+        auto source=values(layer);
+        auto source_adj=adjoints(layer);
+        auto target_adj=adjoints(layer+1);
+        const std::size_t offset=offsets[layer];
+        if(types(layer)==Linear) {
+            const int outputs=output_sizes(layer);
+            const int inputs=input_sizes(layer);
+            Kokkos::View<Precision**,Kokkos::LayoutRight,
+                Kokkos::MemoryUnmanaged> weight_gradient(
+                    gradients.data()+offset,outputs,inputs);
+            KokkosBlas::gemm(
+                "T","N",Precision(1),target_adj,source,Precision(1),
+                weight_gradient);
+            auto bias_gradient=Kokkos::subview(
+                gradients,Kokkos::make_pair(
+                    offset+static_cast<std::size_t>(outputs)*inputs,
+                    offsets[layer+1]));
+            Kokkos::parallel_for("affine linear bias gradient",outputs,
+                KOKKOS_LAMBDA(int column) {
+                    Precision sum=Precision(0);
+                    for(int sample=0;sample<rows;++sample)
+                        sum+=target_adj(sample,column);
+                    bias_gradient(column)+=sum;
+                });
+            if(layer>0)
+                KokkosBlas::gemm(
+                    "N","N",Precision(1),target_adj,weights(layer),
+                    Precision(0),source_adj);
+        } else if(types(layer)==LayerNorm) {
+            const int width=output_sizes(layer);
+            auto gamma=weights(layer);
+            const Precision epsilon=eps(layer);
+            Kokkos::View<Precision*> mean("affine layer norm mean",rows);
+            Kokkos::View<Precision*> inverse("affine layer norm inverse",rows);
+            Kokkos::parallel_for("affine layer norm statistics",rows,
+                KOKKOS_LAMBDA(int sample) {
+                    Precision m=Precision(0);
+                    for(int i=0;i<width;++i) m+=source(sample,i);
+                    m/=width;
+                    Precision variance=Precision(0);
+                    for(int i=0;i<width;++i) {
+                        const Precision delta=source(sample,i)-m;
+                        variance+=delta*delta;
+                    }
+                    variance/=width;
+                    mean(sample)=m;
+                    inverse(sample)=Precision(1)
+                        /Kokkos::sqrt(variance+epsilon);
+                });
+            auto gamma_gradient=Kokkos::subview(
+                gradients,Kokkos::make_pair(offset,offset+width));
+            auto beta_gradient=Kokkos::subview(
+                gradients,Kokkos::make_pair(offset+width,offsets[layer+1]));
+            Kokkos::parallel_for("affine layer norm parameter gradient",width,
+                KOKKOS_LAMBDA(int column) {
+                    Precision g=Precision(0),b=Precision(0);
+                    for(int sample=0;sample<rows;++sample) {
+                        const Precision normalized=
+                            (source(sample,column)-mean(sample))
+                            *inverse(sample);
+                        g+=target_adj(sample,column)*normalized;
+                        b+=target_adj(sample,column);
+                    }
+                    gamma_gradient(column)+=g;
+                    beta_gradient(column)+=b;
+                });
+            if(layer>0)
+                Kokkos::parallel_for("affine layer norm input adjoint",rows,
+                    KOKKOS_LAMBDA(int sample) {
+                        const Precision m=mean(sample);
+                        const Precision inv=inverse(sample);
+                        Precision sum=Precision(0),sum_normalized=Precision(0);
+                        for(int i=0;i<width;++i) {
+                            const Precision scaled=
+                                target_adj(sample,i)*gamma(0,i);
+                            sum+=scaled;
+                            sum_normalized+=scaled*(source(sample,i)-m)*inv;
+                        }
+                        for(int i=0;i<width;++i) {
+                            const Precision scaled=
+                                target_adj(sample,i)*gamma(0,i);
+                            const Precision normalized=
+                                (source(sample,i)-m)*inv;
+                            source_adj(sample,i)=inv
+                                *(width*scaled-sum-normalized*sum_normalized)
+                                /width;
+                        }
+                    });
+        } else if(layer>0) {
+            const int width=source_adj.extent_int(1);
+            Kokkos::parallel_for("affine silu input adjoint",
+                static_cast<std::size_t>(rows)*width,
+                KOKKOS_LAMBDA(std::size_t flat) {
+                    const int sample=static_cast<int>(flat/width);
+                    const int column=static_cast<int>(flat%width);
+                    const Precision value=source(sample,column);
+                    const Precision probability=Precision(1)
+                        /(Precision(1)+Kokkos::exp(-value));
+                    source_adj(sample,column)=target_adj(sample,column)
+                        *(probability+value*probability
+                            *(Precision(1)-probability));
+                });
+        }
+    }
+}
+
 template class AffineMLPKokkosT<float>;
 template class AffineMLPKokkosT<double>;

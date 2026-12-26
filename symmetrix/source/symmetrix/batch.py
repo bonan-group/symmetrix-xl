@@ -37,6 +37,7 @@ from ase.calculators.calculator import all_changes
 from . import symmetrix as native
 from .calculator import (
     _ATOMBATCH_SOURCE_KEY,
+    _FIELD_ADDITIVE_PROPERTIES,
     _PREPARED_EXECUTION_MODES,
     _mace_stress_volume,
     _matscipy_neighbor_list,
@@ -233,12 +234,6 @@ def _admit_route(calculator) -> str:
             raise ValueError(
                 "Batch alchemical execution does not support observers or parameter gradients."
             )
-    if getattr(calculator, "_correction_configurations", ()):
-        raise ValueError(
-            "evaluate_batch does not support dispersion corrections: "
-            "corrections are applied outside the joined path. Evaluate the "
-            "structures one at a time with calculate()."
-        )
     if calculator._fixed_workspace_plan_selected() or getattr(
         calculator, "use_tiled_execution", False
     ):
@@ -439,6 +434,29 @@ def _admit_route(calculator) -> str:
             "them."
         )
     return arm
+
+
+def _add_corrections(calculator, structures, results, properties):
+    """Add the calculator's corrections, such as D3, to joined results.
+
+    The joined path evaluates the model only. Each structure's corrections
+    are added as calculate() adds them to a single evaluation. Additive
+    fields that were not requested would lack them and are dropped.
+    """
+
+    pipeline = getattr(calculator, "_correction_pipeline", None)
+    if not pipeline:
+        return results
+    additive = [name for name in properties if name in _FIELD_ADDITIVE_PROPERTIES]
+    kept = set(additive)
+    if kept & {"energy", "free_energy"}:
+        kept |= {"energy", "free_energy"}
+    for atoms, result in zip(structures, results):
+        for name in _FIELD_ADDITIVE_PROPERTIES:
+            if name not in kept:
+                result.pop(name, None)
+        pipeline.add_results(atoms, result, additive)
+    return results
 
 
 def _whole_module_cell(atoms, index):
@@ -913,6 +931,13 @@ class _JoinedBatch:
     # -- evaluation ------------------------------------------------------
 
     def evaluate_joined(self, structures, properties, arm):
+        """Evaluate one joined batch, including the calculator's corrections."""
+
+        structures = list(structures)
+        results = self._evaluate_joined_model(structures, properties, arm)
+        return _add_corrections(self.calculator, structures, results, properties)
+
+    def _evaluate_joined_model(self, structures, properties, arm):
         if self.calculator.alchemical is not None:
             # Also callable directly, without evaluate()'s admission.
             if arm != _admit_route(self.calculator):
@@ -1610,6 +1635,7 @@ class _JoinedBatch:
             polar_electrostatics=calculator.polar_electrostatics,
             pme_mesh=calculator.polar_pme_mesh,
             pme_spline_order=calculator.polar_pme_order,
+            share_batches=calculator.polar_shared_batches,
         )
         energies = np.asarray(native_result["energies"], dtype=np.float64)
         forces_2d = (
@@ -2022,12 +2048,9 @@ class JoinedBatchEvaluator(_JoinedBatch):
         for index in large:
             results[index] = self._single(structures[index], properties)
         if joined:
-            for index, result in zip(
-                joined,
-                self.evaluate_joined(
-                    [structures[index] for index in joined], properties, arm
-                ),
-            ):
+            joined_structures = [structures[index] for index in joined]
+            joined_results = self.evaluate_joined(joined_structures, properties, arm)
+            for index, result in zip(joined, joined_results):
                 results[index] = result
         return results
 

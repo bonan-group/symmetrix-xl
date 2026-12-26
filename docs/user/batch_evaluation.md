@@ -96,6 +96,11 @@ tails. Each structure keeps its own charge, spin, electric field and
 electrostatic interactions. The automatic solver continues to choose its
 long-range route independently for each structure.
 
+For small cells with direct reciprocal or real-space electrostatics, pass
+`polar_shared_batches=True` to evaluate compatible structures in shared calls.
+This is much faster on GPUs. Results then differ from separate evaluation by
+rounding, so the option is off by default.
+
 ## Advance fixed-cell NVE trajectories
 
 Download {download}`mh0_batch_md.py <../../benchmarks/mh0_batch_md.py>`

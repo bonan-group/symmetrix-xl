@@ -174,6 +174,7 @@ bool symmetrix_metal_supported();
 // Whether a Metal device usable by the Metal layer is present: a GPU with
 // the Metal 3 family and unified memory. Sets reason when it is not.
 bool symmetrix_metal_device_ready(std::string& reason);
+std::string symmetrix_metal_device_name();
 
 // The stress fold's CUDA block width: the stress kernels launch
 // foundation_stress_block_threads-thread blocks with one 32-lane warp per
@@ -354,6 +355,11 @@ bool metal_r1_module_ready() const;
 // FP32 Metal execution of the standard R0 first interaction.
 void load_metal_r0_module();
 bool metal_r0_module_ready() const;
+// Whether a loaded Metal module serves the stage. The Metal R0 and M1 kernels
+// run inside the builtin implementations, so a generated host plugin for the
+// same stage is not selected while one is loaded.
+bool metal_r0_owns_dispatch() const;
+bool metal_m1_owns_dispatch() const;
 // FP32 Metal execution of the generated M0 product basis.
 void load_metal_m0_module(
     std::string source,

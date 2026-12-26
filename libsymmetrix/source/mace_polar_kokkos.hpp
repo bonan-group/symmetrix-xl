@@ -149,6 +149,9 @@ struct PreparedBatchEvaluationRequest {
         execution::long_range::LongRangeSolverRequest::automatic;
     std::array<std::int64_t,3> pme_mesh{64,64,64};
     std::int64_t pme_spline_order=6;
+    // Evaluate compatible directly summed structures in shared chain calls.
+    // Matrix products of another shape round differently, so this is opt-in.
+    bool share_batches=false;
 };
 
 struct PreparedBatchEvaluationResult {
@@ -208,7 +211,11 @@ class MacePolarKokkosT final : public MaceBackboneKokkosT<Precision> {
 
     MacePolarFamilyState<Precision> polar_state_;
     std::size_t whole_model_transaction_count_=0;
-    std::vector<std::size_t> pme_batch_groups_;
+    std::vector<std::size_t> pme_batch_groups_, batch_groups_;
+    // A shared call tabulates no more atom-mode pairs than automatic routing
+    // admits for one directly summed structure.
+    std::size_t batch_pair_limit_ = symmetrix::execution::long_range::
+        automatic_pme_atom_mode_pair_threshold;
     std::size_t pme_batch_limit_ = symmetrix::mace_polar::max_pme_batch_graphs;
     std::size_t whole_model_reverse_count_=0;
     std::size_t whole_model_failure_count_=0;
@@ -377,6 +384,23 @@ public:
     symmetrix::mace_polar::PreparedDeviceEvaluationResult
     evaluate_prepared_device(
         const symmetrix::mace_polar::PreparedEvaluationRequest& request);
+    // Fine-tuning access to the local-electron MLP: with retention enabled,
+    // every evaluation and every batch keeps the MLP inputs of all of its
+    // nodes, so that the parameter gradient covers the whole evaluation.
+    void set_retain_local_electron_inputs(bool retain)
+    {
+        this->polar_deltas().local_electron_readout().set_retain_inputs(retain);
+    }
+    bool retain_local_electron_inputs()
+    {
+        return this->polar_deltas().local_electron_readout().retain_inputs();
+    }
+    std::vector<double> local_electron_mlp_energy_gradients(
+        Kokkos::View<const Precision**,Kokkos::LayoutRight> node_seed)
+    {
+        return this->polar_deltas().local_electron_readout()
+            .mlp_energy_parameter_gradients(node_seed);
+    }
     std::size_t whole_model_transaction_count() const
     {
         return whole_model_transaction_count_;
@@ -392,6 +416,15 @@ public:
     const std::vector<std::size_t>& pme_batch_groups() const
     {
         return pme_batch_groups_;
+    }
+    // Structures evaluated by each long-range call of the last batch.
+    const std::vector<std::size_t>& batch_groups() const
+    {
+        return batch_groups_;
+    }
+    void set_batch_pair_limit(std::size_t limit)
+    {
+        batch_pair_limit_ = limit;
     }
     void set_pme_batch_limit(std::size_t limit)
     {
@@ -867,6 +900,8 @@ MacePolarKokkosT<Precision>::evaluate_prepared_device(
                     std::min<std::size_t>(owned,std::size_t{2048}))
                 :0;
 
+            chain.local_electron_readout().reset_retained_inputs(
+                inputs.node_types.size());
             const auto composed=chain.forward_composed_energy(
                 inputs,/*materialize_public_state=*/false,
                 /*materialize_outputs=*/false);
@@ -892,7 +927,9 @@ MacePolarKokkosT<Precision>::evaluate_prepared_device(
                 this->compute_prepared_positions_with_consumer(
                     request.graph_generation,request.positions,evaluate_polar);
             } else {
-                this->compute_prepared_factorized_positions(
+                // The chain needs the retained features only. With forces, the
+                // backbone is evaluated again below with the chain's seed.
+                this->compute_prepared_factorized_positions_forward(
                     request.graph_generation,request.positions);
                 if(evaluate_polar())
                     this->compute_prepared_factorized_positions(
@@ -1177,6 +1214,8 @@ MacePolarKokkosT<Precision>::evaluate_tile_v4(
                     1,std::min<std::int64_t>(
                         static_cast<std::int64_t>(owned),chunk_cap)));
 
+            chain.local_electron_readout().reset_retained_inputs(
+                inputs.node_types.size());
             const auto composed=chain.forward_composed_energy(
                 inputs,/*materialize_public_state=*/false,
                 /*materialize_outputs=*/false);
@@ -1407,6 +1446,7 @@ MacePolarKokkosT<Precision>::evaluate_prepared_batch(
 
     ++whole_model_transaction_count_;
     pme_batch_groups_.clear();
+    batch_groups_.clear();
     std::vector<double> polar_energies(graphs,0.0);
     std::vector<double> polar_dipoles(request.include_dipole?3*graphs:0,0.0);
     std::vector<double> polar_stresses(request.include_stress?9*graphs:0,0.0);
@@ -1423,6 +1463,7 @@ MacePolarKokkosT<Precision>::evaluate_prepared_batch(
                     "polar batched evaluation requires one retained backbone "
                     "feature view per interaction layer.");
             Kokkos::View<Precision**,Kokkos::LayoutRight> batch_seed;
+            chain.local_electron_readout().reset_retained_inputs(nodes);
             for(std::size_t g=0;g<graphs;) {
                 // Each PME lane group shares the mesh dimensions, with its
                 // own cell, grid amplitudes and charge/spin constraints.
@@ -1437,6 +1478,10 @@ MacePolarKokkosT<Precision>::evaluate_prepared_batch(
                             [](int pbc) { return pbc == 1; })) {
                         ++stop;
                     }
+                } else if (request.share_batches) {
+                    stop = chain.batch_end(request.solver_request,
+                        request.graph_pbcs, request.cells,
+                        request.atom_offsets, g, batch_pair_limit_);
                 }
                 const std::size_t begin=static_cast<std::size_t>(
                     request.atom_offsets[g]);
@@ -1483,6 +1528,7 @@ MacePolarKokkosT<Precision>::evaluate_prepared_batch(
                         std::min<std::size_t>(seg_nodes,std::size_t{2048}))
                     :0;
 
+                chain.local_electron_readout().set_retained_input_offset(begin);
                 const auto composed=chain.forward_composed_energy(
                     inputs,/*materialize_public_state=*/false,
                     /*materialize_outputs=*/false);
@@ -1534,6 +1580,7 @@ MacePolarKokkosT<Precision>::evaluate_prepared_batch(
                     whole_model_reverse_count_ += stop - g;
                 }
                 if (pme) pme_batch_groups_.push_back(stop - g);
+                batch_groups_.push_back(stop - g);
                 g = stop;
             }
             if(reverse) {
@@ -1553,7 +1600,9 @@ MacePolarKokkosT<Precision>::evaluate_prepared_batch(
             this->compute_prepared_positions_with_consumer(
                 request.graph_generation,request.positions,evaluate_polar_batch);
         } else {
-            this->compute_prepared_factorized_positions(
+            // The chain needs the retained features only. With forces, the
+            // backbone is evaluated again below with the chain's seed.
+            this->compute_prepared_factorized_positions_forward(
                 request.graph_generation,request.positions);
             if(evaluate_polar_batch())
                 this->compute_prepared_factorized_positions(

@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -1032,6 +1033,11 @@ void bind_polar_delta_surface(py::class_<Evaluator>& cls)
             const std::vector<double>& total_spin,
             const ByteArray& external_potential,
             const std::string& polar_electrostatics) {
+            // Batches are evaluated through _evaluate_polar_prepared_batch.
+            if (total_charge.size() != 1 || total_spin.size() != 1)
+                throw std::invalid_argument(
+                    "the granular polar program supports exactly one input "
+                    "system.");
             Chain& chain = evaluator.polar_deltas();
             typename Chain::Inputs inputs;
             inputs.solver_request = execution::long_range::
@@ -1107,6 +1113,11 @@ void bind_polar_delta_surface(py::class_<Evaluator>& cls)
             const ByteArray& external_potential,
             const bool compute_reverse,
             const std::string& polar_electrostatics) {
+            // Batches are evaluated through _evaluate_polar_prepared_batch.
+            if (total_charge.size() != 1 || total_spin.size() != 1)
+                throw std::invalid_argument(
+                    "the granular polar program supports exactly one input "
+                    "system.");
             Chain& chain = evaluator.polar_deltas();
             typename Chain::Inputs inputs;
             inputs.solver_request = execution::long_range::
@@ -1482,7 +1493,8 @@ void bind_polar_delta_surface(py::class_<Evaluator>& cls)
             const bool include_dipole,
             const std::string& polar_electrostatics,
             const std::array<std::int64_t,3>& pme_mesh,
-            const std::int64_t pme_spline_order) {
+            const std::int64_t pme_spline_order,
+            const bool share_batches) {
             PreparedBatchEvaluationRequest request;
             request.graph_generation=graph_generation;
             request.node_types=std::span<const int>(
@@ -1507,6 +1519,7 @@ void bind_polar_delta_surface(py::class_<Evaluator>& cls)
                 parse_long_range_solver_request(polar_electrostatics);
             request.pme_mesh=pme_mesh;
             request.pme_spline_order=pme_spline_order;
+            request.share_batches=share_batches;
 
             PreparedBatchEvaluationResult evaluation;
             {
@@ -1537,10 +1550,62 @@ void bind_polar_delta_surface(py::class_<Evaluator>& cls)
         py::arg("polar_electrostatics")="auto",
         py::arg("pme_mesh")=std::array<std::int64_t,3>{64,64,64},
         py::arg("pme_spline_order")=6,
+        py::arg("share_batches")=false,
         "Execute a joined-backbone MACE Polar batch over segmented systems.");
+    // The MLP has ~10^5 parameters; NumPy arrays cross the binding with one
+    // copy, where std::vector would convert element by element through a list.
+    const auto to_array = [] (const std::vector<double>& values) {
+        py::array_t<double> array(static_cast<py::ssize_t>(values.size()));
+        std::copy(values.begin(), values.end(), array.mutable_data());
+        return array;
+    };
+    cls.def("_local_electron_mlp_energy_gradients",
+        [to_array] (Evaluator& evaluator,
+            std::optional<py::array_t<double,
+                py::array::c_style | py::array::forcecast>> node_seed) {
+            if (!node_seed)
+                return to_array(evaluator.local_electron_mlp_energy_gradients({}));
+            const auto& seed = *node_seed;
+            Kokkos::View<Precision**, Kokkos::LayoutRight> view(
+                "polar local mlp node seed", seed.size(), 1);
+            auto host = Kokkos::create_mirror_view(view);
+            for (py::ssize_t index = 0; index < seed.size(); ++index)
+                host(index, 0) = static_cast<Precision>(seed.data()[index]);
+            Kokkos::deep_copy(view, host);
+            return to_array(evaluator.local_electron_mlp_energy_gradients(view));
+        },
+        py::arg("node_seed") = py::none(),
+        "Gradient of the last evaluation's local-electron energy, summed "
+        "over nodes with weights node_seed (default one), with respect to "
+        "the local-electron MLP parameters (Linear weight then bias, "
+        "LayerNorm gamma then beta, in layer order). After a batch evaluated "
+        "with retain_local_electron_inputs, the nodes are those of the whole "
+        "batch in batch order.");
+    cls.def_property("retain_local_electron_inputs",
+        &Evaluator::retain_local_electron_inputs,
+        &Evaluator::set_retain_local_electron_inputs,
+        "Keep every batch segment's local-electron MLP inputs so that "
+        "_local_electron_mlp_energy_gradients covers the whole batch.");
+    cls.def("_local_electron_mlp_parameters",
+        [to_array] (const Evaluator& evaluator) {
+            return to_array(evaluator.polar_deltas().local_electron_readout()
+                .mlp_parameters());
+        });
+    cls.def("_set_local_electron_mlp_parameters",
+        [] (Evaluator& evaluator,
+            const py::array_t<double,
+                py::array::c_style | py::array::forcecast>& parameters) {
+            const double* data = parameters.data();
+            evaluator.polar_deltas().local_electron_readout()
+                .set_mlp_parameters(
+                    std::vector<double>(data, data + parameters.size()));
+        },
+        py::arg("parameters"));
 
     cls.def_property_readonly("polar_pme_batch_groups", &Evaluator::pme_batch_groups);
     cls.def("_set_polar_pme_batch_limit", &Evaluator::set_pme_batch_limit);
+    cls.def_property_readonly("polar_batch_groups", &Evaluator::batch_groups);
+    cls.def("_set_polar_batch_pair_limit", &Evaluator::set_batch_pair_limit);
     cls.def_property_readonly("polar_whole_model_transaction_count",
         &Evaluator::whole_model_transaction_count);
     cls.def_property_readonly("polar_whole_model_reverse_count",

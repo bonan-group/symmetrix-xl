@@ -510,6 +510,95 @@ void PolarLocalElectronReadoutKokkosT<Precision>::prepare(const int nodes)
 }
 
 template<typename Precision>
+void PolarLocalElectronReadoutKokkosT<Precision>::reset_retained_inputs(
+    const std::size_t rows)
+{
+    retained_input_offset_ = 0;
+    if (!retain_inputs_) {
+        retained_inputs_ = {};
+        return;
+    }
+    const std::size_t width = static_cast<std::size_t>(mlp_.input_size());
+    if (retained_inputs_.extent(0) != rows || retained_inputs_.extent(1) != width)
+        retained_inputs_ = Kokkos::View<Precision**, Kokkos::LayoutRight>(
+            Kokkos::view_alloc(Kokkos::WithoutInitializing,
+                "polar local retained mlp inputs"),
+            rows, width);
+}
+
+template<typename Precision>
+void PolarLocalElectronReadoutKokkosT<Precision>::retain_chunk_inputs(
+    const std::size_t begin, const std::size_t rows)
+{
+    if (!retain_inputs_ || rows == 0)
+        return;
+    const std::size_t first = retained_input_offset_ + begin;
+    if (first + rows > retained_inputs_.extent(0)) {
+        // An evaluation route that does not size the buffer leaves no
+        // gradient rather than a gradient over a mixture of evaluations.
+        retained_inputs_ = {};
+        return;
+    }
+    Kokkos::deep_copy(
+        Kokkos::subview(retained_inputs_, std::make_pair(first, first + rows),
+            Kokkos::ALL),
+        Kokkos::subview(invariants_, std::make_pair(std::size_t(0), rows),
+            Kokkos::ALL));
+}
+
+template<typename Precision>
+std::vector<double>
+PolarLocalElectronReadoutKokkosT<Precision>::mlp_energy_parameter_gradients(
+    Kokkos::View<const Precision**, Kokkos::LayoutRight> node_seed)
+{
+    if (!retain_inputs_ || retained_inputs_.extent(0) == 0)
+        throw std::logic_error(
+            "MLP parameter gradients need an evaluation with retained "
+            "local-electron inputs (retain_local_electron_inputs).");
+    const int nodes = static_cast<int>(retained_inputs_.extent(0));
+    Kokkos::View<Precision**, Kokkos::LayoutRight> seed(
+        "polar local mlp gradient seed", nodes, 1);
+    if (node_seed.data() == nullptr)
+        Kokkos::deep_copy(seed, Precision(1));
+    else {
+        require_rows<Precision>(node_seed, 1, "local-electron node seed");
+        if (static_cast<int>(node_seed.extent(0)) != nodes)
+            throw std::invalid_argument(
+                "The local-electron node seed must have one row per node.");
+        Kokkos::deep_copy(seed, node_seed);
+    }
+    Kokkos::View<Precision*> gradients(
+        "polar local mlp gradients", mlp_.parameter_count());
+    mlp_.accumulate_parameter_gradients(retained_inputs_, seed, gradients);
+    auto host = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace{}, gradients);
+    return std::vector<double>(host.data(), host.data() + host.extent(0));
+}
+
+template<typename Precision>
+std::vector<double>
+PolarLocalElectronReadoutKokkosT<Precision>::mlp_parameters() const
+{
+    auto host = Kokkos::create_mirror_view_and_copy(
+        Kokkos::HostSpace{}, mlp_.packed_runtime_parameters());
+    return std::vector<double>(host.data(), host.data() + host.extent(0));
+}
+
+template<typename Precision>
+void PolarLocalElectronReadoutKokkosT<Precision>::set_mlp_parameters(
+    const std::vector<double>& parameters)
+{
+    Kokkos::View<Precision*> packed(
+        Kokkos::view_alloc(Kokkos::WithoutInitializing,
+            "polar local mlp parameters"),
+        parameters.size());
+    auto host = Kokkos::create_mirror_view(packed);
+    for (std::size_t index = 0; index < parameters.size(); ++index)
+        host(index) = static_cast<Precision>(parameters[index]);
+    Kokkos::deep_copy(packed, host);
+    mlp_.set_parameters(packed);
+}
+
+template<typename Precision>
 void PolarLocalElectronReadoutKokkosT<Precision>::evaluate(
     Kokkos::View<const Precision**, Kokkos::LayoutRight> node_features,
     Kokkos::View<const Precision**, Kokkos::LayoutRight> field_features,
@@ -1378,29 +1467,26 @@ void PolarDeltaChainKokkosT<Precision>::resolve_solver(
     using execution::long_range::LongRangeSolver;
     using execution::long_range::LongRangeSolverDecision;
     using execution::long_range::LongRangeSolverRequest;
-    using execution::long_range::resolve_long_range_solver;
 
     automatic_nodes_ = 0;
     automatic_reciprocal_modes_ = 0;
     automatic_reciprocal_modes_are_lower_bound_ = false;
 
-    bool compatible_batch = graphs > 1 && graphs <= max_pme_batch_graphs
-        && inputs.solver_request == LongRangeSolverRequest::pme && !collective_;
-    if (compatible_batch) {
-        for (int graph = 0; graph < graphs; ++graph) {
-            compatible_batch = compatible_batch
-                && std::all_of(inputs.graph_pbc.begin() + 3 * graph,
-                    inputs.graph_pbc.begin() + 3 * graph + 3,
-                    [](int pbc) { return pbc == 1; });
-        }
-    }
-    if (graphs != 1 && !compatible_batch) {
+    const bool pme_batch = graphs > 1
+        && inputs.solver_request == LongRangeSolverRequest::pme;
+    if (graphs > 1
+        && (collective_
+            || (pme_batch
+                && (graphs > max_pme_batch_graphs
+                    || !std::all_of(inputs.graph_pbc.begin(),
+                        inputs.graph_pbc.end(),
+                        [](int pbc) { return pbc == 1; }))))) {
         solver_decision_ = LongRangeSolverDecision{};
         solver_decision_.requested = inputs.solver_request;
         solver_decision_.reason = "single_system_required";
         solver_decision_.error =
-            "POLAR electrostatics supports exactly one input system; mixed "
-            "or multi-system batches are unsupported.";
+            "POLAR electrostatics supports exactly one input system for this "
+            "solver and partition.";
         release_reciprocal_state();
         throw std::invalid_argument(solver_decision_.error);
     }
@@ -1415,8 +1501,53 @@ void PolarDeltaChainKokkosT<Precision>::resolve_solver(
         release_reciprocal_state();
         throw std::invalid_argument(solver_decision_.error);
     }
-    const std::array<int, 3> pbc{
-        inputs.graph_pbc[0], inputs.graph_pbc[1], inputs.graph_pbc[2]};
+    std::vector<std::size_t> graph_nodes(static_cast<std::size_t>(graphs), 0);
+    for (const int graph : inputs.node_graph_index)
+        ++graph_nodes[static_cast<std::size_t>(graph)];
+    const auto solve = [&](const int graph) {
+        return resolve_graph_solver(inputs.solver_request,
+            inputs.graph_pbc.data() + 3 * graph,
+            inputs.cell.data() + 9 * static_cast<std::size_t>(graph),
+            graph_nodes[static_cast<std::size_t>(graph)]);
+    };
+    const GraphSolver first = solve(0);
+    solver_decision_ = first.decision;
+    automatic_nodes_ = first.automatic_nodes;
+    automatic_reciprocal_modes_ = first.automatic_modes;
+    automatic_reciprocal_modes_are_lower_bound_ =
+        first.automatic_modes_are_lower_bound;
+    // One decision drives the whole call, so every graph must resolve the
+    // solver it would use alone. Automatic PME sizes its mesh from one cell.
+    if (solver_decision_.accepted && graphs > 1 && !pme_batch) {
+        bool shared = solver_decision_.resolved != LongRangeSolver::pme;
+        for (int graph = 1; shared && graph < graphs; ++graph)
+            shared = std::equal(inputs.graph_pbc.begin(),
+                         inputs.graph_pbc.begin() + 3,
+                         inputs.graph_pbc.begin() + 3 * graph)
+                && solve(graph).decision.resolved == solver_decision_.resolved;
+        if (!shared) {
+            solver_decision_.accepted = false;
+            solver_decision_.reason = "mixed_solver_batch";
+            solver_decision_.error =
+                "a POLAR batch requires one PBC pattern and one long-range "
+                "solver for all of its systems.";
+        }
+    }
+    if (!solver_decision_.accepted) {
+        release_reciprocal_state();
+        throw std::invalid_argument(solver_decision_.error);
+    }
+}
+
+template<typename Precision>
+typename PolarDeltaChainKokkosT<Precision>::GraphSolver
+PolarDeltaChainKokkosT<Precision>::resolve_graph_solver(
+    const execution::long_range::LongRangeSolverRequest request,
+    const int* pbc_row, const double* cell_row, const std::size_t nodes) const
+{
+    using execution::long_range::LongRangeSolverRequest;
+    GraphSolver result;
+    const std::array<int, 3> pbc{pbc_row[0], pbc_row[1], pbc_row[2]};
     execution::long_range::LongRangeSolverCapabilities capabilities;
 #if defined(SYMMETRIX_PARTICLE_MESH_AVAILABLE) && SYMMETRIX_PARTICLE_MESH_AVAILABLE
     capabilities.pme_fft_provider_available = particle_mesh_workspace_ != nullptr;
@@ -1424,32 +1555,72 @@ void PolarDeltaChainKokkosT<Precision>::resolve_solver(
     capabilities.pme_backend_qualified = particle_mesh_workspace_ != nullptr;
 #endif
 #endif
-    if (inputs.solver_request == LongRangeSolverRequest::automatic
+    if (request == LongRangeSolverRequest::automatic
         && pbc == std::array<int, 3>{1, 1, 1}
         && capabilities.pme_fft_provider_available
-        && capabilities.pme_backend_qualified
-        && inputs.cell.size() == 9) {
+        && capabilities.pme_backend_qualified) {
         const execution::long_range::LongRangeConstTensor3<double> cell(
-            inputs.cell.data(), 1, 3, 3);
-        capabilities.automatic_nodes = static_cast<std::size_t>(nodes);
+            cell_row, 1, 3, 3);
         const std::size_t required_modes =
-            execution::long_range::automatic_pme_required_modes(
-                capabilities.automatic_nodes);
+            execution::long_range::automatic_pme_required_modes(nodes);
+        capabilities.automatic_nodes = nodes;
         capabilities.automatic_reciprocal_modes =
             ops_.reciprocal_mode_count_up_to(cell, required_modes);
-        automatic_nodes_ = capabilities.automatic_nodes;
-        automatic_reciprocal_modes_ =
-            capabilities.automatic_reciprocal_modes;
-        automatic_reciprocal_modes_are_lower_bound_ =
-            automatic_reciprocal_modes_ == required_modes;
+        result.automatic_nodes = nodes;
+        result.automatic_modes = capabilities.automatic_reciprocal_modes;
+        result.automatic_modes_are_lower_bound =
+            result.automatic_modes == required_modes;
     }
-    solver_decision_ = resolve_long_range_solver(
-        inputs.solver_request, pbc, contract_.long_range.density_max_l,
+    result.decision = execution::long_range::resolve_long_range_solver(
+        request, pbc, contract_.long_range.density_max_l,
         contract_.long_range.feature_max_l, capabilities);
-    if (!solver_decision_.accepted) {
-        release_reciprocal_state();
-        throw std::invalid_argument(solver_decision_.error);
+    return result;
+}
+
+template<typename Precision>
+std::size_t PolarDeltaChainKokkosT<Precision>::batch_end(
+    const execution::long_range::LongRangeSolverRequest request,
+    const std::span<const int> graph_pbcs, const std::span<const double> cells,
+    const std::span<const std::int64_t> atom_offsets, const std::size_t begin,
+    const std::size_t pair_limit) const
+{
+    using execution::long_range::LongRangeSolver;
+    const std::size_t graphs = atom_offsets.size() - 1;
+    const auto nodes = [&](const std::size_t graph) {
+        return static_cast<std::size_t>(
+            atom_offsets[graph + 1] - atom_offsets[graph]);
+    };
+    const auto solver = [&](const std::size_t graph) {
+        return resolve_graph_solver(request, graph_pbcs.data() + 3 * graph,
+            cells.data() + 9 * graph, nodes(graph)).decision;
+    };
+    const auto first = solver(begin);
+    if (collective_ || !first.accepted
+        || first.resolved == LongRangeSolver::pme)
+        return begin + 1;
+    // The solvers tabulate every node of the call against every reciprocal
+    // mode (or against every node, for isolated systems), including pairs
+    // from different graphs, so the extent grows with the square of the
+    // group. Bounding the pairs bounds the workspace.
+    std::size_t group_nodes = 0, group_columns = 0, end = begin;
+    for (; end < graphs; ++end) {
+        if (end != begin
+            && (!std::equal(graph_pbcs.begin() + 3 * begin,
+                    graph_pbcs.begin() + 3 * begin + 3,
+                    graph_pbcs.begin() + 3 * end)
+                || solver(end).resolved != first.resolved))
+            break;
+        group_nodes += nodes(end);
+        group_columns += first.resolved == LongRangeSolver::realspace
+            ? nodes(end)
+            : ops_.reciprocal_mode_count_up_to(
+                execution::long_range::LongRangeConstTensor3<double>(
+                    cells.data() + 9 * end, 1, 3, 3),
+                pair_limit / group_nodes + 1);
+        if (end != begin && group_columns > pair_limit / group_nodes)
+            break;
     }
+    return end;
 }
 
 template<typename Precision>
@@ -3621,6 +3792,9 @@ PolarDeltaChainKokkosT<Precision>::forward(
                     density_steps_[static_cast<std::size_t>(steps)],
                     global_range, Kokkos::ALL),
                 Kokkos::subview(local_energy_, global_range, Kokkos::ALL));
+            local_electron_readout_.retain_chunk_inputs(
+                static_cast<std::size_t>(begin),
+                static_cast<std::size_t>(end - begin));
         }
 
         State result;
@@ -3790,6 +3964,8 @@ PolarDeltaChainKokkosT<Precision>::forward(
         potential_features_steps_[static_cast<std::size_t>(steps - 1)],
         density_steps_[0], density_steps_[static_cast<std::size_t>(steps)],
         local_energy_);
+    local_electron_readout_.retain_chunk_inputs(
+        0, static_cast<std::size_t>(nodes));
 
     State result;
     result.nodes = static_cast<std::size_t>(nodes);
@@ -4378,6 +4554,10 @@ PolarDeltaChainKokkosT<Precision>::reverse(
                 local_electron_readout_.evaluate(
                     last_sub, pot_last_sub, density0_sub, density_last_sub,
                     Kokkos::subview(local_energy_, global_range, Kokkos::ALL));
+            // A reused chunk still holds the inputs of its forward evaluation.
+            local_electron_readout_.retain_chunk_inputs(
+                static_cast<std::size_t>(begin),
+                static_cast<std::size_t>(end - begin));
             local_electron_readout_.reverse(
                 Kokkos::subview(energy_seed, global_range, Kokkos::ALL),
                 last_sub, pot_last_sub, density0_sub, density_last_sub,

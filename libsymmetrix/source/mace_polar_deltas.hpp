@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -606,6 +607,26 @@ public:
         return dot_products_v_;
     }
     AffineMLPKokkosT<Precision>& mlp() { return mlp_; }
+    // The MLP inputs of one evaluation are kept only chunk by chunk. With
+    // retention enabled, every evaluated chunk is also copied into a buffer
+    // of reset_retained_inputs(rows) rows, at retained_input_offset() plus
+    // the chunk's first row, so that the parameter gradient can cover every
+    // node of a chunked evaluation or of a batch of segments.
+    void set_retain_inputs(bool retain) { retain_inputs_ = retain; }
+    bool retain_inputs() const { return retain_inputs_; }
+    void reset_retained_inputs(std::size_t rows);
+    void set_retained_input_offset(std::size_t offset)
+    {
+        retained_input_offset_ = offset;
+    }
+    void retain_chunk_inputs(std::size_t begin, std::size_t rows);
+    // Gradient of the summed local-electron energy over the retained nodes
+    // with respect to the MLP parameters, weighted per node by node_seed
+    // ([nodes, 1]; empty means one per node), in the MLP's packed order.
+    std::vector<double> mlp_energy_parameter_gradients(
+        Kokkos::View<const Precision**, Kokkos::LayoutRight> node_seed = {});
+    std::vector<double> mlp_parameters() const;
+    void set_mlp_parameters(const std::vector<double>& parameters);
     void prepare(int nodes);
     void set_linear_workspace(
         std::shared_ptr<typename E3LinearKokkosT<Precision>::Workspace> ws)
@@ -660,6 +681,9 @@ private:
         field_embedding_adjoint_, invariants_, invariants_adjoint_, energy_,
         invariant_q_, invariant_q_adjoint_, invariant_v_,
         invariant_v_adjoint_;
+    bool retain_inputs_ = false;
+    std::size_t retained_input_offset_ = 0;
+    Kokkos::View<Precision**, Kokkos::LayoutRight> retained_inputs_;
 };
 
 // The polar delta chain: the parsed blocks plus the unrolled
@@ -1010,6 +1034,11 @@ public:
     {
         return local_electron_readout_;
     }
+    const PolarLocalElectronReadoutKokkosT<Precision>&
+    local_electron_readout() const
+    {
+        return local_electron_readout_;
+    }
     // The long-range operator group the chain drives with, so a caller can
     // read the same cache and kernels the chain used (the conformance-style
     // gates compare against them rather than against a second copy).
@@ -1053,6 +1082,13 @@ public:
     {
         return solver_decision_;
     }
+    // End of the largest run of graphs, starting at `begin`, that one direct
+    // or real-space call evaluates within `pair_limit` tabulated pairs.
+    std::size_t batch_end(
+        execution::long_range::LongRangeSolverRequest request,
+        std::span<const int> graph_pbcs, std::span<const double> cells,
+        std::span<const std::int64_t> atom_offsets, std::size_t begin,
+        std::size_t pair_limit) const;
     std::size_t automatic_nodes() const { return automatic_nodes_; }
     std::size_t automatic_reciprocal_modes() const
     {
@@ -1182,6 +1218,15 @@ private:
         const bool external_node_features = false);
     void validate_inputs(const Inputs& inputs, int nodes, int graphs) const;
     void resolve_solver(const Inputs& inputs, int nodes, int graphs);
+    struct GraphSolver {
+        execution::long_range::LongRangeSolverDecision decision;
+        std::size_t automatic_nodes = 0, automatic_modes = 0;
+        bool automatic_modes_are_lower_bound = false;
+    };
+    // The solver of one graph evaluated alone.
+    GraphSolver resolve_graph_solver(
+        execution::long_range::LongRangeSolverRequest request,
+        const int* pbc, const double* cell, std::size_t nodes) const;
     std::array<std::int64_t, 3> automatic_pme_mesh(const Inputs& inputs) const;
     void release_reciprocal_state();
     void build_geometry_cache(const Inputs& inputs);

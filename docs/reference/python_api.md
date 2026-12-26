@@ -35,8 +35,8 @@ Symmetrix(
     neighbor_skin=0.5, joined_neighbor_skin=None,
     head=None, alchemical=None,
     polar_electrostatics="auto", polar_pme_mesh=(64, 64, 64),
-    polar_pme_order=6, total_charge=None, total_spin=None,
-    fermi_level=None,
+    polar_pme_order=6, polar_shared_batches=False,
+    total_charge=None, total_spin=None, fermi_level=None,
     les_electrostatics="auto", les_pme_mesh=None, les_pme_order=6,
     corrections=None,
     dispersion=False, dispersion_damping="bj", dispersion_xc="pbe",
@@ -71,7 +71,7 @@ driven by `symmetrix.family_registry` (`mace_family.py`,
 | `head` | `None` | Prediction head name for multi-head models (defaults to the JSON's declared default head). |
 | `alchemical` | `None` | `dict`, `ElementMixture`, or `AlchemicalConfig` for training-free alchemical message mixing. |
 | `corrections` | `None` | Sequence of native dispersion correction objects (`D2Correction`, `D3Correction`, `FourierD3Correction`). |
-| `metal` | `False` | Enables Apple Silicon Metal GPU stages (FP32 whole-module two-layer standard MACE only). |
+| `metal` | `False` | Enables Apple Silicon Metal GPU stages (FP32 whole-module; two-layer standard MACE, or the backbone tensor products of `MACE_Polar`). |
 
 `direct` is the only retained routing and requires a contract-bound artifact
 for two-interaction models (admitted single-layer models have no R1 stage and
@@ -444,18 +444,28 @@ Admitted routes are:
   particle-mesh FFT batch at the configured mesh dimensions, spline order,
   and precision. Each segment retains its own cell geometry, reciprocal
   vectors, mesh amplitudes and energy/force/stress reductions. Other solver
-  requests continue to evaluate the Polar delta chain per segment.
+  requests evaluate the Polar delta chain per segment by default. With
+  `polar_shared_batches=True`, consecutive segments that have the same PBC
+  pattern and resolve the same direct-reciprocal or real-space solver share
+  one evaluation, up to a fixed number of atom-mode (or atom-atom) pairs.
+  Batches of small cells run much faster on GPUs, and results differ from
+  separate evaluation by rounding. Segments for which `auto` selects PME are
+  still evaluated one at a time.
 
 `joined_neighbor_skin=None` uses at least 1 Angstrom of topology reserve for
 source-keyed trajectories while leaving ordinary single-structure calculations
 at `neighbor_skin`; an explicit value must be at least `neighbor_skin`.
+
+Corrections configured with `corrections=`, such as `D3Correction`, are added to
+each structure's joined result as `calculate()` adds them. They are evaluated
+one structure at a time.
 
 Every other route refuses by name with a `ValueError`: the staged MH-1
 Python reference walk or an explicit Kokkos neighbor request on staged MH-1,
 unmatched staged mechanisms, non-direct execution modes,
 second-order field responses (`polarizability`, `becs`), mismatched family
 properties, `MACE_Polar` without configured polar deltas, mixed-axis PBC on
-`MACELES`, dispersion corrections, fixed-workspace tiled plans
+`MACELES`, fixed-workspace tiled plans
 (`use_tiled_execution=True`), missing evaluator batch surfaces, per-structure
 `atoms.info` keys (`total_charge`, `total_spin`, `electric_field`) on non-polar
 families, stress without a 3D cell, unsupported atomic numbers, and
@@ -491,7 +501,7 @@ Useful properties, attributes, and methods on `Symmetrix` include:
 - **Model & inputs**: read-only `head`, `available_heads`, `alchemical`,
   `polar_electrostatics_diagnostics`; read-write properties `electric_field`,
   `total_charge`, `total_spin`, `fermi_level`, `polar_electrostatics`,
-  `polar_pme_mesh`, `polar_pme_order`.
+  `polar_pme_mesh`, `polar_pme_order`, `polar_shared_batches`.
 - **Post-evaluation diagnostics** (populated after the first `calculate()`):
   `correction_diagnostics`, `les_diagnostics`.
 - **Apple Metal**: read-only `metal_status`, `metal_device`, `metal_stages`,
@@ -1539,6 +1549,23 @@ uses larger directional steps to limit cancellation.
   `save_training_state(path)` / `load_training_state(path)` persist NPZ
   checkpoints, and `save_model(path)` writes compact JSON with updated
   polynomial weights and stage fingerprints.
+
+## MACE-POLAR-1 fine-tuning
+
+`MacePolarTrainer(model_file, *, dtype="float64", learning_rate=1e-4,
+betas=(0.9, 0.999), epsilon=1e-8, energy_weight=1.0, forces_weight=1.0,
+displacement=None, energy_key="REF_energy", forces_key="REF_forces",
+**calculator_options)` (exported as `symmetrix.MacePolarTrainer`) trains the
+local-electron-energy MLP of a `MACE_Polar` model with Adam. All other weights
+stay fixed, and stress is not part of the loss. Reference energies are read from
+`atoms.info[energy_key]` and forces from `atoms.arrays[forces_key]`, or from the
+results of an attached calculator.
+
+`step(structures)` makes one update and `loss(structures)` evaluates the loss.
+`loss_and_gradient(structures)` also returns the gradient. `parameters` and
+`set_parameters(array)` access the flat weights, and `save_model(path)` writes
+a model JSON for `Symmetrix`. Training takes the force term's gradient from a
+central-difference pair of joined energy evaluations.
 
 ## Runtime Environment Variables
 

@@ -1402,6 +1402,11 @@ class Symmetrix(Calculator):
         separate from the solver-neutral model artifact.
     polar_pme_order : int, default=6
         Runtime cardinal B-spline interpolation order for forced PME.
+    polar_shared_batches : bool, default=False
+        Evaluate the direct-reciprocal or real-space electrostatics of
+        compatible batch structures in shared calls. Batches of small
+        structures run much faster on GPUs, but results differ from separate
+        evaluation by rounding.
     les_electrostatics : {"auto", "explicit_sum", "pme"}, default="auto"
         Runtime MACELES periodic electrostatics solver policy. ``"auto"``
         switches fully periodic systems from ``"explicit_sum"`` to ``"pme"``
@@ -1544,6 +1549,7 @@ class Symmetrix(Calculator):
         polar_electrostatics=_POLAR_OPTION_UNSET,
         polar_pme_mesh=_POLAR_OPTION_UNSET,
         polar_pme_order=_POLAR_OPTION_UNSET,
+        polar_shared_batches=_POLAR_OPTION_UNSET,
         les_electrostatics=_LES_OPTION_UNSET,
         les_pme_mesh=_LES_OPTION_UNSET,
         les_pme_order=_LES_OPTION_UNSET,
@@ -1567,6 +1573,7 @@ class Symmetrix(Calculator):
                 ("polar_electrostatics", polar_electrostatics),
                 ("polar_pme_mesh", polar_pme_mesh),
                 ("polar_pme_order", polar_pme_order),
+                ("polar_shared_batches", polar_shared_batches),
                 ("total_charge", total_charge),
                 ("total_spin", total_spin),
                 ("fermi_level", fermi_level),
@@ -1631,6 +1638,8 @@ class Symmetrix(Calculator):
             polar_pme_mesh = (64, 64, 64)
         if polar_pme_order is _POLAR_OPTION_UNSET:
             polar_pme_order = 6
+        if polar_shared_batches is _POLAR_OPTION_UNSET:
+            polar_shared_batches = False
         if total_charge is _POLAR_OPTION_UNSET:
             total_charge = None
         if total_spin is _POLAR_OPTION_UNSET:
@@ -2023,6 +2032,7 @@ class Symmetrix(Calculator):
         self.polar_electrostatics = polar_electrostatics
         self.polar_pme_mesh = polar_pme_mesh
         self.polar_pme_order = polar_pme_order
+        self.polar_shared_batches = polar_shared_batches
         self.polar_electrostatics_diagnostics = {
             "requested_solver": polar_electrostatics,
             "resolved_solver": "unresolved",
@@ -2777,6 +2787,8 @@ class Symmetrix(Calculator):
             )
             if release_model_json is not None:
                 release_model_json()
+        if self.metal_request and self._native_model_type == "MACE_Polar":
+            self._configure_metal_polar()
         if self.metal_request and self.metal_status != "ready":
             raise RuntimeError(
                 "metal=True requires generated direct R1 execution on a host "
@@ -4028,11 +4040,35 @@ class Symmetrix(Calculator):
         self.metal_status = "ready"
         self.metal_device = self.evaluator._metal_r1_device_name()
 
+    def _configure_metal_polar(self):
+        load = getattr(self.evaluator, "_load_metal_tensor_products", None)
+        if not callable(load):
+            raise RuntimeError(
+                "metal=True requires an evaluator with Metal tensor products"
+            )
+        load()
+        self.metal_stages = ("TP",)
+        self.metal_status = "ready"
+        self.metal_device = getattr(symmetrix, "_metal_device_name", lambda: "")()
+
     def metal_statistics(self):
-        """Return Metal R0/R1 launch counts and GPU/staging seconds."""
+        """Return Metal launch counts and GPU/staging seconds."""
 
         query = getattr(self.evaluator, "_metal_statistics", None)
-        return dict(query()) if callable(query) else {}
+        if callable(query):
+            return dict(query())
+        tensor_products = getattr(
+            self.evaluator, "_metal_tensor_product_statistics", None
+        )
+        if callable(tensor_products) and self.metal_status == "ready":
+            forward, reverse, gpu_seconds, staging_seconds = tensor_products()
+            return {
+                "tensor_product_forward_launches": int(forward),
+                "tensor_product_reverse_launches": int(reverse),
+                "gpu_seconds": gpu_seconds,
+                "staging_seconds": staging_seconds,
+            }
+        return {}
 
     def configure_direct_jit(self):
         """Run the generated-artifact pass a deferred direct constructor skipped.
@@ -5356,6 +5392,10 @@ class Symmetrix(Calculator):
     def _require_metal_model_family(self):
         if not self.metal_request:
             return
+        if self._native_model_type == "MACE_Polar":
+            # The backbone's direct tensor products run on the Metal GPU; the
+            # Polar chain and electrostatics stay on the host.
+            return
         if self._native_model_type == "MACE" and not self._model_single_layer_readout:
             # Like the generated direct R1 path on the CPU and CUDA, the Metal
             # stages support edge harmonics up to l_max 3.
@@ -5375,8 +5415,8 @@ class Symmetrix(Calculator):
             else self._native_model_type
         )
         raise ValueError(
-            "metal=True supports two-interaction standard MACE models; "
-            f"{family} is not qualified on the Metal backend. Leave metal unset "
+            "metal=True supports two-interaction standard MACE and MACE-POLAR-1 "
+            f"models; {family} is not qualified on the Metal backend. Leave metal unset "
             "to evaluate it on the CPU."
         )
 
@@ -5583,6 +5623,21 @@ class Symmetrix(Calculator):
         order = _positive_runtime_integer(value, "polar_pme_order")
         self._validate_family_input_mutation("polar_pme_order")
         self._polar_pme_order = order
+        if hasattr(self, "results"):
+            self.results.clear()
+
+    @property
+    def polar_shared_batches(self):
+        """Whether compatible Polar batch structures share electrostatics calls."""
+
+        return self._polar_shared_batches
+
+    @polar_shared_batches.setter
+    def polar_shared_batches(self, value):
+        if not isinstance(value, bool):
+            raise ValueError("polar_shared_batches must be True or False")
+        self._validate_family_input_mutation("polar_shared_batches")
+        self._polar_shared_batches = value
         if hasattr(self, "results"):
             self.results.clear()
 
