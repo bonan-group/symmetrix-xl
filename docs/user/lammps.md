@@ -1,5 +1,12 @@
 # LAMMPS Integration
 
+```{tip}
+Looking for ready-to-run LAMMPS MD input decks and multi-rank MPI launch
+recipes (NVE/NVT/NPT, `tile-v4`, MH-1, distributed Polar PME, and
+`SYMMETRIX_MPI_TRANSPORT`)? See {doc}`lammps_md`. This page covers building
+LAMMPS from source and the detailed pair-style options.
+```
+
 Use LAMMPS 10 Dec 2025 or newer, CMake 3.27 or newer, a C++20 compiler, and a
 recursive Symmetrix-XL checkout. CPU builds additionally require a Fortran
 compiler and a supported optimized BLAS installation (OpenBLAS or MKL). The

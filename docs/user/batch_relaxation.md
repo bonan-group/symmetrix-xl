@@ -1,22 +1,26 @@
-# Batch relaxation with TorchSim and AtomBatch
+# High-Throughput Geometry Optimization with TorchSim and AtomBatch
 
-Use one Symmetrix calculator with an admitted batch route to relax
-independent structures with different numbers of atoms. Each structure keeps its own cell, FIRE optimizer
-state and stopping decision. The example writes the final geometry, energy and
-forces for **every** input frame, including those that reach the step limit.
+Use one Symmetrix calculator with an admitted batch route to relax large
+libraries of independent structures (for example screening, defect libraries,
+or AIRSS searches) with different numbers of atoms and compositions. Each
+structure keeps its own cell, optimizer state, and stopping decision. The
+downloadable drivers write the final geometry, energy, and forces for
+**every** input frame, including those that reach the step limit.
 
-| Choose | How it runs | How to limit the batch |
-|---|---|---|
-| TorchSim | TorchSim FIRE advances packed device tensors. Finished systems leave and pending systems refill the batch. | Set `--max-active` and optionally `--max-atoms`. |
-| AtomBatch | The scheduler groups force requests from independent ASE FIRE optimizers. | Adjust `max_active` in the example (32 by default). |
+| Choose | How it runs | Ensembles & filters | How to limit the batch |
+|---|---|---|---|
+| **TorchSim** (`symmetrix.torchsim`) | In-flight FIRE advances packed device tensors; converged structures leave and pending structures refill immediately. | Fixed-cell relaxation (`energy`, `forces`). | Set `--max-active` and optionally `--max-atoms`. |
+| **AtomBatch** (`atombatch` + `JoinedBatchEvaluator`) | Scheduler groups force/stress requests from independent ASE optimizers. | Fixed-cell **and variable-cell** relaxation (any ASE optimizer and `cell_filter`, e.g. `FrechetCellFilter`). | Adjust `max_active` in `ab.Scheduler` (32 by default). |
 
 The TorchSim example uses `symmetrix.torchsim` with the selected Symmetrix
 device for unconstrained fixed-cell structures. Standard staged FP32 MH-0
-models on CPU or CUDA can use the native tensor bridge for fully periodic,
-positive-volume cells. Other admitted batch routes use the host-staging bridge.
-The original AtomBatch example uses the public `JoinedBatchEvaluator` API
-through an AtomBatch `FunctionBackend` for fully periodic cells.
-For evaluation without optimization, see {doc}`batch_evaluation`.
+models on CPU or CUDA can use the native DLPack tensor bridge for fully
+periodic, positive-volume cells. Other admitted batch routes use the
+host-staging bridge. The AtomBatch workflow uses the public
+`JoinedBatchEvaluator` API through an AtomBatch `FunctionBackend`.
+For batched small-cell molecular dynamics on the same drivers, see
+{doc}`batch_md`. For single-shot or custom batch evaluation, see
+{doc}`batch_evaluation`.
 
 ## Install one driver
 
@@ -223,6 +227,64 @@ snapshots during evaluation and remove them before writing files.
 ```{literalinclude} examples/relax_batch.py
 :language: python
 :pyobject: relax_atombatch
+```
+
+#### Variable-cell relaxation with AtomBatch
+
+Because `JoinedBatchEvaluator` computes per-structure stress for periodic
+cells, AtomBatch's `ab.relax` supports simultaneous atomic-position and
+unit-cell relaxation via any ASE cell filter (such as `FrechetCellFilter`).
+`ab.relax` automatically requests `("energy", "forces", "stress")` whenever
+`cell_filter` is set:
+
+```python
+import atombatch as ab
+from ase import units
+from ase.filters import FrechetCellFilter
+from ase.io import read, write
+from symmetrix import JoinedBatchEvaluator, Symmetrix
+from symmetrix.batch import SOURCE_KEY
+
+cells = read("input.extxyz", index=":")
+calc = Symmetrix(
+    "model.json",
+    dtype="float32",
+    execution_pipeline="staged",
+    neighbor_skin=0.5,
+    joined_neighbor_skin=0.5,
+)
+joined = JoinedBatchEvaluator(calc)
+
+def evaluate(frames, properties=("energy", "forces", "stress")):
+    if len(frames) == 1:
+        calc.calculate(frames[0], list(properties))
+        return [calc.results]
+    return joined.evaluate(frames, properties)
+
+scheduler = ab.Scheduler(max_active=min(32, len(cells)))
+scheduler.add_model("symmetrix", ab.FunctionBackend(evaluate))
+for i, atoms in enumerate(cells):
+    task = ab.relax(
+        atoms,
+        fmax=0.05,
+        steps=200,
+        cell_filter=FrechetCellFilter,
+        filter_kwargs={"scalar_pressure": 0.0 * units.GPa},
+    )
+    scheduler.submit(task, "symmetrix", name=str(i))
+
+relaxed = [None] * len(cells)
+for task in scheduler.run():
+    if not task.ok:
+        raise task.error
+    frame = task.value["atoms"].copy()
+    frame.info.pop(SOURCE_KEY, None)
+    frame.info["converged"] = task.value["converged"]
+    frame.info["steps"] = task.value["steps"]
+    relaxed[int(task.name)] = frame
+
+write("relaxed-cells.extxyz", relaxed)
+calc.close()
 ```
 
 For a comparison with serial ASE FIRE, the source checkout includes

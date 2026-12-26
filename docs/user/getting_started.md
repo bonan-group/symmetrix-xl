@@ -109,9 +109,10 @@ target follows the loaded device on supported routes.
 structures across all five model families (`MACE`, `MACE_Nonlinear`,
 `MACEField`, `MACELES`, and `MACE_Polar`) on admitted whole-module and staged
 routes. For repeated trajectory batches, use `symmetrix.JoinedBatchEvaluator`.
-Follow {doc}`batch_evaluation` for repeated evaluation and NVE trajectories,
-or {doc}`batch_relaxation` to relax your own ASE structures with TorchSim
-or AtomBatch. See {doc}`/reference/python_api` for per-family restrictions.
+Follow {doc}`batch_md` to run multiple small-cell MD trajectories with TorchSim
+or AtomBatch, {doc}`batch_relaxation` for high-throughput geometry optimization,
+or {doc}`batch_evaluation` for direct batch evaluation APIs. See
+{doc}`/reference/python_api` for per-family restrictions.
 
 ## 5. Run the built-in benchmark
 
@@ -140,8 +141,10 @@ production deployments, export full-domain JSON as described in {doc}`models`.
 
 ## Next steps
 
+- {doc}`ase_md`: single-trajectory NVE, NVT, and NPT molecular dynamics in ASE
+- {doc}`lammps_md`: LAMMPS MD and multi-rank MPI deployment (plus {doc}`lammps` for building and pair-style reference)
+- {doc}`batch_md` and {doc}`batch_relaxation`: batched small-cell MD and high-throughput geometry optimization via TorchSim and AtomBatch
 - {doc}`models`: model families, checkpoint export, multi-head models, and alchemical mixing
 - {doc}`execution`: whole-module vs. staged execution, tiling, JIT cache, and fine-tuning
 - {doc}`dispersion_corrections`: native D2, D3, and FourierD3 dispersion
 - {doc}`backends` and {doc}`metal`: CUDA, HIP, and Apple Metal setup
-- {doc}`lammps`: LAMMPS `pair_symmetrix` integration

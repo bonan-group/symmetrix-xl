@@ -10,10 +10,13 @@ multi-structure batching, alchemical message mixing, and staged fine-tuning.
 **Where to start:**
 
 - New users: {doc}`user/getting_started` and {doc}`user/installation`
+- Common usage guides:
+  - {doc}`user/ase_md` (NVE, NVT, NPT, and `tile-v4` large cells in Python)
+  - {doc}`user/lammps_md` (single-rank and multi-rank MPI LAMMPS MD)
+  - {doc}`user/batch_md` and {doc}`user/batch_relaxation` (batched small-cell MD and high-throughput geometry optimization via TorchSim and AtomBatch)
 - Models, export, and properties: {doc}`user/models`, {doc}`mace_les`, and {doc}`user/dispersion_corrections`
-- Whole-module vs. staged execution and fine-tuning: {doc}`user/execution`
-- {doc}`user/batch_evaluation` and {doc}`user/batch_relaxation`
-- LAMMPS integration: {doc}`user/lammps`
+- Whole-module vs. staged execution, tiling, and fine-tuning: {doc}`user/execution`
+- LAMMPS build & pair-style reference: {doc}`user/lammps`
 - Exact capabilities and public APIs: {doc}`reference/execution_support_matrix` and {doc}`reference/python_api`
 
 ```{toctree}
