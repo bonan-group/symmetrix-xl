@@ -89,17 +89,21 @@ on one NVIDIA GeForce RTX 5090 (32 GB, driver 610.43.02, CUDA 13.3):
 
 | Execution | A100 80 GB atoms | RTX 5090 32 GB atoms | Notes |
 |---|---:|---:|---|
-| ML-IAP + cuEquivariance (paper) | 24,565 | 8,640 | Paper baseline |
-| Symmetrix-XL whole-module untiled (paper) | 1,250,235 | 486,680 | Paper LAMMPS `direct` streaming |
-| Symmetrix-XL staged untiled (`v2`) | — | 425,920 (LAMMPS) / 476,100 (ASE) | `d5bead55`, `foundation-pipeline-v2-active-csr` (`44³` / `46×46×45`) |
-| Symmetrix-XL whole-module tiled (paper) | 11,240,455 | 4,152,920 | Paper LAMMPS `use_tiled_execution yes` |
-| **Symmetrix-XL staged `tile-v4`** | — | **≥ 31,658,125 (LAMMPS)** / **5,306,040 (ASE Verlet cache)** | `d5bead55`, `tile_mode tile-v4` (`tile_atoms 8192`); `185³` LAMMPS probe completed in 47.3 s without VRAM OOM (ASE `skin=0.0` uses 2.4 GiB at 5.0M atoms) |
+| ML-IAP + cuEquivariance (paper) | 24,565 | 8,640 | Paper baseline (`skin=0.5`) |
+| Symmetrix-XL whole-module untiled (paper) | 1,250,235 | 486,680 | Paper LAMMPS `direct` streaming (`skin=0.5`) |
+| Symmetrix-XL staged untiled (`v2`) | — | 425,920 (LAMMPS) / 476,100 (ASE) | `d5bead55`, `foundation-pipeline-v2-active-csr` (`44³` / `46×46×45`, `skin=0.5`) |
+| Symmetrix-XL whole-module tiled (paper) | 11,240,455 | 4,152,920 | Paper LAMMPS `use_tiled_execution yes` (`skin=0.5`) |
+| **Symmetrix-XL staged `tile-v4` (`skin=0.5`)** | — | **31,658,125 (LAMMPS)** / **5,306,040 (ASE)** | `d5bead55`, `tile_atoms 8192`; LAMMPS `185³` passed in 47.3 s and OOMed at `190³` (34.30M, dominated by LAMMPS neighbor storage); ASE `102³` caches all-tile Verlet edges in VRAM |
+| **Symmetrix-XL staged `tile-v4` (`skin=0.0` streaming)** | — | **250,536,240** (native Python API) | `d5bead55`, `369×369×368`, `tile_atoms 8192`, 275.0 s (`1.098 µs/atom`), 30.1 GiB VRAM (1.08 GB tile workspace), 61.8 GiB host RAM HWM |
 
 Tiled streaming (`tile-v4` and `use_tiled_execution`) is an explicitly enabled
-capacity mode; untiled streaming remains the default. These are
-capacity-boundary probes under the stated protocol, not general capacity
-guarantees or sustained 20-step MD results. On 64 A800 GPUs, whole-module
-tiled streaming weak-scaled to 703.04 million atoms at 93.81% efficiency.
+capacity mode; untiled streaming remains the default. These extreme single-GPU
+probes demonstrate memory capacity rather than practical single-GPU MD
+workloads: at ~1.1–1.5 µs/atom, tens to hundreds of millions of atoms on one
+GPU take tens of seconds to several minutes per step, so multi-GPU MPI LAMMPS
+({doc}`lammps_md`) is the practical route for large-scale production MD. On 64
+A800 GPUs, whole-module tiled streaming weak-scaled to 703.04 million atoms at
+93.81% efficiency.
 
 ## Backend Support Levels
 
