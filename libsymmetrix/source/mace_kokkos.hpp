@@ -770,7 +770,8 @@ std::uint64_t prepare_factorized_graph_device(
     Kokkos::View<const int*> node_types,
     Kokkos::View<const int*> num_neigh,
     Kokkos::View<const int*> neigh_indices,
-    Kokkos::View<const int*> neigh_types);
+    Kokkos::View<const int*> neigh_types,
+    int owned_receivers = -1);
 std::uint64_t prepare_factorized_graph_device(
     int num_receivers,
     int num_feature_nodes,

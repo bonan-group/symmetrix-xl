@@ -638,6 +638,86 @@ can retain up to the requested number of entries and bytes. Active tables
 required by an evaluation are kept alive independently of these retention
 budgets. The caches are released with their owning evaluator or calculator.
 
+## DistributedSymmetrix (experimental, single-node HIP)
+
+`DistributedSymmetrix(model_file, *, devices, domain_grid=None, neighbor_skin=0.5,
+neighbor_backend=None, decomposition="cpu", overlap=True, timeout=300.0)`
+evaluates one structure with persistent local
+workers and RCCL. It requires a rebuilt HIP extension and a staged, field-free,
+two-interaction FP32 MACE model.
+
+Request one Slurm task with all DCUs visible (for example,
+`--nodes=1 --ntasks=1 --gres=dcu:4` at sites using the DCU resource name).
+Run the following script with Python. No MPI launcher or LAMMPS is required.
+
+```python
+from ase import units
+from ase.io import read
+from ase.md.verlet import VelocityVerlet
+from symmetrix import DistributedSymmetrix
+
+
+def main():
+    atoms = read("structure.extxyz")
+    with DistributedSymmetrix(
+        "omat-medium.json", devices=[0, 1, 2, 3], domain_grid=(2, 2, 1)
+    ) as calculator:
+        atoms.calc = calculator
+        VelocityVerlet(atoms, timestep=1.0 * units.fs).run(100)
+
+
+if __name__ == "__main__":
+    main()
+```
+
+Use a guarded script because workers start via Python spawn. Keep imports that
+initialize native devices inside the guard. Device indices select entries in
+the inherited HIP visibility list. Each worker must resolve to a distinct PCI
+device. Use the context manager to stop the workers and release shared memory.
+The timeout in seconds applies to each group of worker replies. A worker
+failure closes the calculator. Use a new calculator to retry.
+
+ASE owns the atoms and dynamics. With `neighbor_backend=None`, the calculator
+reads `SYMMETRIX_NEIGHBOR_BACKEND` at construction (default `automatic`).
+An explicit argument takes precedence.
+
+- `automatic` uses Kokkos for fully periodic cells and ASE otherwise.
+- `kokkos` requires full periodicity.
+- `host` uses ASE's neighbor list, including for periodic cells.
+
+The `decomposition` argument selects how workers build their domains.
+
+- `"cpu"` (default) builds the full graph on the first worker with the selected
+  neighbor backend. A C++ CPU planner writes each domain's edges and periodic
+  shifts to shared memory.
+- `"device"` requires full periodicity and Kokkos neighbors. Each DCU bins
+  the global coordinates, builds edges only for its owned receivers, and
+  compacts remote sources into ghost rows. Workers exchange requests over
+  RCCL. Edge lists and image shifts stay on each DCU. The host still handles
+  per-atom metadata, model row ordering, ASE coordinates and results.
+  Incompatible inputs raise an error. For a periodic structure use
+  `DistributedSymmetrix(path, devices=range(4), decomposition="device")`.
+
+After a successful build, `calculator.neighbor_graph_backend` reports
+`kokkos` or `host` and `calculator.domain_edges` gives edge counts in worker
+order. Both paths reuse the graph between rebuilds and update geometry on
+each device. Different images of a remote atom share one ghost feature row.
+Workers exchange the first interaction's features and adjoints through RCCL.
+Four devices default to a 2 × 2 × 1 grid.
+Other counts default to slabs along the first axis. The grid product must equal
+the number of devices. Set `overlap=False` to serialize communication and
+interior computation. With overlap enabled, device decomposition can overlap
+communication from the first graph. CPU decomposition uses serialized
+exchanges until the first rebuild. Domains without both interior and boundary
+rows always use serialized exchanges.
+
+The list includes a pair-distance skin in Å. Positions are compared against
+the last build using raw Cartesian displacements. Moving by half the skin,
+changing the cell, PBC or species, or using a zero skin triggers a rebuild.
+`calculator.rebuilds` counts completed graph preparations. Both modes require shared memory for
+atom data. CPU decomposition also needs space for the neighbor list. Stress requires a nonzero cell volume.
+The calculator also supplies energy, free energy, atomic energies and forces.
+
 ## Alchemical Message Mixing
 
 Pass one reference-element mapping to apply a shared composition to every atom

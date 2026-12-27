@@ -2559,7 +2559,8 @@ std::uint64_t MACEKokkos<Precision>::prepare_factorized_graph_device(
     Kokkos::View<const int*> node_types,
     Kokkos::View<const int*> num_neigh,
     Kokkos::View<const int*> neigh_indices,
-    Kokkos::View<const int*> neigh_types)
+    Kokkos::View<const int*> neigh_types,
+    const int owned_receivers)
 {
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
     // Device-resident fast path for untiled staged MH0 foundation pipelines:
@@ -2583,6 +2584,8 @@ std::uint64_t MACEKokkos<Precision>::prepare_factorized_graph_device(
         && node_types.extent(0) == static_cast<std::size_t>(num_receivers)
         && num_neigh.extent(0) == static_cast<std::size_t>(num_receivers)
         && neigh_indices.extent(0) == neigh_types.extent(0)) {
+        if (owned_receivers < -1 || owned_receivers > num_receivers)
+            throw std::invalid_argument("Invalid device receiver ownership");
         const auto start = std::chrono::steady_clock::now();
         const std::size_t n_nodes = static_cast<std::size_t>(num_receivers);
         const std::size_t n_edges = neigh_indices.extent(0);
@@ -2603,6 +2606,8 @@ std::uint64_t MACEKokkos<Precision>::prepare_factorized_graph_device(
                 throw std::out_of_range(
                     "Prepared Execution R1 node type is out of range.");
             const int deg = host_num_neigh_v(i);
+            if (owned_receivers >= 0 && i >= static_cast<std::size_t>(owned_receivers) && deg)
+                throw std::invalid_argument("Ghost receiver must have zero edges");
             if (deg < 0)
                 throw std::invalid_argument(
                     "Prepared Execution R1 neighbor counts must be nonnegative.");
@@ -2612,6 +2617,12 @@ std::uint64_t MACEKokkos<Precision>::prepare_factorized_graph_device(
         if (edge_sum != n_edges)
             throw std::invalid_argument(
                 "Prepared Execution R1 neighbor counts do not match edge count.");
+
+        // The compact domain contains all owned atoms and precisely the
+        // remote sources, so its feature types cover every local pair.
+        if (owned_receivers >= 0 && n_nodes)
+            prepare_active_types(std::vector<int>(
+                host_node_types_v.data(), host_node_types_v.data() + n_nodes));
 
         const std::size_t graph_replacements_before =
             factorized_graph_device_replacement_count;
@@ -2769,7 +2780,8 @@ std::uint64_t MACEKokkos<Precision>::prepare_factorized_graph_device(
             factorized_graph_device_update_count += 1;
         execution_receiver_feature_rows_identity = true;
         execution_prepared_num_feature_nodes = num_feature_nodes;
-        execution_prepared_owned_receivers = num_receivers;
+        execution_prepared_owned_receivers =
+            owned_receivers < 0 ? num_receivers : owned_receivers;
         factorized_schedule_dirty = false;
         factorized_graph_generation_counter += 1;
         if (factorized_graph_generation_counter == 0)
@@ -2785,6 +2797,8 @@ std::uint64_t MACEKokkos<Precision>::prepare_factorized_graph_device(
         return factorized_prepared_graph_generation;
     }
 #endif
+    if (owned_receivers != -1)
+        throw std::invalid_argument("Distributed device graph requires untiled staged execution");
     const auto host_node_types = Kokkos::create_mirror_view_and_copy(
         Kokkos::HostSpace(), node_types);
     const auto host_num_neigh = Kokkos::create_mirror_view_and_copy(

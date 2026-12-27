@@ -26,6 +26,9 @@
 #include "foundation_pipeline_cursor.hpp"
 #include "foundation_pipeline_runtime.hpp"
 #include "pipeline_state.hpp"
+#ifdef KOKKOS_ENABLE_HIP
+#include "local_foundation_halo.hpp"
+#endif
 
 namespace py = pybind11;
 
@@ -717,44 +720,109 @@ void bind_foundation_pipeline_state_snapshot(py::module_& m)
             native.add_foundation_h1_adj(row, values.data());
         }, py::arg("evaluator"), py::arg("row"), py::arg("values"),
         "Add one communicated h1_adj row into the slab.");
-    m.def("finish_foundation_distributed_evaluation_for_testing",
-        [] (py::object evaluator, const double volume) {
-            auto& native = evaluator.cast<MACEKokkos<float>&>();
-            std::vector<double> energies;
-            std::vector<double> forces;
-            std::vector<double> stress;
+    const auto finish_distributed = [] (py::object evaluator, const double volume) {
+        auto& native = evaluator.cast<MACEKokkos<float>&>();
+        std::vector<double> energies;
+        std::vector<double> forces;
+        std::vector<double> stress;
+        {
+            py::gil_scoped_release release;
+            native.finish_foundation_distributed_evaluation(volume);
+            const auto host_copy = [] (const auto& view) {
+                const auto host = Kokkos::create_mirror_view_and_copy(
+                    Kokkos::HostSpace(), view);
+                return std::vector<double>(
+                    host.data(), host.data()+host.size());
+            };
+            energies = host_copy(native.node_energies);
+            forces = host_copy(native.atom_forces);
+            // The native suffix reduces the stress only for a positive
+            // volume and never clears the tensor, so a non-positive
+            // volume publishes a loud absence rather than a stale value.
+            if (volume > 0.0)
+                stress = host_copy(native.stress_tensor);
+        }
+        const auto array_of = [] (const std::vector<double>& values) {
+            py::array_t<double> result(
+                static_cast<py::ssize_t>(values.size()));
+            for (std::size_t index=0; index<values.size(); ++index)
+                result.mutable_data()[index] = values[index];
+            return result;
+        };
+        py::dict result;
+        result["node_energies"] = array_of(energies);
+        result["atom_forces"] = array_of(forces);
+        if (volume > 0.0)
+            result["stress"] = array_of(stress);
+        return result;
+    };
+    m.def("finish_foundation_distributed_evaluation_for_testing", finish_distributed,
+        py::arg("evaluator"), py::arg("volume") = 0.0,
+        "Run the staged distributed suffix phase and return the reduced results.");
+#ifdef KOKKOS_ENABLE_HIP
+    using Halo = symmetrix::LocalFoundationHalo;
+    using Collective = symmetrix::DeviceCollective;
+    m.def("_local_hip_bus_id", [] {
+        int device = 0;
+        char bus[32]{};
+        symmetrix::HaloStream::check(hipGetDevice(&device));
+        symmetrix::HaloStream::check(hipDeviceGetPCIBusId(bus, sizeof(bus), device));
+        return std::string(bus);
+    });
+    m.def("_local_rccl_id", [] {
+        const auto id = Collective::unique_id();
+        return py::bytes(id.bytes, sizeof(id.bytes));
+    });
+    py::class_<Halo>(m, "_LocalFoundationHalo")
+        .def(py::init([](const py::bytes& key, int rank, int size, bool overlap) {
+            Collective::UniqueId id{};
+            const std::string bytes = key;
+            if (bytes.size() != sizeof(id.bytes))
+                throw std::invalid_argument("Invalid RCCL bootstrap ID");
+            std::memcpy(id.bytes, bytes.data(), bytes.size());
+            py::gil_scoped_release release;
+            return std::make_unique<Halo>(id, rank, size, overlap);
+        }))
+        .def("prepare_domain", [](Halo& halo, MACEKokkos<float>& model,
+                py::array_t<double, py::array::c_style> positions,
+                py::array_t<int, py::array::c_style> types,
+                py::array_t<double, py::array::c_style> cell,
+                py::array_t<double, py::array::c_style> inverse,
+                double cutoff, std::array<int, 3> grid) {
+            const std::span<const double> x(positions.data(), positions.size());
+            const std::span<const int> t(types.data(), types.size());
+            const std::span<const double> h(cell.data(), cell.size());
+            const std::span<const double> inv(inverse.data(), inverse.size());
+            Halo::Domain domain;
             {
                 py::gil_scoped_release release;
-                native.finish_foundation_distributed_evaluation(volume);
-                const auto host_copy = [] (const auto& view) {
-                    const auto host = Kokkos::create_mirror_view_and_copy(
-                        Kokkos::HostSpace(), view);
-                    return std::vector<double>(
-                        host.data(), host.data()+host.size());
-                };
-                energies = host_copy(native.node_energies);
-                forces = host_copy(native.atom_forces);
-                // The native suffix reduces the stress only for a positive
-                // volume and never clears the tensor, so a non-positive
-                // volume publishes a loud absence rather than a stale value.
-                if (volume > 0.0)
-                    stress = host_copy(native.stress_tensor);
+                domain = halo.prepare_domain(model, x, t, h, inv, cutoff, grid);
             }
-            const auto array_of = [] (const std::vector<double>& values) {
-                py::array_t<double> result(
-                    static_cast<py::ssize_t>(values.size()));
-                for (std::size_t index=0; index<values.size(); ++index)
-                    result.mutable_data()[index] = values[index];
-                return result;
-            };
-            py::dict result;
-            result["node_energies"] = array_of(energies);
-            result["atom_forces"] = array_of(forces);
-            if (volume > 0.0)
-                result["stress"] = array_of(stress);
-            return result;
-        }, py::arg("evaluator"), py::arg("volume") = 0.0,
-        "Run the staged distributed suffix phase and return the reduced results.");
+            py::array_t<int> local(domain.local.size());
+            std::copy(domain.local.begin(), domain.local.end(), local.mutable_data());
+            return py::make_tuple(domain.owners, domain.edges, local);
+        })
+        .def("prepare", [](Halo& halo, MACEKokkos<float>& model, int owned,
+                const std::vector<int>& rows, const std::vector<int>& outgoing,
+                const std::vector<int>& incoming,
+                py::array_t<int, py::array::c_style> targets,
+                py::array_t<double, py::array::c_style> images) {
+            const std::span<const int> receivers(targets.data(), targets.size());
+            const std::span<const double> offsets(images.data(), images.size());
+            py::gil_scoped_release release;
+            halo.prepare(model, owned, rows, outgoing, incoming, receivers, offsets);
+        })
+        .def("evaluate", [finish_distributed](Halo& halo, py::object evaluator,
+                py::array_t<double, py::array::c_style> positions, double volume) {
+            auto& model = evaluator.cast<MACEKokkos<float>&>();
+            const std::span<const double> xyz(positions.data(), positions.size());
+            {
+                py::gil_scoped_release release;
+                halo.run(model, xyz);
+            }
+            return finish_distributed(evaluator, volume);
+        });
+#endif
     // The tiled three-phase protocol: the same seams over the two-layer
     // walk's carved row tiles. begin keeps its fold volume, so the suffix
     // always publishes the stress the walk reduced.

@@ -4815,18 +4815,39 @@ void MACEKokkos<Precision>::prepare_foundation_pipeline_graph_state()
         const auto& sources = execution_prepared_neigh_indices_host;
         const auto& counts = execution_prepared_num_neigh_host;
         std::vector<unsigned char> interior(owned_receivers, 1);
-        std::size_t offset = 0;
-        for (int i = 0; i < owned_receivers; ++i) {
-            const auto end = offset + static_cast<std::size_t>(counts.at(i));
-            if (end > sources.size())
-                throw std::logic_error("Incomplete R1 halo candidate list");
-            for (auto edge = offset; edge < end; ++edge) {
-                if (sources[edge] >= owned_receivers) {
-                    interior[i] = 0;
-                    break;
+        if (sources.empty() && execution_prepared_neigh_indices.extent(0)) {
+            // Device-built domains only need a per-row flag for the GEMM order.
+            const auto first = streamed_first_neigh;
+            const auto degrees = execution_prepared_num_neigh;
+            const auto neighbors = execution_prepared_neigh_indices;
+            Kokkos::View<unsigned char*> flags("Interior receivers", owned_receivers);
+            Kokkos::parallel_for("Classify device halo",
+                Kokkos::RangePolicy<decltype(factorized_execution_space)>(
+                    factorized_execution_space, 0, owned_receivers),
+                KOKKOS_LAMBDA (int i) {
+                    const int end = first(i) + degrees(i);
+                    int edge = first(i);
+                    while (edge < end && neighbors(edge) < owned_receivers) ++edge;
+                    flags(i) = edge == end;
+                });
+            Kokkos::deep_copy(factorized_execution_space,
+                Kokkos::View<unsigned char*, Kokkos::HostSpace, Kokkos::MemoryUnmanaged>(
+                    interior.data(), interior.size()), flags);
+            factorized_execution_space.fence("Read halo classification");
+        } else {
+            std::size_t offset = 0;
+            for (int i = 0; i < owned_receivers; ++i) {
+                const auto end = offset + static_cast<std::size_t>(counts.at(i));
+                if (end > sources.size())
+                    throw std::logic_error("Incomplete R1 halo candidate list");
+                for (auto edge = offset; edge < end; ++edge) {
+                    if (sources[edge] >= owned_receivers) {
+                        interior[i] = 0;
+                        break;
+                    }
                 }
+                offset = end;
             }
-            offset = end;
         }
         // Preserve species runs inside each window. The group builder
         // below emits the matching R0 GEMMs for both sets of rows.
