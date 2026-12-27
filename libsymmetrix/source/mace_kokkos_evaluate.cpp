@@ -399,12 +399,9 @@ constexpr int foundation_stress_block_warps =
 
 __device__ __forceinline__ double foundation_stress_warp_sum(double value) {
 #if defined(KOKKOS_ENABLE_HIP)
-    // HIP's wavefront is 64 lanes on many targets, so the 32-lane warp fold
-    // names its width explicitly with the full mask, exactly as the forces
-    // finalizer does.
-    constexpr unsigned long long mask = 0xffffffffffffffffull;
+    // Keep the two halves of a wave64 independent, as in the force fold.
     for (int offset=16; offset>0; offset>>=1)
-        value += __shfl_xor_sync(mask, value, offset, 32);
+        value += __shfl_xor(value, offset, 32);
 #else
     for (int offset=16; offset>0; offset>>=1)
         value += __shfl_xor_sync(~0u, value, offset);
@@ -538,6 +535,106 @@ __global__ void foundation_pipeline_stress_ordered_kernel(
     }
 }
 
+#if defined(KOKKOS_ENABLE_HIP)
+__device__ __forceinline__ float foundation_stress_warp_sum_f32(float value)
+{
+    for (int offset=16; offset>0; offset>>=1)
+        value += __shfl_xor(value, offset, 32);
+    return value;
+}
+
+__device__ __forceinline__ void foundation_stress_twosum_f32(
+    float& sum, float& comp, const float y)
+{
+    const float t = __fadd_rn(sum, y);
+    const float z = __fsub_rn(t, sum);
+    comp = __fadd_rn(
+        comp, __fadd_rn(__fsub_rn(sum, __fsub_rn(t, z)), __fsub_rn(y, z)));
+    sum = t;
+}
+
+__global__ void __launch_bounds__(foundation_stress_block_threads)
+foundation_pipeline_stress_partial_f32_kernel(
+    const int* __restrict__ receiver_offsets,
+    const float* __restrict__ geometry,
+    const float* __restrict__ forces,
+    float* __restrict__ block_partials,
+    const int num_rows)
+{
+    __shared__ float partials[6][foundation_stress_block_warps];
+    const int row = (blockIdx.x*blockDim.x + threadIdx.x) >> 5;
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    float virial[6] = {};
+    if (row < num_rows) {
+        const int begin = receiver_offsets[row];
+        const int end = receiver_offsets[row+1];
+        for (int edge=begin+lane; edge<end; edge+=32) {
+            const float4 g = *reinterpret_cast<const float4*>(geometry + 4*edge);
+            const float x = g.x * g.w;
+            const float y = g.y * g.w;
+            const float z = g.z * g.w;
+            const float fx = forces[3*edge];
+            const float fy = forces[3*edge+1];
+            const float fz = forces[3*edge+2];
+            virial[0] += x*fx;
+            virial[1] += y*fy;
+            virial[2] += z*fz;
+            virial[3] += 0.5f*(x*fy + y*fx);
+            virial[4] += 0.5f*(x*fz + z*fx);
+            virial[5] += 0.5f*(y*fz + z*fy);
+        }
+    }
+    #pragma unroll
+    for (int component=0; component<6; ++component) {
+        const float sum = foundation_stress_warp_sum_f32(virial[component]);
+        if (lane == 0)
+            partials[component][warp] = sum;
+    }
+    __syncthreads();
+    if (threadIdx.x < 9) {
+        static constexpr int source[9] = {0, 3, 4, 3, 1, 5, 4, 5, 2};
+        float sum = 0.0f;
+        #pragma unroll
+        for (int warp_partial=0;
+             warp_partial<foundation_stress_block_warps; ++warp_partial)
+            sum += partials[source[threadIdx.x]][warp_partial];
+        block_partials[static_cast<std::size_t>(blockIdx.x)*9 + threadIdx.x] = sum;
+    }
+}
+
+__global__ void __launch_bounds__(64)
+foundation_pipeline_stress_fold_f32_kernel(
+    const float* __restrict__ block_partials,
+    double* __restrict__ stress,
+    const unsigned blocks,
+    const double scale)
+{
+    __shared__ float sh_sum[64];
+    __shared__ float sh_comp[64];
+    const unsigned slot = blockIdx.x;
+    const unsigned lane = threadIdx.x;
+    float sum = 0.0f;
+    float comp = 0.0f;
+    for (unsigned block=lane; block<blocks; block+=64u)
+        foundation_stress_twosum_f32(
+            sum, comp, block_partials[static_cast<std::size_t>(block)*9 + slot]);
+    sh_sum[lane] = sum;
+    sh_comp[lane] = comp;
+    __syncthreads();
+    if (lane == 0u) {
+        float total = 0.0f;
+        float total_comp = 0.0f;
+        for (unsigned i=0u; i<64u; ++i) {
+            foundation_stress_twosum_f32(total, total_comp, sh_sum[i]);
+            foundation_stress_twosum_f32(total, total_comp, sh_comp[i]);
+        }
+        stress[slot] = scale * (static_cast<double>(total)
+            + static_cast<double>(total_comp));
+    }
+}
+#endif
+
 // Per-segment virial reduction over the species-row-sorted compact stream:
 // one 32-lane warp per receiver row accumulates the six symmetric double
 // virial components, reduces across the warp, looks up the owning segment
@@ -597,7 +694,11 @@ __global__ void foundation_pipeline_segmented_stress_kernel(
         if (lane == 0)
             partials[warp][component] = sum;
     }
+#if defined(KOKKOS_ENABLE_HIP)
+    __syncthreads();
+#else
     __syncwarp();
+#endif
     if (row < num_rows && lane < 9) {
         static constexpr int source[9] = {0, 3, 4, 3, 1, 5, 4, 5, 2};
         const double scale = -1.0/volumes[segment];
@@ -988,10 +1089,54 @@ void MACEKokkos<Precision>::reduce_foundation_pipeline_stress(
 #if defined(KOKKOS_ENABLE_HIP)
             if constexpr (std::is_same_v<
                     decltype(factorized_execution_space), Kokkos::HIP>) {
-                if (ordered_fold)
+                const auto& hip_prop =
+                    factorized_execution_space.hip_device_prop();
+                const auto hip_caps =
+                    symmetrix::execution::hip_target_capabilities(
+                        normalize_hip_agent_target(hip_prop.gcnArchName)
+                            .base_isa,
+                        hip_prop.warpSize);
+                const bool use_ordered_fp64_stress =
+                    ordered_fold
+                    || (hip_caps.has_native_fp64
+                        && !hip_caps.has_native_fp64_atomics);
+                const bool use_softfloat_f32_stress =
+                    std::is_same_v<Precision, float>
+                    && !use_ordered_fp64_stress
+                    && !hip_caps.has_native_fp64;
+                if (use_ordered_fp64_stress) {
                     launch_ordered(factorized_execution_space.hip_stream());
-                else
+                } else if (use_softfloat_f32_stress) {
+                    if constexpr (std::is_same_v<Precision, float>) {
+                        const auto stream =
+                            factorized_execution_space.hip_stream();
+                        const std::size_t partials_needed =
+                            9*static_cast<std::size_t>(blocks);
+                        if (foundation_pipeline_stress_block_partials_f32
+                                .extent(0) < partials_needed)
+                            Kokkos::realloc(
+                                foundation_pipeline_stress_block_partials_f32,
+                                partials_needed);
+                        foundation_pipeline_stress_partial_f32_kernel<<<
+                            blocks, foundation_stress_block_threads, 0,
+                            stream>>>(
+                            foundation_pipeline_receiver_offsets.data(),
+                            foundation_pipeline_geometry.data(),
+                            foundation_pipeline_directed_forces.data(),
+                            foundation_pipeline_stress_block_partials_f32
+                                .data(),
+                            num_rows);
+                        foundation_pipeline_stress_fold_f32_kernel<<<
+                            9u, 64u, 0, stream>>>(
+                            foundation_pipeline_stress_block_partials_f32
+                                .data(),
+                            reduced_stress.data(),
+                            blocks,
+                            -1.0/volume);
+                    }
+                } else {
                     launch_plain(factorized_execution_space.hip_stream());
+                }
                 const hipError_t launch_status = hipGetLastError();
                 if (launch_status != hipSuccess)
                     throw std::runtime_error(

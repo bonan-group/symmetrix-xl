@@ -910,6 +910,8 @@ const char* pipeline_backend_name(PipelineBackend backend)
     case PipelineBackend::gfx906: return "gfx906";
     case PipelineBackend::gfx908: return "gfx908";
     case PipelineBackend::gfx90a: return "gfx90a";
+    case PipelineBackend::gfx928: return "gfx928";
+    case PipelineBackend::gfx936: return "gfx936";
     case PipelineBackend::gfx940: return "gfx940";
     case PipelineBackend::gfx942: return "gfx942";
     case PipelineBackend::gfx1030: return "gfx1030";
@@ -929,6 +931,8 @@ PipelineBackend parse_pipeline_backend(const std::string& name)
         PipelineBackend::gfx906,
         PipelineBackend::gfx908,
         PipelineBackend::gfx90a,
+        PipelineBackend::gfx928,
+        PipelineBackend::gfx936,
         PipelineBackend::gfx940,
         PipelineBackend::gfx942,
         PipelineBackend::gfx1030,

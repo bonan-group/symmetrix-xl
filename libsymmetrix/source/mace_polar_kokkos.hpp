@@ -719,14 +719,17 @@ MacePolarKokkosT<Precision>::pack_polar_public_outputs_device(
         Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace,
             Kokkos::IndexType<std::size_t>>(
             execution_space,0,force_values+stress_values),
-        symmetrix::mace_polar::detail::PublicPayloadPacker{
+        symmetrix::mace_polar::detail::PublicPayloadPacker<
+            decltype(outputs),decltype(this->atom_forces),decltype(polar_position),
+            decltype(this->stress_tensor),decltype(polar_stress)>{
             outputs,this->atom_forces,polar_position,this->stress_tensor,
             polar_stress,force_values,zero_isolated_stress});
     Kokkos::parallel_for(
         "polar add public graph energy",
         Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(
             execution_space,0,1),
-        symmetrix::mace_polar::detail::PublicGraphEnergyAdder{
+        symmetrix::mace_polar::detail::PublicGraphEnergyAdder<
+                decltype(outputs),decltype(polar_outputs)>{
             outputs,polar_outputs});
     if(include_dipole) {
         const std::size_t offset=1+force_values+stress_values;
@@ -734,7 +737,8 @@ MacePolarKokkosT<Precision>::pack_polar_public_outputs_device(
             "polar pack public dipole",
             Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(
                 execution_space,0,3),
-            symmetrix::mace_polar::detail::PublicDipolePacker{
+            symmetrix::mace_polar::detail::PublicDipolePacker<
+                decltype(outputs),decltype(polar_outputs)>{
                 outputs,polar_outputs,offset});
     }
     return Kokkos::subview(polar_state_.public_outputs_storage,

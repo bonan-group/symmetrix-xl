@@ -14,6 +14,7 @@
 //   _MACE_HARMONIC_NORMALIZATION in double precision, exactly like
 //   foundation_pipeline_r0_codegen.py:92-93 — never transcribed.
 
+#include "hip_target_capabilities.hpp"
 #include "jit_stage_render_common.hpp"
 #include "jit_stage_render_m.hpp"
 #include "jit_stage_render_r1.hpp"
@@ -476,6 +477,37 @@ std::string indent_lines(const std::string& text, const std::string& prefix)
     return out;
 }
 
+constexpr const char* kR0ReverseForceReduction =
+    "            fx = pipeline_r0_warp_sum(fx);\n"
+    "            fy = pipeline_r0_warp_sum(fy);\n"
+    "            fz = pipeline_r0_warp_sum(fz);\n"
+    "            if ((threadIdx.x & 31) == 0) {\n"
+    "                atomicAdd(packet.directed_forces + 3 * q.edge, fx);\n"
+    "                atomicAdd(packet.directed_forces + 3 * q.edge + 1, fy);\n"
+    "                atomicAdd(packet.directed_forces + 3 * q.edge + 2, fz);\n"
+    "            }\n";
+
+constexpr const char* kR0HipForceReduction = R"SOURCE(            fx = pipeline_r0_warp_sum(fx);
+            fy = pipeline_r0_warp_sum(fy);
+            fz = pipeline_r0_warp_sum(fz);
+            if constexpr (pipeline_r0_basis_width <= 32) {
+                if ((threadIdx.x & 31) == 0) {
+                    packet.directed_forces[3 * q.edge] += fx;
+                    packet.directed_forces[3 * q.edge + 1] += fy;
+                    packet.directed_forces[3 * q.edge + 2] += fz;
+                }
+            } else {
+                fx += __shfl_xor(fx, 32, 64);
+                fy += __shfl_xor(fy, 32, 64);
+                fz += __shfl_xor(fz, 32, 64);
+                if ((threadIdx.x & 63) == 0) {
+                    packet.directed_forces[3 * q.edge] += fx;
+                    packet.directed_forces[3 * q.edge + 1] += fy;
+                    packet.directed_forces[3 * q.edge + 2] += fz;
+                }
+            }
+)SOURCE";
+
 // The CUDA reverse kernel for the group form (width 32 or 64).
 constexpr const char* kR0ReverseGroupKernel = R"SOURCE(extern "C" __global__ __launch_bounds__(pipeline_r0_reverse_threads)
 void symmetrix_foundation_r0_reverse(SymmetrixFoundationPipelineArgsV1 packet)
@@ -530,14 +562,7 @@ void symmetrix_foundation_r0_reverse(SymmetrixFoundationPipelineArgsV1 packet)
             fx *= q.weight;
             fy *= q.weight;
             fz *= q.weight;
-            fx = pipeline_r0_warp_sum(fx);
-            fy = pipeline_r0_warp_sum(fy);
-            fz = pipeline_r0_warp_sum(fz);
-            if ((threadIdx.x & 31) == 0) {
-                atomicAdd(packet.directed_forces + 3 * q.edge, fx);
-                atomicAdd(packet.directed_forces + 3 * q.edge + 1, fy);
-                atomicAdd(packet.directed_forces + 3 * q.edge + 2, fz);
-            }
+@@FORCE_REDUCTION@@
         }
     }
 }
@@ -621,14 +646,7 @@ void symmetrix_foundation_r0_reverse(SymmetrixFoundationPipelineArgsV1 packet)
             fx *= q.weight;
             fy *= q.weight;
             fz *= q.weight;
-            fx = pipeline_r0_warp_sum(fx);
-            fy = pipeline_r0_warp_sum(fy);
-            fz = pipeline_r0_warp_sum(fz);
-            if ((threadIdx.x & 31) == 0) {
-                atomicAdd(packet.directed_forces + 3 * q.edge, fx);
-                atomicAdd(packet.directed_forces + 3 * q.edge + 1, fy);
-                atomicAdd(packet.directed_forces + 3 * q.edge + 2, fz);
-            }
+@@FORCE_REDUCTION@@
         }
     }
 }
@@ -1008,6 +1026,8 @@ void symmetrix_foundation_r0_forward(SymmetrixFoundationPipelineArgsV1 packet)
     else
         source += replace_all(
             kR0ReverseTiledKernel, "@@TILES@@", std::to_string(tiles.count));
+    source = replace_all(
+        source, "@@FORCE_REDUCTION@@\n", kR0ReverseForceReduction);
     source = replace_all(source, "@@BASIS@@", basis_width);
     source = replace_all(source, "@@HARMONICS@@", harmonics);
     source = replace_all(source, "@@SNNORMC@@", sn_norm_c);
@@ -1150,16 +1170,6 @@ constexpr const char* kR0V03HoistTemplate = R"SOURCE(    const int receiver = pa
     const float* table = packet.r0_basis_coefficients +
         static_cast<long long>(pair) * packet.r0_intervals * 4 * @@BASIS@@;)SOURCE";
 
-constexpr const char* kR0V03BaselineTail =
-    "            fx = pipeline_r0_warp_sum(fx);\n"
-    "            fy = pipeline_r0_warp_sum(fy);\n"
-    "            fz = pipeline_r0_warp_sum(fz);\n"
-    "            if ((threadIdx.x & 31) == 0) {\n"
-    "                atomicAdd(packet.directed_forces + 3 * q.edge, fx);\n"
-    "                atomicAdd(packet.directed_forces + 3 * q.edge + 1, fy);\n"
-    "                atomicAdd(packet.directed_forces + 3 * q.edge + 2, fz);\n"
-    "            }\n";
-
 std::string render_r0_upstream_v03(
     const R0Parts& parts, const bool forward, const int basis_width)
 {
@@ -1209,7 +1219,7 @@ std::string render_r0_upstream_v03(
         "pipeline_r0_cubic_table(table, q.interval, q.x, basis,");
     if (!forward)
         source = replace_all(
-            source, kR0V03BaselineTail,
+            source, kR0ReverseForceReduction,
             "            pipeline_r0_warp_add3(packet.directed_forces"
             " + 3 * q.edge, fx, fy, fz);\n");
     return source;
@@ -1985,9 +1995,24 @@ std::string render_stage_source(
         if (variant == "autotune" && (!target.starts_with("sm_")
                 || scalar_kind != 1u || scalar_size != 4u))
             reject("R0 autotune requires a CUDA float32 stage target");
-        if (device)
-            return spell(
-                device_source(render_r0_stage_kernels(model, kind, variant)));
+        if (device) {
+            std::string rendered = render_r0_stage_kernels(model, kind, variant);
+            if (kind == "r0_reverse" && variant == "baseline"
+                && stageidentity::is_gfx_target(target)
+                && symmetrix::execution::hip_isa_lacks_native_fp32_atomics(
+                    target)) {
+                rendered = replace_all(
+                    rendered, kR0ReverseForceReduction, kR0HipForceReduction);
+                rendered = replace_all(
+                    rendered,
+                    "__launch_bounds__(pipeline_r0_reverse_threads)",
+                    "__launch_bounds__(pipeline_r0_reverse_threads, 4)");
+                rendered =
+                    "#define SYMMETRIX_HIP_NO_NATIVE_FP32_ATOMICS 1\n"
+                    + rendered;
+            }
+            return spell(device_source(std::move(rendered)));
+        }
         if (kind == "r0_forward") {
             if (variant != "baseline")
                 throw std::invalid_argument(
@@ -2047,8 +2072,33 @@ std::string render_stage_source(
             if (cuda_fp32 && rows.enabled)
                 schedule = rows.default_warp
                     ? R1RowSchedule::warp : R1RowSchedule::block;
-            return spell(device_source(render_r1_stage_source(
-                model, kind, variant, edge_tile, schedule)));
+            auto reverse_schedule = R1ReverseSchedule::standard;
+            bool pack_bp8 = false;
+            if (stageidentity::is_gfx_target(target)
+                && scalar_kind == 1u && scalar_size == 4u) {
+                const auto [channels, paths] = r1_radial_dimensions(model);
+                pack_bp8 = symmetrix::execution::should_use_r1_packed_bp8(
+                    target, channels, paths);
+                if (kind == "r1_reverse" && variant == "packed_edge") {
+                    if (symmetrix::execution::hip_isa_lacks_native_fp32_atomics(
+                            target))
+                        reverse_schedule = R1ReverseSchedule::avoid_fp32_atomics;
+                    else if (pack_bp8
+                        && symmetrix::execution::hip_isa_prefers_r1_bp8_prefetch(
+                            target, channels, paths))
+                        reverse_schedule = R1ReverseSchedule::prefetch_bp8;
+                }
+            }
+            // gfx906 is shared by Vega and Z-series DCUs. Keep the
+            // baseline radial arithmetic on other unpacked ROCm targets.
+            const bool specialized_radial = pack_bp8 || target == "gfx906"
+                || execution::hip_isa_is_hygon_dcu(target);
+            std::string rendered = render_r1_stage_source(
+                model, kind, variant, edge_tile, schedule, 0, 0,
+                reverse_schedule, specialized_radial);
+            if (pack_bp8)
+                rendered = "#define SYMMETRIX_R1_PACKED_BP8 1\n" + rendered;
+            return spell(device_source(std::move(rendered)));
         }
         if (variant == "baseline")
             return spell(kind == "r1_forward"
@@ -2088,7 +2138,8 @@ std::string render_stage_source(
         }
         if (device)
             return spell(device_source(render_readout_kernel(
-                variant, topology.channels, topology.hidden)));
+                variant, topology.channels, topology.hidden,
+                execution::hip_isa_lacks_native_fp64(target))));
         if (variant != "baseline")
             throw std::invalid_argument(
                 "the host stage target currently supports only the readout "

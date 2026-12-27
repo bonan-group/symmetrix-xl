@@ -2,6 +2,7 @@ import ctypes
 import hashlib
 import json
 import os
+import subprocess
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -964,6 +965,22 @@ def test_backend_install_auto_resolves_visible_cuda(monkeypatch):
     monkeypatch.setattr(cli, "_toolkit_resolution", lambda kind: ("13", "test"))
 
     assert cli._automatic_backend_selector() == "cuda13-sm120"
+
+
+def test_hip_toolkit_resolution_uses_dtk_hipconfig(monkeypatch):
+    monkeypatch.delenv("SYMMETRIX_ROCM_MAJOR", raising=False)
+    monkeypatch.setattr(cli.shutil, "which", lambda name: f"/opt/dtk/bin/{name}")
+
+    def run(command, **kwargs):
+        version = (
+            "6.3.26113"
+            if command[0].endswith("hipconfig")
+            else "dcc version: 25.10.0-0"
+        )
+        return subprocess.CompletedProcess(command, 0, version, "")
+
+    monkeypatch.setattr(cli.subprocess, "run", run)
+    assert cli._toolkit_resolution("hip") == ("6", "/opt/dtk/bin/hipconfig --version")
 
 
 def test_cuda_toolkit_resolution_prefers_nvidia_smi(monkeypatch):

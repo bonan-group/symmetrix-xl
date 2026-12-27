@@ -2198,6 +2198,52 @@ MACEKokkos<Precision>::prepare_periodic_factorized_graph(
     Kokkos::deep_copy(
         factorized_execution_space, execution_prepared_num_neigh,
         graph.num_neigh);
+#if defined(KOKKOS_ENABLE_HIP)
+    // HIP has no prepared R1 pair table. Keep the periodic edges on device
+    // and assign each receiver's entire R0 segment to one work item.
+    if (!fixed_workspace_tiled && !staged_tiled) {
+        const auto offsets = execution_prepared_neighbor_offsets;
+        const auto members = execution_prepared_neighbor_edges;
+        const auto pairs = execution_prepared_r0_edge_types;
+        const auto nodes = execution_prepared_node_types;
+        const auto active_map = type_to_active;
+        const auto sources = graph.sources;
+        const auto rows = graph.receiver_offsets;
+        const auto degrees = graph.num_neigh;
+        const int ntypes = num_active_types;
+        Kokkos::parallel_for(
+            "MACEKokkos::prepare_periodic_r0_segments",
+            Kokkos::RangePolicy<decltype(factorized_execution_space)>(
+                factorized_execution_space, 0, num_nodes),
+            KOKKOS_LAMBDA (const int receiver) {
+                const int begin = rows(receiver);
+                const int end = begin+degrees(receiver);
+                const int receiver_type = active_map(nodes(receiver));
+                const std::size_t base = static_cast<std::size_t>(receiver)
+                    *(static_cast<std::size_t>(ntypes)+1);
+                for (int type=0; type<ntypes; ++type)
+                    offsets(base+type) = 0;
+                for (int edge=begin; edge<end; ++edge) {
+                    const int type = active_map(nodes(sources(edge)));
+                    ++offsets(base+type);
+                    pairs(edge) = symmetrix::standard_r0::ordered_pair_id(
+                        receiver_type, type, ntypes);
+                }
+                int cursor = begin;
+                for (int type=0; type<ntypes; ++type) {
+                    cursor += offsets(base+type);
+                    offsets(base+type) = cursor;
+                }
+                offsets(base+ntypes) = end;
+                // Filling backwards preserves input order within each type
+                // and turns the end cursors into the final start offsets.
+                for (int edge=end; edge>begin; --edge) {
+                    const int type = active_map(nodes(sources(edge-1)));
+                    members(--offsets(base+type)) = edge-1;
+                }
+            });
+    }
+#else
     const auto host_sources = Kokkos::create_mirror_view_and_copy(
         Kokkos::HostSpace(), graph.sources);
     const auto host_type_to_active = Kokkos::create_mirror_view_and_copy(
@@ -2275,6 +2321,7 @@ MACEKokkos<Precision>::prepare_periodic_factorized_graph(
             factorized_execution_space, execution_prepared_r0_edge_types,
             r0_types_host);
     }
+#endif
     if (!fixed_workspace_tiled) {
         Kokkos::deep_copy(
             factorized_execution_space, streamed_first_neigh,

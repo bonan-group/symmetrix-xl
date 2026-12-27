@@ -454,6 +454,13 @@ def python_build_invocation(
     definitions["SYMMETRIX_FRONTEND_VERSION"] = _frontend_version(source_project)
     if operation == "wheel":
         definitions["SYMMETRIX_REDACT_BUILD_PATHS"] = "ON"
+        if manifest.backend == "hip":
+            # Release HIP/DTK wheels link against the host/container runtime
+            # rather than bundling vendor libraries. Keep CMAKE_BUILD_RPATH for
+            # build-time linking, but keep INSTALL_RPATH host-independent so
+            # wheels stay portable across /opt/dtk and /opt/rocm prefixes.
+            definitions["CMAKE_INSTALL_RPATH"] = "$ORIGIN"
+            definitions["CMAKE_INSTALL_RPATH_USE_LINK_PATH"] = "OFF"
 
     if operation == "install":
         # Use uv's shared cache while explicitly targeting the selected Python

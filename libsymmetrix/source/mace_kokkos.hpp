@@ -1,5 +1,6 @@
 #pragma once
 
+#include <functional>
 #include <memory>
 #include <limits>
 #include <initializer_list>
@@ -1460,6 +1461,20 @@ Kokkos::View<int*> foundation_pipeline_source_row_cursors;
 // in reduce_foundation_pipeline_stress; the default stress kernel never
 // touches it.
 Kokkos::View<double*> foundation_pipeline_stress_block_partials;
+// Cached FP32 workspaces used on no-native-FP64 targets (e.g. gfx928) to avoid
+// per-edge software-emulated FP64 in FP32 foundation-pipeline evaluations.
+Kokkos::View<float*> foundation_pipeline_stress_block_partials_f32;
+Kokkos::View<float*> foundation_pipeline_atom_forces_f32;
+Kokkos::View<float*> foundation_pipeline_reference_xyz_f32;
+std::uint64_t foundation_pipeline_reference_xyz_f32_generation = 0;
+Kokkos::View<float*> foundation_pipeline_displacements_f32;
+Kokkos::View<float*> foundation_pipeline_cell_f32;
+Kokkos::View<float*> foundation_pipeline_a0_density_coeffs_f32;
+const double* foundation_pipeline_a0_density_coeffs_source = nullptr;
+int foundation_pipeline_a0_density_intervals_f32 = 0;
+Kokkos::View<float*> foundation_pipeline_a1_density_coeffs_f32;
+const double* foundation_pipeline_a1_density_coeffs_source = nullptr;
+int foundation_pipeline_a1_density_intervals_f32 = 0;
 // Monotonic atom offsets [0..num_nodes] for segmented foundation stress
 // reductions over joined batches; cached per (graph_generation, contents).
 Kokkos::View<std::int64_t*> foundation_pipeline_batch_atom_offsets;
@@ -1757,6 +1772,16 @@ void begin_foundation_distributed_evaluation(
     std::uint64_t execution_graph_generation = 0);
 void continue_foundation_distributed_evaluation(
     Kokkos::View<const float***, Kokkos::LayoutRight> communicated_h1);
+// Resume after ghost H1 rows were already unpacked directly into
+// `foundation_pipeline_h1` (e.g. via direct RCCL/NCCL/MPI halo exchange).
+void continue_foundation_distributed_evaluation_in_place();
+#ifdef KOKKOS_ENABLE_HIP
+// Opt-in distributed R1 split. Only the pair style owns the transport.
+// The exchange runs the supplied interior launch once before joining.
+bool foundation_partition_halo = false;
+int foundation_interior_rows = 0;
+std::function<void(bool, const std::function<void()>&)> foundation_halo_exchange;
+#endif
 void finish_foundation_distributed_evaluation(double volume = 0.0);
 // The tiled three-phase protocol: the same two-layer walk over the tiled
 // plan's carved row tiles, split around the H1 exchange. begin validates as
@@ -1789,6 +1814,31 @@ Kokkos::View<Precision***, Kokkos::LayoutRight>
 void pack_foundation_h1(int row, double* buffer) const;
 void pack_foundation_h1_adj(int row, double* buffer) const;
 void add_foundation_h1_adj(int row, const double* buffer);
+// Batched device-side H1 / H1-adjoint exchange helpers for distributed MPI.
+void scatter_foundation_h1_to_comm(
+    int num_owned,
+    Kokkos::View<Precision***, Kokkos::LayoutRight> communicated_h1) const;
+void pack_foundation_h1_adj_range(
+    int first, int n, Kokkos::View<double*> device_packet) const;
+void add_foundation_h1_adj_indexed(
+    int n,
+    Kokkos::View<const int*> device_indices,
+    Kokkos::View<const double*> device_packet);
+// Direct-to-slab native-precision (e.g. FP32) asynchronous halo helpers for
+// RCCL/NCCL/GPU-aware/staged MeshCollective exchange (stream-ordered on
+// `factorized_execution_space`, zero host fences).
+void pack_foundation_h1_indexed_native(
+    int n,
+    Kokkos::View<const int*> device_indices,
+    Kokkos::View<Precision*> device_packet) const;
+void unpack_foundation_h1_range_native(
+    int first, int n, Kokkos::View<const Precision*> device_packet);
+void pack_foundation_h1_adj_range_native(
+    int first, int n, Kokkos::View<Precision*> device_packet) const;
+void add_foundation_h1_adj_indexed_native(
+    int n,
+    Kokkos::View<const int*> device_indices,
+    Kokkos::View<const Precision*> device_packet);
 std::uint64_t foundation_distributed_graph_generation = 0;
 std::shared_ptr<symmetrix::foundation_pipeline::
     FoundationPipelineCursor<Precision>>

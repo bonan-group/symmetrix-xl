@@ -9,6 +9,7 @@ wheels first, then CPU backend add-ons, then CUDA add-ons):
 | `release-cpu-wheels.yaml` | `symmetrix-xl` sdist + manylinux `x86-64-v3` wheels (CPython 3.10–3.14; OpenBLAS + `full` operators + MH0 AOT stage package via `MH0_AOT_MODEL`) | PyPI + TestPyPI |
 | `release-backend-wheels.yaml` | `symmetrix-xl-cpu-avx512` add-on wheel (`r0` default; optional stage-package inputs) | PyPI |
 | `release-cuda-wheels.yaml` | `symmetrix-xl-cuda<MAJOR>-<TARGET>` add-on wheels (`full` + MH0 stage package on `cuda13-sm120`; `r0` on other targets) | PyPI + TestPyPI |
+| `release-dcu-wheels.yaml` | `symmetrix-xl-dtk<MAJOR>-<TARGET>` Hygon DCU add-on wheels (host DTK runtime excluded and major-validated at import time; `r0` prebuilt operators) | PyPI + TestPyPI |
 
 All three open with the same `release-metadata` gate
 (`.github/actions/release-metadata`): version agreement across

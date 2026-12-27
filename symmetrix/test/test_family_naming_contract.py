@@ -88,6 +88,7 @@ NATIVE_UNPREFIXED = frozenset(
         "cuda_r1_identity.hpp",
         "device_backend.cpp",
         "device_backend.hpp",
+        "hip_target_capabilities.hpp",
         # Shared Execution JIT substrate: process spawn, host policy, codegen
         # identities, stage cache, and artifact prepare. No model family owns
         # these; the family-facing plugins and renderers keep their prefixes.

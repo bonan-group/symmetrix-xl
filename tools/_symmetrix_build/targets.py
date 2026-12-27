@@ -31,6 +31,10 @@ HIP_TARGETS = {
     "gfx906": "AMD_GFX906",
     "gfx908": "AMD_GFX908",
     "gfx90a": "AMD_GFX90A",
+    # Hygon DCU targets (K100 AI gfx928, BW gfx936) use wave64. Kokkos needs
+    # a compatible trait, while the compiler and linker target the exact ISA.
+    "gfx928": "AMD_GFX908",
+    "gfx936": "AMD_GFX908",
     "gfx940": "AMD_GFX940",
     "gfx942": "AMD_GFX942",
     "gfx1030": "AMD_GFX1030",

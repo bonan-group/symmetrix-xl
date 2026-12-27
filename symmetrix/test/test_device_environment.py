@@ -197,6 +197,31 @@ def test_kokkos_periodic_neighbor_graph_preserves_small_graph_ordering(
     )
 
 
+@pytest.mark.parametrize("across_boundary", [False, True])
+@pytest.mark.parametrize("gap", [-(2.0**-35), 0.0, 2.0**-35])
+def test_periodic_graph_resolves_sub_float_cutoff_gaps(
+    accelerator_capabilities, across_boundary, gap
+):
+    """A pair can cross the inclusive cutoff without moving in FP32."""
+    import numpy as np
+    import symmetrix
+
+    cell = np.eye(3) * 16.0
+    positions = np.zeros((2, 3))
+    positions[1, 0] = 14.0 - gap if across_boundary else 2.0 + gap
+    graph = symmetrix._kokkos_periodic_neighbor_graph(
+        positions, cell, np.linalg.inv(cell), 2.0
+    )
+    if gap > 0.0:
+        np.testing.assert_array_equal(graph["receiver_offsets"], [0, 0, 0])
+        assert graph["sources"].size == 0
+    else:
+        shift = -int(across_boundary)
+        np.testing.assert_array_equal(graph["receiver_offsets"], [0, 1, 2])
+        np.testing.assert_array_equal(graph["sources"], [1, 0])
+        np.testing.assert_array_equal(graph["shifts"], [[shift, 0, 0], [-shift, 0, 0]])
+
+
 def test_kokkos_periodic_neighbor_graph_handles_zero_edges(
     accelerator_capabilities,
 ):

@@ -1,0 +1,160 @@
+--- a/src/KOKKOS/comm_kokkos.h
++++ b/src/KOKKOS/comm_kokkos.h
+@@ -18,6 +18,11 @@
+ #include "comm_brick.h"
+ #include "kokkos_type.h"
+
++#if defined(KOKKOS_ENABLE_HIP) && !defined(MPI_STUBS) && defined(LMP_ENABLE_RCCL_ATOM_HALO)
++#include <memory>
++#define LMP_KOKKOS_RCCL_ATOM_HALO
++#endif
++
+ namespace LAMMPS_NS {
+
+ class CommKokkos : public CommBrick {
+@@ -72,6 +77,10 @@
+   template<class DeviceType> void borders_device();
+
+  protected:
++#ifdef LMP_KOKKOS_RCCL_ATOM_HALO
++  struct RcclAtomHalo;
++  std::unique_ptr<RcclAtomHalo> rccl_atom_halo;
++#endif
+   DAT::tdual_int_2d_lr k_sendlist;
+   DAT::tdual_int_scalar k_total_send;
+   DAT::tdual_double_2d_lr k_buf_send,k_buf_recv;
+--- a/src/KOKKOS/comm_kokkos.cpp
++++ b/src/KOKKOS/comm_kokkos.cpp
+@@ -40,11 +40,46 @@
+
+ #include <Kokkos_Sort.hpp>
+
++#ifdef LMP_KOKKOS_RCCL_ATOM_HALO
++#include "polar_mesh_mpi.hpp"
++#endif
++
+ using namespace LAMMPS_NS;
+
+ static constexpr double BUFFACTOR = 1.5;
+ static constexpr int BUFMIN = 10000;
+
++#ifdef LMP_KOKKOS_RCCL_ATOM_HALO
++// The atom and pair exchanges have separate lifetimes and communicators.
++// Reuse the dynamic RCCL binding, including its device identity checks.
++struct CommKokkos::RcclAtomHalo {
++  polar_mpi::Nccl transport;
++  symmetrix::particle_mesh::MeshBlocks sends, recvs;
++  const int rank, ranks;
++
++  RcclAtomHalo(MPI_Comm world, int me, int nprocs) : rank(me), ranks(nprocs)
++  {
++    if (!transport.distinct_devices(world,ranks))
++      throw std::runtime_error("RCCL atom halos require a distinct HIP device per rank");
++    transport.initialize(world,rank,ranks);
++    sends.counts.resize(ranks);
++    sends.offsets.resize(ranks);
++    recvs = sends;
++  }
++
++  // Each brick swap has one destination and one source, potentially
++  // different. Counts are doubles. Either direction may have zero atoms.
++  void swap(int dst, int nsend, const double *send, int src, int nrecv, double *recv)
++  {
++    if (!nsend && !nrecv) return;
++    sends.counts[dst] = nsend;
++    recvs.counts[src] = nrecv;
++    transport.exchange(LMPDeviceType().hip_stream(),rank,ranks,send,sends,recv,recvs);
++    sends.counts[dst] = recvs.counts[src] = 0;
++  }
++};
++#endif
++
+ /* ----------------------------------------------------------------------
+    setup MPI and allocate buffer space
+ ------------------------------------------------------------------------- */
+@@ -129,6 +164,40 @@
+   reverse_comm_on_host = lmp->kokkos->reverse_comm_on_host;
+
+   CommBrick::init();
++
++#ifdef LMP_KOKKOS_RCCL_ATOM_HALO
++  if (nprocs > 1) {
++    const char *setting = std::getenv("LAMMPS_KOKKOS_HIP_RCCL");
++    const std::string_view value = setting ? setting : "0";
++    const int local[2] = {value == "1",value != "0" && value != "1"};
++    int votes[2];
++    MPI_Allreduce(local,votes,2,MPI_INT,MPI_SUM,world);
++    if (votes[1] || (votes[0] && votes[0] != nprocs))
++      error->all(FLERR,"Set LAMMPS_KOKKOS_HIP_RCCL to 0 or 1 consistently on all ranks");
++    if (votes[0]) {
++      // With gpu/aware off Kokkos changes device comm to legacy MPI.
++      // Restore only the two atom paths. Keep borders and migration on MPI.
++      if (lmp->pair_only_flag || forward_comm_on_host || reverse_comm_on_host ||
++          (forward_comm_legacy && !lmp->kokkos->forward_comm_changed) ||
++          (reverse_comm_legacy && !lmp->kokkos->reverse_comm_changed) ||
++          !atomKK->avecKK->comm_x_only || !comm_f_only ||
++          size_forward != (ghost_velocity ? 6 : 3) || size_reverse != 3)
++        error->all(FLERR,"RCCL atom halos require Kokkos device comm for x, optional v, and f");
++      if (!polar_mpi::Nccl::available())
++        error->one(FLERR,"LAMMPS_KOKKOS_HIP_RCCL=1 requires the RCCL runtime");
++      if (!rccl_atom_halo) {
++        try {
++          rccl_atom_halo = std::make_unique<RcclAtomHalo>(world,me,nprocs);
++        } catch (const std::exception &e) {
++          error->one(FLERR,"RCCL atom halo initialization failed: {}",e.what());
++        }
++        if (me == 0)
++          utils::logmesg(lmp,"Kokkos RCCL atom halos enabled ({} ranks, FP64)\n",nprocs);
++      }
++      forward_comm_legacy = reverse_comm_legacy = false;
++    } else rccl_atom_halo.reset();
++  }
++#endif
+ }
+
+ /* ----------------------------------------------------------------------
+@@ -184,6 +253,26 @@
+
+     for (int iswap = 0; iswap < nswap; iswap++) {
+       if (sendproc[iswap] != me) {
++#ifdef LMP_KOKKOS_RCCL_ATOM_HALO
++        if (rccl_atom_halo) {
++          auto list = Kokkos::subview(k_sendlist,iswap,Kokkos::ALL);
++          auto *avec = atomKK->avecKK;
++          n = ghost_velocity ?
++            avec->pack_comm_vel_kokkos(sendnum[iswap],list,k_buf_send,pbc_flag[iswap],pbc[iswap]) :
++            avec->pack_comm_kokkos(sendnum[iswap],list,k_buf_send,pbc_flag[iswap],pbc[iswap]);
++          try {
++            rccl_atom_halo->swap(sendproc[iswap],n,k_buf_send.view_device().data(),
++                                 recvproc[iswap],size_forward_recv[iswap],k_buf_recv.view_device().data());
++          } catch (const std::exception &e) {
++            error->one(FLERR,"RCCL forward atom swap failed: {}",e.what());
++          }
++          if (ghost_velocity)
++            avec->unpack_comm_vel_kokkos(recvnum[iswap],firstrecv[iswap],k_buf_recv);
++          else
++            avec->unpack_comm_kokkos(recvnum[iswap],firstrecv[iswap],k_buf_recv);
++          continue;
++        }
++#endif
+         if (comm_x_only && !atomKK->k_x.NEED_TRANSFORM) {
+           if (size_forward_recv[iswap]) {
+             buf = (double*)atomKK->k_x.view<DeviceType>().data() +
+@@ -302,6 +391,17 @@
+
+   for (int iswap = nswap-1; iswap >= 0; iswap--) {
+     if (sendproc[iswap] != me) {
++#ifdef LMP_KOKKOS_RCCL_ATOM_HALO
++      if (rccl_atom_halo) {
++        n = atomKK->avecKK->pack_reverse_kokkos(recvnum[iswap],firstrecv[iswap],k_buf_send);
++        try {
++          rccl_atom_halo->swap(recvproc[iswap],n,k_buf_send.view_device().data(),
++                               sendproc[iswap],size_reverse_recv[iswap],k_buf_recv.view_device().data());
++        } catch (const std::exception &e) {
++          error->one(FLERR,"RCCL reverse atom swap failed: {}",e.what());
++        }
++      } else
++#endif
+       if (comm_f_only && !atomKK->k_f.NEED_TRANSFORM) {
+         if (size_reverse_recv[iswap]) {
+           DeviceType().fence();

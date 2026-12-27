@@ -3320,3 +3320,82 @@ def test_promoted_default_variants_are_pinned():
         "warp_double",
         "warp_float",
     )
+
+
+def test_hip_no_native_fp32_atomics_render_isolation(compact_model):
+    """Non-atomic FP32 force paths emit only on HIP targets lacking hardware FP32 atomics."""
+    r0_906 = _cpp_stage_body(compact_model, "r0_reverse", "baseline", target="gfx906")
+    r0_928 = _cpp_stage_body(compact_model, "r0_reverse", "baseline", target="gfx928")
+    r0_936 = _cpp_stage_body(compact_model, "r0_reverse", "baseline", target="gfx936")
+    r0_120 = _cpp_stage_body(compact_model, "r0_reverse", "baseline", target="sm_120")
+    assert "#define SYMMETRIX_HIP_NO_NATIVE_FP32_ATOMICS 1" in r0_906
+    assert "__launch_bounds__(pipeline_r0_reverse_threads, 4)" in r0_906
+    for other in (r0_928, r0_936, r0_120):
+        assert "#define SYMMETRIX_HIP_NO_NATIVE_FP32_ATOMICS 1" not in other
+    assert r0_928 == r0_936
+
+    r1_906 = _cpp_stage_body(
+        compact_model, "r1_reverse", "packed_edge", target="gfx906", edge_tile=64
+    )
+    r1_928 = _cpp_stage_body(
+        compact_model, "r1_reverse", "packed_edge", target="gfx928", edge_tile=64
+    )
+    r1_936 = _cpp_stage_body(
+        compact_model, "r1_reverse", "packed_edge", target="gfx936", edge_tile=64
+    )
+    r1_120 = _cpp_stage_body(
+        compact_model, "r1_reverse", "packed_edge", target="sm_120", edge_tile=64
+    )
+    assert "tile_force" in r1_906
+    assert "pipeline_r1_edge_tile > 56 ? 56 : pipeline_r1_edge_tile;" in r1_906
+    assert "r1_cas_pending" in r1_906
+    assert "__hip_atomic_load" in r1_906
+    for other in (r1_928, r1_936):
+        assert "tile_force" not in other
+        assert "r1_cas_pending" not in other
+        assert "pipeline_r1_edge_tile > 64 ? 64 : pipeline_r1_edge_tile;" in other
+    assert "__builtin_amdgcn" not in r1_120
+    assert "SYMMETRIX_R1_PACKED_BP8" not in r1_120
+    assert "tile_force" not in r1_120
+    assert "r1_cas_pending" not in r1_120
+
+
+def test_r1_bp8_prefetch_isolated_to_packed_reverse(compact_model, monkeypatch):
+    def render(target, model=compact_model, stage="r1_reverse", variant="packed_edge"):
+        return _cpp_stage_body(model, stage, variant, target=target, edge_tile=64)
+
+    monkeypatch.setenv("SYMMETRIX_R1_PACKED_BP8", "1")
+    source = render("gfx928")
+    assert "#define SYMMETRIX_R1_PACKED_BP8 1" in source
+    assert "PackedEdge pending = prefetch_edge(0);" in source
+    assert "if (slot + 1 < tile_count) pending = prefetch_edge(slot + 1);" in source
+    assert "pipeline_r1_cubic_static(current.address, current.bits[0]" in source
+    for other in (
+        render("gfx906"),
+        render("gfx936"),
+        render("sm_120"),
+        render("gfx928", model=_compact_model(channels=64)),
+        render("gfx928", stage="r1_forward", variant="baseline"),
+        render("gfx928", variant="baseline"),
+    ):
+        assert "prefetch_edge(" not in other
+
+    monkeypatch.setenv("SYMMETRIX_R1_PACKED_BP8", "0")
+    unpacked = render("gfx928")
+    assert "prefetch_edge(" not in unpacked
+    assert "#define SYMMETRIX_R1_PACKED_BP8 1" not in unpacked
+    assert "pipeline_r1_cubic_static(packet, staged_pair[slot]" in unpacked
+
+
+def test_readout_soft_fp64_is_isolated_to_gfx928(compact_model):
+    def render(target):
+        return _cpp_stage_body(compact_model, "readout", "warp_float", target=target)
+
+    software = render("gfx928")
+    assert "float delta_energy = 0.0f;" in software
+    assert "node_weight_f * scalar_adjoint" in software
+    for target in ("gfx906", "gfx936", "sm_120"):
+        native = render(target)
+        assert "delta_energy" not in native
+        assert "double energy = packet.atomic_energies[species];" in native
+        assert "static_cast<float>(node_weight*scalar_adjoint)" in native

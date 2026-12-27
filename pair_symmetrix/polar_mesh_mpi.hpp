@@ -23,6 +23,13 @@
 #define SYMMETRIX_LMP_NCCL_RUNTIME
 #include <cuda_runtime_api.h>
 #include <dlfcn.h>
+#elif defined(KOKKOS_ENABLE_HIP) && __has_include(<dlfcn.h>) && __has_include(<unistd.h>)
+#define SYMMETRIX_LMP_NCCL_RUNTIME
+#define SYMMETRIX_LMP_RCCL_RUNTIME
+#include <hip/hip_runtime.h>
+#include <dlfcn.h>
+#include <unistd.h>
+#include <cstring>
 #endif
 
 namespace LAMMPS_NS {
@@ -42,7 +49,8 @@ inline Transport requested_transport()
     if (!value || std::string_view(value) == "auto") return Transport::automatic;
     if (std::string_view(value) == "host-staged-mpi") return Transport::host;
     if (std::string_view(value) == "gpu-aware-mpi") return Transport::gpu;
-    if (std::string_view(value) == "nccl") return Transport::nccl;
+    if (std::string_view(value) == "nccl" || std::string_view(value) == "rccl")
+        return Transport::nccl;
     return Transport::invalid;
 }
 
@@ -60,28 +68,67 @@ inline bool gpu_aware([[maybe_unused]] bool kokkos_gpu_aware)
 }
 
 #ifdef SYMMETRIX_LMP_NCCL_RUNTIME
-// Bind only the NCCL 2 C ABI. Wheels and LAMMPS binaries built on machines
-// without the NCCL SDK can use the runtime on the deployment machine.
+// Bind only the NCCL/RCCL 2 C ABI. Wheels and LAMMPS binaries built on machines
+// without the NCCL/RCCL SDK can use the runtime on the deployment machine.
 class Nccl {
     struct UniqueId { char bytes[128]; };
     struct Comm;
     using Status = int;
+#ifdef SYMMETRIX_LMP_RCCL_RUNTIME
+    using Stream = hipStream_t;
+#else
+    using Stream = cudaStream_t;
+#endif
     enum DataType { fp32 = 7, fp64 = 8 };
     enum Reduction { sum = 0 };
 
     template <typename Float>
     static constexpr DataType type() { return sizeof(Float) == 4 ? fp32 : fp64; }
 
+    static void* open_runtime_library()
+    {
+#ifdef SYMMETRIX_LMP_RCCL_RUNTIME
+        // Hygon DTK's librccl.so depends on librocm_smi64.so.2 in
+        // .hyhal/rocm_smi/lib; preload it globally if not already visible.
+        auto preload_rsmi = []() {
+            if (dlopen("librocm_smi64.so.2", RTLD_NOW | RTLD_GLOBAL)) return;
+            for (const char* env_name : {"ROCM_PATH", "DTK_ROOT", "DTKROOT", "HIP_PATH"}) {
+                const char* root = std::getenv(env_name);
+                if (!root || !*root) continue;
+                const std::string p = std::string(root) + "/.hyhal/rocm_smi/lib/librocm_smi64.so.2";
+                if (dlopen(p.c_str(), RTLD_NOW | RTLD_GLOBAL)) return;
+            }
+            (void)dlopen("/opt/dtk/.hyhal/rocm_smi/lib/librocm_smi64.so.2", RTLD_NOW | RTLD_GLOBAL);
+        };
+        preload_rsmi();
+        for (const char* soname : {"librccl.so.1", "librccl.so"}) {
+            if (void* h = dlopen(soname, RTLD_NOW | RTLD_LOCAL)) return h;
+        }
+        for (const char* env_name : {"ROCM_PATH", "DTK_ROOT", "DTKROOT", "HIP_PATH"}) {
+            const char* root = std::getenv(env_name);
+            if (!root || !*root) continue;
+            for (const char* rel : {"/lib/librccl.so.1", "/lib/librccl.so"}) {
+                const std::string p = std::string(root) + rel;
+                if (void* h = dlopen(p.c_str(), RTLD_NOW | RTLD_LOCAL)) return h;
+            }
+        }
+        if (void* h = dlopen("/opt/dtk/lib/librccl.so.1", RTLD_NOW | RTLD_LOCAL)) return h;
+        return dlopen("/opt/rocm/lib/librccl.so.1", RTLD_NOW | RTLD_LOCAL);
+#else
+        return dlopen("libnccl.so.2", RTLD_NOW | RTLD_LOCAL);
+#endif
+    }
+
     struct Library {
-        void* handle = dlopen("libnccl.so.2", RTLD_NOW | RTLD_LOCAL);
+        void* handle = open_runtime_library();
         template <typename T> T symbol(const char* name) const
         {
             return handle ? reinterpret_cast<T>(dlsym(handle, name)) : nullptr;
         }
 
-        using Transfer = Status (*)(const void*, std::size_t, DataType, int, Comm*, cudaStream_t);
-        using Receive = Status (*)(void*, std::size_t, DataType, int, Comm*, cudaStream_t);
-        using Reduce = Status (*)(const void*, void*, std::size_t, DataType, Reduction, Comm*, cudaStream_t);
+        using Transfer = Status (*)(const void*, std::size_t, DataType, int, Comm*, Stream);
+        using Receive = Status (*)(void*, std::size_t, DataType, int, Comm*, Stream);
+        using Reduce = Status (*)(const void*, void*, std::size_t, DataType, Reduction, Comm*, Stream);
 
         Status (*get_id)(UniqueId*) = symbol<decltype(get_id)>("ncclGetUniqueId");
         Status (*init)(Comm**, int, UniqueId, int) = symbol<decltype(init)>("ncclCommInitRank");
@@ -122,9 +169,30 @@ public:
     static bool available() { return library().complete(); }
 
     // Device ordinals can be remapped independently on every rank. The
-    // physical UUID also catches two local ranks sharing a single GPU.
+    // physical UUID (CUDA) or (hostname, PCI bus id) (HIP) catches two local
+    // ranks sharing a single GPU/DCU.
     static bool distinct_devices(MPI_Comm world, int size)
     {
+#ifdef SYMMETRIX_LMP_RCCL_RUNTIME
+        int device = 0;
+        if (hipGetDevice(&device) != hipSuccess)
+            throw std::runtime_error("Cannot identify the current HIP device");
+        using DeviceKey = std::array<char, 96>;
+        DeviceKey local_key{};
+        char host[64]{};
+        if (gethostname(host, sizeof(host) - 1) != 0)
+            std::strncpy(host, "unknown", sizeof(host) - 1);
+        char bus_id[32]{};
+        if (hipDeviceGetPCIBusId(bus_id, sizeof(bus_id), device) != hipSuccess)
+            throw std::runtime_error("Cannot query HIP device PCI bus ID");
+        std::memcpy(local_key.data(), host, 64);
+        std::memcpy(local_key.data() + 64, bus_id, 32);
+        std::vector<DeviceKey> ids(size);
+        check(MPI_Allgather(local_key.data(), sizeof(DeviceKey), MPI_BYTE,
+            ids.data(), sizeof(DeviceKey), MPI_BYTE, world));
+        std::sort(ids.begin(), ids.end());
+        return std::adjacent_find(ids.begin(), ids.end()) == ids.end();
+#else
         int device = 0;
         cudaDeviceProp prop{};
         if (cudaGetDevice(&device) != cudaSuccess ||
@@ -136,6 +204,7 @@ public:
             ids.data(), sizeof(UUID), MPI_BYTE, world));
         std::sort(ids.begin(), ids.end());
         return std::adjacent_find(ids.begin(), ids.end()) == ids.end();
+#endif
     }
 
     void initialize(MPI_Comm world, int rank, int size)
@@ -149,22 +218,29 @@ public:
     }
 
     template <typename Float>
-    void all_reduce(cudaStream_t stream, Float* values, int count)
+    void all_reduce(Stream stream, Float* values, int count)
     {
         verify(library().reduce(values, values, count, type<Float>(), sum, comm_, stream),
             "ncclAllReduce");
     }
 
     template <typename Float, typename Blocks>
-    void exchange(cudaStream_t stream, int rank, int size, const Float* from, const Blocks& send,
+    void exchange(Stream stream, int rank, int size, const Float* from, const Blocks& send,
         Float* to, const Blocks& recv)
     {
         if (send.counts[rank] != recv.counts[rank])
-            throw std::runtime_error("Symmetrix NCCL exchange has mismatched self counts");
-        if (send.counts[rank] > 0 &&
-            cudaMemcpyAsync(to + recv.offsets[rank], from + send.offsets[rank],
-                sizeof(Float) * send.counts[rank], cudaMemcpyDeviceToDevice, stream) != cudaSuccess)
-            throw std::runtime_error("Symmetrix NCCL self copy failed");
+            throw std::runtime_error("Symmetrix NCCL/RCCL exchange has mismatched self counts");
+        if (send.counts[rank] > 0) {
+#ifdef SYMMETRIX_LMP_RCCL_RUNTIME
+            if (hipMemcpyAsync(to + recv.offsets[rank], from + send.offsets[rank],
+                    sizeof(Float) * send.counts[rank], hipMemcpyDeviceToDevice, stream) != hipSuccess)
+                throw std::runtime_error("Symmetrix RCCL self copy failed");
+#else
+            if (cudaMemcpyAsync(to + recv.offsets[rank], from + send.offsets[rank],
+                    sizeof(Float) * send.counts[rank], cudaMemcpyDeviceToDevice, stream) != cudaSuccess)
+                throw std::runtime_error("Symmetrix NCCL self copy failed");
+#endif
+        }
 
         // All peers participate in one group, including asymmetric sparse
         // halos. Always close the group before surfacing an enqueue error.
@@ -221,20 +297,36 @@ public:
         if (request == Transport::automatic || request == Transport::nccl) {
 #ifdef SYMMETRIX_LMP_NCCL_RUNTIME
             if (!unanimous(polar_mpi::Nccl::available()))
+#ifdef SYMMETRIX_LMP_RCCL_RUNTIME
+                reason_ = "librccl.so or required symbols unavailable";
+#else
                 reason_ = "libnccl.so.2 or required symbols unavailable";
+#endif
             else if (!polar_mpi::Nccl::distinct_devices(world_, size_))
+#ifdef SYMMETRIX_LMP_RCCL_RUNTIME
+                reason_ = "multiple MPI ranks share a HIP device";
+#else
                 reason_ = "multiple MPI ranks share a CUDA device";
+#endif
             else {
                 nccl_.initialize(world_, rank_, size_);
                 transport_ = Transport::nccl;
+#ifdef SYMMETRIX_LMP_RCCL_RUNTIME
+                reason_ = "distinct HIP/RCCL devices";
+#else
                 reason_ = "distinct CUDA devices";
+#endif
                 return;
             }
 #else
             reason_ = on_host ? "CPU" : "NCCL unavailable on this backend";
 #endif
             if (request == Transport::nccl)
+#ifdef SYMMETRIX_LMP_RCCL_RUNTIME
+                throw std::runtime_error(std::string("RCCL requested but unavailable: ") + reason_);
+#else
                 throw std::runtime_error(std::string("NCCL requested but unavailable: ") + reason_);
+#endif
         }
         if (unanimous(polar_mpi::gpu_aware(kokkos_gpu_aware))) {
             transport_ = Transport::gpu;
@@ -275,7 +367,11 @@ public:
     {
 #ifdef SYMMETRIX_LMP_NCCL_RUNTIME
         if (transport_ == Transport::nccl) {
+#ifdef SYMMETRIX_LMP_RCCL_RUNTIME
+            nccl_.exchange(exec.hip_stream(), rank_, size_, from, send, to, recv);
+#else
             nccl_.exchange(exec.cuda_stream(), rank_, size_, from, send, to, recv);
+#endif
             return;
         }
 #endif
@@ -324,7 +420,11 @@ private:
     {
 #ifdef SYMMETRIX_LMP_NCCL_RUNTIME
         if (transport_ == Transport::nccl) {
+#ifdef SYMMETRIX_LMP_RCCL_RUNTIME
+            nccl_.all_reduce(exec.hip_stream(), values, count);
+#else
             nccl_.all_reduce(exec.cuda_stream(), values, count);
+#endif
             return;
         }
 #endif
@@ -382,5 +482,6 @@ private:
 }  // namespace LAMMPS_NS
 
 #undef SYMMETRIX_LMP_NCCL_RUNTIME
+#undef SYMMETRIX_LMP_RCCL_RUNTIME
 #endif
 #endif

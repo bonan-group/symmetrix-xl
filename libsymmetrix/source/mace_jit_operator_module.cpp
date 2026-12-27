@@ -1598,9 +1598,12 @@ void load_foundation_stage_metadata(
     check_backend(hipDeviceGetAttribute(&device_threads,
         hipDeviceAttributeMaxThreadsPerBlock, device),
         "hipDeviceGetAttribute(max threads)");
-    check_backend(hipDeviceGetAttribute(&device_shared,
-        hipDeviceAttributeSharedMemPerBlockOptin, device),
-        "hipDeviceGetAttribute(max shared memory)");
+    auto shared_status = hipDeviceGetAttribute(&device_shared,
+        hipDeviceAttributeSharedMemPerBlockOptin, device);
+    if (shared_status == hipErrorInvalidValue || shared_status == hipErrorNotSupported)
+        shared_status = hipDeviceGetAttribute(&device_shared,
+            hipDeviceAttributeMaxSharedMemoryPerBlock, device);
+    check_backend(shared_status, "hipDeviceGetAttribute(max shared memory)");
     check_backend(hipDeviceGetAttribute(&state.foundation_multiprocessors,
         hipDeviceAttributeMultiprocessorCount, device),
         "hipDeviceGetAttribute(multiprocessor count)");

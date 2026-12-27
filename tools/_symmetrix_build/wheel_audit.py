@@ -84,6 +84,12 @@ _OPENMP_RUNTIME = re.compile(
 )
 _CUFFT_LIBRARY = re.compile(r"(?:^|/)(?:lib)?cufft(?:w)?(?:[-.]|$)", re.I)
 _CUFFT_SYMBOL = re.compile(r"^(?:cufft[A-Z]|cufftw)")
+_HIP_RUNTIME_LIBRARY = re.compile(
+    r"(?:^|/)(?:lib(?:amdhip64|galaxyhip|rocblas|hipblas|hipfft|hiprtc|"
+    r"hsa-runtime64|rocm_smi64|amd_comgr))(?:[-.]|$)",
+    re.I,
+)
+_HIP_TOOLKIT = re.compile(r"^(?:rocm\d+|dtk\d+)$")
 _ZMM_REGISTER = re.compile(r"\bzmm\d+\b")
 _OBJDUMP_SYMBOL = re.compile(r"^[0-9a-f]+ <(.+)>:$")
 _R1_HOST_CLONE = re.compile(
@@ -125,6 +131,40 @@ def verify_cpu_v3_disassembly(
             raise BuildError(
                 f"{module}: {owner} is missing a baseline clone or resolver"
             )
+
+
+def audit_external_hip_boundary(path: Path) -> None:
+    """Reject vendored HIP/DTK runtimes and host-specific RPATHs in release wheels."""
+
+    readelf = shutil.which("readelf")
+    if readelf is None:
+        raise BuildError("HIP/DTK dependency audit requires readelf")
+    result = subprocess.run(
+        [readelf, "-d", "--wide", os.fspath(path)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode:
+        raise BuildError(
+            f"cannot inspect HIP/DTK boundary of {path.name}: {result.stderr.strip()}"
+        )
+    for line in result.stdout.splitlines():
+        if "(SONAME)" in line:
+            match = re.search(r"\[([^]]+)\]", line)
+            if match and _HIP_RUNTIME_LIBRARY.search(match.group(1)):
+                raise BuildError(
+                    f"bundled HIP/DTK runtime payload is forbidden: {match.group(1)}"
+                )
+        if "(RPATH)" in line or "(RUNPATH)" in line:
+            match = re.search(r"\[([^]]+)\]", line)
+            if not match:
+                continue
+            for entry in filter(None, match.group(1).split(":")):
+                if not entry.startswith("$ORIGIN"):
+                    raise BuildError(
+                        f"non-portable HIP/DTK RPATH/RUNPATH entry is forbidden: {entry}"
+                    )
 
 
 def audit_external_cufft_boundary(path: Path) -> None:
@@ -403,6 +443,21 @@ def _audit_release_metadata(archive: zipfile.ZipFile) -> tuple[dict, str]:
             raise BuildError(
                 "external cuFFT must be an unconditional runtime requirement"
             )
+    if descriptor.get("backend") == "hip":
+        toolkit = str(descriptor.get("toolkit", ""))
+        if _HIP_TOOLKIT.fullmatch(toolkit) is None:
+            raise BuildError(
+                f"HIP/DTK wheel has unsupported toolkit {toolkit!r}; "
+                "expected rocm<major> or dtk<major>"
+            )
+        expected_selector = (
+            f"{toolkit}-{str(descriptor.get('architecture', '')).lower()}"
+        )
+        if descriptor.get("selector") != expected_selector:
+            raise BuildError(
+                f"HIP/DTK wheel selector {descriptor.get('selector')!r} does not "
+                f"match toolkit/architecture {expected_selector!r}"
+            )
     if not is_addon and any(
         _normalized_distribution(value.split()[0].split("=", 1)[0]) == "symmetrix-xl"
         for value in requirements
@@ -489,6 +544,14 @@ def audit_wheel(
             content = archive.read(info)
             if _CUFFT_LIBRARY.search(info.filename):
                 findings.append(f"{info.filename}: bundled cuFFT runtime is forbidden")
+            if (
+                descriptor is not None
+                and descriptor.get("backend") == "hip"
+                and _HIP_RUNTIME_LIBRARY.search(info.filename)
+            ):
+                findings.append(
+                    f"{info.filename}: bundled HIP/DTK runtime library is forbidden"
+                )
             if content.startswith(b"!<arch>\n"):
                 findings.append(
                     f"{info.filename}: static archive is forbidden in a release wheel"
@@ -501,6 +564,11 @@ def audit_wheel(
                     library.write_bytes(content)
                     try:
                         audit_external_cufft_boundary(library)
+                        if (
+                            descriptor is not None
+                            and descriptor.get("backend") == "hip"
+                        ):
+                            audit_external_hip_boundary(library)
                     except BuildError as error:
                         findings.append(f"{info.filename}: {error}")
             for label, marker, pattern in _SENSITIVE_CONTENT:

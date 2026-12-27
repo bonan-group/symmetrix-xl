@@ -159,5 +159,11 @@ def test_hip_native_stage_prepare_uses_hiprtc_identity(
     assert inputs["build"]["schema"] == "symmetrix.jit.hip-module-build"
     assert inputs["build"]["backend"] == "hiprtc"
     assert inputs["build"]["translation_unit"] == "module.hip"
-    assert inputs["build"]["architecture"] == "gfx1151"
-    assert "--gpu-architecture=gfx1151" in inputs["cxx_flags"]
+    architecture = accelerator_capabilities["architecture"]
+    assert inputs["build"]["architecture"] == architecture
+    assert f"--gpu-architecture={architecture}" in inputs["cxx_flags"]
+    if architecture in ("gfx928", "gfx936"):
+        assert "-DSYMMETRIX_DTK_HIP=1" in inputs["cxx_flags"]
+    if architecture == "gfx928":
+        assert "-fsoftfloat-f64" in inputs["cxx_flags"]
+        assert "-DSYMMETRIX_HIP_SOFTFLOAT_F64=1" in inputs["cxx_flags"]

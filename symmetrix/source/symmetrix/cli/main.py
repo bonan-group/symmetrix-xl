@@ -9,7 +9,7 @@ from argparse import ArgumentParser
 
 
 _BACKEND_SELECTOR = re.compile(
-    r"(?:cpu(?:-[a-z0-9]+)?|cuda\d+-sm\d+|rocm\d+-gfx[0-9a-f]+)\Z"
+    r"(?:cpu(?:-[a-z0-9]+)?|cuda\d+-sm\d+|rocm\d+-gfx[0-9a-f]+|dtk\d+-gfx[0-9a-f]+)\Z"
 )
 
 
@@ -167,7 +167,7 @@ def _toolkit_resolution(kind):
 
     commands = (("nvcc", "--version"),) if kind == "cuda" else (("hipcc", "--version"),)
     if kind == "hip":
-        commands += (("/opt/rocm/bin/hipcc", "--version"),)
+        commands += (("hipconfig", "--version"), ("/opt/rocm/bin/hipcc", "--version"))
     for command in commands:
         executable = (
             command[0] if os.path.isabs(command[0]) else shutil.which(command[0])
@@ -185,6 +185,10 @@ def _toolkit_resolution(kind):
         except (OSError, subprocess.SubprocessError):
             continue
         output = f"{result.stdout}\n{result.stderr}"
+        if command[0] == "hipconfig" and result.returncode == 0:
+            match = re.match(r"([0-9]+)\.[0-9]+", result.stdout.strip())
+            if match:
+                return match.group(1), f"{executable} --version"
         match = re.search(
             r"(?:release|HIP version\s*:|ROCm\s*:?)\s*(\d+)",
             output,
@@ -227,6 +231,23 @@ def _automatic_backend_resolution():
             raise RuntimeError(
                 "multiple HIP architectures are visible; pass --arch explicitly"
             )
+        from ..dtk_runtime import detect_host_dtk
+
+        host_dtk = detect_host_dtk()
+        if host_dtk is not None:
+            if not host_dtk.get("toolkit"):
+                raise RuntimeError(
+                    "a Hygon DTK installation was detected at "
+                    f"{host_dtk.get('root') or 'unknown'}, but its major "
+                    "version could not be determined; set SYMMETRIX_DTK_VERSION "
+                    f"or pass --arch dtk26-{hip[0]}"
+                )
+            selector = f"{host_dtk['toolkit']}-{hip[0]}"
+            major = host_dtk.get("major") or host_dtk.get("release", "")
+            return selector, {
+                "visible": f"HIP architectures: {', '.join(hip)}",
+                "toolkit": (f"DTK major: {major} " f"(source: {host_dtk['source']})"),
+            }
         major, source = _toolkit_resolution("hip")
         if major is None:
             raise RuntimeError(
@@ -284,6 +305,12 @@ def _source_build_hint(selector):
         return (
             "python tools/symmetrix_build.py install --backend cuda "
             f"--arch {target} --cuda-root /path/to/cuda"
+        )
+    if selector.startswith("dtk"):
+        _, target = selector.split("-", 1)
+        return (
+            "python tools/symmetrix_build.py install --backend hip "
+            f"--arch {target} --rocm-root /opt/dtk"
         )
     if selector.startswith("rocm"):
         _, target = selector.split("-", 1)

@@ -148,13 +148,23 @@ def test_cuda_and_hip_cache_keys_do_not_collide():
     assert cuda != hip
 
 
-def test_fake_hipcc_artifact_records_backend(tmp_path):
+@pytest.mark.parametrize(
+    ("version", "target", "expect_dtk"),
+    [
+        ("HIP version: 7.1.0", "gfx942", False),
+        ("HIP version: 6.2.0", "gfx906", False),
+        ("dcc version: 26.04.0-0", "gfx906", True),
+        ("dcc version: 25.10.0-0", "gfx928", True),
+        ("dcc version: 26.04.0-0", "gfx936", True),
+    ],
+)
+def test_fake_hipcc_artifact_records_backend(tmp_path, version, target, expect_dtk):
     compiler = tmp_path / "hipcc"
     compiler.write_text(
         "#!/usr/bin/env python3\n"
         "import pathlib, sys\n"
         "if '--version' in sys.argv:\n"
-        " print('HIP version: 7.1.0')\n"
+        f" print({version!r})\n"
         " raise SystemExit(0)\n"
         "pathlib.Path(sys.argv[sys.argv.index('-o') + 1]).write_bytes(b'hip')\n"
     )
@@ -163,11 +173,158 @@ def test_fake_hipcc_artifact_records_backend(tmp_path):
         'extern "C" int value() { return 1; }',
         abi={"tag": "fixture", "version": 1},
         build={"contract": "same"},
-        target="gfx942",
+        target=target,
         hipcc=compiler,
         cache_root=tmp_path / "cache",
     )
     assert result.status == "built"
     manifest = json.loads(Path(result.manifest_path).read_text())
     assert manifest["key_inputs"]["build"]["backend"] == "hip"
-    assert manifest["key_inputs"]["cpu"]["architecture"] == "gfx942"
+    assert manifest["key_inputs"]["cpu"]["architecture"] == target
+    assert f"--offload-arch={target}" in manifest["compiler_options"]
+    if expect_dtk:
+        assert "-DSYMMETRIX_DTK_HIP=1" in manifest["compiler_options"]
+    else:
+        assert "-DSYMMETRIX_DTK_HIP=1" not in manifest["compiler_options"]
+    if target == "gfx928":
+        assert "-fsoftfloat-f64" in manifest["compiler_options"]
+        assert "-DSYMMETRIX_HIP_SOFTFLOAT_F64=1" in manifest["compiler_options"]
+    else:
+        assert "-fsoftfloat-f64" not in manifest["compiler_options"]
+        assert "-DSYMMETRIX_HIP_SOFTFLOAT_F64=1" not in manifest["compiler_options"]
+
+
+def test_hip_target_compile_options_centralized():
+    assert jit._hip_target_compile_options("gfx942") == ()
+    assert jit._hip_target_compile_options("gfx906") == ()
+    assert jit._hip_target_compile_options("gfx906", is_dtk=True) == (
+        "-DSYMMETRIX_DTK_HIP=1",
+    )
+    assert jit._hip_target_compile_options("gfx936") == ("-DSYMMETRIX_DTK_HIP=1",)
+    assert jit._hip_target_compile_options("gfx928") == (
+        "-DSYMMETRIX_DTK_HIP=1",
+        "-fsoftfloat-f64",
+        "-DSYMMETRIX_HIP_SOFTFLOAT_F64=1",
+    )
+
+
+def test_hsaco_spill_metrics_and_launch_bounds_relaxation():
+    import symmetrix
+
+    if not hasattr(symmetrix, "_hsaco_register_spill_metrics") or not hasattr(
+        symmetrix, "_relax_hip_launch_bounds"
+    ):
+        pytest.skip("native hipRTC spill helpers are not built in this environment")
+
+    vgpr_key = b"\xb1.vgpr_spill_count"
+    priv_key = b"\xbb.private_segment_fixed_size"
+
+    # Clean zero-spill metadata
+    assert symmetrix._hsaco_register_spill_metrics(
+        b"\x7fELF" + vgpr_key + b"\x00" + priv_key + b"\x00"
+    ) == {"max_vgpr_spill_count": 0, "max_private_segment_bytes": 0}
+
+    # Positive fixint + uint8 (0xcc) + uint16 (0xcd) + uint32 (0xce) across kernels
+    blob = (
+        b"\x7fELF"
+        + vgpr_key
+        + b"\x12"
+        + priv_key
+        + b"\xcc\x80"
+        + vgpr_key
+        + b"\xcc\xea"  # 234 spills (K100 AI)
+        + priv_key
+        + b"\xcd\x02\x78"  # 632 bytes (BW)
+        + vgpr_key
+        + b"\x00"
+        + priv_key
+        + b"\xce\x00\x00\x04\xb0"  # 1200 bytes
+    )
+    assert symmetrix._hsaco_register_spill_metrics(blob) == {
+        "max_vgpr_spill_count": 234,
+        "max_private_segment_bytes": 1200,
+    }
+
+    # Truncated buffer must not crash
+    assert symmetrix._hsaco_register_spill_metrics(vgpr_key + b"\xcd\x01") == {
+        "max_vgpr_spill_count": 0,
+        "max_private_segment_bytes": 0,
+    }
+
+    # Launch bounds relaxation
+    src = (
+        "// __launch_bounds__(128, 4)\n"
+        'const char* msg = "__launch_bounds__(128, 4)";\n'
+        'extern "C" __global__ __launch_bounds__(128, 4)\n'
+        "void k1() {}\n"
+        'extern "C" __global__ __launch_bounds__((64 * 2), 4, 1)\n'
+        "void k2() {}\n"
+        'extern "C" __global__ __launch_bounds__(256)\n'
+        "void k3() {}\n"
+        "void foo__launch_bounds__(128, 4) {}\n"
+    )
+    relaxed, changed = symmetrix._relax_hip_launch_bounds(src)
+    assert changed is True
+    assert "// __launch_bounds__(128, 4)\n" in relaxed
+    assert 'const char* msg = "__launch_bounds__(128, 4)";\n' in relaxed
+    assert 'extern "C" __global__ __launch_bounds__(128)\nvoid k1()' in relaxed
+    assert 'extern "C" __global__ __launch_bounds__((64 * 2))\nvoid k2()' in relaxed
+    assert 'extern "C" __global__ __launch_bounds__(256)\nvoid k3()' in relaxed
+    assert "void foo__launch_bounds__(128, 4) {}" in relaxed
+
+    # Idempotent on already-relaxed source
+    relaxed2, changed2 = symmetrix._relax_hip_launch_bounds(relaxed)
+    assert changed2 is False
+    assert relaxed2 == relaxed
+
+
+def test_r1_packed_bp8_l1_heuristic_and_env_override(monkeypatch):
+    import symmetrix
+
+    if not hasattr(symmetrix, "_should_use_r1_packed_bp8"):
+        pytest.skip("native bp8 capability helpers are not built in this environment")
+
+    monkeypatch.delenv("SYMMETRIX_R1_PACKED_BP8", raising=False)
+
+    assert symmetrix._hip_isa_l1_data_cache_bytes("gfx906") == 16384
+    assert symmetrix._hip_isa_l1_data_cache_bytes("gfx928") == 16384
+    assert symmetrix._hip_isa_l1_data_cache_bytes("gfx90a") == 16384
+    assert symmetrix._hip_isa_l1_data_cache_bytes("gfx908") == 16384
+    assert symmetrix._hip_isa_l1_data_cache_bytes("gfx936") == 32768
+    assert symmetrix._hip_isa_l1_data_cache_bytes("gfx942") == 32768
+    assert symmetrix._hip_isa_l1_data_cache_bytes("gfx_unknown") == 0
+
+    # Small model (64 ch x 10 paths -> 10 KB float4): fits in 16 KB & 32 KB L1
+    assert symmetrix._should_use_r1_packed_bp8("gfx906", 64, 10) is False
+    assert symmetrix._should_use_r1_packed_bp8("gfx928", 64, 10) is False
+    assert symmetrix._should_use_r1_packed_bp8("gfx936", 64, 10) is False
+
+    # Medium model (128 ch x 10 paths -> 20 KB; 128 x 14 -> 28 KB):
+    # exceeds 16 KB L1 (Z200 / K100 AI / MI250X) but fits in 32 KB L1 (BW / MI300X)
+    assert symmetrix._should_use_r1_packed_bp8("gfx906", 128, 10) is True
+    assert symmetrix._should_use_r1_packed_bp8("gfx928", 128, 10) is True
+    assert symmetrix._should_use_r1_packed_bp8("gfx90a", 128, 10) is True
+    assert symmetrix._should_use_r1_packed_bp8("gfx936", 128, 10) is False
+    assert symmetrix._should_use_r1_packed_bp8("gfx942", 128, 14) is False
+
+    # Large model (224 ch x 10 paths -> 35 KB; 224 x 14 -> 49 KB):
+    # exceeds both 16 KB and 32 KB L1
+    assert symmetrix._should_use_r1_packed_bp8("gfx928", 224, 10) is True
+    assert symmetrix._should_use_r1_packed_bp8("gfx936", 224, 10) is True
+    assert symmetrix._should_use_r1_packed_bp8("gfx942", 224, 14) is True
+
+    # Unknown target stays conservative unless explicitly overridden
+    assert symmetrix._should_use_r1_packed_bp8("gfx_unknown", 224, 14) is False
+
+    # Env overrides: 0 / 1 / auto
+    monkeypatch.setenv("SYMMETRIX_R1_PACKED_BP8", "0")
+    assert symmetrix._should_use_r1_packed_bp8("gfx928", 128, 10) is False
+    assert symmetrix._should_use_r1_packed_bp8("gfx936", 224, 14) is False
+
+    monkeypatch.setenv("SYMMETRIX_R1_PACKED_BP8", "1")
+    assert symmetrix._should_use_r1_packed_bp8("gfx936", 128, 10) is True
+    assert symmetrix._should_use_r1_packed_bp8("gfx_unknown", 64, 10) is True
+
+    monkeypatch.setenv("SYMMETRIX_R1_PACKED_BP8", "auto")
+    assert symmetrix._should_use_r1_packed_bp8("gfx928", 128, 10) is True
+    assert symmetrix._should_use_r1_packed_bp8("gfx936", 128, 10) is False

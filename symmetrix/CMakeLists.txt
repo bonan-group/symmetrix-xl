@@ -168,6 +168,35 @@ elseif(_symmetrix_resolved_device_backend STREQUAL "HIP")
     RESULT_VARIABLE _symmetrix_hipcc_version_result)
   string(CONCAT _symmetrix_hipcc_version_text
     "${_symmetrix_hipcc_version_output}" "${_symmetrix_hipcc_version_error}")
+  if(_symmetrix_hipcc_version_text MATCHES "dcc version:")
+    set(SYMMETRIX_DTK_TOOLCHAIN ON CACHE BOOL
+      "Building with the Hygon DTK HIP toolchain (dcc)." FORCE)
+    # DTK otherwise appends all supported DCU targets to hip::device.
+    if(SYMMETRIX_DEVICE_COMPILER_TARGET)
+      set(AMDGPU_TARGETS "${SYMMETRIX_DEVICE_COMPILER_TARGET}" CACHE STRING "DTK target")
+      set(GPU_TARGETS "${SYMMETRIX_DEVICE_COMPILER_TARGET}" CACHE STRING "DTK target")
+    endif()
+    # Kokkos launches up to 1024 threads, above DTK's default bound of 256.
+    add_compile_options(
+      $<$<COMPILE_LANGUAGE:CXX>:--gpu-max-threads-per-block=1024>
+      $<$<COMPILE_LANGUAGE:CXX>:-DSYMMETRIX_DTK_HIP=1>)
+    set(SYMMETRIX_HIP_SOFTFLOAT_F64_TARGETS "gfx928")
+    if(SYMMETRIX_DEVICE_COMPILER_TARGET IN_LIST SYMMETRIX_HIP_SOFTFLOAT_F64_TARGETS)
+      # DTK defaults to FP32 arithmetic for double expressions on targets
+      # without native hardware FP64.
+      add_compile_options(
+        $<$<COMPILE_LANGUAGE:CXX>:-fsoftfloat-f64>
+        $<$<COMPILE_LANGUAGE:CXX>:-DSYMMETRIX_HIP_SOFTFLOAT_F64=1>)
+    endif()
+    get_filename_component(_symmetrix_dcc "${CMAKE_CXX_COMPILER}" REALPATH)
+    get_filename_component(_symmetrix_dcc_dir "${_symmetrix_dcc}" DIRECTORY)
+    execute_process(
+      COMMAND "${_symmetrix_dcc_dir}/../../bin/hipconfig" --version
+      OUTPUT_VARIABLE _symmetrix_dtk_hip_version
+      OUTPUT_STRIP_TRAILING_WHITESPACE
+      COMMAND_ERROR_IS_FATAL ANY)
+    set(_symmetrix_hipcc_version_text "HIP version: ${_symmetrix_dtk_hip_version}")
+  endif()
   if(NOT _symmetrix_cxx_name MATCHES "^hipcc([.]bin)?$"
       AND NOT _symmetrix_hipcc_version_text MATCHES "HIP version")
     message(FATAL_ERROR

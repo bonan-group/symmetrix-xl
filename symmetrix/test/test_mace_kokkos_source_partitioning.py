@@ -44,7 +44,10 @@ def _owner_sources():
 
 def test_cmake_lists_the_semantic_owners_once():
     cmake = (ROOT / "libsymmetrix" / "CMakeLists.txt").read_text()
-    source_lists = cmake.split("set_source_files_properties(", 1)[0]
+    # SpheriCart has its own source properties before this list.
+    source_lists = cmake.split("set(SYMMETRIX_SOURCE_FILES", 1)[1].split(
+        "set_source_files_properties(", 1
+    )[0]
     listed = tuple(re.findall(r"source/(mace_kokkos_[a-z0-9_]+\.cpp)", source_lists))
 
     assert listed == OWNERS

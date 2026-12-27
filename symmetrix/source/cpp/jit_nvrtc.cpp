@@ -1,8 +1,10 @@
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
+#include <cstring>
 #include <mutex>
 
+#include "hip_target_capabilities.hpp"
 #include "jit_nvrtc.hpp"
 #include "jit_hiprtc.hpp"
 
@@ -72,4 +74,40 @@ void bind_jit_nvrtc(py::module_& module)
             return result;
         },
         py::arg("source"), py::arg("options"));
+    module.def(
+        "_hsaco_register_spill_metrics",
+        [] (const py::bytes& code) {
+            const std::string_view view(code);
+            std::vector<std::uint8_t> bytes(view.size());
+            if (!view.empty())
+                std::memcpy(bytes.data(), view.data(), view.size());
+            const auto metrics =
+                symmetrix::execution::hsaco_register_spill_metrics(bytes);
+            py::dict result;
+            result["max_vgpr_spill_count"] = metrics.max_vgpr_spill_count;
+            result["max_private_segment_bytes"] =
+                metrics.max_private_segment_bytes;
+            return result;
+        },
+        py::arg("code"));
+    module.def(
+        "_relax_hip_launch_bounds",
+        [] (const std::string& source) {
+            return symmetrix::execution::relax_hip_launch_bounds(source);
+        },
+        py::arg("source"));
+    module.def(
+        "_hip_isa_l1_data_cache_bytes",
+        [] (const std::string& base_isa) {
+            return symmetrix::execution::hip_isa_l1_data_cache_bytes(base_isa);
+        },
+        py::arg("base_isa"));
+    module.def(
+        "_should_use_r1_packed_bp8",
+        [] (const std::string& base_isa, std::size_t channels,
+            std::size_t r1_paths) {
+            return symmetrix::execution::should_use_r1_packed_bp8(
+                base_isa, channels, r1_paths);
+        },
+        py::arg("base_isa"), py::arg("channels"), py::arg("r1_paths"));
 }

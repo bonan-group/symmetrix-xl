@@ -71,10 +71,13 @@ KernelLaunchEnvironment kernel_launch_environment(
     if constexpr (std::is_same_v<ExecutionSpace,Kokkos::HIP>) {
         const auto& device = execution_space.hip_device_prop();
         const auto target = normalize_hip_agent_target(device.gcnArchName);
+        const auto caps = symmetrix::execution::hip_target_capabilities(
+            target.base_isa, device.warpSize);
         return {
             "hip",
             target.base_isa,
-            device.warpSize,
+            // The DCU executes each logical 32-lane group within a wave64.
+            caps.is_hygon_dcu && device.warpSize == 64 ? 32 : device.warpSize,
             0,
             device.multiProcessorCount,
             device.maxThreadsPerBlock,

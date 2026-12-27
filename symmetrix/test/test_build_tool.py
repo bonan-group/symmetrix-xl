@@ -188,6 +188,230 @@ def test_cuda_13_rejects_volta70():
         validate_cuda_target_for_toolkit("13.3", "sm70")
 
 
+def test_dtk_probe_uses_visible_gpu_when_enumerator_lists_multiple_targets(tmp_path):
+    runner = FakeRunner(
+        {
+            "rocm_agent_enumerator": _executable(tmp_path / "rocm_agent_enumerator"),
+            "rocminfo": _executable(tmp_path / "rocminfo"),
+        },
+        {
+            ("rocm_agent_enumerator",): (0, "gfx000\ngfx906\ngfx928\ngfx938\n", ""),
+            ("rocminfo",): (0, "  Name: Hygon C86\n  Name: gfx928\n", ""),
+        },
+    )
+    devices = probe_devices(runner)
+    assert devices.amd == ("gfx928",)
+    assert devices.amd_command == str(tmp_path / "rocminfo")
+
+
+def test_hygon_dcu_target_and_toolchain(tmp_path):
+    root = tmp_path / "dtk-26.04"
+    (root / "llvm/bin").mkdir(parents=True)
+    (root / "bin").mkdir()
+    (root / ".info").mkdir()
+    (root / ".info/version").write_text("26.04.1\n")
+    dcc = _executable(root / "llvm/bin/dcc")
+    (root / "bin/hipcc").symlink_to(dcc)
+    _executable(root / "bin/hipconfig")
+    runner = FakeRunner(
+        {"hipcc": str(root / "bin/hipcc")},
+        {
+            ("dcc", "--version"): (0, "dcc version: 25.10.0-0", ""),
+            ("hipconfig", "--version"): (0, "6.3.26113", ""),
+        },
+    )
+    toolchain = build_detect._hip_toolchain(
+        DetectionRequest(), runner, "cmake", "3.29.2"
+    )
+    assert toolchain.toolkit_root == str(root)
+    assert toolchain.toolkit_version == "6.3"
+    assert toolchain.toolkit_family == "dtk"
+    assert toolchain.toolkit_release == "26"
+    architecture = hip_architecture("gfx928:sramecc+:xnack-", "")
+    assert architecture.device_target == architecture.compiler_target == "gfx928"
+    assert architecture.kokkos_trait == "AMD_GFX908"
+    manifest = TargetManifest(
+        backend="hip",
+        architecture=architecture,
+        toolchain=toolchain,
+        python_executable="/usr/bin/python3",
+        python_abi="cp312-cp312",
+        host_target="none",
+        blas_policy="auto",
+        blas_root="",
+        device_probe="rocminfo",
+        visible_devices=("gfx928",),
+    )
+    identity = package_identity(manifest)
+    assert identity.toolkit == "dtk26"
+    assert identity.selector == "dtk26-gfx928"
+    assert identity.distribution == "symmetrix-xl-dtk26-gfx928"
+    assert identity.package == "symmetrix_backend_dtk26_gfx928"
+    assert identity.module == "_native_dtk26_gfx928"
+
+    spec = build_matrix.parse_matrix_spec("dtk:26:gfx928")
+    assert spec.normalized == "dtk:26:gfx928"
+    assert spec.backend == "hip"
+    assert spec.toolkit_family == "dtk"
+    assert spec.toolkit_major == "26"
+    build_matrix.verify_matrix_target(spec, manifest)
+
+    with pytest.raises(BuildError, match="requires DTK major 25"):
+        build_matrix.verify_matrix_target(
+            build_matrix.parse_matrix_spec("dtk:25:gfx928"), manifest
+        )
+    with pytest.raises(BuildError, match="requires upstream ROCm, not Hygon DTK"):
+        build_matrix.verify_matrix_target(
+            build_matrix.parse_matrix_spec("hip:6:gfx928"), manifest
+        )
+
+    bw_arch = hip_architecture("gfx936:sramecc+:xnack-", "")
+    assert bw_arch.device_target == bw_arch.compiler_target == "gfx936"
+    assert bw_arch.kokkos_trait == "AMD_GFX908"
+    bw_manifest = replace(manifest, architecture=bw_arch, visible_devices=("gfx936",))
+    bw_identity = package_identity(bw_manifest)
+    assert bw_identity.selector == "dtk26-gfx936"
+    assert bw_identity.distribution == "symmetrix-xl-dtk26-gfx936"
+    bw_spec = build_matrix.parse_matrix_spec("dtk:26:gfx936")
+    assert bw_spec.normalized == "dtk:26:gfx936"
+    build_matrix.verify_matrix_target(bw_spec, bw_manifest)
+
+
+def test_hip_wheel_install_rpath_is_portable(tmp_path):
+    manifest = _manifest("hip", target="gfx928")
+    manifest = replace(
+        manifest,
+        toolchain=replace(
+            manifest.toolchain,
+            toolkit_root="/opt/dtk-26.04",
+            toolkit_version="6.3",
+            toolkit_family="dtk",
+            toolkit_release="26",
+            runtime_library_dirs=("/opt/dtk-26.04/lib",),
+        ),
+    )
+    wheel_invocation = python_build_invocation(
+        manifest,
+        repo_root=REPOSITORY_ROOT,
+        operation="wheel",
+        build_root=tmp_path / "build-wheel",
+        wheel_directory=tmp_path / "wheels",
+    )
+    assert any(
+        arg == "--config-settings=cmake.define.CMAKE_INSTALL_RPATH=$ORIGIN"
+        for arg in wheel_invocation.command
+    )
+    assert any(
+        arg == "--config-settings=cmake.define.CMAKE_BUILD_RPATH=/opt/dtk-26.04/lib"
+        for arg in wheel_invocation.command
+    )
+
+
+def test_wheel_audit_hip_dtk_boundary(tmp_path, monkeypatch):
+    audit_dcu_module = importlib.import_module("audit_dcu_release_wheel")
+
+    wheel = (
+        tmp_path
+        / "symmetrix_xl_dtk26_gfx928-0.3.0-cp312-cp312-manylinux_2_28_x86_64.whl"
+    )
+    pkg = "symmetrix_backend_dtk26_gfx928"
+    src_hash = "a" * 64
+    native_hash = "b" * 64
+    commit = "c" * 40
+    descriptor = {
+        "schema_version": 1,
+        "selector": "dtk26-gfx928",
+        "backend": "hip",
+        "architecture": "gfx928",
+        "distribution": "symmetrix-xl-dtk26-gfx928",
+        "frontend_version": "0.3.0",
+        "native_abi": 1,
+        "package": pkg,
+        "module": "_native_dtk26_gfx928",
+        "toolkit": "dtk26",
+        "source_commit": commit,
+        "source_content_sha256": src_hash,
+        "native_source_content_sha256": native_hash,
+        "source_dirty": False,
+    }
+    metadata = (
+        "Metadata-Version: 2.1\n"
+        "Name: symmetrix-xl-dtk26-gfx928\n"
+        "Version: 0.3.0\n"
+        "Requires-Dist: symmetrix-xl==0.3.0\n"
+    )
+    with zipfile.ZipFile(wheel, "w") as archive:
+        archive.writestr(f"{pkg}/__init__.py", "")
+        archive.writestr(f"{pkg}/backend.json", json.dumps(descriptor))
+        archive.writestr(
+            f"{pkg}/_native_dtk26_gfx928.cpython-312-x86_64-linux-gnu.so", b"not-an-elf"
+        )
+        archive.writestr("symmetrix_xl_dtk26_gfx928-0.3.0.dist-info/METADATA", metadata)
+
+    audit_wheel(wheel)
+
+    # Bundled vendor HIP/DTK runtime payload must be rejected.
+    bad_wheel = tmp_path / "bad_bundled.whl"
+    with zipfile.ZipFile(wheel, "r") as src, zipfile.ZipFile(bad_wheel, "w") as dst:
+        for info in src.infolist():
+            dst.writestr(info, src.read(info))
+        dst.writestr(f"{pkg}/libamdhip64.so.6", b"vendor-hip")
+    with pytest.raises(
+        BuildError, match="bundled HIP/DTK runtime library is forbidden"
+    ):
+        audit_wheel(bad_wheel)
+
+    # Non-$ORIGIN RPATH/RUNPATH must be rejected by the ELF boundary audit.
+    fake_elf = tmp_path / "member.so"
+    fake_elf.write_bytes(b"\x7fELF")
+    monkeypatch.setattr(
+        build_wheel_audit.shutil, "which", lambda _name: "/usr/bin/readelf"
+    )
+    monkeypatch.setattr(
+        build_wheel_audit.subprocess,
+        "run",
+        lambda *_a, **_kw: SimpleNamespace(
+            returncode=0,
+            stdout=" 0x000000000000001d (RUNPATH) Library runpath: [$ORIGIN]\n",
+            stderr="",
+        ),
+    )
+    build_wheel_audit.audit_external_hip_boundary(fake_elf)
+
+    monkeypatch.setattr(
+        build_wheel_audit.subprocess,
+        "run",
+        lambda *_a, **_kw: SimpleNamespace(
+            returncode=0,
+            stdout=" 0x000000000000001d (RUNPATH) Library runpath: [/opt/dtk-26.04/lib]\n",
+            stderr="",
+        ),
+    )
+    with pytest.raises(BuildError, match="non-portable HIP/DTK RPATH/RUNPATH"):
+        build_wheel_audit.audit_external_hip_boundary(fake_elf)
+
+    # audit_dcu_wheel validates exact DCU package metadata & catalog contract.
+    dcu_wheel = tmp_path / "dcu_contract.whl"
+    catalog = {
+        "artifacts": [
+            {
+                "identity": {"artifact_id": "r0-fwd-gfx928"},
+                "build_provenance": {"source_content_sha256": f"sha256:{src_hash}"},
+            }
+        ]
+    }
+    with zipfile.ZipFile(wheel, "r") as src, zipfile.ZipFile(dcu_wheel, "w") as dst:
+        for info in src.infolist():
+            dst.writestr(info, src.read(info))
+        dst.writestr(f"{pkg}/_operator_artifacts/catalog.json", json.dumps(catalog))
+    monkeypatch.setattr(audit_dcu_module, "audit_wheel", lambda _w: None)
+    audited = audit_dcu_module.audit_dcu_wheel(
+        dcu_wheel, dtk_major="26", target="gfx928"
+    )
+    assert audited["selector"] == "dtk26-gfx928"
+    assert audited["artifacts"] == 1
+
+
 def test_hip_target_keeps_exact_compiler_target():
     architecture = hip_architecture("gfx1151:sramecc+", "")
     assert architecture.device_target == "gfx1151"
@@ -2778,7 +3002,7 @@ def test_matrix_spec_parsing_normalizes_targets():
         ("cuda:thirteen:sm120", "major version"),
         ("cuda:13:sm99", "not supported by pinned Kokkos"),
         ("cuda:13:sm70", "use a CUDA 12 toolkit for Volta"),
-        ("sycl:13:foo", "expected cpu, cuda, or hip"),
+        ("sycl:13:foo", "expected cpu, cuda, hip, or dtk"),
         ("cpu:x86-64-v5", "invalid CPU target"),
         ("cpu:x86-64-v3", "base symmetrix-xl"),
         ("cpu:native", "base symmetrix-xl"),

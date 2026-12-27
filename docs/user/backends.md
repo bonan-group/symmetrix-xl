@@ -80,8 +80,9 @@ Start a new Python process to change the selection.
 
 ## Build a backend from source
 
-When no wheel matches your GPU architecture (or for AMD HIP), build one
-architecture-specific backend per target from source:
+When no wheel matches your GPU architecture (or for AMD HIP / Hygon DCU), build
+one architecture-specific backend per target from source (see {doc}`dcu` for
+Hygon DCU + DTK build instructions):
 
 ```bash
 python tools/symmetrix_build.py detect --backend auto
