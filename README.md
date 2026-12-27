@@ -39,7 +39,7 @@ See the generated [Execution Support Matrix](docs/reference/execution_support_ma
 
 | Interface | Common usage guide | Target workload |
 |---|---|---|
-| **ASE MD** | [Molecular Dynamics with ASE](docs/user/ase_md.md) | Single-trajectory NVE, NVT (`Langevin`, `Bussi`), NPT (`IsotropicMTKNPT`, `MelchionnaNPT`), and single-GPU `tile-v4` large cells in Python |
+| **ASE MD** | [Molecular Dynamics with ASE](docs/user/ase_md.md) | Single-trajectory NVE, NVT (`Langevin`, `Bussi`), NPT (`IsotropicMTKNPT`, `MelchionnaNPT`), single-GPU `tile-v4` large cells, and experimental [same-host multi-GPU ASE](docs/user/ase_md.md#one-ase-trajectory-on-multiple-gpus-on-the-same-host) on HIP with RCCL |
 | **LAMMPS MD & Multi-Rank MPI** | [LAMMPS MD and Multi-Rank MPI](docs/user/lammps_md.md) | Production MD and multi-GPU / multi-node MPI (`mpi_message_passing`, `tile-v4`, MH-1 halo exchange, Polar distributed PME, `SYMMETRIX_MPI_TRANSPORT`) |
 | **Batched Small-Cell MD** | [Batched Small-Cell MD with TorchSim and AtomBatch](docs/user/batch_md.md) | Many independent small periodic cells run simultaneously (TorchSim GPU/CPU NVE & NVT with native DLPack bridge; AtomBatch NVE, NVT & variable-cell NPT) |
 | **High-Throughput Geometry Optimization** | [High-Throughput Geometry Optimization](docs/user/batch_relaxation.md) | Screening, defect libraries, and AIRSS with TorchSim in-flight FIRE (fixed cells, `--max-active`/`--max-atoms`) or AtomBatch (`ab.relax`, fixed & variable cells via `FrechetCellFilter`) |

@@ -267,6 +267,16 @@ matching prebuilt operator provenance.
 
 ## Running and runtime controls
 
+To split one simulation across DCUs on a single host, choose the launch
+method that matches your MD driver.
+
+- {ref}`ase-multi-gpu` uses one Python task with all DCUs visible and RCCL
+  for the experimental distributed FP32 MACE calculator.
+- {ref}`lammps-multi-gpu` uses one MPI rank per DCU. Symmetrix can exchange
+  features through RCCL with a standard Kokkos HIP LAMMPS build.
+
+### Single-DCU ASE
+
 For highest throughput on MACE foundation models, use the FP32 staged pipeline
 with the `speed` profile:
 

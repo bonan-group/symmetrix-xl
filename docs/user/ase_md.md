@@ -6,7 +6,8 @@ Use the `Symmetrix` ASE calculator to run single-trajectory molecular dynamics
 | Workload | Recommended guide |
 |---|---|
 | Single trajectory in Python (10–100k+ atoms, NVE/NVT/NPT, custom hooks) | This guide |
-| Very large cells or multi-GPU / multi-node domain decomposition | {doc}`lammps_md` |
+| One trajectory across HIP GPUs on one host, without MPI | {ref}`ase-multi-gpu` |
+| CUDA or HIP GPUs with MPI, including multi-node runs | {doc}`lammps_md` |
 | Many independent small cells run simultaneously (NVE/NVT/NPT) | {doc}`batch_md` |
 | High-throughput structure relaxation / screening | {doc}`batch_relaxation` |
 
@@ -239,7 +240,63 @@ interactions. It supports staged MH-0 (1L/2L), `MACEField` (2L), `MACELES`
 multi-tile Verlet-skin caching when `neighbor_skin > 0`
 (`SYMMETRIX_TILE_V4_SPATIAL_SEARCH=auto|device|host`).
 
-For multi-GPU MD on very large cells, use LAMMPS instead; see {doc}`lammps_md`.
+(ase-multi-gpu)=
+## One ASE trajectory on multiple GPUs on the same host
+
+The experimental `DistributedSymmetrix` calculator splits **one structure**
+across HIP devices on a single machine. ASE advances the trajectory in the
+parent process. One worker per GPU evaluates a spatial domain and exchanges
+features and adjoints with other workers through RCCL. For independent
+trajectories see {doc}`batch_md`. For CUDA on one host see
+{ref}`lammps-multi-gpu`. For multi-node runs see {doc}`lammps_md`.
+
+### Prepare the host
+
+1. Install the CPU frontend and HIP backend built from the same revision
+   with `DistributedSymmetrix` support. Check the selected backend with
+   `symmetrix backend list` and `symmetrix doctor`. For Hygon see {doc}`dcu`.
+2. Use a staged, field-free, two-interaction FP32 standard MACE (MH-0)
+   model. Make RCCL and shared memory available to all workers. In a
+   container, check the available space in `/dev/shm`.
+3. Allocate **one task** with all GPUs visible. For example, a Slurm site
+   using the DCU resource name can request
+   `--nodes=1 --ntasks=1 --gres=dcu:4`. Launch Python once without
+   `mpirun`. Device numbers index the visible list, so with
+   `HIP_VISIBLE_DEVICES=2,3` pass `--devices 0 1`. Each worker needs a
+   distinct physical GPU.
+
+### Run and check the trajectory
+
+Download {download}`multi_gpu_ase.py <examples/multi_gpu_ase.py>` and run it
+with a model JSON and an ASE-readable structure. The example runs NVE with
+a 1 fs timestep. It preserves input momenta and starts from rest if none
+are present. Choose a timestep suitable for your model and structure.
+
+```bash
+# Two GPUs, default CPU domain planning and a 2 × 1 × 1 grid
+python multi_gpu_ase.py model.json initial.extxyz --devices 0 1 \
+    --steps 100 --trajectory two.traj
+
+# Four GPUs, fully periodic cell, Kokkos neighbors and a 2 × 2 × 1 grid
+python multi_gpu_ase.py model.json initial.extxyz --devices 0 1 2 3 \
+    --decomposition device --steps 100 --trajectory four.traj
+```
+
+Check the initial energy against a single-device calculation on the same
+structure. The script prints edge counts in device order. If one domain has
+most of the edges, try a different `domain_grid` in the calculator call.
+Its three dimensions must multiply to the number of devices.
+
+CPU planning still evaluates the model on the GPUs. It enables overlap of
+RCCL transfers with interior computation after the first graph rebuild.
+Device planning can overlap from the first graph. Domains need both interior
+and boundary rows for overlap. Add `--no-overlap` to measure a serialized
+baseline with the same devices and input.
+
+When adapting the script, keep the `if __name__ == "__main__":` guard so
+spawned workers do not launch more workers. Use the calculator as a context
+manager to release workers and shared memory. See {ref}`distributed-ase-api`
+for the Python example, neighbor options and timeout behavior.
 
 ## Model-family and performance options
 

@@ -638,7 +638,10 @@ can retain up to the requested number of entries and bytes. Active tables
 required by an evaluation are kept alive independently of these retention
 budgets. The caches are released with their owning evaluator or calculator.
 
+(distributed-ase-api)=
 ## DistributedSymmetrix (experimental, single-node HIP)
+
+See {ref}`ase-multi-gpu` for a downloadable MD script and two- and four-GPU launches.
 
 `DistributedSymmetrix(model_file, *, devices, domain_grid=None, neighbor_skin=0.5,
 neighbor_backend=None, decomposition="cpu", overlap=True, timeout=300.0)`
