@@ -38,18 +38,24 @@ available for custom targets and backend development.
   shared neutral backbone engine with its own native electrostatic transaction.
   One solver-neutral JSON evaluates non-periodic systems in real space and
   periodic systems with direct reciprocal electrostatics. Fully periodic
-  systems can use PME with FFTW on OpenMP or cuFFT on CUDA. The ASE
-  calculator and the `symmetrix/mace/polar/kk` LAMMPS style share the native
-  evaluator. For multiple MPI ranks, select PME explicitly in {doc}`lammps`.
+  systems can use PME with FFTW on OpenMP, cuFFT on CUDA, or hipFFT on HIP
+  (`gfx1151` source builds). The ASE calculator and the
+  `symmetrix/mace/polar/kk` LAMMPS style share the native evaluator. For
+  multiple MPI ranks, select explicit PME on OpenMP or CUDA in {doc}`lammps_md`.
 - **MACELES**: combines the two-interaction MACE backbone and fitted scalar
   monopole LES stage in one model, publishing `les_energy`, `mace_les_energy`,
-  and `latent_charges` alongside energy, forces, and stress.
+  and `latent_charges` alongside energy, forces, and stress, with automatic
+  periodic PME switchover (`les_electrostatics="auto"`) when an FFT provider is
+  compiled in.
 - **Native additive corrections**: `D2Correction`, `D3Correction`, and
   reciprocal `FourierD3Correction` run natively alongside ASE calculators (and
   native two-body `dispersion d3` is also available in `pair_symmetrix`).
-- **Batched evaluation**: `Symmetrix.evaluate_batch` and
-  `JoinedBatchEvaluator` evaluate multiple independent structures across all
-  five model families on admitted whole-module and staged routes.
+- **Batched evaluation, small-cell MD, and high-throughput relaxation**:
+  `Symmetrix.evaluate_batch`, `JoinedBatchEvaluator`, `SimulationBatch`, and
+  `symmetrix.torchsim` (`TorchSimModel` and in-flight `relax`) drive multiple
+  independent structures across all five model families on admitted
+  whole-module and staged routes, alongside AtomBatch integration (see
+  {doc}`batch_md` and {doc}`batch_relaxation`).
 
 ### Model and backend coverage
 
@@ -76,21 +82,47 @@ In summary:
 
 ## Demonstrated Scale
 
-The paper's FP32 single-GPU LAMMPS capacity benchmark uses the MACE-OMAT-0
-medium checkpoint on cubic SrTiO₃, with a 6.0 Å model cutoff and a 0.5 Å
-neighbor-list skin:
+Single-GPU capacity probes on cubic SrTiO₃ using MACE-OMAT-0 medium (FP32,
+6.0 Å model cutoff, 0.5 Å neighbor-list skin). Paper baselines use
+whole-module LAMMPS execution; current `main` (`d5bead55`) rows were measured
+on one NVIDIA GeForce RTX 5090 (32 GB, driver 610.43.02, CUDA 13.3):
 
-| Execution | A100 80 GB atoms | RTX 5090 32 GB atoms |
-|---|---:|---:|
-| ML-IAP + cuEquivariance | 24,565 | 8,640 |
-| Symmetrix-XL standard streaming | 1,250,235 | 486,680 |
-| Symmetrix-XL tiled streaming | 11,240,455 | 4,152,920 |
+| Execution | A100 80 GB atoms | RTX 5090 32 GB atoms | Notes |
+|---|---:|---:|---|
+| ML-IAP + cuEquivariance (paper) | 24,565 | 8,640 | Paper baseline (`skin=0.5`) |
+| Symmetrix-XL whole-module untiled (paper) | 1,250,235 | 486,680 | Paper LAMMPS `direct` streaming (`skin=0.5`) |
+| Symmetrix-XL staged untiled (`v2`) | — | 425,920 (LAMMPS) / 476,100 (ASE) | `d5bead55`, `foundation-pipeline-v2-active-csr` (`44³` / `46×46×45`, `skin=0.5`) |
+| Symmetrix-XL whole-module tiled (paper) | 11,240,455 | 4,152,920 | Paper LAMMPS `use_tiled_execution yes` (`skin=0.5`) |
+| **Symmetrix-XL staged `tile-v3`** | — | **1,945,085 (LAMMPS)** / **3,645,000 (ASE)** | `d5bead55`, `use_tiled_execution` (`73³` / `90³`, `skin=0.5`); warm ASE E/F/S `0.698 µs/atom` (1.43M atoms/s) at 3.65M |
+| **Symmetrix-XL staged `tile-v4` (`skin=0.5`)** | — | **31,658,125 (LAMMPS)** / **5,306,040 (ASE)** | `d5bead55`, `tile_atoms 8192`; LAMMPS `185³` passed in 47.3 s and OOMed at `190³` (34.30M, dominated by LAMMPS neighbor storage); ASE `102³` caches all-tile Verlet edges in VRAM |
+| **Symmetrix-XL staged `tile-v4` (`skin=0.0` streaming)** | — | **250,536,240** (native Python API) | `d5bead55`, `369×369×368`, `tile_atoms 8192`, 275.0 s (`1.098 µs/atom`), 30.1 GiB VRAM (1.08 GB tile workspace), 61.8 GiB host RAM HWM |
 
-Tiled streaming is an explicitly enabled capacity mode; standard streaming
-remains the default. These are capacity-boundary probes under the stated
-protocol, not general capacity guarantees or sustained 20-step MD results. On
-64 A800 GPUs, tiled streaming weak-scaled to 703.04 million atoms at 93.81%
-efficiency.
+Tiled streaming (`tile-v3`, `tile-v4`, and whole-module `use_tiled_execution`)
+is an explicitly enabled capacity mode; untiled streaming remains the default.
+When a standard MACE (MH-0) simulation just exceeds untiled GPU memory,
+**start with staged `tile-v3` (`use_tiled_execution=True` / `use_tiled_execution yes`)**
+for substantially higher throughput (`0.698 µs/atom` vs. `~1.1–1.4 µs/atom`
+for `tile-v4`) while staying within ~2–3.6M atoms on 32 GB; use **`tile-v4`**
+above that ceiling, for other families (`MH-1`, `MACE_Polar`, `MACEField`,
+`MACELES`), or for zero-`H1`-exchange multi-GPU MPI LAMMPS. The extreme
+single-GPU `tile-v4` probes demonstrate memory capacity rather than practical
+single-GPU MD workloads: at ~1.1–1.5 µs/atom, tens to hundreds of millions of
+atoms on one GPU take tens of seconds to several minutes per step, so multi-GPU
+MPI LAMMPS ({doc}`lammps_md`) is the practical route for large-scale production
+MD. On 64 A800 GPUs, whole-module tiled streaming weak-scaled to 703.04 million
+atoms at 93.81% efficiency.
+
+## Backend Support Levels
+
+| Backend / platform | Support level | Distribution | Scope |
+|---|---|---|---|
+| **Linux x86-64 CPU (OpenMP)** | **Qualified** | PyPI wheels (`x86-64-v3`) & source builds | All 5 families, `tile-v4`, D2/D3/FourierD3 (FFTW), TorchSim/AtomBatch, LAMMPS + MPI |
+| **NVIDIA CUDA (`sm_80`, `sm_120`, other `sm_<arch>`)** | **Qualified** (`sm_80`, `sm_120` reference) | Architecture wheels & source builds | All 5 families, `tile-v4` device spatial search & Verlet cache, D2/D3/FourierD3 (cuFFT), TorchSim native DLPack GPU bridge, AtomBatch, multi-GPU MPI LAMMPS (NCCL / GPU-aware MPI / Polar distributed PME) |
+| **AMD ROCm / HIP (`gfx1151`)** | **Source-build qualified** | Source builds only | MH-0 (`MACE`, `MACEField`, `MACELES`), staged MH-1 (legacy L0), single-device Polar S/M/L + `hipFFT` PME, `tile-v4`, FourierD3 (`hipFFT`), single-GPU LAMMPS |
+| **Apple Silicon (Metal)** | **Qualified (narrow scope)** | Source builds on macOS | Whole-module FP32 two-layer standard `MACE` in ASE only |
+
+See {doc}`/reference/execution_support_matrix` for exact per-family and
+per-precision contracts.
 
 ## Demonstrated Speed
 

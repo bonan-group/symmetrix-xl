@@ -7,7 +7,8 @@ Choose the interface according to what changes from one evaluation to the next.
 | Score a collection once | `calc.evaluate_batch` |
 | Advance independent trajectories with a shared calculator | `JoinedBatchEvaluator` |
 | Update a fixed set of periodic systems and get detached ASE snapshots | `SimulationBatch` |
-| Stop each optimization independently | {doc}`batch_relaxation` |
+| Run batched small-cell NVE, NVT, or NPT MD | {doc}`batch_md` |
+| High-throughput fixed-cell or variable-cell relaxation | {doc}`batch_relaxation` |
 | Evaluate several models on the same structure | {ref}`model-committees` |
 
 The examples use the `input.extxyz` and `model.json` described in
