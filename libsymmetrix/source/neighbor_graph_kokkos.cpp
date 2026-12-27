@@ -41,7 +41,8 @@ KokkosNeighborGraph build_periodic_neighbor_graph_kokkos(
     const std::span<const double> inverse_cell,
     const double cutoff,
     const bool retain_shifts,
-    const KokkosNeighborGraphOutputFactory& output_factory)
+    const KokkosNeighborGraphOutputFactory& output_factory,
+    const ReceiverDomain domain)
 {
     if (positions.size()%3 != 0 || cell.size() != 9
         || inverse_cell.size() != 9)
@@ -94,6 +95,13 @@ KokkosNeighborGraph build_periodic_neighbor_graph_kokkos(
 
     auto graph = KokkosNeighborGraph{};
     graph.num_nodes = num_nodes;
+    if (domain.rank >= 0) {
+        if (domain.nx <= 0 || domain.ny <= 0 || domain.nz <= 0
+            || domain.nx > std::numeric_limits<int>::max()/domain.ny/domain.nz
+            || domain.rank >= domain.nx*domain.ny*domain.nz)
+            throw std::invalid_argument("Invalid receiver domain");
+        graph.owners = Kokkos::View<int*>("Receiver owners", num_nodes);
+    }
     graph.num_neigh = Kokkos::View<int*>(
         Kokkos::view_alloc(Kokkos::WithoutInitializing,
             "SymmetrixNeighborGraph::num_neigh"), num_nodes);
@@ -135,6 +143,7 @@ KokkosNeighborGraph build_periodic_neighbor_graph_kokkos(
         Kokkos::RangePolicy<decltype(execution_space)>(
             execution_space, 0, num_nodes),
         KOKKOS_LAMBDA (const int atom) {
+            int owner = 0;
             double fractional[3];
             for (int axis=0; axis<3; ++axis) {
                 double value = 0.0;
@@ -147,7 +156,13 @@ KokkosNeighborGraph build_periodic_neighbor_graph_kokkos(
                 fractional[axis] = value;
                 wrapped_fractional_positions(atom,axis) = value;
                 wrap_shifts(atom,axis) = wrap;
+                if (domain.rank >= 0) {
+                    const int bins = axis == 0 ? domain.nx : (axis == 1 ? domain.ny : domain.nz);
+                    const int bin = static_cast<int>(value*bins);
+                    owner = owner*bins + (bin < bins ? bin : bins-1);
+                }
             }
+            if (domain.rank >= 0) graph.owners(atom) = owner;
             for (int component=0; component<3; ++component) {
                 double value = 0.0;
                 for (int axis=0; axis<3; ++axis)
@@ -302,6 +317,11 @@ KokkosNeighborGraph build_periodic_neighbor_graph_kokkos(
             const Kokkos::View<int*[3],Kokkos::LayoutRight> output_shifts,
             const Kokkos::View<double*[3],Kokkos::LayoutRight>
                 output_fractional_xyz) {
+        // Keeping zero-length rows preserves global source IDs and CSR order.
+        if (domain.rank >= 0 && graph.owners(receiver) != domain.rank) {
+            if (!fill) edge_counts(receiver) = 0;
+            return;
+        }
         const int receiver_bin = atom_bins(receiver);
         const int receiver_x = receiver_bin%bins_x;
         const int receiver_y = (receiver_bin/bins_x)%bins_y;

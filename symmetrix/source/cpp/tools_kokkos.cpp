@@ -39,6 +39,7 @@
 #include "host_dense_kernels.hpp"
 #include "host_worker_blas.hpp"
 #include "neighbor_graph_kokkos.hpp"
+#include "cpu_domain_plan.hpp"
 #include "openmp_build_metadata.hpp"
 #include "openmp_runtime_identity.hpp"
 #include "cblas.hpp"
@@ -599,20 +600,77 @@ void bind_tools_kokkos(py::module_ &m)
         "_kokkos_spherical_harmonics_reference",
         &kokkos_spherical_harmonics_reference,
         "Run the portable spherical-harmonic kernel for qualification tests.");
+    using Plan = symmetrix::execution::CpuDomainPlan;
+    using Indices = py::array_t<int, py::array::c_style>;
+    const auto read_indices = [](const Indices& a) {
+        return std::span<const int>(a.data(), a.size());
+    };
+    py::class_<Plan>(m, "_CpuDomainPlan")
+        .def(py::init([read_indices](int size, Indices owners, Indices offsets,
+                                     Indices sources) {
+            const auto ids = read_indices(owners);
+            const auto csr = read_indices(offsets);
+            const auto src = read_indices(sources);
+            py::gil_scoped_release release;
+            return Plan(size, ids, csr, src);
+        }), py::arg("size"), py::arg("owners").noconvert(),
+            py::arg("offsets").noconvert(), py::arg("sources").noconvert())
+        .def("metadata", [](const Plan& plan, std::size_t rank) {
+            const auto& part = plan.rank(rank);
+            const auto copy = [](const std::vector<int>& v) {
+                return py::array_t<int>(static_cast<py::ssize_t>(v.size()), v.data());
+            };
+            py::dict data;
+            data["local"] = copy(part.local);
+            data["incoming"] = copy(part.incoming);
+            data["outgoing"] = copy(part.outgoing);
+            data["supply"] = copy(part.supply);
+            return py::make_tuple(part.owned, part.edges, data);
+        })
+        .def("write_edges", [read_indices](const Plan& plan, std::size_t rank,
+                Indices sources, Indices shifts, Indices receivers,
+                Indices local_sources, Indices local_shifts) {
+            const auto src = read_indices(sources);
+            const auto images = read_indices(shifts);
+            const auto writable = [](Indices& a) {
+                return std::span<int>(a.mutable_data(), a.size());
+            };
+            const auto dst = writable(receivers);
+            const auto rows = writable(local_sources);
+            const auto offsets = writable(local_shifts);
+            py::gil_scoped_release release;
+            plan.write_edges(rank, src, images, dst, rows, offsets);
+        }, py::arg("rank"), py::arg("sources").noconvert(),
+           py::arg("shifts").noconvert(), py::arg("receivers").noconvert(),
+           py::arg("local_sources").noconvert(), py::arg("local_shifts").noconvert());
+
     m.def(
         "_kokkos_periodic_neighbor_graph",
         [] (
             py::array_t<double,py::array::c_style|py::array::forcecast> positions,
             py::array_t<double,py::array::c_style|py::array::forcecast> cell,
             py::array_t<double,py::array::c_style|py::array::forcecast> inverse_cell,
-            const double cutoff) {
-            const auto graph =
-                symmetrix::execution::build_periodic_neighbor_graph_kokkos(
-                    std::span<const double>(positions.data(), positions.size()),
-                    std::span<const double>(cell.data(), cell.size()),
-                    std::span<const double>(
-                        inverse_cell.data(), inverse_cell.size()),
-                    cutoff);
+            const double cutoff, const bool topology_only) {
+            symmetrix::execution::KokkosNeighborGraphOutputFactory allocate;
+            if (topology_only) {
+                allocate = [](auto& graph) {
+                    graph.sources = decltype(graph.sources)(
+                        Kokkos::view_alloc(Kokkos::WithoutInitializing,
+                            "Distributed neighbor sources"), graph.num_edges);
+                    graph.shifts = decltype(graph.shifts)(
+                        Kokkos::view_alloc(Kokkos::WithoutInitializing,
+                            "Distributed neighbor shifts"), graph.num_edges);
+                };
+            }
+            const std::span<const double> xyz(positions.data(), positions.size());
+            const std::span<const double> lattice(cell.data(), cell.size());
+            const std::span<const double> inverse(inverse_cell.data(), inverse_cell.size());
+            symmetrix::execution::KokkosNeighborGraph graph;
+            {
+                py::gil_scoped_release release;
+                graph = symmetrix::execution::build_periodic_neighbor_graph_kokkos(
+                    xyz, lattice, inverse, cutoff, true, allocate);
+            }
             const auto host_num_neigh = Kokkos::create_mirror_view_and_copy(
                 Kokkos::HostSpace(), graph.num_neigh);
             const auto host_offsets = Kokkos::create_mirror_view_and_copy(
@@ -621,15 +679,10 @@ void bind_tools_kokkos(py::module_ &m)
                 Kokkos::HostSpace(), graph.sources);
             const auto host_shifts = Kokkos::create_mirror_view_and_copy(
                 Kokkos::HostSpace(), graph.shifts);
-            const auto host_fractional_xyz = Kokkos::create_mirror_view_and_copy(
-                Kokkos::HostSpace(), graph.fractional_xyz);
             py::array_t<int> num_neigh(graph.num_nodes);
             py::array_t<int> offsets(graph.num_nodes+1);
             py::array_t<int> sources(graph.num_edges);
             py::array_t<int> shifts(
-                std::vector<py::ssize_t>{
-                    static_cast<py::ssize_t>(graph.num_edges), 3});
-            py::array_t<double> fractional_xyz(
                 std::vector<py::ssize_t>{
                     static_cast<py::ssize_t>(graph.num_edges), 3});
             std::copy(
@@ -649,19 +702,26 @@ void bind_tools_kokkos(py::module_ &m)
             std::copy(
                 host_shifts.data(), host_shifts.data()+coordinate_count,
                 shifts.mutable_data());
-            std::copy(
-                host_fractional_xyz.data(),
-                host_fractional_xyz.data()+coordinate_count,
-                fractional_xyz.mutable_data());
             py::dict result;
             result["num_neigh"] = std::move(num_neigh);
             result["receiver_offsets"] = std::move(offsets);
             result["sources"] = std::move(sources);
             result["shifts"] = std::move(shifts);
-            result["fractional_xyz"] = std::move(fractional_xyz);
+            if (!topology_only) {
+                const auto host_fractional_xyz = Kokkos::create_mirror_view_and_copy(
+                    Kokkos::HostSpace(), graph.fractional_xyz);
+                py::array_t<double> fractional_xyz(
+                    std::vector<py::ssize_t>{
+                        static_cast<py::ssize_t>(graph.num_edges), 3});
+                std::copy(
+                    host_fractional_xyz.data(),
+                    host_fractional_xyz.data()+coordinate_count,
+                    fractional_xyz.mutable_data());
+                result["fractional_xyz"] = std::move(fractional_xyz);
+            }
             return result;
         },
         py::arg("positions"), py::arg("cell"), py::arg("inverse_cell"),
-        py::arg("cutoff"),
-        "Build and export a fully periodic Kokkos neighbor graph for qualification.");
+        py::arg("cutoff"), py::arg("topology_only") = false,
+        "Build a fully periodic Kokkos graph, optionally omitting edge geometry.");
 }
