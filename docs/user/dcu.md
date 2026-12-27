@@ -5,6 +5,10 @@ Hygon DCU Toolkit (DTK). DCU builds are packaged as DTK-versioned add-on
 backends (`symmetrix-xl-dtk<major>-<arch>`, selector `dtk<major>-<arch>`)
 installed alongside the `symmetrix-xl` CPU frontend.
 
+For Sugon and other offline Slurm clusters, see {doc}`/developer/dcu_wheels`.
+It covers building all three architectures, preparing a local wheel directory
+and checking the selected backend inside a DCU allocation.
+
 ## Supported DCU targets
 
 | Target ISA | Accelerator | FP64 / atomic hardware | L1 data cache | R1 radial table (`auto`) |
@@ -167,53 +171,63 @@ python tools/symmetrix_build.py install \
   --jobs 16
 ```
 
-### Option 2: Pre-built `linux_x86_64` cluster wheels with PyPI dependencies
+### Option 2: Install cluster wheels
 
-To build wheels once on the cluster and share them across users without
-rebuilding from source — while still letting `pip` install `numpy`, `scipy`,
-`ase`, and other Python dependencies from PyPI:
-
-```bash
-module load compiler/gcc/12.2.0 compiler/dtk/26.04
-
-mkdir -p /shared/wheels/symmetrix
-python tools/symmetrix_build.py wheel \
-  --backend cpu \
-  --build-root /tmp/symmetrix-wheel/cpu \
-  --wheel-dir /shared/wheels/symmetrix \
-  --jobs 16
-
-python tools/symmetrix_build.py wheel \
-  --backend hip \
-  --arch gfx906 \
-  --rocm-root "$ROCM_PATH" \
-  --build-root /tmp/symmetrix-wheel/dcu-gfx906 \
-  --wheel-dir /shared/wheels/symmetrix \
-  --jobs 16
-```
-
-Users then install from the shared wheel directory (or an HTTPS/GitHub Releases
-wheel index) with `--find-links` while keeping PyPI active for all other
-dependencies:
+Follow {doc}`/developer/dcu_wheels` to produce a matching frontend and DCU
+add-ons. If your administrator already provides the complete wheel directory,
+install the frontend and the add-on for your DCU in a fresh environment.
 
 ```bash
 module load compiler/gcc/12.2.0 compiler/dtk/26.04
-python -m pip install \
-  --find-links /shared/wheels/symmetrix \
+python3.12 -m venv "$HOME/venvs/symmetrix-dtk26"
+source "$HOME/venvs/symmetrix-dtk26/bin/activate"
+python -m pip install --no-index --find-links /shared/wheels/symmetrix \
   symmetrix-xl symmetrix-xl-dtk26-gfx906
+python -m pip check
 ```
 
-Keep `module load compiler/gcc/12.2.0 compiler/dtk/26.04` in job scripts so
-the matching `libstdc++.so.6` and DTK runtime are available at runtime.
+Use `gfx928` for K100 AI or `gfx936` for BW. If your directory contains only
+the Symmetrix wheels, omit `--no-index` to resolve Python dependencies from
+your configured package index. Load the same modules and make the site's
+OpenBLAS available at runtime in each job.
 
-### Option 3: Apptainer / Singularity container with PyPI wheels
+### Option 3: Apptainer / Singularity container with manylinux wheels
 
 If Apptainer or Singularity is available on the cluster, run a Rocky Linux 8+
 or Ubuntu 22.04+ container (glibc >= 2.28), bind-mount the host DTK tree,
 `/opt/hyhal`, `/dev/kfd`, and `/dev/dri`, set `DTK_ROOT` / `HYHAL_PATH`, and
-install the standard `manylinux_2_28_x86_64` wheels directly from PyPI.
+install matching `manylinux_2_28_x86_64` wheels from your wheel directory.
 
-## Build a distributable DCU wheel
+## Build cluster wheels on a connected host
+
+On a build node with network access, a recursive checkout, `uv`, and the
+compiler and DTK modules loaded, run the following from the repository root.
+The output directory contains one frontend and three add-ons. To build only
+one add-on, keep just its ISA in the loop.
+
+```bash
+set -e
+work=$(mktemp -d)
+out="$HOME/wheels/dtk26/raw"
+mkdir -p "$out" "$HOME/wheels/dtk26/wheels"
+git rev-parse HEAD > "$HOME/wheels/dtk26/COMMIT"
+python3.12 -m venv "$work/env"
+source "$work/env/bin/activate"
+python tools/symmetrix_build.py wheel --backend cpu --cpu-target x86-64-v3 \
+    --build-root "$work/cpu" --wheel-dir "$out/cpu" --jobs 16
+for isa in gfx906 gfx928 gfx936; do
+    python tools/symmetrix_build.py wheel --backend hip --arch "$isa" \
+        --rocm-root "$ROCM_PATH" --prebuilt-operator-artifacts r0 \
+        --build-root "$work/$isa" --wheel-dir "$out/$isa" --jobs 16
+done
+```
+
+These raw wheels can reference the build node's library directories. For
+distribution to other nodes, use `STAGE="$HOME/wheels/dtk26"` and follow the
+repair and audit steps in {doc}`/developer/dcu_wheels`. On a connected host
+you can install `wheel` and `patchelf` directly from your package index.
+
+## Build a manylinux DCU wheel
 
 To compile, repair with `auditwheel` (excluding host DTK shared libraries so
 they are never vendored into the wheel), and audit a portable DCU add-on wheel:
@@ -221,16 +235,16 @@ they are never vendored into the wheel), and audit a portable DCU add-on wheel:
 ```bash
 DTK_MAJOR=26 \
 DCU_TARGET=gfx936 \
-BUILD_ROOT=/tmp/symmetrix-dcu-wheel-build \
-OUT_DIR=./dist-dcu \
+BUILD_ROOT=/tmp/symmetrix-dcu-wheel-gfx936 \
+WHEEL_DIR=dist-dcu/gfx936 \
 JOBS=16 \
 bash tools/build_dcu_manylinux_wheels.sh
 ```
 
-Set `DCU_TARGET=gfx928` for K100 AI. For PyPI publication, run the script inside
-a `manylinux_2_28`-compatible container with DTK mounted (override
-`MANYLINUX_PLAT` only for local non-PyPI testing on newer glibc hosts). The
-script automatically runs `twine check` and `tools/audit_dcu_release_wheel.py`
+Use `DCU_TARGET=gfx906` for Z100/Z200 or `DCU_TARGET=gfx928` for K100 AI.
+Give each target its own `BUILD_ROOT` and repository-relative `WHEEL_DIR`.
+Run the script inside a `manylinux_2_28`-compatible container with DTK mounted.
+The script automatically runs `twine check` and `tools/audit_dcu_release_wheel.py`
 to verify that no DTK libraries are bundled and that `RUNPATH` contains only
 `$ORIGIN`.
 

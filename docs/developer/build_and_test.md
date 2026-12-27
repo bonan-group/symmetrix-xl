@@ -150,7 +150,10 @@ See {doc}`/user/dcu` for the complete Hygon DCU user and source-compilation
 guide (prerequisites, pip-`cmake` wrapper handling, offline `gpu-lite` mirror
 setup, wheel packaging, and runtime environment variables).
 
-Hygon DCU accelerators (K100 AI `gfx928`, BW `gfx936`) use the HIP backend with
+For a Slurm cluster with offline compute nodes, follow {doc}`dcu_wheels`
+to build, repair and verify the CPU frontend and all three DTK add-ons.
+
+Hygon DCUs (Z100/Z200 `gfx906`, K100 AI `gfx928`, BW `gfx936`) use HIP with
 a DTK major-versioned backend selector (`dtk<major>-<arch>`, for example
 `dtk26-gfx928` or `dtk26-gfx936`, enforcing the DTK major version `26.x` while
 allowing minor/patch releases such as `26.04` and `26.10`). With DTK 26.04
@@ -169,17 +172,16 @@ symmetrix doctor --json
 pytest -n 0 symmetrix/test/test_hip_runtime.py
 ```
 
-To build a publishable `manylinux` wheel for PyPI (`symmetrix-xl-dtk26-gfx928`
-or `symmetrix-xl-dtk26-gfx936`):
+To build a `manylinux` add-on in a compatible container, select one ISA per run.
 
 ```bash
 DTK_MAJOR=26 DCU_TARGET=gfx928 bash tools/build_dcu_manylinux_wheels.sh
 ```
 
-The pinned Kokkos uses the wave64 `AMD_GFX908` trait. Device compilation,
-linking and runtime kernel generation target the exact DCU ISA (`gfx928` sets
-`-fsoftfloat-f64` and `SYMMETRIX_HIP_SOFTFLOAT_F64=1`; `gfx936` uses native
-hardware FP64; both set `SYMMETRIX_DTK_HIP=1`). Runtime hipRTC compilation
+Device compilation, linking and runtime kernel generation target the exact
+DCU ISA. All three targets set `SYMMETRIX_DTK_HIP=1`. The `gfx928` build sets
+`-fsoftfloat-f64` and `SYMMETRIX_HIP_SOFTFLOAT_F64=1`, while `gfx906` and
+`gfx936` use native FP64. Runtime hipRTC compilation
 automatically selects 8-byte `bp8` vs `float4` R1 tables based on target L1
 cache size (`SYMMETRIX_R1_PACKED_BP8=auto|0|1`) and relaxes `__launch_bounds__`
 when register spilling is detected (`SYMMETRIX_HIPRTC_RELAX_SPILLS=1|0`). Check

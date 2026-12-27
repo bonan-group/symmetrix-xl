@@ -43,7 +43,8 @@ For Hygon DCUs, follow the {doc}`dcu` guide to build from source or install
 a wheel provided by your cluster. The add-on wheel
 (`symmetrix-xl-dtk<major>-<arch>`) requires a matching DTK major version
 on the host or in the container. For example, `dtk26-gfx928` targets
-K100 AI with DTK 26.x.
+K100 AI with DTK 26.x. To build a complete offline wheel directory for
+a cluster, follow {doc}`/developer/dcu_wheels`.
 
 ### Optional Python extras
 
