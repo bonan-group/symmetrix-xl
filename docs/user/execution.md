@@ -84,13 +84,47 @@ argument (individual legacy keyword aliases are deprecated):
 | MH-0 (`MACE`, `MACEField`, `MACELES`) | `state_policy` | `"reuse-adjoints-v1"` (default for MACE/MACEField) or `"full-retention-v1"` (always for MACELES) | Control whether adjoints overwrite forward slabs after their last consumer. |
 | Two-layer MH-0 (CUDA FP32) | `r1_schedule`, `autotune` | See {doc}`/reference/python_api` | Choose radial schedules or measure candidates during evaluation. |
 | MH-0 (`MACE`) | `deterministic` | `False` (default) or `True` | Select fixed-order reverse radial stages, ordered finalize, and ordered stress fold for bitwise repeatability. |
+| MH-0 (`MACE`, `MACEField`, `MACELES`) | `tile_mode`, `tile_atoms`, `memory_budget_bytes` | `tile_mode`: `"untiled"` (default), `"tile-v3"`, or `"tile-v4"`; optional positive `tile_atoms` or `memory_budget_bytes` (`tile-v4` only) | Select staged row tiling (`tile-v3`, equivalent to `use_tiled_execution=True`) or $O(B)$ spatial-tile streaming (`tile-v4`). |
 | MH-1 / Polar (`MACE_Nonlinear`, `MACE_Polar`) | `pipeline_walk` | `None` (default: respects `SYMMETRIX_MH1_WALK`, else `"native"`), `"native"`, or `"python"` | Select the native staged walk or the per-call Python reference walk. |
-| MH-1 / Polar (`MACE_Nonlinear`, `MACE_Polar`) | `tile_mode`, `tile_rows` | `tile_mode`: `"untiled"` (default) or `"tiled"`; `tile_rows`: `0` (default, auto-select) or positive `int` | Control bounded node tiling on staged MH-1 and Polar (can also be enabled via top-level `use_tiled_execution=True`). |
+| MH-1 / Polar (`MACE_Nonlinear`, `MACE_Polar`) | `tile_mode`, `tile_rows`, `tile_atoms`, `memory_budget_bytes` | `tile_mode`: `"untiled"` (default), `"tiled"`, or `"tile-v4"`; `tile_rows` (`"tiled"` only); `tile_atoms` / `memory_budget_bytes` (`"tile-v4"` only) | Control bounded node tiling (`"tiled"` / `use_tiled_execution=True`) or $O(B)$ spatial-tile streaming (`"tile-v4"`). |
 | MH-1 / Polar (`MACE_Nonlinear`, `MACE_Polar`) | `node_state_policy`, `node_arena_policy`, `l0_route`, `scratch_budget_bytes` | Defaults: `"full-retention-v1"`, `"throughput-v1"`, `"auto"`, `None` | Control MH-1 node state retention (`"reuse-adjoints-v1"` is refused under `staged`), arena reuse, L0 route, and scratch budget. |
 
 On CUDA `sm_80` (A100), set `SYMMETRIX_STAGED_FUSED_FP16_GEMM=1` (opt-in;
 accepts `1|true|on` or `0|false|off`) to enable fused FP16x3 tensor-core GEMMs
 on admitted staged MH-0 routes.
+
+### Spatial-tile streaming (`tile-v4`)
+
+For memory-bounded streaming whose heavy neural activations stay $O(B)$
+independent of total atom count $N$, pass
+`execution_staged={"tile_mode": "tile-v4"}` (optionally with `"tile_atoms": B`
+or `"memory_budget_bytes": M`) under `execution_pipeline="staged"`:
+
+```python
+calc = Symmetrix(
+    "model.json",
+    dtype="float32",
+    execution_pipeline="staged",
+    neighbor_skin=0.5,
+    execution_staged={"tile_mode": "tile-v4", "tile_atoms": 1024},
+)
+```
+
+`tile-v4` partitions owned atoms into Morton-ordered spatial tiles with
+self-contained $T$-shell periodic halos ($T \in \{1, 2, 3\}$) so site energies,
+forces, and stress match untiled evaluation without truncating interactions.
+It serves staged 1L/2L `MACE`, 2L `MACEField` (with in-tile field-response
+differences), 2L alchemical `MACE`/`MACEField` (with lazy per-tile virtual
+expansion), 2L `MACELES`, `MACE_Nonlinear` (MH-1), and `MACE_Polar` (S/M/L)
+across host CPU, CUDA, and HIP. On GPU builds, `tile-v4` defaults to Kokkos
+device-resident spatial neighbor search
+(`SYMMETRIX_TILE_V4_SPATIAL_SEARCH=auto|device|host`) with zero edge H2D/D2H
+round-trips and multi-tile Verlet-skin caching when `neighbor_skin > 0`.
+`tile-v4` refuses `use_tiled_execution=True`, `execution_staged={"deterministic": True}`,
+execution observers, parameter gradients, and multi-structure `evaluate_batch`.
+See {doc}`/reference/python_api` for full plan IDs (`foundation-pipeline-v4-tiled`,
+`mh1-pipeline-v4-tiled`, `polar-pipeline-v4-tiled`) and {doc}`lammps_md` for
+multi-rank MPI `tile-v4` deployment.
 
 ### Staged tiled execution (`foundation-pipeline-v3-tiled`)
 

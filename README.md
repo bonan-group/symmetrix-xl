@@ -4,9 +4,46 @@
 [![Documentation](https://github.com/bonan-group/symmetrix-xl/actions/workflows/docs-pages.yaml/badge.svg)](https://bonan-group.github.io/symmetrix-xl/)
 [![arXiv](https://img.shields.io/badge/arXiv-2610.01036-b31b1b.svg)](https://arxiv.org/abs/2610.01036)
 
-Symmetrix-XL runs MACE atomistic models at large scale and low latency on
-CPUs and GPUs. Install the Python package as `symmetrix-xl` and import it as
-`symmetrix`.
+Symmetrix-XL runs equivariant MACE atomistic foundation models at large scale
+and low latency on CPUs and GPUs—supporting **standard MACE (MH-0)**,
+**MACE-MH-1 (`MACE_Nonlinear`)**, **MACE-POLAR-1 (`MACE_Polar` S/M/L)**,
+**MACEField**, and **MACELES** through Python/ASE, batched **TorchSim** and
+**AtomBatch** workflows, and single- or multi-GPU **LAMMPS** (`pair_symmetrix`).
+Install the Python package as `symmetrix-xl` and import it as `symmetrix`.
+
+## Feature matrix
+
+| Model family (`model_type`) | Outputs & physics | Execution routes | `tile-v4` $O(B)$ streaming | Batched (ASE / TorchSim / AtomBatch) | LAMMPS (`pair_symmetrix`) | Multi-GPU MPI LAMMPS |
+|---|---|---|---|---|---|---|
+| **Standard MACE / MH-0** (`MACE`, 1L & 2L) | Energy, atomic energies, forces, stress; multi-head, committees, alchemical mixing, staged E/F/S fine-tuning | Whole-module `direct` (default), `staged` (FP32 & FP64), `deterministic` | Yes (ASE & LAMMPS, incl. 2L alchemical) | Yes (incl. native DLPack GPU/CPU bridge for staged FP32) | `symmetrix/mace[/float32]/kk` (whole-module, staged, native D3) | Yes (`H1` exchange, `tile-v3`, and zero-`H1` `tile-v4`) |
+| **MACE-MH-1** (`MACE_Nonlinear`, 1L–3L) | Energy, atomic energies, forces, stress; nonlinear conditioned messages | Whole-module plugin (default), `staged` (9/17/25 stages, FP32 & FP64) | Yes (ASE & LAMMPS) | Yes (whole-module & staged via host bridge) | `symmetrix/mace[/float32]/kk` (whole-module & staged) | Yes (NCCL / GPU-aware MPI halo exchange & zero-halo `tile-v4`) |
+| **MACE-POLAR-1** (`MACE_Polar`, S/M/L) | Energy, forces, stress, total dipole; real-space, direct-reciprocal & PME electrostatics (`total_charge`, `total_spin`, `fermi_level`, `electric_field`) | Whole-model direct (default), `staged` MH-1 backbone (FP32 & FP64) | Yes (barrier-partitioned, ASE & LAMMPS) | Yes (incl. grouped PME up to 4 cells/FFT batch) | `symmetrix/mace/polar[/float32]/kk` (whole-model & staged) | Yes (distributed PME on OpenMP/CUDA via NCCL / GPU-aware MPI; optional `tile-v4`) |
+| **MACEField** (`MACEField`, 2L) | Energy, atomic energies, forces, stress, polarization, Born effective charges (`becs`), polarizability; `FieldAwareCalculator` | Whole-module `direct` (default), `staged` (FP32, incl. 2L alchemical v4) | Yes (in-tile 6-field response diffs, ASE & LAMMPS) | Yes (whole-module & staged; no second-order responses in batch) | `symmetrix/mace[/float32]/kk` (`electric_field Ex Ey Ez`) | Yes (under `tile_mode tile-v4`) |
+| **MACELES** (`MACELES`, 2L) | Standard MACE + `les_energy`, `mace_les_energy`, `latent_charges`; explicit reciprocal & automatic PME switchover | Whole-module `direct` (FP32/FP64), `staged` (FP32) | Yes (barrier-partitioned, ASE) | Yes (whole-module & staged) | Unsupported (ASE only) | Unsupported (ASE only) |
+
+Additional cross-family capabilities:
+
+- **Native additive dispersion**: `D2Correction`, `D3Correction` (`zero`/`bj`/`zerom`/`bjm`), and reciprocal `FourierD3Correction` (FFTW / cuFFT / hipFFT) in ASE, plus native two-body `dispersion d3` in `pair_symmetrix/mace`.
+- **Checkpoints & conversion**: Export `mace-torch` and **Metatrain** (`.ckpt` and metatomic `.pt`) checkpoints to format-4 compact JSON once; normal inference and LAMMPS runs require no PyTorch.
+
+## Backend and interface support levels
+
+See the generated [Execution Support Matrix](docs/reference/execution_support_matrix.md) for the exact release-facing capability contract and qualification scope.
+
+| Backend / platform | Support level | Distribution | Qualified scope | Known limits |
+|---|---|---|---|---|
+| **Linux x86-64 CPU (OpenMP)** | **Qualified** | PyPI wheels (`x86-64-v3`) & source builds | All 5 families (FP32/FP64 whole-module; staged FP32 for all 5, FP64 for MH-0/MH-1/Polar), `tile-v4`, D2/D3/FourierD3 (FFTW), batched ASE/TorchSim/AtomBatch, LAMMPS + MPI | Portable wheels require AVX2/FMA (`x86-64-v3`); use `--cpu-target native` for local builds |
+| **NVIDIA CUDA (`sm_80`, `sm_120`, other `sm_<arch>`)** | **Qualified** (`sm_80`, `sm_120` reference) | Architecture-specific wheels (`cuda12-sm80`, `cuda13-sm120`, ...) & source builds | All 5 families, `tile-v4` with Kokkos device spatial search & multi-tile Verlet cache, D2/D3/FourierD3 (`cuFFT`), TorchSim native DLPack GPU bridge, AtomBatch, multi-GPU MPI LAMMPS (NCCL / GPU-aware MPI / host-staged MPI, Polar distributed PME) | Other `sm_<arch>` targets derive stage code from the loaded device (separate qualification gate); 4 MPI ranks sharing 1 GPU unqualified |
+| **AMD ROCm / HIP (`gfx1151`)** | **Source-build qualified** | Source builds only (`hipcc`, Kokkos Serial) | Staged & whole-module MH-0 (`MACE`, `MACEField`, `MACELES`), staged MH-1 (legacy L0), Polar S/M/L (single-device + `hipFFT` PME), `tile-v4`, FourierD3 (`hipFFT`), single-GPU LAMMPS | Excludes prebuilt wheels, other `gfx` targets, FP64 staged MH-0, and multi-rank HIP MPI |
+| **Apple Silicon (Metal)** | **Qualified (narrow scope)** | Source builds on macOS | Whole-module FP32 two-layer standard `MACE` in ASE | No staged pipeline, MH-1, Polar, MACEField, MACELES, or LAMMPS |
+
+| Interface | Common usage guide | Target workload |
+|---|---|---|
+| **ASE MD** | [Molecular Dynamics with ASE](docs/user/ase_md.md) | Single-trajectory NVE, NVT (`Langevin`, `Bussi`), NPT (`IsotropicMTKNPT`, `MelchionnaNPT`), and single-GPU `tile-v4` large cells in Python |
+| **LAMMPS MD & Multi-Rank MPI** | [LAMMPS MD and Multi-Rank MPI](docs/user/lammps_md.md) | Production MD and multi-GPU / multi-node MPI (`mpi_message_passing`, `tile-v4`, MH-1 halo exchange, Polar distributed PME, `SYMMETRIX_MPI_TRANSPORT`) |
+| **Batched Small-Cell MD** | [Batched Small-Cell MD with TorchSim and AtomBatch](docs/user/batch_md.md) | Many independent small periodic cells run simultaneously (TorchSim GPU/CPU NVE & NVT with native DLPack bridge; AtomBatch NVE, NVT & variable-cell NPT) |
+| **High-Throughput Geometry Optimization** | [High-Throughput Geometry Optimization](docs/user/batch_relaxation.md) | Screening, defect libraries, and AIRSS with TorchSim in-flight FIRE (fixed cells, `--max-active`/`--max-atoms`) or AtomBatch (`ab.relax`, fixed & variable cells via `FrechetCellFilter`) |
+| **Low-Level Batch APIs** | [Batch Evaluation and Molecular Dynamics](docs/user/batch_evaluation.md) | `Symmetrix.evaluate_batch`, `JoinedBatchEvaluator`, and `SimulationBatch` |
 
 ## Demonstrated speed
 
@@ -23,26 +60,23 @@ MACE-OMAT-0 medium on 40,000 cubic SrTiO₃ atoms. [Upstream release](https://gi
 The `mace-torch` + cuEquivariance reference is from a separate 5,000-atom
 RTX 5090 benchmark. [Fu et al., Fig. 2a](https://arxiv.org/html/2610.01036v1#S7.F2)
 
-### 5,000-atom SrTiO₃
+### SrTiO₃ throughput (40,000 atoms GPU, 5,000 atoms CPU)
 
-The table compares Symmetrix-XL v0.2.0 direct execution with v0.3.0
-staged execution. Each case requests energy, forces, and stress in one warm
-FP32 ASE call with MACE-OMAT-0 medium. The staged measurements use a 6.0 Å
-cutoff, a 0.5 Å neighbor skin, and a 0.01 Å positional perturbation with seed
-17. Each staged median combines ten calls from each of three processes. The
-December 16, 2026 runs use build `ea530d31` and one physical core and one
-thread for CPU execution.
+The table compares whole-module `direct` execution with `execution_pipeline="staged"`
+on `main` (`d5bead55`) for MACE-OMAT-0 medium (FP32, 6.0 Å cutoff, 0.5 Å
+neighbor skin, 0.01 Å Gaussian perturbation with seed 17). GPU runs evaluate
+40,000 cubic SrTiO₃ atoms (`20×20×20`) with Kokkos device neighbor graphs; CPU
+runs evaluate 5,000 atoms (`10×10×10`) pinned to one physical core and one
+thread. Each median combines ten complete warm ASE energy, forces, and stress
+calls from each of three fresh processes.
 
 <!-- BEGIN GENERATED SPEED TABLE -->
-<!-- Generated by tools/update_readme_speed_table.py. -->
-<!-- Records are external benchmark outputs and are not committed. -->
+| Backend | Atoms | Model | Hardware | Whole-module (µs/atom) | Staged (µs/atom) | Staged atoms/s | Speedup |
+|---|---:|---|---|---:|---:|---:|---:|
+| cpu | 5,000 | MACE-OMAT-0 medium | AMD Ryzen 9 9950X3D2 (1 core) | 182.560 | 100.771 | 9,924 | 1.81× |
+| cuda (`sm_120`) | 40,000 | MACE-OMAT-0 medium | NVIDIA GeForce RTX 5090 | 1.515 | 0.456 | 2,194,426 | 3.32× |
 
-| Backend | Model | Hardware | Current route | Symmetrix-XL v0.2.0 (µs/atom) | Current µs/atom | Speedup |
-|---|---|---|---|---:|---:|---:|
-| cpu | MACE-OMAT-0 medium | AMD Ryzen 9 9950X3D2 (1 core) | staged | 164.532 | 104.217 | 1.58× |
-| cuda | MACE-OMAT-0 medium | NVIDIA GeForce RTX 5090 | staged | 1.869 | 0.479 | 3.90× |
-
-Speedup is the previous median divided by the current median.
+Speedup is the whole-module median divided by the staged median on the same build and workload.
 <!-- END GENERATED SPEED TABLE -->
 
 ### Molecular water timing
@@ -66,29 +100,44 @@ OFF23 medium uses a 5.0 Å cutoff. Polar-M uses a 6.0 Å cutoff and
 direct reciprocal-space electrostatics. Both use a 0.5 Å neighbor skin.
 <!-- END GENERATED WATER SPEED TABLE -->
 
-In the v0.3.0 release benchmark run (`ea530d31`), OFF23 small (scalar-only
-hidden features) and the tested MACELES-OFF small checkpoint (first-layer
-residual) used whole-module execution. Current `main` admits both scalar-only
-`L_max=0` models and field-free first-layer residual models (including
-`MACELES`) on the staged route; see the
-[execution support matrix](docs/reference/execution_support_matrix.md).
+Current `main` admits scalar-only `L_max=0` models (such as OFF23 small) and
+field-free first-layer residual models (including `MACELES`) on the staged
+route, and adds chunked 1-body delta and lane-chunked PME for `MACE_Polar`
+(8.2–8.6 µs/atom untiled on RTX 5090 at 12k–24k atoms for Polar-M with PME);
+see the [execution support matrix](docs/reference/execution_support_matrix.md).
 
 ## Demonstrated scale
 
-The paper's FP32 single-GPU LAMMPS capacity benchmark uses the MACE-OMAT-0
-medium checkpoint on cubic SrTiO₃ with a 6.0 Å cutoff and a 0.5 Å
-neighbor-list skin.
+Single-GPU capacity probes on cubic SrTiO₃ using MACE-OMAT-0 medium (FP32,
+6.0 Å cutoff, 0.5 Å neighbor-list skin). Paper baselines use whole-module
+LAMMPS execution; current `main` (`d5bead55`) rows were measured on one
+NVIDIA GeForce RTX 5090 (32 GB, driver 610.43.02, CUDA 13.3).
 
-| Execution | A100 80 GB atoms | RTX 5090 32 GB atoms |
-|---|---:|---:|
-| ML-IAP + cuEquivariance | 24,565 | 8,640 |
-| Symmetrix-XL standard streaming | 1,250,235 | 486,680 |
-| Symmetrix-XL tiled streaming | 11,240,455 | 4,152,920 |
+| Execution | A100 80 GB atoms | RTX 5090 32 GB atoms | Notes |
+|---|---:|---:|---|
+| ML-IAP + cuEquivariance (paper) | 24,565 | 8,640 | Paper baseline (`skin=0.5`) |
+| Symmetrix-XL whole-module untiled (paper) | 1,250,235 | 486,680 | Paper LAMMPS `direct` streaming (`skin=0.5`) |
+| Symmetrix-XL staged untiled (`v2`) | — | 425,920 (LAMMPS) / 476,100 (ASE) | `d5bead55`, `foundation-pipeline-v2-active-csr` (`44³` / `46×46×45`, `skin=0.5`) |
+| Symmetrix-XL whole-module tiled (paper) | 11,240,455 | 4,152,920 | Paper LAMMPS `use_tiled_execution yes` (`skin=0.5`) |
+| **Symmetrix-XL staged `tile-v3`** | — | **1,945,085 (LAMMPS)** / **3,645,000 (ASE)** | `d5bead55`, `use_tiled_execution` (`73³` / `90³`, `skin=0.5`); warm ASE E/F/S `0.698 µs/atom` (1.43M atoms/s) at 3.65M |
+| **Symmetrix-XL staged `tile-v4` (`skin=0.5`)** | — | **31,658,125 (LAMMPS)** / **5,306,040 (ASE)** | `d5bead55`, `tile_atoms 8192`; LAMMPS `185³` passed in 47.3 s and OOMed at `190³` (34.30M, dominated by LAMMPS neighbor storage); ASE `102³` caches all-tile Verlet edges in VRAM |
+| **Symmetrix-XL staged `tile-v4` (`skin=0.0` streaming)** | — | **250,536,240** (native Python API) | `d5bead55`, `369×369×368`, `tile_atoms 8192`, 275.0 s (`1.098 µs/atom`), 30.1 GiB VRAM (1.08 GB tile workspace), 61.8 GiB host RAM HWM |
 
-Tiled execution is an explicitly enabled capacity mode; standard streaming
-remains the default. The table records the largest successful capacity
-probes under the paper's protocol. On 64 A800 GPUs, tiled streaming weak-scaled
-to 703.04 million atoms at 93.81% efficiency.
+Tiled execution (`tile-v3`, `tile-v4`, and whole-module `use_tiled_execution`)
+is an explicitly enabled capacity mode; untiled streaming remains the default.
+When a standard MACE (MH-0) simulation just exceeds untiled GPU memory,
+**start with staged `tile-v3` (`use_tiled_execution=True` / `use_tiled_execution yes`)**:
+it retains graph-wide `h1`/`h1_adj` without 2-hop halo recomputation, keeping
+nearly 2× higher per-atom throughput (`0.698 µs/atom` vs. `~1.1–1.4 µs/atom`)
+than `tile-v4` up to its ~2–3.6M-atom ceiling on 32 GB. Switch to **`tile-v4`**
+when a system exceeds `tile-v3` memory, when running other families (`MH-1`,
+`MACE_Polar`, `MACEField`, `MACELES`), or for zero-`H1`-exchange multi-GPU MPI
+LAMMPS. The extreme single-GPU `tile-v4` probes demonstrate memory capacity
+rather than practical single-GPU MD throughput: at ~1.1–1.5 µs/atom, tens to
+hundreds of millions of atoms on one GPU require tens of seconds to several
+minutes per step, so multi-GPU MPI LAMMPS is the practical route for
+large-scale production MD. On 64 A800 GPUs, whole-module tiled streaming
+weak-scaled to 703.04 million atoms at 93.81% efficiency.
 
 ## Quick start
 
@@ -125,10 +174,11 @@ Use an explicit selector such as `--arch cuda13-sm120` on a headless or
 multi-GPU host. See the [installation guide](docs/user/installation.md) for
 backend selection and compatible wheels.
 
-### ASE calculator
+### ASE calculator and MD
 
-Load a compact MACE JSON model with the ASE calculator. This example enables
-the staged pipeline used in the SrTiO₃ benchmarks.
+Load a compact MACE JSON model (MH-0, MH-1, Polar, MACEField, or MACELES) with
+the ASE calculator. This example enables the staged pipeline used in the SrTiO₃
+benchmarks.
 
 ```python
 from ase.spacegroup import crystal
@@ -147,17 +197,61 @@ print(atoms.get_forces())
 print(atoms.get_stress())
 ```
 
-Whole-module execution remains the calculator default. The model, precision,
-and backend determine which features are available in staged mode. First use
-can require a compatible compiler if matching artifacts are absent from the
-wheel and cache. See the
-[execution support matrix](docs/reference/execution_support_matrix.md).
+Whole-module execution remains the calculator default. For full NVE, NVT, NPT,
+and `tile-v4` large-cell Python workflows, see the
+[ASE MD guide](docs/user/ase_md.md).
+
+### Batched calculations (TorchSim & AtomBatch)
+
+Small periodic cells rarely saturate a GPU when evaluated one at a time.
+Symmetrix-XL supports multi-structure batching across all five model families
+(`Symmetrix.evaluate_batch`, `JoinedBatchEvaluator`, `SimulationBatch`) and
+integrates directly with **TorchSim** and **AtomBatch**:
+
+- **TorchSim (`symmetrix.torchsim`)**: Provides `TorchSimModel` and in-flight
+  fixed-cell `relax` (with `--max-active` and `--max-atoms`), plus direct use
+  with TorchSim's `nve_init`/`nve_step` and `nvt_langevin_init`/`nvt_langevin_step`
+  integrators. Standard staged FP32 MH-0 on CPU or CUDA uses a zero-copy
+  **native DLPack tensor bridge**; all other admitted families (including
+  grouped `MACE_Polar` PME) run via the host bridge.
+- **AtomBatch (`atombatch`)**: Schedules independent ASE MD (`VelocityVerlet`,
+  `Langevin`, `Bussi`, variable-cell `IsotropicMTKNPT`) and geometry
+  optimization (including variable-cell `FrechetCellFilter` relaxation) over
+  `JoinedBatchEvaluator`.
+
+See [Batched Small-Cell MD](docs/user/batch_md.md) and
+[High-Throughput Geometry Optimization](docs/user/batch_relaxation.md) for
+runnable examples and downloadable CLI drivers.
+
+### Multi-card LAMMPS and MPI
+
+`pair_symmetrix` provides Kokkos LAMMPS pair styles (`symmetrix/mace[/float32]/kk`
+for MH-0, MH-1, and `MACEField`; `symmetrix/mace/polar[/float32]/kk` for
+`MACE_Polar` S/M/L) supporting both single-GPU and multi-GPU / multi-node MPI
+domain decomposition:
+
+- **Hidden-state MPI (`mpi_message_passing`)**: Exchanges `H1` / projected
+  features across ranks for MH-0 and MH-1.
+- **Zero-hidden-exchange MPI (`tile_mode tile-v4`)**: Uses $T$-hop LAMMPS
+  coordinate ghosts with zero inter-layer `H1`/`H2` MPI exchanges and $O(B)$
+  device workspace across MH-0, MH-1, `MACEField`, and `MACE_Polar`.
+- **Distributed Polar PME**: Scales `MACE_Polar` S/M/L across multiple CPU
+  ranks or CUDA GPUs with explicit `polar_electrostatics pme`.
+- **Transport & profiling**: MH-1 halo exchange and distributed Polar PME share
+  `SYMMETRIX_MPI_TRANSPORT=auto|nccl|gpu-aware-mpi|host-staged-mpi` (preferring
+  NCCL on distinct CUDA GPUs), and `compute symmetrix/timing` separates
+  communication (`SxH1Comm`, `SxH1Imbal`) from compute (`SxNonComm`).
+
+See [LAMMPS MD and Multi-Rank MPI](docs/user/lammps_md.md) for runnable input
+decks, [LAMMPS Integration](docs/user/lammps.md) for building LAMMPS, and
+`pair_symmetrix` [README](pair_symmetrix/README.md) for detailed runtime rules.
 
 ### Convert a checkpoint
 
 Install the optional converter extra (or `mace-torch` in an isolated
-environment) to export a MACE checkpoint to compact JSON. Evaluation uses the
-exported file and does not require PyTorch.
+environment) to export a MACE checkpoint (MH-0, MH-1, Polar, MACEField, or
+MACELES) to compact JSON. Evaluation uses the exported file and does not
+require PyTorch.
 
 ```bash
 python -m pip install "symmetrix-xl[mace]"
@@ -168,8 +262,10 @@ symmetrix_extract_mace \
 
 The default export keeps all elements supported by the checkpoint. Compact
 exports store the shared radial model once and can be reused across
-compositions. See the [model guide](docs/user/models.md) for conversion options
-and legacy JSON compatibility.
+compositions. Metatrain `.ckpt` and exported metatomic `.pt` checkpoints are
+also supported via `symmetrix-xl[metatrain]`. See the
+[model guide](docs/user/models.md) for conversion options and legacy JSON
+compatibility.
 
 ### Source and custom builds
 
@@ -215,10 +311,6 @@ symmetrix backend list
 symmetrix doctor
 ```
 
-### LAMMPS integration
-
-See the `pair_symmetrix` [README](pair_symmetrix/README.md) for use from LAMMPS.
-
 ### Development
 
 Use the fingerprinted Python 3.12 editable route in the
@@ -241,9 +333,11 @@ It changes how equivariant operations are scheduled, stored, and compiled.
    and geometry remain runtime inputs. Staged execution prepares and caches
    separate artifacts for each stage and can load precompiled artifacts
    when the model contract and backend match.
-3. **Tiled execution (c).** Partition receivers and their incident edges into
-   tiles and reuse workspace across three sweeps. Inter-layer state remains
-   graph-wide, while the active tile bounds the larger temporary buffers.
+3. **Tiled execution (c).** Bound workspace independent of system size via
+   either row-tiled three-sweep plans (`tile-v3` / whole-module tiled) or
+   Morton-ordered $T$-shell spatial-tile streaming (`tile-v4`, adapting
+   ERStream's halo and barrier-partitioned rematerialization strategy across
+   MH-0, MH-1, Polar, MACEField, and MACELES).
 
 ![Symmetrix-XL execution overview](docs/figures/symmetrix-xl-overview.png)
 
@@ -261,6 +355,12 @@ The FourierD3 reciprocal-space DFT-D3 work builds on the method introduced by
 V. Valeeva, C. H. Ho, M. Geiger, F. Pellegrini, G. Csányi, E. Kucukbenli, and
 C. Ortner, "A fast summation method for the DFT-D3 dispersion correction,"
 arXiv:2607.15103 (2026). [[arXiv]](https://arxiv.org/abs/2607.15103)
+
+The `tile-v4` spatial-tile streaming strategy adapts the Morton-ordered
+$T$-shell halo and barrier-partitioned rematerialization algorithm of
+X. Yu, Y. Chen, and P. Zhong, "Scaling charge-aware machine learning molecular
+dynamics through memory-bounded GPU streaming," arXiv:2611.37665 (2026).
+[[arXiv]](https://arxiv.org/abs/2611.37665)
 
 The original Symmetrix project also has the following acknowledgement statement:
 
