@@ -13,6 +13,10 @@
 #include <string>
 #include <thread>
 
+#if defined(__linux__)
+#include <sched.h>
+#endif
+
 namespace symmetrix::spatial_tiles {
 namespace {
 
@@ -31,11 +35,43 @@ std::size_t parse_env_positive_int(const char* name) noexcept
     return static_cast<std::size_t>(val);
 }
 
+std::size_t available_affinity_cpus() noexcept
+{
+#if defined(__linux__)
+    cpu_set_t mask;
+    CPU_ZERO(&mask);
+    if (sched_getaffinity(0, sizeof(mask), &mask) == 0) {
+        const int count = CPU_COUNT(&mask);
+        if (count > 0)
+            return static_cast<std::size_t>(count);
+    }
+    // Fallback for hosts with more than CPU_SETSIZE (1024) logical CPUs.
+    for (int ncpus = 2048; ncpus <= 65536; ncpus *= 2) {
+        cpu_set_t* dyn = CPU_ALLOC(ncpus);
+        if (dyn == nullptr)
+            break;
+        const std::size_t bytes = CPU_ALLOC_SIZE(ncpus);
+        CPU_ZERO_S(bytes, dyn);
+        const int rc = sched_getaffinity(0, bytes, dyn);
+        const int count = (rc == 0) ? CPU_COUNT_S(bytes, dyn) : 0;
+        CPU_FREE(dyn);
+        if (rc == 0) {
+            if (count > 0)
+                return static_cast<std::size_t>(count);
+            break;
+        }
+    }
+#endif
+    return 0;
+}
+
 std::size_t compute_worker_count() noexcept
 {
     const std::size_t hw = std::max<std::size_t>(
         1, static_cast<std::size_t>(std::thread::hardware_concurrency()));
     std::size_t limit = std::min<std::size_t>(hw, 8u);
+    if (const std::size_t affinity = available_affinity_cpus(); affinity > 0)
+        limit = std::min(limit, affinity);
     if (const std::size_t omp = parse_env_positive_int("OMP_NUM_THREADS");
         omp > 0)
         limit = std::min(limit, omp);
@@ -1026,6 +1062,77 @@ SpatialTilePartition partition_spatial_morton_tiles(
     return partition;
 }
 
+void partition_periodic_verlet_tiles_into(
+    const SpatialCellList& cell_list,
+    const std::int64_t tile_atoms,
+    SpatialTilePartition& partition)
+{
+    if (tile_atoms <= 0)
+        throw std::invalid_argument("tile-v4 tile_atoms must be positive.");
+    const std::size_t n = static_cast<std::size_t>(
+        cell_list.num_owned >= 0 ? cell_list.num_owned : cell_list.num_atoms);
+    auto& atoms = partition.ordered_atoms;
+    auto& offsets = partition.tile_offsets;
+    atoms.resize(n);
+    std::iota(atoms.begin(), atoms.end(), 0);
+    offsets.clear();
+    if (n == 0) {
+        offsets.push_back(0);
+        return;
+    }
+    const std::size_t capacity = static_cast<std::size_t>(tile_atoms);
+    const std::size_t count = (n + capacity - 1u) / capacity;
+    offsets.resize(count + 1u);
+    for (std::size_t i = 0; i <= count; ++i)
+        offsets[i] = (i * n) / count;
+    if (count <= 1u)
+        return;
+
+    // The height normal to each lattice face also handles skewed triclinic cells.
+    std::array<double, 3> height{};
+    const auto& inv = cell_list.inv_basis;
+    for (int a = 0; a < 3; ++a) {
+        const double h = std::hypot(inv[a], inv[a + 3], inv[a + 6]);
+        height[static_cast<std::size_t>(a)] = h > 0.0 ? 1.0 / h : 1.0;
+    }
+    const auto& frac = cell_list.scratch_frac_coords;
+    const double cutoff = cell_list.cutoff;
+    const auto split = [&](auto&& recurse, const std::size_t first,
+                           const std::size_t last,
+                           std::array<double, 3> width) -> void {
+        if (last - first <= 1u)
+            return;
+        // Cutting an unbroken periodic axis creates two interfaces; subsequent
+        // cuts create one while reusing the existing halo on both ends.
+        const auto score = [&](const int a) {
+            const double w = width[static_cast<std::size_t>(a)];
+            const double h = height[static_cast<std::size_t>(a)];
+            return w == h ? 0.5 * w : w + std::min(w, 2.0 * cutoff);
+        };
+        int axis = 0;
+        for (int a = 1; a < 3; ++a)
+            if (score(a) > score(axis))
+                axis = a;
+        const std::size_t mid = first + (last - first) / 2u;
+        std::nth_element(
+            atoms.begin() + static_cast<std::ptrdiff_t>(offsets[first]),
+            atoms.begin() + static_cast<std::ptrdiff_t>(offsets[mid]),
+            atoms.begin() + static_cast<std::ptrdiff_t>(offsets[last]),
+            [&](const int i, const int j) {
+                const double x = frac[3u * static_cast<std::size_t>(i) + static_cast<std::size_t>(axis)];
+                const double y = frac[3u * static_cast<std::size_t>(j) + static_cast<std::size_t>(axis)];
+                return x == y ? i < j : x < y;
+            });
+        auto left = width;
+        left[static_cast<std::size_t>(axis)] *=
+            static_cast<double>(mid - first) / static_cast<double>(last - first);
+        width[static_cast<std::size_t>(axis)] -= left[static_cast<std::size_t>(axis)];
+        recurse(recurse, first, mid, left);
+        recurse(recurse, mid, last, width);
+    };
+    split(split, 0, count, height);
+}
+
 void SpatialTileBuilderScratch::prepare(const std::size_t num_atoms)
 {
     if (stamp.size() < num_atoms) {
@@ -1051,6 +1158,38 @@ std::size_t SpatialTileBuilderScratch::bytes() const noexcept
         + local_id.size() * sizeof(int);
 }
 
+void check_spatial_shell(
+    const SpatialCellList& cells,
+    const std::span<const int> receivers,
+    const std::span<const int> degrees,
+    std::size_t edge,
+    const SpatialTileGraph& tile)
+{
+    for (std::size_t row = 0; row < receivers.size(); ++row) {
+        const std::size_t end = edge + static_cast<std::size_t>(degrees[row]);
+        query_atom_neighbors<true>(
+            cells, receivers[row],
+            [&](const int src, const int sx, const int sy, const int sz,
+                const double x, const double y, const double z, const double r) {
+                if (edge >= end
+                    || tile.neigh_indices[edge] != src
+                    || tile.xyz[3 * edge] != x
+                    || tile.xyz[3 * edge + 1] != y
+                    || tile.xyz[3 * edge + 2] != z
+                    || tile.radii[edge] != r
+                    || (tile.has_shifts
+                        && (tile.edge_shifts[3 * edge] != sx
+                            || tile.edge_shifts[3 * edge + 1] != sy
+                            || tile.edge_shifts[3 * edge + 2] != sz))) {
+                    throw std::runtime_error("tile-v4 spatial edge mismatch");
+                }
+                ++edge;
+            });
+        if (edge != end)
+            throw std::runtime_error("tile-v4 spatial degree mismatch");
+    }
+}
+
 void build_spatial_tile_graph(
     const SpatialCellList& cell_list,
     const std::span<const int> owned_atoms,
@@ -1058,7 +1197,8 @@ void build_spatial_tile_graph(
     SpatialTileBuilderScratch& scratch,
     SpatialTileGraph& out,
     const bool record_shifts,
-    const bool allow_parallel)
+    const bool allow_parallel,
+    SpatialTileSearch* const search)
 {
     if (num_layers < 1 || num_layers > SpatialTileGraph::kMaxLayers)
         throw std::invalid_argument(
@@ -1209,25 +1349,46 @@ void build_spatial_tile_graph(
     //   shell forms exact species-contiguous row groups. The outer shell S_T
     //   serves as layer-0 feature sources only.
     std::array<std::size_t, SpatialTileGraph::kMaxLayers> cumulative_shell_edges{};
+    const bool device_edges = (search != nullptr) && search->keeps_edges();
     std::size_t running_edges = 0;
     for (int s = 0; s < num_layers; ++s) {
         const std::size_t us = static_cast<std::size_t>(s);
         const auto& current_shell = scratch.shell_globals[us];
         auto& current_degrees = scratch.shell_degrees[us];
         auto& current_edges = scratch.shell_edges[us];
-        if (!current_shell.empty())
-            collect_edges_parallel(current_shell, current_degrees, current_edges);
-        running_edges += current_edges.size();
+        const std::size_t begin = device_edges ? out.neigh_indices.size() : running_edges;
+        if (search != nullptr) {
+            current_degrees.resize(current_shell.size());
+            if (!current_shell.empty())
+                search->append_shell(cell_list, current_shell, current_degrees, out);
+            if (device_edges) {
+                for (const int degree : current_degrees)
+                    running_edges += static_cast<std::size_t>(degree);
+            } else {
+                running_edges = out.neigh_indices.size();
+            }
+        } else {
+            if (!current_shell.empty())
+                collect_edges_parallel(current_shell, current_degrees, current_edges);
+            running_edges += current_edges.size();
+        }
+        const std::size_t source_end = device_edges ? out.neigh_indices.size() : running_edges;
+        auto source_at = [&](const std::size_t i) -> int {
+            return (search != nullptr)
+                ? out.neigh_indices[i]
+                : current_edges[i - begin].source_global;
+        };
         cumulative_shell_edges[us] = running_edges;
 
         if (s + 1 < num_layers) {
             auto& next_shell = scratch.shell_globals[us + 1];
             next_shell.clear();
-            for (const RawEdge& e : current_edges) {
-                const std::size_t g = static_cast<std::size_t>(e.source_global);
+            for (std::size_t i = begin; i < source_end; ++i) {
+                const int source = source_at(i);
+                const std::size_t g = static_cast<std::size_t>(source);
                 if (scratch.stamp[g] != tile_stamp) {
                     scratch.stamp[g] = tile_stamp;
-                    next_shell.push_back(e.source_global);
+                    next_shell.push_back(source);
                 }
             }
             sort_by_species_then_id(next_shell);
@@ -1243,11 +1404,12 @@ void build_spatial_tile_graph(
             // Outer feature shell S_T (Layer-0 sources only; no outgoing edges).
             // Sort deterministically by (species, global_id) for reproducibility.
             const std::size_t outer_begin = out.local_to_global.size();
-            for (const RawEdge& e : current_edges) {
-                const std::size_t g = static_cast<std::size_t>(e.source_global);
+            for (std::size_t i = begin; i < source_end; ++i) {
+                const int source = source_at(i);
+                const std::size_t g = static_cast<std::size_t>(source);
                 if (scratch.stamp[g] != tile_stamp) {
                     scratch.stamp[g] = tile_stamp;
-                    out.local_to_global.push_back(e.source_global);
+                    out.local_to_global.push_back(source);
                 }
             }
             if (out.local_to_global.size() > outer_begin) {
@@ -1327,18 +1489,48 @@ void build_spatial_tile_graph(
         edge_cursor += out.num_neigh[static_cast<std::size_t>(r)];
     }
 
+    if (device_edges) {
+        out.neigh_indices.clear();
+        out.neigh_types.clear();
+        out.xyz.clear();
+        out.radii.clear();
+        out.edge_shifts.clear();
+        out.edge_receivers.clear();
+        out.node_weights.clear();
+        out.edge_weights.clear();
+        return;
+    }
+
     out.neigh_indices.resize(total_edge_count);
     out.neigh_types.resize(total_edge_count);
-    out.xyz.resize(3 * total_edge_count);
-    out.radii.resize(total_edge_count);
-    if (record_shifts) {
-        out.edge_shifts.resize(3 * total_edge_count);
-        out.edge_receivers.resize(total_edge_count);
+    if (search == nullptr) {
+        out.xyz.resize(3 * total_edge_count);
+        out.radii.resize(total_edge_count);
+        if (record_shifts) {
+            out.edge_shifts.resize(3 * total_edge_count);
+            out.edge_receivers.resize(total_edge_count);
+        }
     }
 
     const int* const local_id_ptr = scratch.local_id.data();
     int* const out_neigh_idx = out.neigh_indices.data();
     int* const out_neigh_type = out.neigh_types.data();
+    if (search != nullptr) {
+        const std::size_t nt = (total_edge_count >= 16384 && max_threads > 1) ? max_threads : 1u;
+        pool.parallel_run(nt, [&](const std::size_t tid, const std::size_t active_nt) {
+            const std::size_t begin = (total_edge_count * tid) / active_nt;
+            const std::size_t end = (total_edge_count * (tid + 1)) / active_nt;
+            for (std::size_t i = begin; i < end; ++i) {
+                const int source = out_neigh_idx[i];
+                out_neigh_type[i] = atom_types[static_cast<std::size_t>(source)];
+                out_neigh_idx[i] = local_id_ptr[static_cast<std::size_t>(source)];
+            }
+        });
+        out.node_weights.clear();
+        out.edge_weights.clear();
+        return;
+    }
+
     double* const out_xyz = out.xyz.data();
     double* const out_radii = out.radii.data();
     int* const out_shifts = record_shifts ? out.edge_shifts.data() : nullptr;

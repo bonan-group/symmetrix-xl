@@ -2514,6 +2514,230 @@ std::uint64_t MACEKokkos<Precision>::prepare_factorized_graph_device(
     Kokkos::View<const int*> neigh_indices,
     Kokkos::View<const int*> neigh_types)
 {
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
+    // Device-resident fast path for untiled staged MH0 foundation pipelines:
+    // keeps O(E) topology (neigh_indices, neigh_types) 100% on device without
+    // a D2H/H2D round-trip or unused whole-module host schedule construction.
+    if (direct_foundation_pipeline_enabled
+        && foundation_pipeline_ready()
+        && uses_prepared_execution(streamed_edges)
+        && factorized_distributed_phase == FactorizedDistributedPhase::idle
+        && foundation_distributed_phase == FoundationDistributedPhase::idle
+        && num_receivers >= 0
+        && num_receivers == num_feature_nodes
+        && !single_layer_readout
+        && !use_tiled_execution_
+        && !single_layer_tiled_plan_active
+        && !dual_layer_tiled_plan_active
+        && !foundation_pipeline_tiled_plan_active
+        && !alchemical_weights_active()
+        && !execution_parameter_gradients_enabled
+        && !factorized_observer_enabled
+        && node_types.extent(0) == static_cast<std::size_t>(num_receivers)
+        && num_neigh.extent(0) == static_cast<std::size_t>(num_receivers)
+        && neigh_indices.extent(0) == neigh_types.extent(0)) {
+        const auto start = std::chrono::steady_clock::now();
+        const std::size_t n_nodes = static_cast<std::size_t>(num_receivers);
+        const std::size_t n_edges = neigh_indices.extent(0);
+        validate_graph_cardinality(n_nodes, n_nodes, n_edges);
+
+        // Copy only tiny O(N) per-node arrays to host for validation and
+        // species-grouped row permutation; never copy O(E) edge arrays to host.
+        const auto host_node_types_v = Kokkos::create_mirror_view_and_copy(
+            Kokkos::HostSpace(), node_types);
+        const auto host_num_neigh_v = Kokkos::create_mirror_view_and_copy(
+            Kokkos::HostSpace(), num_neigh);
+        const int num_model_types = static_cast<int>(atomic_numbers_host.size());
+        std::vector<int> receiver_offsets(n_nodes, 0);
+        std::size_t edge_sum = 0;
+        for (std::size_t i = 0; i < n_nodes; ++i) {
+            const int t = host_node_types_v(i);
+            if (t < 0 || t >= num_model_types)
+                throw std::out_of_range(
+                    "Prepared Execution R1 node type is out of range.");
+            const int deg = host_num_neigh_v(i);
+            if (deg < 0)
+                throw std::invalid_argument(
+                    "Prepared Execution R1 neighbor counts must be nonnegative.");
+            receiver_offsets[i] = static_cast<int>(edge_sum);
+            edge_sum += static_cast<std::size_t>(deg);
+        }
+        if (edge_sum != n_edges)
+            throw std::invalid_argument(
+                "Prepared Execution R1 neighbor counts do not match edge count.");
+
+        const std::size_t graph_replacements_before =
+            factorized_graph_device_replacement_count;
+        invalidate_factorized_prepared_graph();
+        release_dual_layer_source_schedule();
+
+        execution_prepared_receiver_feature_indices_host.resize(n_nodes);
+        std::iota(
+            execution_prepared_receiver_feature_indices_host.begin(),
+            execution_prepared_receiver_feature_indices_host.end(), 0);
+        execution_prepared_node_types_host.assign(
+            host_node_types_v.data(), host_node_types_v.data() + n_nodes);
+        execution_prepared_feature_types_host =
+            execution_prepared_node_types_host;
+        execution_prepared_num_neigh_host.assign(
+            host_num_neigh_v.data(), host_num_neigh_v.data() + n_nodes);
+        execution_prepared_neigh_indices_host.clear();
+        execution_prepared_neigh_types_host.clear();
+
+        select_low_memory_policy_for_graph(
+            num_receivers, num_feature_nodes, n_edges,
+            execution_prepared_num_neigh_host, false);
+
+        auto ensure_int_prefix = [&](Kokkos::View<int*>& storage,
+                                     Kokkos::View<int*>& active,
+                                     const std::size_t count,
+                                     const char* label) {
+            if (storage.extent(0) < count) {
+                active = {};
+                storage = Kokkos::View<int*>(
+                    Kokkos::view_alloc(
+                        std::string(label), Kokkos::WithoutInitializing),
+                    count);
+                factorized_graph_device_replacement_count += 1;
+            }
+            if (count > 0)
+                active = Kokkos::subview(
+                    storage, Kokkos::make_pair(std::size_t(0), count));
+            else
+                active = Kokkos::View<int*>();
+        };
+
+        ensure_int_prefix(
+            execution_prepared_receiver_feature_indices_storage,
+            execution_prepared_receiver_feature_indices, n_nodes,
+            "Execution prepared receiver feature indices");
+        ensure_int_prefix(
+            execution_prepared_node_types_storage,
+            execution_prepared_node_types, n_nodes,
+            "Execution prepared node types");
+        ensure_int_prefix(
+            execution_prepared_feature_types_storage,
+            execution_prepared_feature_types, n_nodes,
+            "Execution prepared feature types");
+        ensure_int_prefix(
+            execution_prepared_num_neigh_storage,
+            execution_prepared_num_neigh, n_nodes,
+            "Execution prepared num neigh");
+        ensure_int_prefix(
+            streamed_first_neigh_storage,
+            streamed_first_neigh, n_nodes,
+            "Streamed first neigh");
+        ensure_int_prefix(
+            execution_prepared_neigh_indices_storage,
+            execution_prepared_neigh_indices, n_edges,
+            "Execution prepared neigh indices");
+        ensure_int_prefix(
+            execution_prepared_neigh_types_storage,
+            execution_prepared_neigh_types, n_edges,
+            "Execution prepared neigh types");
+        ensure_int_prefix(
+            execution_edge_receivers_storage,
+            execution_edge_receivers, n_edges,
+            "Execution edge receivers");
+
+        using ExecSpace = std::remove_cvref_t<decltype(factorized_execution_space)>;
+        if (n_nodes > 0) {
+            const auto recv_idx = execution_prepared_receiver_feature_indices;
+            Kokkos::parallel_for(
+                "MACEKokkos::init_identity_receivers",
+                Kokkos::RangePolicy<ExecSpace>(
+                    factorized_execution_space, 0, num_receivers),
+                KOKKOS_LAMBDA (const int i) { recv_idx(i) = i; });
+            Kokkos::deep_copy(
+                factorized_execution_space,
+                execution_prepared_node_types, node_types);
+            Kokkos::deep_copy(
+                factorized_execution_space,
+                execution_prepared_feature_types, node_types);
+            Kokkos::deep_copy(
+                factorized_execution_space,
+                execution_prepared_num_neigh, num_neigh);
+            const auto first_n = streamed_first_neigh;
+            const auto num_n = execution_prepared_num_neigh;
+            Kokkos::parallel_scan(
+                "MACEKokkos::scan_streamed_first_neigh",
+                Kokkos::RangePolicy<ExecSpace>(
+                    factorized_execution_space, 0, num_receivers),
+                KOKKOS_LAMBDA (const int i, int& running, const bool final) {
+                    if (final)
+                        first_n(i) = running;
+                    running += num_n(i);
+                });
+            if (n_edges > 0) {
+                const auto edge_recv = execution_edge_receivers;
+                Kokkos::parallel_for(
+                    "MACEKokkos::fill_device_edge_receivers",
+                    Kokkos::RangePolicy<ExecSpace>(
+                        factorized_execution_space, 0, num_receivers),
+                    KOKKOS_LAMBDA (const int i) {
+                        const int begin = first_n(i);
+                        const int end = begin + num_n(i);
+                        for (int e = begin; e < end; ++e)
+                            edge_recv(e) = i;
+                    });
+            }
+        }
+        if (n_edges > 0) {
+            Kokkos::deep_copy(
+                factorized_execution_space,
+                execution_prepared_neigh_indices, neigh_indices);
+            Kokkos::deep_copy(
+                factorized_execution_space,
+                execution_prepared_neigh_types, neigh_types);
+        }
+
+        execution_prepared_r1_pair_types = {};
+        execution_prepared_r1_active = {};
+        execution_prepared_r1_spline_intervals = {};
+        execution_prepared_r1_local_coordinates = {};
+        execution_prepared_edge_types = {};
+        execution_prepared_r0_edge_types = {};
+        execution_prepared_neighbor_offsets = {};
+        execution_prepared_neighbor_edges = {};
+        execution_source_chunk_offsets = {};
+        execution_source_edges = {};
+        execution_direct_source_offsets = {};
+        execution_direct_source_edges = {};
+
+        execution_schedule_num_neigh_host = execution_prepared_num_neigh_host;
+        execution_schedule_neigh_indices_host.clear();
+        execution_receiver_offsets_host = std::move(receiver_offsets);
+        execution_chunk_edge_offsets_host.clear();
+        execution_schedule_num_nodes = num_receivers;
+        execution_schedule_num_feature_nodes = num_feature_nodes;
+        execution_schedule_num_chunks = 0;
+
+        reserve_execution_geometry_workspace(static_cast<int>(n_edges));
+        ensure_execution_result_capacity(
+            num_receivers, num_feature_nodes, static_cast<int>(n_edges));
+        update_factorized_schedule_accounting();
+        update_factorized_workspace_accounting();
+        if (factorized_graph_device_replacement_count
+                == graph_replacements_before)
+            factorized_graph_device_update_count += 1;
+        execution_receiver_feature_rows_identity = true;
+        execution_prepared_num_feature_nodes = num_feature_nodes;
+        execution_prepared_owned_receivers = num_receivers;
+        factorized_schedule_dirty = false;
+        factorized_graph_generation_counter += 1;
+        if (factorized_graph_generation_counter == 0)
+            factorized_graph_generation_counter += 1;
+        factorized_prepared_graph_generation =
+            factorized_graph_generation_counter;
+        prepare_foundation_pipeline_graph_state();
+        factorized_prepared_graph_staged_tiled = false;
+        factorized_prepared_graph_count += 1;
+        factorized_last_graph_prepare_ms =
+            std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - start).count();
+        return factorized_prepared_graph_generation;
+    }
+#endif
     const auto host_node_types = Kokkos::create_mirror_view_and_copy(
         Kokkos::HostSpace(), node_types);
     const auto host_num_neigh = Kokkos::create_mirror_view_and_copy(

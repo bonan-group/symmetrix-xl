@@ -2,6 +2,7 @@
 #include "mace_les_kokkos.hpp"
 
 #include "foundation_spatial_tiles.hpp"
+#include "foundation_spatial_tiles_device.hpp"
 #include "foundation_pipeline_cursor.hpp"
 #include "foundation_pipeline_packet.hpp"
 
@@ -188,6 +189,172 @@ void inject_tile_v4_les_charge_adjoints(
             }
             m0_adj(index) = m0_val;
             m1_adj(index) = m1_val;
+        });
+}
+
+template <typename ExecutionSpace>
+void launch_multi_tile_verlet_classify(
+    const ExecutionSpace& exec,
+    const int n_cand_edges,
+    const double r_cut,
+    const Kokkos::View<const double*>& global_positions,
+    const Kokkos::View<const double*>& global_cell,
+    const Kokkos::View<const int*>& local_to_global,
+    const Kokkos::View<const int*>& cand_receivers,
+    const Kokkos::View<const int*>& cand_sources,
+    const Kokkos::View<const int*>& cand_shifts,
+    const Kokkos::View<double*>& temp_xyz,
+    const Kokkos::View<double*>& temp_radii,
+    const Kokkos::View<int*>& active_flags)
+{
+    if (n_cand_edges <= 0)
+        return;
+    const double cutoff_sq = r_cut * r_cut;
+    Kokkos::parallel_for(
+        "tile-v4 multi-tile verlet classify",
+        Kokkos::RangePolicy<ExecutionSpace>(exec, 0, n_cand_edges),
+        KOKKOS_LAMBDA(const int e) {
+            const int g_rec = local_to_global(cand_receivers(e));
+            const int g_src = local_to_global(cand_sources(e));
+            const double sx = static_cast<double>(cand_shifts(3 * e));
+            const double sy = static_cast<double>(cand_shifts(3 * e + 1));
+            const double sz = static_cast<double>(cand_shifts(3 * e + 2));
+            const double dx = global_positions(3 * g_src) - global_positions(3 * g_rec)
+                + sx * global_cell(0) + sy * global_cell(3) + sz * global_cell(6);
+            const double dy = global_positions(3 * g_src + 1) - global_positions(3 * g_rec + 1)
+                + sx * global_cell(1) + sy * global_cell(4) + sz * global_cell(7);
+            const double dz = global_positions(3 * g_src + 2) - global_positions(3 * g_rec + 2)
+                + sx * global_cell(2) + sy * global_cell(5) + sz * global_cell(8);
+            const double d2 = dx * dx + dy * dy + dz * dz;
+            const double r = (d2 > 0.0) ? Kokkos::sqrt(d2) : 0.0;
+            temp_xyz(3 * e) = dx;
+            temp_xyz(3 * e + 1) = dy;
+            temp_xyz(3 * e + 2) = dz;
+            temp_radii(e) = r;
+            active_flags(e) = (d2 > 0.0 && d2 < cutoff_sq && r < r_cut) ? 1 : 0;
+        });
+}
+
+template <typename ExecutionSpace>
+void launch_multi_tile_verlet_prune_halo(
+    const ExecutionSpace& exec,
+    const int n_act,
+    const int n_own_cand_edges,
+    const int n_cand_edges,
+    const Kokkos::View<const int*>& cand_receivers,
+    const Kokkos::View<const int*>& cand_sources,
+    const Kokkos::View<int*>& halo_needed,
+    const Kokkos::View<int*>& active_flags)
+{
+    if (n_cand_edges <= n_own_cand_edges || n_act <= 0)
+        return;
+    Kokkos::deep_copy(
+        exec,
+        Kokkos::subview(
+            halo_needed,
+            Kokkos::make_pair(std::size_t(0), static_cast<std::size_t>(n_act))),
+        0);
+    if (n_own_cand_edges > 0) {
+        Kokkos::parallel_for(
+            "tile-v4 verlet mark active halo",
+            Kokkos::RangePolicy<ExecutionSpace>(exec, 0, n_own_cand_edges),
+            KOKKOS_LAMBDA(const int e) {
+                if (active_flags(e) != 0) {
+                    const int src = cand_sources(e);
+                    if (src < n_act)
+                        halo_needed(src) = 1;
+                }
+            });
+    }
+    Kokkos::parallel_for(
+        "tile-v4 verlet prune inactive halo edges",
+        Kokkos::RangePolicy<ExecutionSpace>(exec, n_own_cand_edges, n_cand_edges),
+        KOKKOS_LAMBDA(const int e) {
+            if (active_flags(e) != 0 && halo_needed(cand_receivers(e)) == 0)
+                active_flags(e) = 0;
+        });
+}
+
+template <typename ExecutionSpace>
+void launch_multi_tile_verlet_compact(
+    const ExecutionSpace& exec,
+    const int n_own,
+    const int n_act,
+    const Kokkos::View<const int*>& cand_first_neigh,
+    const Kokkos::View<const int*>& cand_num_neigh,
+    const Kokkos::View<const int*>& cand_sources,
+    const Kokkos::View<const int*>& cand_source_types,
+    const Kokkos::View<const double*>& temp_xyz,
+    const Kokkos::View<const double*>& temp_radii,
+    const Kokkos::View<const int*>& active_flags,
+    const Kokkos::View<int*>& out_num_neigh,
+    const Kokkos::View<int*>& out_first_neigh,
+    const Kokkos::View<int*>& out_neigh_indices,
+    const Kokkos::View<int*>& out_neigh_types,
+    const Kokkos::View<double*>& out_xyz,
+    const Kokkos::View<double*>& out_radii,
+    int& out_active_edges,
+    int& out_owned_edges)
+{
+    if (n_act <= 0) {
+        out_active_edges = 0;
+        out_owned_edges = 0;
+        return;
+    }
+    Kokkos::parallel_for(
+        "tile-v4 verlet count row active edges",
+        Kokkos::RangePolicy<ExecutionSpace>(exec, 0, n_act),
+        KOKKOS_LAMBDA(const int r) {
+            const int begin = cand_first_neigh(r);
+            const int end = begin + cand_num_neigh(r);
+            int cnt = 0;
+            for (int e = begin; e < end; ++e)
+                cnt += active_flags(e);
+            out_num_neigh(r) = cnt;
+        });
+    int total = 0;
+    Kokkos::parallel_scan(
+        "tile-v4 verlet scan row offsets",
+        Kokkos::RangePolicy<ExecutionSpace>(exec, 0, n_act),
+        KOKKOS_LAMBDA(const int r, int& running, const bool final_pass) {
+            const int d = out_num_neigh(r);
+            if (final_pass)
+                out_first_neigh(r) = running;
+            running += d;
+        },
+        total);
+    out_active_edges = total;
+    if (n_own < n_act) {
+        int own_total = 0;
+        Kokkos::deep_copy(
+            exec,
+            Kokkos::View<int, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>(&own_total),
+            Kokkos::subview(out_first_neigh, n_own));
+        exec.fence("tile-v4 verlet owned edge count");
+        out_owned_edges = own_total;
+    } else {
+        out_owned_edges = total;
+    }
+    if (total <= 0)
+        return;
+    Kokkos::parallel_for(
+        "tile-v4 verlet scatter active edges",
+        Kokkos::RangePolicy<ExecutionSpace>(exec, 0, n_act),
+        KOKKOS_LAMBDA(const int r) {
+            const int begin = cand_first_neigh(r);
+            const int end = begin + cand_num_neigh(r);
+            int dst = out_first_neigh(r);
+            for (int e = begin; e < end; ++e) {
+                if (active_flags(e) != 0) {
+                    out_neigh_indices(dst) = cand_sources(e);
+                    out_neigh_types(dst) = cand_source_types(e);
+                    out_xyz(3 * dst) = temp_xyz(3 * e);
+                    out_xyz(3 * dst + 1) = temp_xyz(3 * e + 1);
+                    out_xyz(3 * dst + 2) = temp_xyz(3 * e + 2);
+                    out_radii(dst) = temp_radii(e);
+                    ++dst;
+                }
+            }
         });
 }
 
@@ -399,9 +566,10 @@ struct MACEKokkos<Precision>::TileV4RuntimeState {
     cudaEvent_t h2d_events[2] = {nullptr, nullptr};
 #endif
 
-    // Reusable host cell-list, partition, and double-buffered tile graphs.
+    // Reusable host cell-list, partition, device spatial search, and tile buffers.
     symmetrix::spatial_tiles::SpatialCellList cell_list;
     symmetrix::spatial_tiles::SpatialTilePartition partition;
+    symmetrix::spatial_tiles::KokkosSpatialTileSearch device_search;
     symmetrix::spatial_tiles::SpatialTileGraph phys_tile_buf[2];
     symmetrix::spatial_tiles::SpatialTileGraph tile_buf[2];
     symmetrix::spatial_tiles::SpatialTileBuilderScratch tile_scratch[2];
@@ -409,6 +577,53 @@ struct MACEKokkos<Precision>::TileV4RuntimeState {
     std::vector<int> unique_species_scratch;
     std::vector<std::uint8_t> species_seen_scratch;
     std::size_t row_to_node_initialized = 0;
+
+    // Device-resident Verlet-skin scratch for multi-tile compaction.
+    Kokkos::View<double*> verlet_temp_xyz;
+    Kokkos::View<double*> verlet_temp_radii;
+    Kokkos::View<int*> verlet_active_flags;
+    Kokkos::View<int*> verlet_halo_needed;
+
+    struct CachedVerletTile {
+        int num_owned = 0;
+        int num_active = 0;
+        int num_features = 0;
+        int num_owned_edges = 0;
+        int num_total_edges = 0;
+        std::vector<int> row_group_offsets;
+        std::vector<int> row_group_types;
+        std::vector<int> tile_node_types;
+        Kokkos::View<int*> d_local_to_global;
+        Kokkos::View<int*> d_node_types;
+        Kokkos::View<int*> d_feature_types;
+        Kokkos::View<int*> d_cand_first_neigh;
+        Kokkos::View<int*> d_cand_num_neigh;
+        Kokkos::View<int*> d_cand_receivers;
+        Kokkos::View<int*> d_cand_sources;
+        Kokkos::View<int*> d_cand_source_types;
+        Kokkos::View<int*> d_cand_shifts;
+    };
+
+    struct MultiTileVerletCache {
+        bool valid = false;
+        std::size_t num_atoms = 0;
+        int num_interactions = 0;
+        std::int64_t tile_atoms = 0;
+        double skin = 0.0;
+        std::array<double, 9> ref_cell{};
+        std::array<int, 3> ref_pbc{0, 0, 0};
+        std::vector<double> ref_positions;
+        std::vector<int> ref_types;
+        std::vector<CachedVerletTile> tiles;
+
+        void clear()
+        {
+            valid = false;
+            tiles.clear();
+            ref_positions.clear();
+            ref_types.clear();
+        }
+    } multi_tile_cache;
 
     // Exact Verlet-skin topology cache for single-tile (B >= N) evaluations.
     // When valid and max atom displacement < skin/2, skips CPU cell-list build,
@@ -558,8 +773,61 @@ struct MACEKokkos<Precision>::TileV4RuntimeState {
         pin_field_vectors = {};
         pin_out_field_adj = {};
         pin_out_becs = {};
+        verlet_temp_xyz = {};
+        verlet_temp_radii = {};
+        verlet_active_flags = {};
+        verlet_halo_needed = {};
+        device_search.release();
+        multi_tile_cache.clear();
         row_to_node_initialized = 0;
         single_tile_cache.valid = false;
+    }
+
+    bool multi_tile_cache_matches(
+        const std::span<const double> positions,
+        const std::span<const int> node_types_in,
+        const std::span<const double> cell,
+        const std::span<const int> pbc,
+        const int num_interactions,
+        const std::int64_t requested_tile_atoms,
+        const double requested_skin) const noexcept
+    {
+        const auto& c = multi_tile_cache;
+        if (!c.valid || c.tiles.empty()
+            || c.num_atoms != node_types_in.size()
+            || c.num_interactions != num_interactions
+            || c.tile_atoms != requested_tile_atoms
+            || c.skin != requested_skin
+            || !(c.skin > 0.0)
+            || positions.size() != 3u * c.num_atoms
+            || cell.size() != 9 || pbc.size() != 3)
+            return false;
+        for (int i = 0; i < 3; ++i)
+            if ((pbc[i] != 0 ? 1 : 0) != c.ref_pbc[i])
+                return false;
+        for (int i = 0; i < 9; ++i)
+            if (cell[i] != c.ref_cell[i])
+                return false;
+        if (c.num_atoms > 0
+            && std::memcmp(
+                node_types_in.data(), c.ref_types.data(),
+                c.num_atoms * sizeof(int)) != 0)
+            return false;
+        const double half_skin = 0.5 * c.skin - 1.0e-12;
+        if (!(half_skin > 0.0))
+            return false;
+        const double half_skin_sq = half_skin * half_skin;
+        const double* const pos = positions.data();
+        const double* const ref = c.ref_positions.data();
+        for (std::size_t i = 0; i < c.num_atoms; ++i) {
+            const std::size_t i3 = 3u * i;
+            const double dx = pos[i3] - ref[i3];
+            const double dy = pos[i3 + 1] - ref[i3 + 1];
+            const double dz = pos[i3 + 2] - ref[i3 + 2];
+            if (dx * dx + dy * dy + dz * dz >= half_skin_sq)
+                return false;
+        }
+        return true;
     }
 
     bool single_tile_cache_matches(
@@ -682,8 +950,12 @@ template <typename Precision>
 void MACEKokkos<Precision>::set_tile_v4_options(
     const bool enabled,
     const std::int64_t tile_atoms,
-    const std::size_t memory_budget_bytes)
+    const std::size_t memory_budget_bytes,
+    const double neighbor_skin)
 {
+    if (!std::isfinite(neighbor_skin) || neighbor_skin < 0.0)
+        throw std::invalid_argument(
+            "tile-v4 neighbor_skin must be finite and non-negative.");
     if (tile_atoms < 0)
         throw std::invalid_argument(
             "tile-v4 tile_atoms must be non-negative (0 selects automatic planning).");
@@ -693,6 +965,7 @@ void MACEKokkos<Precision>::set_tile_v4_options(
     tile_v4_plan_active = enabled;
     tile_v4_tile_atoms_request = tile_atoms;
     tile_v4_memory_budget_bytes = memory_budget_bytes;
+    tile_v4_neighbor_skin = neighbor_skin;
     if (enabled && direct_foundation_pipeline_enabled)
         foundation_pipeline_plan_id = "foundation-pipeline-v4-tiled";
 }
@@ -884,7 +1157,7 @@ bool MACEKokkos<Precision>::maybe_reset_tile_v4_workspace(
 }
 
 template <typename Precision>
-std::pair<std::size_t, std::size_t>
+std::array<std::size_t, 2>
 MACEKokkos<Precision>::tile_v4_per_unit_workspace_bytes() const
 {
     const std::size_t scalar = sizeof(Precision);
@@ -1028,7 +1301,8 @@ void MACEKokkos<Precision>::load_tile_v4_tile_graph(
     const bool upload_shifts,
     Kokkos::View<double*>& tile_xyz,
     Kokkos::View<double*>& tile_radii,
-    Kokkos::View<int*>& tile_local_to_global)
+    Kokkos::View<int*>& tile_local_to_global,
+    symmetrix::spatial_tiles::KokkosSpatialTileSearch* const device_search)
 {
     auto& state = ensure_tile_v4_state();
     const auto execution_space = factorized_execution_space;
@@ -1038,6 +1312,7 @@ void MACEKokkos<Precision>::load_tile_v4_tile_graph(
     const int n_act = tile.num_active;
     const int n_feat = tile.num_features;
     const int n_edges = tile.num_total_edges;
+    const std::size_t n_edges_sz = static_cast<std::size_t>(std::max(n_edges, 0));
 
     // Wait only on this staging slot's prior H2D transfer (slot t - 2).
     state.wait_staging_slot(execution_space, slot);
@@ -1063,39 +1338,69 @@ void MACEKokkos<Precision>::load_tile_v4_tile_graph(
         tile.first_neigh.size(), strict_budget,
         "tile_v4 tile first neigh", "tile_v4 pin first neigh");
     upload_pinned_to_subview(
-        execution_space, state.storage_neigh_indices, state.pin_neigh_indices[slot],
-        execution_prepared_neigh_indices, tile.neigh_indices.data(),
-        tile.neigh_indices.size(), strict_budget,
-        "tile_v4 tile neigh indices", "tile_v4 pin neigh indices");
-    upload_pinned_to_subview(
-        execution_space, state.storage_neigh_types, state.pin_neigh_types[slot],
-        execution_prepared_neigh_types, tile.neigh_types.data(),
-        tile.neigh_types.size(), strict_budget,
-        "tile_v4 tile neigh types", "tile_v4 pin neigh types");
-    upload_pinned_to_subview(
-        execution_space, state.storage_xyz, state.pin_xyz[slot],
-        tile_xyz, tile.xyz.data(), tile.xyz.size(), strict_budget,
-        "tile_v4 tile xyz", "tile_v4 pin xyz");
-    upload_pinned_to_subview(
-        execution_space, state.storage_radii, state.pin_radii[slot],
-        tile_radii, tile.radii.data(), tile.radii.size(), strict_budget,
-        "tile_v4 tile radii", "tile_v4 pin radii");
-    upload_pinned_to_subview(
         execution_space, state.storage_local_to_global, state.pin_local_to_global[slot],
         tile_local_to_global, tile.local_to_global.data(),
         tile.local_to_global.size(), strict_budget,
         "tile_v4 tile local to global", "tile_v4 pin local to global");
-    if (upload_shifts && tile.has_shifts) {
-        Kokkos::View<int*> shifts_sub;
-        Kokkos::View<int*> recs_sub;
+
+    const bool use_device_edges = (device_search != nullptr) && tile.neigh_indices.empty();
+    if (use_device_edges) {
+        device_search->materialize_tile_edges(
+            execution_space, tile_local_to_global, n_edges_sz, strict_budget,
+            state.storage_neigh_indices, state.storage_neigh_types,
+            execution_prepared_neigh_indices, execution_prepared_neigh_types,
+            tile_xyz, tile_radii);
+        if (upload_shifts && tile.has_shifts && n_edges_sz > 0) {
+            ensure_dev_storage(
+                execution_space, state.storage_edge_shifts, 3u * n_edges_sz,
+                strict_budget, "tile_v4 tile shifts");
+            ensure_dev_storage(
+                execution_space, state.storage_edge_receivers, n_edges_sz,
+                strict_budget, "tile_v4 tile edge receivers");
+            Kokkos::deep_copy(
+                execution_space,
+                Kokkos::subview(
+                    state.storage_edge_shifts,
+                    Kokkos::make_pair(std::size_t(0), 3u * n_edges_sz)),
+                device_search->edge_shifts_view(n_edges_sz));
+            Kokkos::deep_copy(
+                execution_space,
+                Kokkos::subview(
+                    state.storage_edge_receivers,
+                    Kokkos::make_pair(std::size_t(0), n_edges_sz)),
+                device_search->edge_receivers_view(n_edges_sz));
+        }
+    } else {
         upload_pinned_to_subview(
-            execution_space, state.storage_edge_shifts, state.pin_edge_shifts[slot],
-            shifts_sub, tile.edge_shifts.data(), tile.edge_shifts.size(),
-            strict_budget, "tile_v4 tile shifts", "tile_v4 pin shifts");
+            execution_space, state.storage_neigh_indices, state.pin_neigh_indices[slot],
+            execution_prepared_neigh_indices, tile.neigh_indices.data(),
+            tile.neigh_indices.size(), strict_budget,
+            "tile_v4 tile neigh indices", "tile_v4 pin neigh indices");
         upload_pinned_to_subview(
-            execution_space, state.storage_edge_receivers, state.pin_edge_receivers[slot],
-            recs_sub, tile.edge_receivers.data(), tile.edge_receivers.size(),
-            strict_budget, "tile_v4 tile edge receivers", "tile_v4 pin edge receivers");
+            execution_space, state.storage_neigh_types, state.pin_neigh_types[slot],
+            execution_prepared_neigh_types, tile.neigh_types.data(),
+            tile.neigh_types.size(), strict_budget,
+            "tile_v4 tile neigh types", "tile_v4 pin neigh types");
+        upload_pinned_to_subview(
+            execution_space, state.storage_xyz, state.pin_xyz[slot],
+            tile_xyz, tile.xyz.data(), tile.xyz.size(), strict_budget,
+            "tile_v4 tile xyz", "tile_v4 pin xyz");
+        upload_pinned_to_subview(
+            execution_space, state.storage_radii, state.pin_radii[slot],
+            tile_radii, tile.radii.data(), tile.radii.size(), strict_budget,
+            "tile_v4 tile radii", "tile_v4 pin radii");
+        if (upload_shifts && tile.has_shifts) {
+            Kokkos::View<int*> shifts_sub;
+            Kokkos::View<int*> recs_sub;
+            upload_pinned_to_subview(
+                execution_space, state.storage_edge_shifts, state.pin_edge_shifts[slot],
+                shifts_sub, tile.edge_shifts.data(), tile.edge_shifts.size(),
+                strict_budget, "tile_v4 tile shifts", "tile_v4 pin shifts");
+            upload_pinned_to_subview(
+                execution_space, state.storage_edge_receivers, state.pin_edge_receivers[slot],
+                recs_sub, tile.edge_receivers.data(), tile.edge_receivers.size(),
+                strict_budget, "tile_v4 tile edge receivers", "tile_v4 pin edge receivers");
+        }
     }
     const bool tile_alchemical = !tile.node_weights.empty();
     if (tile_alchemical) {
@@ -1170,7 +1475,6 @@ void MACEKokkos<Precision>::load_tile_v4_tile_graph(
     // inner-halo [n_own, n_act). When not under a strict memory budget, pre-grow
     // workspace slabs with modest headroom so small MD halo fluctuations across
     // tiles and steps incur zero steady-state device reallocations.
-    const std::size_t n_edges_sz = static_cast<std::size_t>(std::max(0, n_edges));
     const bool need_ws_grow = !strict_budget
         && (foundation_pipeline_workspace_capacity_nodes < n_act_sz
             || foundation_pipeline_workspace_capacity_edges < n_edges_sz);
@@ -1281,6 +1585,12 @@ void MACEKokkos<Precision>::refresh_tile_v4_single_tile_geometry(
     streamed_first_neigh = Kokkos::subview(
         state.storage_first_neigh, Kokkos::make_pair(std::size_t(0), n_act_sz));
     if (n_edges_sz > 0) {
+        ensure_dev_storage(
+            execution_space, state.storage_xyz, 3 * n_edges_sz, false,
+            "tile_v4 tile xyz");
+        ensure_dev_storage(
+            execution_space, state.storage_radii, n_edges_sz, false,
+            "tile_v4 tile radii");
         execution_prepared_neigh_indices = Kokkos::subview(
             state.storage_neigh_indices,
             Kokkos::make_pair(std::size_t(0), n_edges_sz));
@@ -1372,6 +1682,173 @@ void MACEKokkos<Precision>::refresh_tile_v4_single_tile_geometry(
 
     foundation_pipeline_row_group_offsets = cache.row_group_offsets;
     foundation_pipeline_row_group_types = cache.row_group_types;
+    foundation_pipeline_active_stream_valid = false;
+    foundation_pipeline_stream_offsets_generation = 0;
+    foundation_pipeline_graph_offsets_host.clear();
+}
+
+template <typename Precision>
+void MACEKokkos<Precision>::refresh_tile_v4_multi_tile_verlet_tile(
+    const std::size_t tile_idx,
+    const Kokkos::View<const double*>& global_positions,
+    Kokkos::View<double*>& tile_xyz,
+    Kokkos::View<double*>& tile_radii,
+    Kokkos::View<int*>& tile_local_to_global,
+    int& out_active_edges,
+    int& out_owned_edges)
+{
+    auto& state = ensure_tile_v4_state();
+    const auto& ct = state.multi_tile_cache.tiles.at(tile_idx);
+    const auto execution_space = factorized_execution_space;
+    using execution_space_type = std::remove_cv_t<decltype(execution_space)>;
+
+    const int n_own = ct.num_owned;
+    const int n_act = ct.num_active;
+    const int n_feat = ct.num_features;
+    const int n_cand = ct.num_total_edges;
+    const int n_own_cand = ct.num_owned_edges;
+    const std::size_t n_act_sz = static_cast<std::size_t>(n_act);
+    const std::size_t n_cand_sz = static_cast<std::size_t>(n_cand);
+
+    ensure_dev_storage(
+        execution_space, state.storage_num_neigh, n_act_sz, false,
+        "tile_v4 verlet num_neigh");
+    ensure_dev_storage(
+        execution_space, state.storage_first_neigh, n_act_sz, false,
+        "tile_v4 verlet first_neigh");
+    execution_prepared_num_neigh = Kokkos::subview(
+        state.storage_num_neigh, Kokkos::make_pair(std::size_t(0), n_act_sz));
+    streamed_first_neigh = Kokkos::subview(
+        state.storage_first_neigh, Kokkos::make_pair(std::size_t(0), n_act_sz));
+
+    out_active_edges = 0;
+    out_owned_edges = 0;
+    if (n_cand_sz > 0) {
+        ensure_dev_storage(
+            execution_space, state.verlet_temp_xyz, 3u * n_cand_sz, false,
+            "tile_v4 verlet temp xyz");
+        ensure_dev_storage(
+            execution_space, state.verlet_temp_radii, n_cand_sz, false,
+            "tile_v4 verlet temp radii");
+        ensure_dev_storage(
+            execution_space, state.verlet_active_flags, n_cand_sz, false,
+            "tile_v4 verlet active flags");
+        ensure_dev_storage(
+            execution_space, state.storage_neigh_indices, n_cand_sz, false,
+            "tile_v4 verlet neigh indices");
+        ensure_dev_storage(
+            execution_space, state.storage_neigh_types, n_cand_sz, false,
+            "tile_v4 verlet neigh types");
+        ensure_dev_storage(
+            execution_space, state.storage_xyz, 3u * n_cand_sz, false,
+            "tile_v4 verlet xyz");
+        ensure_dev_storage(
+            execution_space, state.storage_radii, n_cand_sz, false,
+            "tile_v4 verlet radii");
+
+        launch_multi_tile_verlet_classify(
+            execution_space, n_cand, r_cut,
+            global_positions, state.global_cell,
+            ct.d_local_to_global, ct.d_cand_receivers,
+            ct.d_cand_sources, ct.d_cand_shifts,
+            state.verlet_temp_xyz, state.verlet_temp_radii,
+            state.verlet_active_flags);
+
+        if (num_interactions == 2 && n_own < n_act && n_cand > n_own_cand) {
+            ensure_dev_storage(
+                execution_space, state.verlet_halo_needed, n_act_sz, false,
+                "tile_v4 verlet halo needed");
+            launch_multi_tile_verlet_prune_halo(
+                execution_space, n_act, n_own_cand, n_cand,
+                ct.d_cand_receivers, ct.d_cand_sources,
+                state.verlet_halo_needed, state.verlet_active_flags);
+        }
+
+        launch_multi_tile_verlet_compact(
+            execution_space, n_own, n_act,
+            ct.d_cand_first_neigh, ct.d_cand_num_neigh,
+            ct.d_cand_sources, ct.d_cand_source_types,
+            state.verlet_temp_xyz, state.verlet_temp_radii,
+            state.verlet_active_flags,
+            execution_prepared_num_neigh, streamed_first_neigh,
+            state.storage_neigh_indices, state.storage_neigh_types,
+            state.storage_xyz, state.storage_radii,
+            out_active_edges, out_owned_edges);
+    } else if (n_act_sz > 0) {
+        Kokkos::deep_copy(execution_space, execution_prepared_num_neigh, 0);
+        Kokkos::deep_copy(execution_space, streamed_first_neigh, 0);
+    }
+
+    const std::size_t n_active_sz = static_cast<std::size_t>(std::max(out_active_edges, 0));
+    execution_prepared_node_types = ct.d_node_types;
+    execution_prepared_feature_types = ct.d_feature_types;
+    tile_local_to_global = ct.d_local_to_global;
+    if (n_active_sz > 0) {
+        execution_prepared_neigh_indices = Kokkos::subview(
+            state.storage_neigh_indices, Kokkos::make_pair(std::size_t(0), n_active_sz));
+        execution_prepared_neigh_types = Kokkos::subview(
+            state.storage_neigh_types, Kokkos::make_pair(std::size_t(0), n_active_sz));
+        tile_xyz = Kokkos::subview(
+            state.storage_xyz, Kokkos::make_pair(std::size_t(0), 3u * n_active_sz));
+        tile_radii = Kokkos::subview(
+            state.storage_radii, Kokkos::make_pair(std::size_t(0), n_active_sz));
+    } else {
+        execution_prepared_neigh_indices = Kokkos::View<int*>();
+        execution_prepared_neigh_types = Kokkos::View<int*>();
+        tile_xyz = Kokkos::View<double*>();
+        tile_radii = Kokkos::View<double*>();
+    }
+
+    if (state.storage_identity_indices.extent(0) < n_act_sz) {
+        ensure_dev_storage(
+            execution_space, state.storage_identity_indices, n_act_sz, false,
+            "tile_v4 identity indices");
+        state.identity_indices_filled = 0;
+    }
+    if (state.identity_indices_filled < state.storage_identity_indices.extent(0)) {
+        const auto id_view = state.storage_identity_indices;
+        const std::size_t fill_begin = state.identity_indices_filled;
+        const std::size_t fill_end = id_view.extent(0);
+        Kokkos::parallel_for(
+            "tile-v4 init identity indices",
+            Kokkos::RangePolicy<execution_space_type, Kokkos::IndexType<std::size_t>>(
+                execution_space, fill_begin, fill_end),
+            KOKKOS_LAMBDA(const std::size_t idx) {
+                id_view(idx) = static_cast<int>(idx);
+            });
+        state.identity_indices_filled = fill_end;
+    }
+    if (n_act_sz > 0) {
+        execution_prepared_receiver_feature_indices = Kokkos::subview(
+            state.storage_identity_indices,
+            Kokkos::make_pair(std::size_t(0), n_act_sz));
+    } else {
+        execution_prepared_receiver_feature_indices = Kokkos::View<int*>();
+    }
+
+    execution_prepared_node_types_host = ct.tile_node_types;
+    if (execution_prepared_receiver_feature_indices_host.size() != n_act_sz) {
+        execution_prepared_receiver_feature_indices_host.resize(n_act_sz);
+        std::iota(
+            execution_prepared_receiver_feature_indices_host.begin(),
+            execution_prepared_receiver_feature_indices_host.end(), 0);
+    }
+    execution_prepared_num_feature_nodes = n_feat;
+    execution_prepared_owned_receivers = n_act;
+    factorized_prepared_graph_staged_tiled = false;
+    foundation_pipeline_positions_geometry_generation = 0;
+
+    factorized_graph_generation_counter += 1;
+    if (factorized_graph_generation_counter == 0)
+        factorized_graph_generation_counter = 1;
+    factorized_prepared_graph_generation = factorized_graph_generation_counter;
+    factorized_schedule_dirty = false;
+    foundation_pipeline_graph_generation = factorized_prepared_graph_generation;
+    alchemical_node_weights = {};
+    alchemical_edge_weights = {};
+
+    foundation_pipeline_row_group_offsets = ct.row_group_offsets;
+    foundation_pipeline_row_group_types = ct.row_group_types;
     foundation_pipeline_active_stream_valid = false;
     foundation_pipeline_stream_offsets_generation = 0;
     foundation_pipeline_graph_offsets_host.clear();
@@ -1848,6 +2325,7 @@ MACEKokkos<Precision>::tile_v4_report() const
         {"persistent_bytes", std::to_string(tile_v4_last_persistent_bytes)},
         {"topology_cache_hits", std::to_string(tile_v4_topology_cache_hits)},
         {"topology_cache_misses", std::to_string(tile_v4_topology_cache_misses)},
+        {"spatial_search_backend", tile_v4_spatial_search_backend},
     };
 }
 
@@ -2055,22 +2533,48 @@ MACEKokkos<Precision>::compute_tile_v4_foundation_pipeline_evaluation(
     factorized_prepared_geometry_segmented = false;
     foundation_pipeline_plan_id = "foundation-pipeline-v4-tiled";
 
+    // Resolve device vs. host spatial search (alchemical expands on host).
+    const auto search_mode = symmetrix::spatial_tiles::resolve_spatial_search_mode();
+    const bool use_device_search =
+        (search_mode == symmetrix::spatial_tiles::SpatialSearchMode::device)
+        && !alchemical_active;
+    tile_v4_spatial_search_backend = use_device_search ? "device" : "host";
+
     // Check whether this call targets the single-tile (B >= N, unbudgeted)
-    // exact Verlet-skin cached topology fast path (disabled when explicit
-    // external ghosts are passed since host ghost lists rebuild externally).
+    // or multi-tile (B < N, unbudgeted, neighbor_skin > 0) exact Verlet-skin
+    // cached topology fast path (disabled when explicit external ghosts are
+    // passed since host ghost lists rebuild externally).
     const std::int64_t num_owned_i64 = static_cast<std::int64_t>(num_owned);
     const bool single_tile_eligible = !has_ghosts
         && (memory_budget_bytes == 0)
         && ((tile_atoms > 0 && tile_atoms >= num_owned_i64)
             || (tile_atoms == 0 && kDefaultTileV4AutoTileAtoms >= num_owned_i64));
+    const std::int64_t requested_multi_tile_atoms =
+        (tile_atoms > 0) ? std::min(tile_atoms, num_owned_i64)
+                         : std::min(kDefaultTileV4AutoTileAtoms, num_owned_i64);
+    const bool multi_tile_verlet_eligible = use_device_search
+        && !single_tile_eligible
+        && !has_ghosts
+        && !alchemical_active
+        && (memory_budget_bytes == 0)
+        && (tile_v4_neighbor_skin > 0.0)
+        && std::isfinite(r_cut + tile_v4_neighbor_skin);
     const bool cache_hit = single_tile_eligible
         && tile_v4_workspace_owned
         && tile_v4_workspace_reuse_adjoints == use_foundation_adjoint_reuse()
         && state.single_tile_cache_matches(
             positions, node_types_in, cell, pbc, num_interactions, alchemical_desc);
+    const bool multi_tile_cache_hit = multi_tile_verlet_eligible
+        && tile_v4_workspace_owned
+        && tile_v4_workspace_reuse_adjoints == use_foundation_adjoint_reuse()
+        && state.multi_tile_cache_matches(
+            positions, node_types_in, cell, pbc, num_interactions,
+            requested_multi_tile_atoms, tile_v4_neighbor_skin);
 
     std::int64_t resolved_tile_atoms = num_owned_i64;
-    if (!cache_hit) {
+    if (multi_tile_cache_hit) {
+        resolved_tile_atoms = state.multi_tile_cache.tile_atoms;
+    } else if (!cache_hit) {
         if (single_tile_eligible) {
             const double skin = std::min(0.4, 0.1 * r_cut);
             symmetrix::spatial_tiles::build_spatial_cell_list_into(
@@ -2079,6 +2583,21 @@ MACEKokkos<Precision>::compute_tile_v4_foundation_pipeline_evaluation(
             resolved_tile_atoms = num_owned_i64;
             symmetrix::spatial_tiles::partition_spatial_morton_tiles_into(
                 state.cell_list, resolved_tile_atoms, state.partition);
+            state.multi_tile_cache.clear();
+        } else if (multi_tile_verlet_eligible) {
+            symmetrix::spatial_tiles::build_spatial_cell_list_into(
+                positions, node_types_in, cell, pbc,
+                r_cut + tile_v4_neighbor_skin, num_species,
+                state.cell_list, static_cast<int>(num_owned));
+            resolved_tile_atoms = requested_multi_tile_atoms;
+            if (state.cell_list.all_periodic && resolved_tile_atoms < num_owned_i64) {
+                symmetrix::spatial_tiles::partition_periodic_verlet_tiles_into(
+                    state.cell_list, resolved_tile_atoms, state.partition);
+            } else {
+                symmetrix::spatial_tiles::partition_spatial_morton_tiles_into(
+                    state.cell_list, resolved_tile_atoms, state.partition);
+            }
+            state.single_tile_cache.valid = false;
         } else {
             symmetrix::spatial_tiles::build_spatial_cell_list_into(
                 positions, node_types_in, cell, pbc, r_cut, num_species,
@@ -2099,6 +2618,7 @@ MACEKokkos<Precision>::compute_tile_v4_foundation_pipeline_evaluation(
             symmetrix::spatial_tiles::partition_spatial_morton_tiles_into(
                 state.cell_list, resolved_tile_atoms, state.partition);
             state.single_tile_cache.valid = false;
+            state.multi_tile_cache.clear();
         }
     }
 
@@ -2212,7 +2732,8 @@ MACEKokkos<Precision>::compute_tile_v4_foundation_pipeline_evaluation(
         int actual_owned_edges = n_own_edges_cand;
         state.owned_offsets_host.clear();
         if (num_interactions == 2 && n_own < n_act) {
-            if (!has_skin && active_edges == n_edges_cand) {
+            if (!has_skin && active_edges == n_edges_cand
+                && first_neigh_host.size() >= static_cast<std::size_t>(n_own)) {
                 state.owned_offsets_host.resize(static_cast<std::size_t>(n_own) + 1);
                 for (int r = 0; r < n_own; ++r)
                     state.owned_offsets_host[static_cast<std::size_t>(r)] =
@@ -2457,6 +2978,15 @@ MACEKokkos<Precision>::compute_tile_v4_foundation_pipeline_evaluation(
                 /*record_shifts=*/true, /*allow_parallel=*/true);
             symmetrix::spatial_tiles::expand_spatial_tile_graph_alchemical(
                 state.phys_tile_buf[0], alchemical_desc, tile);
+        } else if (use_device_search) {
+            state.device_search.prepare(
+                execution_space, state.cell_list, /*record_shifts=*/true,
+                /*strict_budget=*/false);
+            state.device_search.begin_tile(execution_space, /*record_shifts=*/true);
+            symmetrix::spatial_tiles::build_spatial_tile_graph(
+                state.cell_list, owned_slice, num_interactions,
+                state.tile_scratch[0], tile, /*record_shifts=*/true,
+                /*allow_parallel=*/false, &state.device_search);
         } else {
             symmetrix::spatial_tiles::build_spatial_tile_graph(
                 state.cell_list, owned_slice, num_interactions,
@@ -2478,7 +3008,8 @@ MACEKokkos<Precision>::compute_tile_v4_foundation_pipeline_evaluation(
             "tile_v4 global cell", "tile_v4 pin global cell");
         load_tile_v4_tile_graph(
             tile, 0, /*upload_shifts=*/true, tile_xyz, tile_radii,
-            tile_local_to_global);
+            tile_local_to_global,
+            use_device_search ? &state.device_search : nullptr);
 
         execute_loaded_tile(
             tile.num_owned, tile.num_active, tile.num_total_edges,
@@ -2521,6 +3052,210 @@ MACEKokkos<Precision>::compute_tile_v4_foundation_pipeline_evaluation(
         c.row_group_types = tile.row_group_types;
         c.tile_node_types = tile.node_types;
         c.tile_first_neigh = tile.first_neigh;
+    } else if (multi_tile_cache_hit) {
+        // Multi-tile device Verlet-skin cache hit: upload only 3*N positions,
+        // then refresh geometry, prune inactive inner-halo receivers, and
+        // compact active edges per tile 100% on device.
+        ++tile_v4_topology_cache_hits;
+        const std::size_t n_tiles = state.multi_tile_cache.tiles.size();
+        num_tiles_run = n_tiles;
+
+        state.wait_staging_slot(execution_space, 0);
+        Kokkos::View<double*> pos_sub;
+        upload_pinned_to_subview(
+            execution_space, state.global_positions, state.pin_positions[0],
+            pos_sub, positions.data(), positions.size(), false,
+            "tile_v4 global positions", "tile_v4 pin global positions");
+        state.record_staging_slot(execution_space, 0);
+
+        const std::vector<int> empty_first_neigh;
+        for (std::size_t tile_idx = 0; tile_idx < n_tiles; ++tile_idx) {
+            const auto& ct = state.multi_tile_cache.tiles[tile_idx];
+            if (ct.num_owned <= 0)
+                continue;
+            int active_edges = 0;
+            int owned_edges = 0;
+            refresh_tile_v4_multi_tile_verlet_tile(
+                tile_idx, pos_sub, tile_xyz, tile_radii, tile_local_to_global,
+                active_edges, owned_edges);
+            max_owned = std::max(max_owned, static_cast<std::size_t>(ct.num_owned));
+            max_active = std::max(max_active, static_cast<std::size_t>(ct.num_active));
+            max_features = std::max(max_features, static_cast<std::size_t>(ct.num_features));
+            max_edges = std::max(max_edges, static_cast<std::size_t>(active_edges));
+            execute_loaded_tile(
+                ct.num_owned, ct.num_active, active_edges, owned_edges,
+                empty_first_neigh, /*has_skin=*/false);
+        }
+    } else if (multi_tile_verlet_eligible) {
+        // Multi-tile device Verlet-skin rebuild: build candidate tiles at
+        // r_cut + skin on device, cache compact candidate views per tile,
+        // and execute via the exact on-device filter/prune/compact path.
+        ++tile_v4_topology_cache_misses;
+        const std::size_t n_tiles = state.partition.num_tiles();
+        num_tiles_run = n_tiles;
+        state.tile_scratch[0].prepare(num_atoms);
+        state.multi_tile_cache.clear();
+        state.multi_tile_cache.tiles.resize(n_tiles);
+
+        state.wait_staging_slot(execution_space, 0);
+        Kokkos::View<double*> cell_sub;
+        Kokkos::View<double*> pos_sub;
+        upload_pinned_to_subview(
+            execution_space, state.global_cell, state.pin_cell[0],
+            cell_sub, cell.data(), cell.size(), false,
+            "tile_v4 global cell", "tile_v4 pin global cell");
+        upload_pinned_to_subview(
+            execution_space, state.global_positions, state.pin_positions[0],
+            pos_sub, positions.data(), positions.size(), false,
+            "tile_v4 global positions", "tile_v4 pin global positions");
+        state.record_staging_slot(execution_space, 0);
+
+        state.device_search.prepare(
+            execution_space, state.cell_list, /*record_shifts=*/true,
+            /*strict_budget=*/false);
+
+        const std::vector<int> empty_first_neigh;
+        for (std::size_t tile_idx = 0; tile_idx < n_tiles; ++tile_idx) {
+            const std::size_t begin = state.partition.tile_offsets[tile_idx];
+            const std::size_t end = state.partition.tile_offsets[tile_idx + 1];
+            const std::span<const int> owned_slice(
+                state.partition.ordered_atoms.data() + begin, end - begin);
+            auto& tile = state.tile_buf[0];
+            state.device_search.begin_tile(execution_space, /*record_shifts=*/true);
+            symmetrix::spatial_tiles::build_spatial_tile_graph(
+                state.cell_list, owned_slice, num_interactions,
+                state.tile_scratch[0], tile, /*record_shifts=*/true,
+                /*allow_parallel=*/false, &state.device_search);
+            if (tile.num_owned <= 0)
+                continue;
+
+            load_tile_v4_tile_graph(
+                tile, 0, /*upload_shifts=*/false, tile_xyz, tile_radii,
+                tile_local_to_global, &state.device_search);
+
+            // Snapshot immutable candidate topology for this tile on device.
+            auto& ct = state.multi_tile_cache.tiles[tile_idx];
+            ct.num_owned = tile.num_owned;
+            ct.num_active = tile.num_active;
+            ct.num_features = tile.num_features;
+            ct.num_owned_edges = tile.num_owned_edges;
+            ct.num_total_edges = tile.num_total_edges;
+            ct.row_group_offsets = tile.row_group_offsets;
+            ct.row_group_types = tile.row_group_types;
+            ct.tile_node_types = tile.node_types;
+            const std::size_t n_act_sz = static_cast<std::size_t>(tile.num_active);
+            const std::size_t n_feat_sz = static_cast<std::size_t>(tile.num_features);
+            const std::size_t n_cand_sz = static_cast<std::size_t>(tile.num_total_edges);
+            ct.d_local_to_global = Kokkos::View<int*>(
+                Kokkos::view_alloc(Kokkos::WithoutInitializing, std::string("tile_v4 verlet l2g")),
+                n_feat_sz);
+            ct.d_node_types = Kokkos::View<int*>(
+                Kokkos::view_alloc(Kokkos::WithoutInitializing, std::string("tile_v4 verlet nt")),
+                n_act_sz);
+            ct.d_feature_types = Kokkos::View<int*>(
+                Kokkos::view_alloc(Kokkos::WithoutInitializing, std::string("tile_v4 verlet ft")),
+                n_feat_sz);
+            ct.d_cand_first_neigh = Kokkos::View<int*>(
+                Kokkos::view_alloc(Kokkos::WithoutInitializing, std::string("tile_v4 verlet cfn")),
+                n_act_sz);
+            ct.d_cand_num_neigh = Kokkos::View<int*>(
+                Kokkos::view_alloc(Kokkos::WithoutInitializing, std::string("tile_v4 verlet cnn")),
+                n_act_sz);
+            Kokkos::deep_copy(execution_space, ct.d_local_to_global, tile_local_to_global);
+            Kokkos::deep_copy(execution_space, ct.d_node_types, execution_prepared_node_types);
+            Kokkos::deep_copy(execution_space, ct.d_feature_types, execution_prepared_feature_types);
+            Kokkos::deep_copy(execution_space, ct.d_cand_first_neigh, streamed_first_neigh);
+            Kokkos::deep_copy(execution_space, ct.d_cand_num_neigh, execution_prepared_num_neigh);
+            if (n_cand_sz > 0) {
+                ct.d_cand_receivers = Kokkos::View<int*>(
+                    Kokkos::view_alloc(Kokkos::WithoutInitializing, std::string("tile_v4 verlet crec")),
+                    n_cand_sz);
+                ct.d_cand_sources = Kokkos::View<int*>(
+                    Kokkos::view_alloc(Kokkos::WithoutInitializing, std::string("tile_v4 verlet csrc")),
+                    n_cand_sz);
+                ct.d_cand_source_types = Kokkos::View<int*>(
+                    Kokkos::view_alloc(Kokkos::WithoutInitializing, std::string("tile_v4 verlet cstype")),
+                    n_cand_sz);
+                ct.d_cand_shifts = Kokkos::View<int*>(
+                    Kokkos::view_alloc(Kokkos::WithoutInitializing, std::string("tile_v4 verlet cshift")),
+                    3u * n_cand_sz);
+                Kokkos::deep_copy(
+                    execution_space, ct.d_cand_receivers,
+                    state.device_search.edge_receivers_view(n_cand_sz));
+                Kokkos::deep_copy(
+                    execution_space, ct.d_cand_sources,
+                    execution_prepared_neigh_indices);
+                Kokkos::deep_copy(
+                    execution_space, ct.d_cand_source_types,
+                    execution_prepared_neigh_types);
+                Kokkos::deep_copy(
+                    execution_space, ct.d_cand_shifts,
+                    state.device_search.edge_shifts_view(n_cand_sz));
+            }
+
+            int active_edges = 0;
+            int owned_edges = 0;
+            refresh_tile_v4_multi_tile_verlet_tile(
+                tile_idx, pos_sub, tile_xyz, tile_radii, tile_local_to_global,
+                active_edges, owned_edges);
+            max_owned = std::max(max_owned, static_cast<std::size_t>(ct.num_owned));
+            max_active = std::max(max_active, static_cast<std::size_t>(ct.num_active));
+            max_features = std::max(max_features, static_cast<std::size_t>(ct.num_features));
+            max_edges = std::max(max_edges, static_cast<std::size_t>(active_edges));
+            execute_loaded_tile(
+                ct.num_owned, ct.num_active, active_edges, owned_edges,
+                empty_first_neigh, /*has_skin=*/false);
+        }
+
+        // Commit multi-tile Verlet cache metadata after all tiles succeed.
+        auto& mc = state.multi_tile_cache;
+        mc.valid = true;
+        mc.num_atoms = num_atoms;
+        mc.num_interactions = num_interactions;
+        mc.tile_atoms = resolved_tile_atoms;
+        mc.skin = tile_v4_neighbor_skin;
+        std::copy(cell.begin(), cell.end(), mc.ref_cell.begin());
+        for (int i = 0; i < 3; ++i)
+            mc.ref_pbc[i] = (pbc[i] != 0) ? 1 : 0;
+        mc.ref_positions.assign(positions.begin(), positions.end());
+        mc.ref_types.assign(node_types_in.begin(), node_types_in.end());
+    } else if (use_device_search) {
+        // Multi-tile device spatial search (used for neighbor_skin == 0,
+        // memory-budgeted runs, MACEField, and multi-rank LAMMPS MPI ghosts).
+        ++tile_v4_topology_cache_misses;
+        const std::size_t n_tiles = state.partition.num_tiles();
+        num_tiles_run = n_tiles;
+        state.tile_scratch[0].prepare(num_atoms);
+        state.device_search.prepare(
+            execution_space, state.cell_list, /*record_shifts=*/false,
+            /*strict_budget=*/(memory_budget_bytes > 0));
+
+        for (std::size_t tile_idx = 0; tile_idx < n_tiles; ++tile_idx) {
+            const std::size_t begin = state.partition.tile_offsets[tile_idx];
+            const std::size_t end = state.partition.tile_offsets[tile_idx + 1];
+            const std::span<const int> owned_slice(
+                state.partition.ordered_atoms.data() + begin, end - begin);
+            auto& tile = state.tile_buf[0];
+            state.device_search.begin_tile(execution_space, /*record_shifts=*/false);
+            symmetrix::spatial_tiles::build_spatial_tile_graph(
+                state.cell_list, owned_slice, num_interactions,
+                state.tile_scratch[0], tile, /*record_shifts=*/false,
+                /*allow_parallel=*/false, &state.device_search);
+            if (tile.num_owned > 0) {
+                max_owned = std::max(max_owned, static_cast<std::size_t>(tile.num_owned));
+                max_active = std::max(max_active, static_cast<std::size_t>(tile.num_active));
+                max_features = std::max(max_features, static_cast<std::size_t>(tile.num_features));
+                max_edges = std::max(max_edges, static_cast<std::size_t>(tile.num_total_edges));
+
+                load_tile_v4_tile_graph(
+                    tile, 0, /*upload_shifts=*/false,
+                    tile_xyz, tile_radii, tile_local_to_global,
+                    &state.device_search);
+                execute_loaded_tile(
+                    tile.num_owned, tile.num_active, tile.num_total_edges,
+                    tile.num_owned_edges, tile.first_neigh, false);
+            }
+        }
     } else {
         // Multi-tile (or memory-budgeted) streaming with double-buffered
         // producer/consumer overlap: while the GPU executes tile t, a
@@ -2800,6 +3535,11 @@ MACELESKokkos<Precision>::compute_tile_v4_les_evaluation(
     this->foundation_pipeline_tiled_walk_folds = true;
     this->foundation_pipeline_plan_id = "foundation-pipeline-v4-tiled";
 
+    const auto search_mode = symmetrix::spatial_tiles::resolve_spatial_search_mode();
+    const bool use_device_search =
+        (search_mode == symmetrix::spatial_tiles::SpatialSearchMode::device);
+    this->tile_v4_spatial_search_backend = use_device_search ? "device" : "host";
+
     const std::int64_t num_atoms_i64 = static_cast<std::int64_t>(num_atoms);
     const bool single_tile_eligible = (memory_budget_bytes == 0)
         && ((tile_atoms > 0 && tile_atoms >= num_atoms_i64)
@@ -3044,9 +3784,20 @@ MACELESKokkos<Precision>::compute_tile_v4_les_evaluation(
                 state.partition.ordered_atoms.data(), num_atoms);
             auto& tile = state.tile_buf[0];
             state.tile_scratch[0].prepare(num_atoms);
-            symmetrix::spatial_tiles::build_spatial_tile_graph(
-                state.cell_list, owned_slice, 2, state.tile_scratch[0], tile,
-                /*record_shifts=*/true, /*allow_parallel=*/true);
+            if (use_device_search) {
+                state.device_search.prepare(
+                    execution_space, state.cell_list, /*record_shifts=*/true,
+                    /*strict_budget=*/false);
+                state.device_search.begin_tile(execution_space, /*record_shifts=*/true);
+                symmetrix::spatial_tiles::build_spatial_tile_graph(
+                    state.cell_list, owned_slice, 2, state.tile_scratch[0], tile,
+                    /*record_shifts=*/true, /*allow_parallel=*/false,
+                    &state.device_search);
+            } else {
+                symmetrix::spatial_tiles::build_spatial_tile_graph(
+                    state.cell_list, owned_slice, 2, state.tile_scratch[0], tile,
+                    /*record_shifts=*/true, /*allow_parallel=*/true);
+            }
             n_own = tile.num_owned;
             n_act = tile.num_active;
             n_edges_cand = tile.num_total_edges;
@@ -3063,7 +3814,8 @@ MACELESKokkos<Precision>::compute_tile_v4_les_evaluation(
                 "tile_v4 les global cell", "tile_v4 les pin cell");
             this->load_tile_v4_tile_graph(
                 tile, 0, /*upload_shifts=*/true, tile_xyz, tile_radii,
-                tile_local_to_global);
+                tile_local_to_global,
+                use_device_search ? &state.device_search : nullptr);
         }
         (void)n_edges_cand;
         this->foundation_tile_v4_tile_has_skin = true;
@@ -3214,30 +3966,44 @@ MACELESKokkos<Precision>::compute_tile_v4_les_evaluation(
         const std::size_t n_tiles = state.partition.num_tiles();
         num_tiles_run = n_tiles;
         state.tile_scratch[0].prepare(num_atoms);
-        if (n_tiles > 1)
+        if (!use_device_search && n_tiles > 1)
             state.tile_scratch[1].prepare(num_atoms);
+        if (use_device_search) {
+            state.device_search.prepare(
+                execution_space, state.cell_list, /*record_shifts=*/false,
+                /*strict_budget=*/(memory_budget_bytes > 0));
+        }
 
         auto build_tile_into = [&](const std::size_t idx) {
             const std::size_t begin = state.partition.tile_offsets[idx];
             const std::size_t end = state.partition.tile_offsets[idx + 1];
             const std::span<const int> owned_slice(
                 state.partition.ordered_atoms.data() + begin, end - begin);
-            const std::size_t buf_slot = idx & 1u;
-            symmetrix::spatial_tiles::build_spatial_tile_graph(
-                state.cell_list, owned_slice, 2,
-                state.tile_scratch[buf_slot], state.tile_buf[buf_slot],
-                /*record_shifts=*/false, /*allow_parallel=*/true);
+            const std::size_t buf_slot = use_device_search ? 0u : (idx & 1u);
+            if (use_device_search) {
+                state.device_search.begin_tile(execution_space, /*record_shifts=*/false);
+                symmetrix::spatial_tiles::build_spatial_tile_graph(
+                    state.cell_list, owned_slice, 2,
+                    state.tile_scratch[0], state.tile_buf[0],
+                    /*record_shifts=*/false, /*allow_parallel=*/false,
+                    &state.device_search);
+            } else {
+                symmetrix::spatial_tiles::build_spatial_tile_graph(
+                    state.cell_list, owned_slice, 2,
+                    state.tile_scratch[buf_slot], state.tile_buf[buf_slot],
+                    /*record_shifts=*/false, /*allow_parallel=*/true);
+            }
         };
 
         // Pass 1: Forward sweep -> SR node_energies + q_raw.
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
-        if (n_tiles > 0)
+        if (!use_device_search && n_tiles > 0)
             build_tile_into(0);
 #endif
         for (std::size_t tile_idx = 0; tile_idx < n_tiles; ++tile_idx) {
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
             ScopedProducerThread next_producer;
-            if (tile_idx + 1 < n_tiles) {
+            if (!use_device_search && tile_idx + 1 < n_tiles) {
                 const std::size_t next_idx = tile_idx + 1;
                 next_producer.worker = std::thread([&, next_idx]() {
                     try {
@@ -3247,11 +4013,13 @@ MACELESKokkos<Precision>::compute_tile_v4_les_evaluation(
                     }
                 });
             }
+            if (use_device_search)
+                build_tile_into(tile_idx);
 #else
             build_tile_into(tile_idx);
 #endif
 
-            const std::size_t buf_slot = tile_idx & 1u;
+            const std::size_t buf_slot = use_device_search ? 0u : (tile_idx & 1u);
             const auto& tile = state.tile_buf[buf_slot];
             if (tile.num_owned > 0) {
                 max_owned = std::max(max_owned, static_cast<std::size_t>(tile.num_owned));
@@ -3261,7 +4029,8 @@ MACELESKokkos<Precision>::compute_tile_v4_les_evaluation(
 
                 this->load_tile_v4_tile_graph(
                     tile, buf_slot, /*upload_shifts=*/false,
-                    tile_xyz, tile_radii, tile_local_to_global);
+                    tile_xyz, tile_radii, tile_local_to_global,
+                    use_device_search ? &state.device_search : nullptr);
                 FoundationPipelineCursor<Precision> cursor(
                     *this,
                     Kokkos::View<const double*>(tile_xyz),
@@ -3356,13 +4125,13 @@ MACELESKokkos<Precision>::compute_tile_v4_les_evaluation(
 
         // Pass 2: Rematerialized reverse sweep over spatial tiles.
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
-        if (n_tiles > 0)
+        if (!use_device_search && n_tiles > 0)
             build_tile_into(0);
 #endif
         for (std::size_t tile_idx = 0; tile_idx < n_tiles; ++tile_idx) {
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
             ScopedProducerThread next_producer;
-            if (tile_idx + 1 < n_tiles) {
+            if (!use_device_search && tile_idx + 1 < n_tiles) {
                 const std::size_t next_idx = tile_idx + 1;
                 next_producer.worker = std::thread([&, next_idx]() {
                     try {
@@ -3372,16 +4141,19 @@ MACELESKokkos<Precision>::compute_tile_v4_les_evaluation(
                     }
                 });
             }
+            if (use_device_search)
+                build_tile_into(tile_idx);
 #else
             build_tile_into(tile_idx);
 #endif
 
-            const std::size_t buf_slot = tile_idx & 1u;
+            const std::size_t buf_slot = use_device_search ? 0u : (tile_idx & 1u);
             const auto& tile = state.tile_buf[buf_slot];
             if (tile.num_owned > 0) {
                 this->load_tile_v4_tile_graph(
                     tile, buf_slot, /*upload_shifts=*/false,
-                    tile_xyz, tile_radii, tile_local_to_global);
+                    tile_xyz, tile_radii, tile_local_to_global,
+                    use_device_search ? &state.device_search : nullptr);
                 FoundationPipelineCursor<Precision> cursor(
                     *this,
                     Kokkos::View<const double*>(tile_xyz),

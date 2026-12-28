@@ -270,7 +270,13 @@ pair_coeff * * MACE-POLAR-1-M.json H O
   exchanges; forces accumulate into owned and ghost rows for LAMMPS's standard
   reverse communication. Multi-rank `MACE_Polar` `tile-v4` requires
   `polar_electrostatics pme` and runs the distributed PME collective at the
-  barrier between the forward and reverse spatial-tile passes.
+  barrier between the forward and reverse spatial-tile passes. On CUDA and HIP
+  builds, `tile-v4` defaults to Kokkos device-resident per-shell neighbor
+  search (`SYMMETRIX_TILE_V4_SPATIAL_SEARCH=auto|device|host`) with zero edge
+  H2D/D2H transfers; when running on CPU or with `SYMMETRIX_TILE_V4_SPATIAL_SEARCH=host`,
+  the host spatial-tile worker pool is capped to the rank's CPU affinity mask
+  (up to 8 threads), so multi-rank OpenMPI host jobs benefit from multiple CPU
+  cores per rank (for example `mpirun --bind-to none` or `--map-by slot:PE=8 --bind-to core`).
 * **Fail-closed contracts**: `tile_mode tile-v4` requires
   `execution_stage_pipeline staged` and refuses `use_tiled_execution yes`,
   `polar_tile_rows`, `execution_deterministic yes`, `newton pair off` on multi-rank
