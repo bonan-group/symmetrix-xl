@@ -4,6 +4,7 @@
 #include <pybind11/stl.h>
 
 #include <algorithm>
+#include <array>
 #include <barrier>
 #include <cctype>
 #include <cmath>
@@ -605,14 +606,14 @@ void bind_tools_kokkos(py::module_ &m)
             py::array_t<double,py::array::c_style|py::array::forcecast> positions,
             py::array_t<double,py::array::c_style|py::array::forcecast> cell,
             py::array_t<double,py::array::c_style|py::array::forcecast> inverse_cell,
-            const double cutoff) {
+            const double cutoff, int rank, std::array<int, 3> grid) {
             const auto graph =
                 symmetrix::execution::build_periodic_neighbor_graph_kokkos(
                     std::span<const double>(positions.data(), positions.size()),
                     std::span<const double>(cell.data(), cell.size()),
                     std::span<const double>(
                         inverse_cell.data(), inverse_cell.size()),
-                    cutoff);
+                    cutoff, true, {}, {rank, grid[0], grid[1], grid[2]});
             const auto host_num_neigh = Kokkos::create_mirror_view_and_copy(
                 Kokkos::HostSpace(), graph.num_neigh);
             const auto host_offsets = Kokkos::create_mirror_view_and_copy(
@@ -662,6 +663,7 @@ void bind_tools_kokkos(py::module_ &m)
             return result;
         },
         py::arg("positions"), py::arg("cell"), py::arg("inverse_cell"),
-        py::arg("cutoff"),
+        py::arg("cutoff"), py::arg("rank") = -1,
+        py::arg("grid") = std::array<int, 3>{1, 1, 1},
         "Build and export a fully periodic Kokkos neighbor graph for qualification.");
 }

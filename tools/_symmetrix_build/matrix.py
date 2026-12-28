@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import sys
 import zipfile
@@ -32,12 +33,15 @@ class MatrixSpec:
     backend: str
     toolkit_major: str
     target: str
+    toolkit_family: str = ""
 
     @property
     def normalized(self) -> str:
         if self.backend == "cpu":
             label = CPU_ADDON_LABELS.get(self.target, self.target)
             return f"cpu:{label}"
+        if self.toolkit_family == "dtk":
+            return f"dtk:{self.toolkit_major}:{self.target}"
         return f"{self.backend}:{self.toolkit_major}:{self.target}"
 
 
@@ -65,6 +69,19 @@ def parse_matrix_spec(value: str) -> MatrixSpec:
                 "add-on targets"
             )
         return MatrixSpec("cpu", "", target)
+    if backend == "dtk":
+        if len(parts) < 3:
+            raise BuildError(
+                f"DTK target spec must be dtk:<major>:<device>, not {value!r}"
+            )
+        major = parts[1]
+        if not re.fullmatch(r"\d{2}", major):
+            raise BuildError(
+                f"DTK toolkit segment must be a 2-digit major version (for example "
+                f"26), not {parts[1]!r} in {value!r}"
+            )
+        target = normalize_hip_target(":".join(parts[2:]))
+        return MatrixSpec("hip", major, target, toolkit_family="dtk")
     if backend in {"cuda", "hip"}:
         if len(parts) < 3 or (backend == "cuda" and len(parts) != 3):
             raise BuildError(
@@ -85,7 +102,7 @@ def parse_matrix_spec(value: str) -> MatrixSpec:
             validate_cuda_target_for_toolkit(parts[1], target)
         return MatrixSpec(backend, parts[1], target)
     raise BuildError(
-        f"unsupported release backend {parts[0]!r}; expected cpu, cuda, or hip"
+        f"unsupported release backend {parts[0]!r}; expected cpu, cuda, hip, or dtk"
     )
 
 
@@ -195,6 +212,28 @@ def verify_matrix_target(spec: MatrixSpec, manifest: TargetManifest) -> None:
         )
     if spec.backend == "cpu":
         return
+    if spec.toolkit_family == "dtk":
+        if manifest.toolchain.toolkit_family != "dtk":
+            raise BuildError(
+                f"target {spec.normalized} requires a Hygon DTK toolchain, "
+                f"but detection resolved {manifest.toolchain.cxx_version!r} at "
+                f"{manifest.toolchain.toolkit_root}; point --rocm-root at DTK"
+            )
+        if manifest.toolchain.toolkit_release != spec.toolkit_major:
+            raise BuildError(
+                f"target {spec.normalized} requires DTK major "
+                f"{spec.toolkit_major}, but detection resolved "
+                f"{manifest.toolchain.toolkit_release or 'unknown'} at "
+                f"{manifest.toolchain.toolkit_root}; point --rocm-root at the "
+                "requested DTK generation"
+            )
+        return
+    if spec.backend == "hip" and manifest.toolchain.toolkit_family == "dtk":
+        raise BuildError(
+            f"target {spec.normalized} requires upstream ROCm, not Hygon DTK "
+            f"{manifest.toolchain.toolkit_release}; use "
+            f"dtk:{manifest.toolchain.toolkit_release}:{spec.target} instead"
+        )
     recorded_major = manifest.toolchain.toolkit_version.split(".")[0]
     if recorded_major != spec.toolkit_major:
         raise BuildError(

@@ -826,11 +826,12 @@ void ReciprocalReverse<Float>::check_edge_geometry() const
     // A float32 distance buffer cannot hold the derived length exactly, so the
     // tolerance is scaled by the storage precision rather than fixed.
     const double relative = std::is_same_v<Float, float> ? 1e-5 : 1e-10;
-    Kokkos::deep_copy(worst, 0.0);
-    Kokkos::parallel_for(
+    // DTK's host compiler cannot instantiate atomic_max on a double.
+    // Reduce into the reserved device slot and preserve the maximum excess.
+    Kokkos::parallel_reduce(
         "symmetrix_fourier_d3_reverse_shift_check",
         Kokkos::RangePolicy<>(0, forward_.num_nodes_),
-        KOKKOS_LAMBDA(const std::int64_t node) {
+        KOKKOS_LAMBDA(const std::int64_t node, double& maximum) {
             const std::int64_t begin = offsets(node);
             const std::int64_t end = offsets(node + 1);
             for (std::int64_t edge = begin; edge < end; ++edge) {
@@ -848,11 +849,11 @@ void ReciprocalReverse<Float>::check_edge_geometry() const
                 const double supplied = static_cast<double>(distances(edge));
                 const double excess =
                     Kokkos::abs(derived - supplied) - relative * (1.0 + supplied);
-                if (excess > 0.0) {
-                    Kokkos::atomic_max(&worst(0), excess);
-                }
+                if (excess > maximum)
+                    maximum = excess;
             }
-        });
+        }, Kokkos::Max<double, Kokkos::DefaultExecutionSpace::memory_space>(
+            Kokkos::subview(worst, 0)));
     const auto host = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(), worst);
     if (host(0) > 0.0) {
         throw std::invalid_argument(

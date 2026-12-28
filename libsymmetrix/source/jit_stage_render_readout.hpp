@@ -12,7 +12,8 @@ namespace symmetrix::render {
 // Python: render_foundation_pipeline_readout_kernel(variant, channels,
 // hidden). Serves the baseline, warp_float, and warp_double variants.
 std::string render_readout_kernel(
-    const std::string& variant, long long channels, long long hidden);
+    const std::string& variant, long long channels, long long hidden,
+    bool soft_fp64);
 
 // Python: render_foundation_pipeline_readout_host(channels, hidden).
 std::string render_readout_host(long long channels, long long hidden);

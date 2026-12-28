@@ -9,13 +9,20 @@
 
 #include <nlohmann/json.hpp>
 
+#include <cstddef>
 #include <string>
+#include <utility>
 
 namespace symmetrix::render {
+
+// Returns {channels, r1_path_count} for the model's R1 radial stage.
+std::pair<std::size_t, std::size_t> r1_radial_dimensions(
+    const nlohmann::json& model);
 
 // CUDA FP32 row schedules select ownership at JIT time. Other stage
 // variants, targets and precisions retain their own staging rules.
 enum class R1RowSchedule { generic, block, warp };
+enum class R1ReverseSchedule { standard, avoid_fp32_atomics, prefetch_bp8 };
 
 // Python: render_r1_stage_kernels(model_data, stage=..., edge_tile=...,
 // reverse_variant=..., forward_variant=...) — one stage body with the
@@ -27,7 +34,9 @@ enum class R1RowSchedule { generic, block, warp };
 std::string render_r1_stage_source(
     const nlohmann::json& model, const std::string& stage,
     const std::string& variant, long long edge_tile, R1RowSchedule schedule,
-    int staging_tile = 0, int unroll = 0);
+    int staging_tile = 0, int unroll = 0,
+    R1ReverseSchedule reverse_schedule = R1ReverseSchedule::standard,
+    bool specialized_radial = false);
 
 // The deterministic r1_reverse device body (task 3 of the staged device
 // determinism plan): the packed_edge arithmetic with whole-module's

@@ -88,6 +88,10 @@ NATIVE_UNPREFIXED = frozenset(
         "cuda_r1_identity.hpp",
         "device_backend.cpp",
         "device_backend.hpp",
+        # Collective transport and stream ordering are model-independent.
+        "device_collective.hpp",
+        "hip_halo_stream.hpp",
+        "hip_target_capabilities.hpp",
         # Shared Execution JIT substrate: process spawn, host policy, codegen
         # identities, stage cache, and artifact prepare. No model family owns
         # these; the family-facing plugins and renderers keep their prefixes.
@@ -321,6 +325,8 @@ PYTHON_UNPREFIXED = frozenset(
         "corrections.py",
         "cufft_library.py",
         "cuda_codegen_common.py",
+        "distributed.py",
+        "dtk_runtime.py",
         "ensemble.py",
         "extract_mace_data.py",
         "extract_mace_nonlinear.py",
@@ -354,6 +360,7 @@ PYTHON_UNPREFIXED = frozenset(
         # Batched simulation and staged fine-tuning frontends shared across models.
         "simulation.py",
         "symmetrix.py",
+        "torchsim.py",
         "training.py",
         "_training_replay.py",
         # Source-keyed stage execution frontend: the shared prepare CLI, the

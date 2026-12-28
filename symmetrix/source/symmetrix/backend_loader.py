@@ -206,12 +206,65 @@ def _visible_targets() -> dict[str, set[str]]:
             if match:
                 targets["cuda"].add(f"sm{match.group(1)}{match.group(2)}")
 
-    try:
-        result = subprocess.run(
-            ["rocminfo"], check=False, capture_output=True, text=True, timeout=2
-        )
-    except (OSError, subprocess.SubprocessError):
-        result = None
+    hyhal_lib_dirs: list[str] = []
+    for hyhal_raw in (os.environ.get("HYHAL_PATH"), "/opt/hyhal"):
+        if not hyhal_raw:
+            continue
+        hyhal_path = Path(hyhal_raw)
+        for sub in ("lib", "lib64"):
+            candidate = str(hyhal_path / sub)
+            if (hyhal_path / sub).is_dir() and candidate not in hyhal_lib_dirs:
+                hyhal_lib_dirs.append(candidate)
+
+    rocminfo_candidates: list[tuple[str, dict[str, str] | None]] = [("rocminfo", None)]
+    for env_var in ("DTK_ROOT", "DTKROOT", "ROCM_PATH", "HIP_PATH"):
+        root = os.environ.get(env_var)
+        if root:
+            root_path = Path(root)
+            lib_dirs = [
+                str(root_path / sub)
+                for sub in ("lib", "lib64", "hip/lib", "hsa/lib")
+                if (root_path / sub).is_dir()
+            ] + hyhal_lib_dirs
+            sub_env = dict(os.environ)
+            if lib_dirs:
+                existing = sub_env.get("LD_LIBRARY_PATH", "")
+                sub_env["LD_LIBRARY_PATH"] = os.pathsep.join(
+                    [*lib_dirs, *([existing] if existing else [])]
+                )
+            rocminfo_candidates.append((str(root_path / "bin/rocminfo"), sub_env))
+    for default_root in ("/opt/dtk", "/opt/rocm"):
+        root_path = Path(default_root)
+        if not (root_path / "bin/rocminfo").is_file():
+            continue
+        lib_dirs = [
+            str(root_path / sub)
+            for sub in ("lib", "lib64", "hip/lib", "hsa/lib")
+            if (root_path / sub).is_dir()
+        ] + hyhal_lib_dirs
+        sub_env = dict(os.environ)
+        if lib_dirs:
+            existing = sub_env.get("LD_LIBRARY_PATH", "")
+            sub_env["LD_LIBRARY_PATH"] = os.pathsep.join(
+                [*lib_dirs, *([existing] if existing else [])]
+            )
+        rocminfo_candidates.append((str(root_path / "bin/rocminfo"), sub_env))
+    result = None
+    for command, sub_env in rocminfo_candidates:
+        try:
+            attempt = subprocess.run(
+                [command],
+                check=False,
+                capture_output=True,
+                text=True,
+                timeout=10,
+                env=sub_env,
+            )
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if attempt.returncode == 0:
+            result = attempt
+            break
     if result is not None and result.returncode == 0:
         targets["hip"].update(
             value.lower() for value in re.findall(r"\bgfx[0-9a-f]+\b", result.stdout)
@@ -307,6 +360,14 @@ def _compatible(descriptor: BackendDescriptor, frontend_version: str) -> None:
             f"backend {descriptor.selector!r} uses native ABI "
             f"{descriptor.native_abi}, expected {NATIVE_ABI}"
         )
+    if descriptor.backend == "hip" and descriptor.toolkit.startswith("dtk"):
+        from .dtk_runtime import dtk_runtime_compatibility_error
+
+        dtk_error = dtk_runtime_compatibility_error(
+            descriptor.toolkit, descriptor.selector
+        )
+        if dtk_error is not None:
+            raise BackendError(dtk_error)
     required = (
         _cpu_feature_requirements(descriptor.architecture)
         if descriptor.backend == "cpu"
@@ -437,6 +498,10 @@ def load_backend(frontend_version: str, request: str | None = None):
         return _native_module
 
     descriptor = select_backend(frontend_version, request)
+    if descriptor.backend == "hip" and descriptor.toolkit.startswith("dtk"):
+        from .dtk_runtime import preload_dtk_libraries
+
+        preload_dtk_libraries(descriptor.toolkit)
     module_name = f"{descriptor.package}.{descriptor.module}"
     try:
         native = importlib.import_module(module_name)

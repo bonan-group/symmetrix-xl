@@ -144,6 +144,50 @@ Do not report "CUDA is not installed" solely because `nvcc` is absent from
 `PATH` or because a sandboxed `nvidia-smi` call failed.
 
 
+## Hygon DCU with DTK
+
+See {doc}`/user/dcu` for the complete Hygon DCU user and source-compilation
+guide (prerequisites, pip-`cmake` wrapper handling, offline `gpu-lite` mirror
+setup, wheel packaging, and runtime environment variables).
+
+For a Slurm cluster with offline compute nodes, follow {doc}`dcu_wheels`
+to build, repair and verify the CPU frontend and all three DTK add-ons.
+
+Hygon DCUs (Z100/Z200 `gfx906`, K100 AI `gfx928`, BW `gfx936`) use HIP with
+a DTK major-versioned backend selector (`dtk<major>-<arch>`, for example
+`dtk26-gfx928` or `dtk26-gfx936`, enforcing the DTK major version `26.x` while
+allowing minor/patch releases such as `26.04` and `26.10`). With DTK 26.04
+installed at `/opt/dtk`, put its `bin` and `dcc/bin` directories on `PATH` and
+set `ROCM_PATH=/opt/dtk`. Check the visible device with `rocminfo` and the HIP
+version with `hipconfig --version`. DTK's `hipcc` resolves to `dcc`, whose own
+version is the compiler release.
+
+In a fresh environment with the matching CPU frontend installed, run:
+
+```bash
+python tools/symmetrix_build.py install --backend hip --arch gfx928 \
+  --rocm-root /opt/dtk --build-root "$build_root/dcu"
+export SYMMETRIX_BACKEND=dtk26-gfx928   # or dtk26-gfx936 on BW
+symmetrix doctor --json
+pytest -n 0 symmetrix/test/test_hip_runtime.py
+```
+
+To build a `manylinux` add-on in a compatible container, select one ISA per run.
+
+```bash
+DTK_MAJOR=26 DCU_TARGET=gfx928 bash tools/build_dcu_manylinux_wheels.sh
+```
+
+Device compilation, linking and runtime kernel generation target the exact
+DCU ISA. All three targets set `SYMMETRIX_DTK_HIP=1`. The `gfx928` build sets
+`-fsoftfloat-f64` and `SYMMETRIX_HIP_SOFTFLOAT_F64=1`, while `gfx906` and
+`gfx936` use native FP64. Runtime hipRTC compilation
+automatically selects 8-byte `bp8` vs `float4` R1 tables based on target L1
+cache size (`SYMMETRIX_R1_PACKED_BP8=auto|0|1`) and relaxes `__launch_bounds__`
+when register spilling is detected (`SYMMETRIX_HIPRTC_RELAX_SPILLS=1|0`). Check
+the device sentinel and numerical tests on the actual DCU before relying on a
+build.
+
 ## HIP staged-pipeline qualification
 
 Use a fresh task environment and a HIP-only build root for qualification. Build

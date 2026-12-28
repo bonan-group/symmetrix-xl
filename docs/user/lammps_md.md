@@ -238,7 +238,14 @@ adjoints for multi-layer MH-1) across rank boundaries:
   pair_coeff * * /absolute/path/mh1-model.json H O
   ```
 
-On CUDA/HIP, launch one MPI rank per GPU:
+(lammps-multi-gpu)=
+### Multiple GPUs on one host with LAMMPS
+
+For CUDA or HIP, use an MPI-enabled LAMMPS build for the target backend
+and launch one MPI rank per GPU. Replace the example CUDA executable with
+your HIP build when using DCUs. Set `-k on g` to the number of GPUs
+visible to each rank. If you run ASE directly on HIP, follow
+{ref}`ase-multi-gpu` for the single-task launch.
 
 ```bash
 # Single node with 2 GPUs
@@ -309,20 +316,44 @@ Important Polar MPI constraints:
 
 ## MPI transport selection and GPU-aware MPI
 
-MH-1 hidden-state exchange and distributed Polar PME share the
-`SYMMETRIX_MPI_TRANSPORT` environment variable (set identically on every rank):
+Set `SYMMETRIX_MPI_TRANSPORT` identically on every rank. It controls the
+direct MH-0 feature exchange, MH-1 hidden-state exchange and distributed
+Polar PME. For untiled staged MH-0, HIP enables direct feature exchange by
+default. CUDA and CPU keep LAMMPS communication by default.
 
 | Value | Behavior |
 |---|---|
-| `auto` (default) | Prefers NCCL on distinct CUDA devices, then GPU-aware MPI, then host-staged MPI. |
+| `auto` (default) | Prefers NCCL on CUDA or RCCL on HIP with distinct devices, then GPU-aware MPI, then host-staged MPI. |
 | `nccl` | Loads `libnccl.so.2` at runtime and communicates on the Kokkos CUDA stream. Requires one distinct CUDA GPU per rank (cannot be used when ranks share a GPU). |
+| `rccl` | Requests RCCL on HIP. Use one distinct device per rank. The log reports the shared transport name `nccl`. |
 | `gpu-aware-mpi` | Passes device buffers directly to MPI (requires a GPU-aware MPI provider). |
 | `host-staged-mpi` | Stages payloads through host buffers (always available; native path on CPU). |
 
-Inspect rank-zero output for `MH-1 halo transport` or `MACE Polar PME transport`
-to confirm the active path. For Kokkos LAMMPS halo/force communication on GPUs,
+Inspect rank-zero output for `Foundation H1 halo transport`, `MH-1 halo transport`
+or `MACE Polar PME transport` to confirm the active path. For Kokkos LAMMPS halo/force communication on GPUs,
 build with `--require-gpu-aware-mpi` (see {doc}`lammps`) and verify the log
 contains no `Turning off GPU-aware MPI since it is not detected` warning.
+
+### Same-host HIP feature exchange
+
+For the untiled two-layer FP32 MH-0 input above, use the following settings
+to request RCCL and try overlapping both forward and reverse feature exchange
+with computation on interior atoms.
+
+```bash
+export SYMMETRIX_MPI_TRANSPORT=rccl
+export SYMMETRIX_HIP_H1_OVERLAP=both
+```
+
+Look for `Foundation R1 interior I boundary B split 1` with nonzero counts.
+Compare loop times with `SYMMETRIX_HIP_H1_OVERLAP=0` (the default). Leave
+`compute symmetrix/timing` disabled for this comparison because it serializes
+the exchanges.
+
+This feature exchange works with the Symmetrix pair style in an unmodified
+Kokkos HIP LAMMPS build. LAMMPS still handles coordinate and force exchange
+separately. Using RCCL for those atom transfers requires the optional LAMMPS
+patch described in `pair_symmetrix/README.md`.
 
 ## Profiling MPI communication and balance
 

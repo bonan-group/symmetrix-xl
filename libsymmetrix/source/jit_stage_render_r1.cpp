@@ -985,6 +985,35 @@ std::string v03_shape_helpers_source(
           "    const int path, const int channel,\n"
           "    float& value, float& derivative)\n"
           "{\n"
+          "#if defined(SYMMETRIX_R1_PACKED_BP8)\n"
+          "    if constexpr (sizeof(value) == 4) {\n"
+          "        constexpr unsigned long long kScaleBytes =\n"
+          "            static_cast<unsigned long long>(((pipeline_r1_path_count * 16 + 63) / 64) * 64);\n"
+          "        constexpr unsigned long long kBlockBytes =\n"
+          "            kScaleBytes + static_cast<unsigned long long>(pipeline_r1_path_count)\n"
+          "                * static_cast<unsigned long long>(pipeline_r1_channels) * 8ULL;\n"
+          "        const int u_pair = __builtin_amdgcn_readfirstlane(pair);\n"
+          "        const int u_int = __builtin_amdgcn_readfirstlane(interval);\n"
+          "        const unsigned long long addr =\n"
+          "            reinterpret_cast<unsigned long long>(packet.r1_coefficients)\n"
+          "            + static_cast<unsigned long long>(static_cast<long long>(u_pair)\n"
+          "                * pipeline_r1_spline_intervals + u_int) * kBlockBytes;\n"
+          "        typedef const __attribute__((address_space(4))) float* r1_const_f32_ptr_t;\n"
+          "        const r1_const_f32_ptr_t sp = reinterpret_cast<r1_const_f32_ptr_t>(addr) + path * 4;\n"
+          "        const float s0 = sp[0], s1 = sp[1], s2 = sp[2], s3 = sp[3];\n"
+          "        const uint2 q = reinterpret_cast<const uint2*>(addr + kScaleBytes)\n"
+          "            [path * pipeline_r1_channels + channel];\n"
+          "        const float c0 = static_cast<float>(static_cast<int>(q.x) >> 11) * s0;\n"
+          "        const float c2 = static_cast<float>(static_cast<int>(__builtin_amdgcn_alignbit(q.x, q.y, 11u)) >> 19) * s2;\n"
+          "        const float c1 = static_cast<float>(static_cast<int>(q.y << 2u) >> 11) * s1;\n"
+          "        const float c3 = static_cast<float>(static_cast<int>(q.y << 23u) >> 23) * s3;\n"
+          "        const float b2 = fmaf(c3, x, c2);\n"
+          "        const float b1 = fmaf(b2, x, c1);\n"
+          "        value = fmaf(b1, x, c0);\n"
+          "        derivative = fmaf(fmaf(c3, x, b2), x, b1);\n"
+          "        return;\n"
+          "    }\n"
+          "#endif\n"
           "    const long long functions = static_cast<long long>(\n"
           "        pipeline_r1_path_count * pipeline_r1_channels);\n"
           "    const long long function = static_cast<long long>(path)\n"
@@ -1005,8 +1034,7 @@ std::string v03_shape_helpers_source(
           "    const float c2 = coefficients[2];\n"
           "    const float c3 = coefficients[3];\n"
           "#endif\n"
-          "    value = c0 + x * (c1 + x * (c2 + x * c3));\n"
-          "    derivative = c1 + x * (2.0f * c2 + x * 3.0f * c3);\n"
+          "@@R1_CUBIC@@\n"
           "}\n\n"
           "// Stage the normalized harmonics and the folded D-table from"
           " one\n"
@@ -1614,6 +1642,35 @@ __device__ __forceinline__ void pipeline_r1_cubic(
     const int path, const int channel,
     float& value, float& derivative)
 {
+#if defined(SYMMETRIX_R1_PACKED_BP8)
+    if constexpr (sizeof(value) == 4) {
+        constexpr unsigned long long kScaleBytes =
+            static_cast<unsigned long long>(((pipeline_r1_path_count * 16 + 63) / 64) * 64);
+        constexpr unsigned long long kBlockBytes =
+            kScaleBytes + static_cast<unsigned long long>(pipeline_r1_path_count)
+                * static_cast<unsigned long long>(pipeline_r1_channels) * 8ULL;
+        const int u_pair = __builtin_amdgcn_readfirstlane(pair);
+        const int u_int = __builtin_amdgcn_readfirstlane(interval);
+        const unsigned long long addr =
+            reinterpret_cast<unsigned long long>(packet.r1_coefficients)
+            + static_cast<unsigned long long>(static_cast<long long>(u_pair)
+                * packet.r1_intervals + u_int) * kBlockBytes;
+        typedef const __attribute__((address_space(4))) float* r1_const_f32_ptr_t;
+        const r1_const_f32_ptr_t sp = reinterpret_cast<r1_const_f32_ptr_t>(addr) + path * 4;
+        const float s0 = sp[0], s1 = sp[1], s2 = sp[2], s3 = sp[3];
+        const uint2 q = reinterpret_cast<const uint2*>(addr + kScaleBytes)
+            [path * pipeline_r1_channels + channel];
+        const float c0 = static_cast<float>(static_cast<int>(q.x) >> 11) * s0;
+        const float c2 = static_cast<float>(static_cast<int>(__builtin_amdgcn_alignbit(q.x, q.y, 11u)) >> 19) * s2;
+        const float c1 = static_cast<float>(static_cast<int>(q.y << 2u) >> 11) * s1;
+        const float c3 = static_cast<float>(static_cast<int>(q.y << 23u) >> 23) * s3;
+        const float b2 = fmaf(c3, x, c2);
+        const float b1 = fmaf(b2, x, c1);
+        value = fmaf(b1, x, c0);
+        derivative = fmaf(fmaf(c3, x, b2), x, b1);
+        return;
+    }
+#endif
     const long long functions = static_cast<long long>(
         pipeline_r1_path_count * pipeline_r1_channels);
     const long long function = static_cast<long long>(path)
@@ -1633,8 +1690,7 @@ __device__ __forceinline__ void pipeline_r1_cubic(
     const float c2 = coefficients[2];
     const float c3 = coefficients[3];
 #endif
-    value = c0 + x * (c1 + x * (c2 + x * c3));
-    derivative = c1 + x * (2.0f * c2 + x * 3.0f * c3);
+@@R1_CUBIC@@
 }
 
 __device__ __forceinline__ long long pipeline_r1_phi_offset(
@@ -1793,7 +1849,7 @@ void pipeline_r1_reverse_group(SymmetrixFoundationPipelineArgsV1 packet, Pipelin
                 staged_harmonics + slot * @@HARMONICS_SLOT_STRIDE@@,
                 @@REVERSE_STAGE_SLOT_POINTER@@);
         }
-        @@BARRIER@@
+        @@BARRIER@@@@REVERSE_SLOT_PRE@@
 @@SLOT_UNROLL@@        for (int slot = 0; slot < tile_count; ++slot) {
             const int edge = staged_edge[slot];
             const int source_row = staged_source_row[slot];
@@ -1807,8 +1863,8 @@ void pipeline_r1_reverse_group(SymmetrixFoundationPipelineArgsV1 packet, Pipelin
 @@REVERSE_ACCUMULATORS@@
             @@SOURCE_GRAD_STORES@@
 @@FORCE_TAIL@@
-        }
-        @@BARRIER@@
+        }@@REVERSE_SLOT_POST@@
+        @@BARRIER@@@@REVERSE_TILE_POST@@
     }
 }
 
@@ -1820,7 +1876,7 @@ void symmetrix_foundation_r1_forward(SymmetrixFoundationPipelineArgsV1 packet)
     pipeline_r1_forward_group<false>(packet, staged);
 }
 
-extern "C" __global__ __launch_bounds__(@@REVERSE_LAUNCH_BOUNDS@@)
+@@REVERSE_KERNEL_HEADER@@
 void symmetrix_foundation_r1_reverse(SymmetrixFoundationPipelineArgsV1 packet)
 {
     @@STORAGE@@
@@ -1928,7 +1984,7 @@ struct DeferredForceEmission {
 };
 
 DeferredForceEmission deferred_force_emission(
-    const R1Program& program, long long spline_points)
+    const R1Program& program, long long spline_points, bool prefetch_bp8 = false)
 {
     const int edge_harmonics = program.edge_harmonics;
     const bool padded_slots = edge_harmonics != 16;
@@ -2062,11 +2118,48 @@ DeferredForceEmission deferred_force_emission(
           "// arithmetic to pipeline_r1_cubic with the count"
           " immediate.\n"
           "__device__ __forceinline__ void pipeline_r1_cubic_static(\n"
-          "    const SymmetrixFoundationPipelineArgsV1 packet,\n"
+        + (prefetch_bp8
+          ? "    unsigned long long addr, unsigned long long bits, float x,\n"
+            "    int path, float& value, float& derivative)\n"
+            "{\n"
+          : "    const SymmetrixFoundationPipelineArgsV1 packet,\n"
           "    const int pair, const int interval, const float x,\n"
           "    const int path, const int channel,\n"
           "    float& value, float& derivative)\n"
           "{\n"
+          "#if defined(SYMMETRIX_R1_PACKED_BP8)\n"
+          "    if constexpr (sizeof(value) == 4) {\n"
+          "        constexpr unsigned long long kScaleBytes =\n"
+          "            static_cast<unsigned long long>(((pipeline_r1_path_count * 16 + 63) / 64) * 64);\n"
+          "        constexpr unsigned long long kBlockBytes =\n"
+          "            kScaleBytes + static_cast<unsigned long long>(pipeline_r1_path_count)\n"
+          "                * static_cast<unsigned long long>(pipeline_r1_channels) * 8ULL;\n"
+          "        const int u_pair = __builtin_amdgcn_readfirstlane(pair);\n"
+          "        const int u_int = __builtin_amdgcn_readfirstlane(interval);\n"
+          "        const unsigned long long addr =\n"
+          "            reinterpret_cast<unsigned long long>(packet.r1_coefficients)\n"
+          "            + static_cast<unsigned long long>(static_cast<long long>(u_pair)\n"
+          "                * pipeline_r1_spline_intervals + u_int) * kBlockBytes;\n")
+        + "        typedef const __attribute__((address_space(4))) float* r1_const_f32_ptr_t;\n"
+          "        const r1_const_f32_ptr_t sp = reinterpret_cast<r1_const_f32_ptr_t>(addr) + path * 4;\n"
+          "        const float s0 = sp[0], s1 = sp[1], s2 = sp[2], s3 = sp[3];\n"
+        + (prefetch_bp8
+          ? "        const uint2 q = {static_cast<unsigned int>(bits),\n"
+            "                         static_cast<unsigned int>(bits >> 32)};\n"
+          : "        const uint2 q = reinterpret_cast<const uint2*>(addr + kScaleBytes)\n"
+          "            [path * pipeline_r1_channels + channel];\n")
+        + "        const float c0 = static_cast<float>(static_cast<int>(q.x) >> 11) * s0;\n"
+          "        const float c2 = static_cast<float>(static_cast<int>(__builtin_amdgcn_alignbit(q.x, q.y, 11u)) >> 19) * s2;\n"
+          "        const float c1 = static_cast<float>(static_cast<int>(q.y << 2u) >> 11) * s1;\n"
+          "        const float c3 = static_cast<float>(static_cast<int>(q.y << 23u) >> 23) * s3;\n"
+          "        const float b2 = fmaf(c3, x, c2);\n"
+          "        const float b1 = fmaf(b2, x, c1);\n"
+          "        value = fmaf(b1, x, c0);\n"
+          "        derivative = fmaf(fmaf(c3, x, b2), x, b1);\n"
+        + (prefetch_bp8 ? "" :
+          "        return;\n"
+          "    }\n"
+          "#endif\n"
           "    const long long functions = static_cast<long long>(\n"
           "        pipeline_r1_path_count * pipeline_r1_channels);\n"
           "    const long long function = static_cast<long long>(path)\n"
@@ -2088,9 +2181,8 @@ DeferredForceEmission deferred_force_emission(
           "    const float c2 = coefficients[2];\n"
           "    const float c3 = coefficients[3];\n"
           "#endif\n"
-          "    value = c0 + x * (c1 + x * (c2 + x * c3));\n"
-          "    derivative = c1 + x * (2.0f * c2 + x * 3.0f * c3);\n"
-          "}\n\n"
+          "@@R1_CUBIC@@\n")
+        + "}\n\n"
           "// Staging evaluates the solid harmonics once and emits"
           " both the\n"
           "// normalized harmonics and the D-table from the same"
@@ -2150,7 +2242,8 @@ std::string render_r1_source_impl(
     const nlohmann::json& model, long long edge_tile,
     const std::string& reverse_variant, const std::string& forward_variant,
     bool is_forward, R1RowSchedule schedule,
-    int staging_tile, int unroll)
+    int staging_tile, int unroll,
+    R1ReverseSchedule reverse_schedule = R1ReverseSchedule::standard)
 {
     if (!model.is_object())
         reject("foundation R1 model data must be a mapping");
@@ -2290,15 +2383,161 @@ std::string render_r1_source_impl(
     const std::string source_grad_declarations =
         join(source_grad_declaration_lines, "\n");
     std::vector<std::string> source_grad_store_lines;
+    const bool avoid_fp32_force_atomics =
+        reverse_schedule == R1ReverseSchedule::avoid_fp32_atomics;
+    const bool prefetch_bp8 =
+        reverse_schedule == R1ReverseSchedule::prefetch_bp8;
+    std::string reverse_slot_pre;
+    std::string reverse_slot_post;
+    if (prefetch_bp8)
+        reverse_slot_pre = R"SRC(
+        // Every tile is nonempty. Issue global loads for the next edge
+        // before contracting the current one, including on partial tiles.
+        struct PackedEdge {
+            unsigned long long address;
+            unsigned long long bits[pipeline_r1_path_count];
+        };
+        auto prefetch_edge = [&](int i) {
+            constexpr unsigned long long scale_bytes =
+                ((pipeline_r1_path_count * 16 + 63) / 64) * 64;
+            constexpr unsigned long long block_bytes = scale_bytes
+                + 8ULL * pipeline_r1_path_count * pipeline_r1_channels;
+            const int pair = __builtin_amdgcn_readfirstlane(staged_pair[i]);
+            const int interval = __builtin_amdgcn_readfirstlane(staged_interval[i]);
+            PackedEdge next;
+            next.address = reinterpret_cast<unsigned long long>(packet.r1_coefficients)
+                + (static_cast<unsigned long long>(pair) * pipeline_r1_spline_intervals
+                   + interval) * block_bytes;
+            using GlobalWords = const __attribute__((address_space(1))) unsigned long long*;
+            const auto words = reinterpret_cast<GlobalWords>(next.address + scale_bytes);
+            #pragma unroll
+            for (int path = 0; path < pipeline_r1_path_count; ++path)
+                next.bits[path] = words[path * pipeline_r1_channels + channel];
+            return next;
+        };
+        PackedEdge pending = prefetch_edge(0);)SRC";
     // Unconditional coalesced atomicAdd per active lm2, exactly like the
     // upstream phi1_reverse adjoint scatter: the h1_adj slab is zeroed
     // before the stage, so a skipped zero add and an issued one are
     // bitwise indistinguishable, and the per-edge value test was a
     // divergent branch on the hot scatter path.
-    for (int lm2 : used_source)
+    //
+    // On HIP targets lacking native hardware FP32 atomics (e.g. gfx906),
+    // LLVM lowers each atomicAdd(float*) into a serial load + CAS spin-loop
+    // that stalls on s_waitcnt vmcnt(0) twice per component. Batching all
+    // active lm2 loads and atomicCAS calls in flight simultaneously — and
+    // for <= 4 source harmonics overlapping the CAS return latency with the
+    // next edge slot's radial/angular FMA contraction — hides the L2 CAS
+    // round-trip while preserving exact FP32 atomic semantics (draining
+    // slot k-1 before loading slot k guarantees safety even on duplicate
+    // periodic source_rows).
+    const bool use_pipelined_cas =
+        avoid_fp32_force_atomics && !is_forward && !warp_rows
+        && used_source.size() >= 2;
+    const bool use_slot_overlapped_cas =
+        use_pipelined_cas && used_source.size() <= 4;
+    if (use_slot_overlapped_cas) {
+        std::vector<std::string> pre_lines;
+        pre_lines.push_back("        bool r1_cas_pending = false;");
+        std::vector<std::string> or_terms;
+        std::vector<std::string> retry_lines;
+        for (int lm2 : used_source) {
+            const std::string s = std::to_string(lm2);
+            pre_lines.push_back(
+                "        unsigned int* r1_cas_u_" + s + " = nullptr;"
+                " unsigned int r1_cas_o_" + s + " = 0u, r1_cas_r_" + s + " = 0u;"
+                " float r1_cas_v_" + s + " = 0.0f;");
+            or_terms.push_back("(r1_cas_r_" + s + " ^ r1_cas_o_" + s + ")");
+            retry_lines.push_back(
+                "                    while (r1_cas_r_" + s + " != r1_cas_o_" + s
+                + ") { r1_cas_o_" + s + " = r1_cas_r_" + s
+                + "; r1_cas_r_" + s + " = atomicCAS(r1_cas_u_" + s
+                + ", r1_cas_o_" + s
+                + ", __float_as_uint(__uint_as_float(r1_cas_o_" + s
+                + ") + r1_cas_v_" + s + ")); }");
+        }
+        reverse_slot_pre = "\n" + join(pre_lines, "\n");
+        const std::string drain_block =
+            "            if (r1_cas_pending) {\n"
+            "                if (__builtin_expect("
+            + join(or_terms, " | ") + ", 0)) {\n"
+            + join(retry_lines, "\n") + "\n"
+            "                }\n"
+            "            }";
+        reverse_slot_post = "\n" + drain_block;
+        source_grad_store_lines.push_back(drain_block);
+        for (int lm2 : used_source) {
+            const std::string s = std::to_string(lm2);
+            source_grad_store_lines.push_back(
+                "            r1_cas_u_" + s
+                + " = reinterpret_cast<unsigned int*>(h1_adj + "
+                + source_offset(lm2) + ");");
+        }
+        for (int lm2 : used_source) {
+            const std::string s = std::to_string(lm2);
+            source_grad_store_lines.push_back(
+                "            r1_cas_o_" + s
+                + " = __hip_atomic_load(r1_cas_u_" + s
+                + ", __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);");
+        }
+        for (int lm2 : used_source) {
+            const std::string s = std::to_string(lm2);
+            source_grad_store_lines.push_back(
+                "            r1_cas_v_" + s + " = source_grad_" + s + ";");
+        }
+        for (int lm2 : used_source) {
+            const std::string s = std::to_string(lm2);
+            source_grad_store_lines.push_back(
+                "            r1_cas_r_" + s + " = atomicCAS(r1_cas_u_" + s
+                + ", r1_cas_o_" + s
+                + ", __float_as_uint(__uint_as_float(r1_cas_o_" + s
+                + ") + r1_cas_v_" + s + "));");
+        }
+        source_grad_store_lines.push_back("            r1_cas_pending = true;");
+    } else if (use_pipelined_cas) {
+        std::vector<std::string> or_terms;
+        std::vector<std::string> retry_lines;
+        source_grad_store_lines.push_back("            {");
+        for (int lm2 : used_source) {
+            const std::string s = std::to_string(lm2);
+            source_grad_store_lines.push_back(
+                "                unsigned int* r1_cas_u_" + s
+                + " = reinterpret_cast<unsigned int*>(h1_adj + "
+                + source_offset(lm2) + ");");
+        }
+        for (int lm2 : used_source) {
+            const std::string s = std::to_string(lm2);
+            source_grad_store_lines.push_back(
+                "                unsigned int r1_cas_o_" + s
+                + " = __hip_atomic_load(r1_cas_u_" + s
+                + ", __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);");
+        }
+        for (int lm2 : used_source) {
+            const std::string s = std::to_string(lm2);
+            source_grad_store_lines.push_back(
+                "                unsigned int r1_cas_r_" + s
+                + " = atomicCAS(r1_cas_u_" + s + ", r1_cas_o_" + s
+                + ", __float_as_uint(__uint_as_float(r1_cas_o_" + s
+                + ") + source_grad_" + s + "));");
+            or_terms.push_back("(r1_cas_r_" + s + " ^ r1_cas_o_" + s + ")");
+            retry_lines.push_back(
+                "                    while (r1_cas_r_" + s + " != r1_cas_o_" + s
+                + ") { r1_cas_o_" + s + " = r1_cas_r_" + s
+                + "; r1_cas_r_" + s + " = atomicCAS(r1_cas_u_" + s
+                + ", r1_cas_o_" + s
+                + ", __float_as_uint(__uint_as_float(r1_cas_o_" + s
+                + ") + source_grad_" + s + ")); }");
+        }
         source_grad_store_lines.push_back(
-            "                atomicAdd(h1_adj + " + source_offset(lm2)
-            + ", source_grad_" + std::to_string(lm2) + ");");
+            "                if (__builtin_expect(" + join(or_terms, " | ")
+            + ", 0)) {\n" + join(retry_lines, "\n") + "\n                }");
+        source_grad_store_lines.push_back("            }");
+    } else {
+        for (int lm2 : used_source)
+            source_grad_store_lines.push_back(
+                "                atomicAdd(h1_adj + " + source_offset(lm2)
+                + ", source_grad_" + std::to_string(lm2) + ");");
+    }
     const std::string source_grad_stores =
         join(source_grad_store_lines, "\n");
     const std::string radial_declarations =
@@ -2308,14 +2547,22 @@ std::string render_r1_source_impl(
     // use per-slot indexing; the V3 AoS schedule reads the record fields
     // instead.
     std::vector<std::string> radial_lines;
-    for (int path : used_paths)
+    if (prefetch_bp8)
+        radial_lines.emplace_back(
+            "const PackedEdge current = pending;\n"
+            "            if (slot + 1 < tile_count) pending = prefetch_edge(slot + 1);");
+    for (int path : used_paths) {
+        const std::string index = std::to_string(path);
+        const std::string args = prefetch_bp8
+            ? "current.address, current.bits[" + index + "]"
+            : "packet, staged_pair[slot], staged_interval[slot]";
         radial_lines.push_back(
             std::string("                ")
             + (deferred ? "pipeline_r1_cubic_static" : "pipeline_r1_cubic")
-            + "(packet, staged_pair[slot], staged_interval[slot],"
-              " staged_x[slot], " + std::to_string(path)
-            + ", channel, radial_value[" + std::to_string(path)
-            + "], radial_derivative[" + std::to_string(path) + "]);");
+            + "(" + args + ", staged_x[slot], " + index
+            + (prefetch_bp8 ? "" : ", channel")
+            + ", radial_value[" + index + "], radial_derivative[" + index + "]);");
+    }
     const std::string radial_evaluation = join(radial_lines, "\n");
     // Forward one-slot prefetch: the next edge's sender-row (h1) loads and
     // its spline location resolve a slot ahead of the current contraction so
@@ -2353,6 +2600,30 @@ std::string render_r1_source_impl(
     std::vector<std::string> forward_radial_lines;
     if (is_forward) {
         forward_radial_lines.push_back(
+            "#if defined(SYMMETRIX_R1_PACKED_BP8)\n"
+            "                if constexpr (sizeof(radial_value[0]) == 4) {\n"
+            "                    constexpr unsigned long long kScaleBytes =\n"
+            "                        static_cast<unsigned long long>(((pipeline_r1_path_count * 16 + 63) / 64) * 64);\n"
+            "                    constexpr unsigned long long kBlockBytes =\n"
+            "                        kScaleBytes + static_cast<unsigned long long>(pipeline_r1_path_count)\n"
+            "                            * static_cast<unsigned long long>(pipeline_r1_channels) * 8ULL;\n"
+            "                    const int u_pair = __builtin_amdgcn_readfirstlane(pair);\n"
+            "                    const int u_int = __builtin_amdgcn_readfirstlane(interval);\n"
+            "                    const unsigned long long r1_addr =\n"
+            "                        reinterpret_cast<unsigned long long>(packet.r1_coefficients)\n"
+            "                        + static_cast<unsigned long long>(static_cast<long long>(u_pair)\n"
+            "                            * packet.r1_intervals + u_int) * kBlockBytes;\n"
+            "                    const r1_const_f32_ptr_t r1_sc = reinterpret_cast<r1_const_f32_ptr_t>(r1_addr);\n"
+            "                    const uint2* r1_qb = reinterpret_cast<const uint2*>(r1_addr + kScaleBytes);");
+        for (int path : used_paths)
+            forward_radial_lines.push_back(
+                std::string("                    pipeline_r1_cubic_at_bp8(r1_sc, r1_qb, ")
+                + std::to_string(path) + ", channel, x, radial_value["
+                + std::to_string(path) + "], radial_derivative["
+                + std::to_string(path) + "]);");
+        forward_radial_lines.push_back(
+            "                } else {\n"
+            "#endif\n"
             "                const long long r1_dense_functions =\n"
             "                    static_cast<long long>(pipeline_r1_path_count)\n"
             "                    * pipeline_r1_channels;\n"
@@ -2360,20 +2631,26 @@ std::string render_r1_source_impl(
             "                    + ((static_cast<long long>(pair)\n"
             "                        * packet.r1_intervals + interval)\n"
             "                        * r1_dense_functions + channel) * 4;");
-    }
-    for (int path : used_paths)
+        for (int path : used_paths)
+            forward_radial_lines.push_back(
+                std::string("                pipeline_r1_cubic_at(r1_coeff_base + ")
+                + std::to_string(path)
+                + " * pipeline_r1_channels * 4, x,\n"
+                "                    radial_value[" + std::to_string(path)
+                + "], radial_derivative[" + std::to_string(path) + "]);");
         forward_radial_lines.push_back(
-            is_forward
-                ? std::string("                pipeline_r1_cubic_at(r1_coeff_base + ")
-                      + std::to_string(path)
-                      + " * pipeline_r1_channels * 4, x,\n"
-                      "                    radial_value[" + std::to_string(path)
-                      + "], radial_derivative[" + std::to_string(path) + "]);"
-                : std::string("                pipeline_r1_cubic(packet, pair,"
+            "#if defined(SYMMETRIX_R1_PACKED_BP8)\n"
+            "                }\n"
+            "#endif");
+    } else {
+        for (int path : used_paths)
+            forward_radial_lines.push_back(
+                std::string("                pipeline_r1_cubic(packet, pair,"
                               " interval, x, ")
-                      + std::to_string(path)
-                      + ", channel, radial_value[" + std::to_string(path)
-                      + "], radial_derivative[" + std::to_string(path) + "]);");
+                + std::to_string(path)
+                + ", channel, radial_value[" + std::to_string(path)
+                + "], radial_derivative[" + std::to_string(path) + "]);");
+    }
     const std::string forward_radial_evaluation =
         join(forward_radial_lines, "\n");
     const std::string forward_values =
@@ -2530,12 +2807,19 @@ std::string render_r1_source_impl(
         // measured ULP envelope (advisory tier for this declared pair);
         // absolute and relative criteria stay enforced.
         const DeferredForceEmission deferred_parts =
-            deferred_force_emission(program, spline_points);
+            deferred_force_emission(program, spline_points, prefetch_bp8);
         gradient_helpers = std::move(deferred_parts.gradient_helpers);
         stage_struct_align = "__align__(16) ";
+        const bool use_tile_deferred_force =
+            avoid_fp32_force_atomics && !warp_rows && !is_forward
+            && (program.channels == 64 || program.channels == 128);
+        const int deferred_stage_cap =
+            (use_tile_deferred_force && program.channels == 128) ? 56 : 64;
         gradient_term_count_line = cap_deferred_stage_tile
             ? "\nconstexpr int pipeline_r1_reverse_stage_tile ="
-              " pipeline_r1_edge_tile > 64 ? 64 : pipeline_r1_edge_tile;"
+              " pipeline_r1_edge_tile > " + std::to_string(deferred_stage_cap)
+              + " ? " + std::to_string(deferred_stage_cap)
+              + " : pipeline_r1_edge_tile;"
             : "";
         // The per-edge folded D-table stages parallel at tile top with
         // `pipeline_r1_reverse_stage_tile` capped at 64: every edge computes
@@ -2546,7 +2830,10 @@ std::string render_r1_source_impl(
         stage_struct_fields =
             "    float grad_terms[\n"
             "        " + stage_tile_expr
-            + " * pipeline_r1_grad_terms_padded];";
+            + " * pipeline_r1_grad_terms_padded];"
+            + (use_tile_deferred_force && program.channels == 128
+                ? "\n    float tile_force[" + stage_tile_expr + " * 6];"
+                : "");
         reverse_stage_param = "grad_terms_slot";
         reverse_stage_grad_call =
             "    const float edge_weight = packet.edge_weights != nullptr\n"
@@ -2563,18 +2850,59 @@ std::string render_r1_source_impl(
         // packed butterfly issues the force atomic triple; the only two
         // barriers per tile are the stager's publication pair around the
         // slot loop (upstream k_Phi1_reverse's schedule).
-        force_tail =
-            "            Scalar angular_grad_x = Scalar(0);\n"
-            "            Scalar angular_grad_y = Scalar(0);\n"
-            "            Scalar angular_grad_z = Scalar(0);\n"
-            + join(deferred_parts.dt_lines, "\n")
-            + "\n            pipeline_r1_warp_force(packet.directed_forces"
-              " + 3 * edge,\n"
-              "                radial_force, angular_grad_x,"
-              " angular_grad_y,\n"
-              "                angular_grad_z, staged_ux[slot],"
-              " staged_uy[slot],\n"
-              "                staged_uz[slot]);";
+        if (use_tile_deferred_force) {
+            const std::string wave_store = program.channels == 128
+                ? "                if ((threadIdx.x & 63) < 3) {\n"
+                  "                    staged.tile_force[slot * 6 + (threadIdx.x >> 6) * 3 + lane] = f_lane;\n"
+                  "                }\n"
+                : "                if ((threadIdx.x & 63) < 3) {\n"
+                  "                    float* dst = packet.directed_forces + 3 * edge + lane;\n"
+                  "                    if (AllGroups) { *dst += f_lane; } else { atomicAdd(dst, f_lane); }\n"
+                  "                }\n";
+            force_tail =
+                "            Scalar angular_grad_x = Scalar(0);\n"
+                "            Scalar angular_grad_y = Scalar(0);\n"
+                "            Scalar angular_grad_z = Scalar(0);\n"
+                + join(deferred_parts.dt_lines, "\n")
+                + "\n            {\n"
+                  "                const int lane = threadIdx.x & 31;\n"
+                  "                const bool hi = lane & 16;\n"
+                  "                const bool b8 = lane & 8;\n"
+                  "                const float p = (hi ? angular_grad_z : radial_force) + __shfl_xor_sync(~0ull, hi ? radial_force : angular_grad_z, 16, 32);\n"
+                  "                const float q = (hi ? angular_grad_y : angular_grad_x) + __shfl_xor_sync(~0ull, hi ? angular_grad_x : angular_grad_y, 16, 32);\n"
+                  "                float c = (b8 ? q : p) + __shfl_xor_sync(~0ull, b8 ? p : q, 8, 32);\n"
+                  "                c += __shfl_xor_sync(~0ull, c, 4, 32);\n"
+                  "                c += __shfl_xor_sync(~0ull, c, 2, 32);\n"
+                  "                c += __shfl_xor_sync(~0ull, c, 1, 32);\n"
+                  "                const float A = __shfl_sync(~0ull, c, 0, 32);\n"
+                  "                const float GX = __shfl_sync(~0ull, c, 8, 32);\n"
+                  "                const float GZ = __shfl_sync(~0ull, c, 16, 32);\n"
+                  "                const float GY = __shfl_sync(~0ull, c, 24, 32);\n"
+                  "                const float ux_s = staged_ux[slot], uy_s = staged_uy[slot], uz_s = staged_uz[slot];\n"
+                  "                const float ug = ux_s*GX + uy_s*GY + uz_s*GZ;\n"
+                  "                float f_lane = 0.0f;\n"
+                  "                if (lane < 3) {\n"
+                  "                    const float u = lane == 0 ? ux_s : lane == 1 ? uy_s : uz_s;\n"
+                  "                    const float g = lane == 0 ? GX : lane == 1 ? GY : GZ;\n"
+                  "                    f_lane = -(A*u + g - u*ug);\n"
+                  "                }\n"
+                  "                f_lane += __shfl_xor(f_lane, 32, 64);\n"
+                + wave_store
+                + "            }";
+        } else {
+            force_tail =
+                "            Scalar angular_grad_x = Scalar(0);\n"
+                "            Scalar angular_grad_y = Scalar(0);\n"
+                "            Scalar angular_grad_z = Scalar(0);\n"
+                + join(deferred_parts.dt_lines, "\n")
+                + "\n            pipeline_r1_warp_force(packet.directed_forces"
+                  " + 3 * edge,\n"
+                  "                radial_force, angular_grad_x,"
+                  " angular_grad_y,\n"
+                  "                angular_grad_z, staged_ux[slot],"
+                  " staged_uy[slot],\n"
+                  "                staged_uz[slot]);";
+        }
     } else if (vectorized) {
         // Vectorized staging variant: the sparse_hoist adjoint algebra
         // with 128-bit shared-memory accesses.  The harmonics and the
@@ -2781,6 +3109,24 @@ std::string render_r1_source_impl(
     }
     if (is_forward) {
         gradient_helpers +=
+            "#if defined(SYMMETRIX_R1_PACKED_BP8)\n\n"
+            "typedef const __attribute__((address_space(4))) float* r1_const_f32_ptr_t;\n"
+            "__device__ __forceinline__ void pipeline_r1_cubic_at_bp8(\n"
+            "    const r1_const_f32_ptr_t scales, const uint2* qbase,\n"
+            "    const int path, const int channel, const float x,\n"
+            "    float& value, float& derivative)\n"
+            "{\n"
+            "    const r1_const_f32_ptr_t sp = scales + path * 4;\n"
+            "    const float s0 = sp[0], s1 = sp[1], s2 = sp[2], s3 = sp[3];\n"
+            "    const uint2 q = qbase[path * pipeline_r1_channels + channel];\n"
+            "    const float c0 = static_cast<float>(static_cast<int>(q.x) >> 11) * s0;\n"
+            "    const float c2 = static_cast<float>(static_cast<int>(__builtin_amdgcn_alignbit(q.x, q.y, 11u)) >> 19) * s2;\n"
+            "    const float c1 = static_cast<float>(static_cast<int>(q.y << 2u) >> 11) * s1;\n"
+            "    const float c3 = static_cast<float>(static_cast<int>(q.y << 23u) >> 23) * s3;\n"
+            "    value = fmaf(fmaf(fmaf(c3, x, c2), x, c1), x, c0);\n"
+            "    derivative = 0.0f;\n"
+            "}\n"
+            "#endif\n"
             "\n// Flat-plane forward cubic from a precomputed per-slot coefficient base.\n"
             "__device__ __forceinline__ void pipeline_r1_cubic_at(\n"
             "    const float* coefficients, const float x,\n"
@@ -2798,8 +3144,7 @@ std::string render_r1_source_impl(
             "    const float c2 = coefficients[2];\n"
             "    const float c3 = coefficients[3];\n"
             "#endif\n"
-            "    value = c0 + x * (c1 + x * (c2 + x * c3));\n"
-            "    derivative = c1 + x * (2.0f * c2 + x * 3.0f * c3);\n"
+            "@@R1_CUBIC@@\n"
             "}\n";
     }
     // The forward kernel never reads a tangential gradient, so its stage
@@ -2855,6 +3200,27 @@ std::string render_r1_source_impl(
         warp_rows ? "threadIdx.x % 32" : "threadIdx.x");
     source = replace_all(source, "@@BARRIER@@",
         warp_rows ? "__syncwarp();" : "__syncthreads();");
+    const std::string reverse_tile_post =
+        (avoid_fp32_force_atomics && deferred && !warp_rows && !is_forward
+            && program.channels == 128)
+        ? "\n        for (int idx_w = static_cast<int>(threadIdx.x);"
+          " idx_w < tile_count * 3; idx_w += 128) {\n"
+          "            const int slot_w = idx_w / 3;\n"
+          "            const int comp = idx_w % 3;\n"
+          "            const float* wf = staged.tile_force + slot_w * 6 + comp;\n"
+          "            const float total_f = wf[0] + wf[3];\n"
+          "            float* dst = packet.directed_forces + 3 * staged_edge[slot_w] + comp;\n"
+          "            if (AllGroups) {\n"
+          "                *dst += total_f;\n"
+          "            } else {\n"
+          "                atomicAdd(dst, total_f);\n"
+          "            }\n"
+          "        }\n"
+          "        __syncthreads();"
+        : "";
+    source = replace_all(source, "@@REVERSE_TILE_POST@@", reverse_tile_post);
+    source = replace_all(source, "@@REVERSE_SLOT_PRE@@", reverse_slot_pre);
+    source = replace_all(source, "@@REVERSE_SLOT_POST@@", reverse_slot_post);
     source = replace_all(source, "@@STORAGE@@", warp_rows
         ? "__shared__ PipelineR1Stage storage[" + warps + R"SRC(];
     PipelineR1Stage& staged = storage[threadIdx.x / 32];)SRC"
@@ -2911,9 +3277,12 @@ std::string render_r1_source_impl(
     source = replace_all(
         source, "@@SOURCE_GRAD_STORES@@", source_grad_stores);
     source = replace_all(source, "@@FORCE_TAIL@@", force_tail);
+    const std::string reverse_kernel_header =
+        (packed_reverse && program.channels <= 128)
+        ? "extern \"C\" __global__ __launch_bounds__(" + threads + ", 4)"
+        : "extern \"C\" __global__ __launch_bounds__(" + threads + ")";
     source = replace_all(
-        source, "@@REVERSE_LAUNCH_BOUNDS@@",
-        threads + (packed_reverse && program.channels <= 128 ? ", 4" : ""));
+        source, "@@REVERSE_KERNEL_HEADER@@", reverse_kernel_header);
     return source;
 }
 
@@ -2934,13 +3303,15 @@ std::string render_r1_stage_kernels_impl(
     const nlohmann::json& model, const std::string& stage, long long edge_tile,
     std::string reverse_variant, const std::string& forward_variant,
     R1RowSchedule schedule,
-    int staging_tile, int unroll)
+    int staging_tile, int unroll,
+    R1ReverseSchedule reverse_schedule = R1ReverseSchedule::standard)
 {
     if (stage == "r1_forward")
         reverse_variant = "baseline";
     const std::string source = render_r1_source_impl(
         model, edge_tile, reverse_variant, forward_variant,
-        stage == "r1_forward", schedule, staging_tile, unroll);
+        stage == "r1_forward", schedule, staging_tile, unroll,
+        reverse_schedule);
     const std::string namespace_close = "} // namespace\n";
     const std::size_t namespace_end =
         source.find(namespace_close) + namespace_close.size();
@@ -4919,6 +5290,34 @@ std::string render_r1_reverse_eb_host_impl(
           "    }\n"
           "}\n";
 }
+// The CUDA and HIP renderers share the stage templates. Resolve the
+// radial arithmetic after stage slicing, including the V03 and ordered
+// reverse variants. The CUDA body is a byte-pinned cache input.
+std::string specialize_r1_radial_source(std::string source, bool specialized_radial)
+{
+    constexpr const char* fused_cubic = R"SRC(    const float b2 = fmaf(c3, x, c2);
+    const float b1 = fmaf(b2, x, c1);
+    value = fmaf(b1, x, c0);
+    derivative = fmaf(fmaf(c3, x, b2), x, b1);)SRC";
+    constexpr const char* baseline_cubic = R"SRC(    value = c0 + x * (c1 + x * (c2 + x * c3));
+    derivative = c1 + x * (2.0f * c2 + x * 3.0f * c3);)SRC";
+    source = replace_all(source, "@@R1_CUBIC@@",
+        specialized_radial ? fused_cubic : baseline_cubic);
+    if (specialized_radial)
+        return source;
+
+    // Each BP8 section is a standalone, non-nested template fragment.
+    constexpr std::string_view guard = "#if defined(SYMMETRIX_R1_PACKED_BP8)\n";
+    constexpr std::string_view end = "#endif\n";
+    std::size_t pos = 0;
+    while ((pos = source.find(guard, pos)) != std::string::npos) {
+        const auto stop = source.find(end, pos + guard.size());
+        if (stop == std::string::npos || source.find("#if", pos + guard.size()) < stop)
+            reject("invalid R1 BP8 template section");
+        source.erase(pos, stop + end.size() - pos);
+    }
+    return source;
+}
 } // namespace
 
 // Public entries (declared in jit_stage_render_r1.hpp). The stage slice
@@ -4926,23 +5325,34 @@ std::string render_r1_reverse_eb_host_impl(
 // the edge tile is the caller's effective value (the registry seam derives
 // it through effective_launch_topology; packed_edge renders at 128 and
 // upstream_v03 bakes 128 internally regardless).
+std::pair<std::size_t, std::size_t> r1_radial_dimensions(
+    const nlohmann::json& model)
+{
+    const R1Program program = static_program(model);
+    return {
+        static_cast<std::size_t>(program.channels),
+        program.paths.size()};
+}
+
 std::string render_r1_stage_source(
     const nlohmann::json& model, const std::string& stage,
     const std::string& variant, const long long edge_tile, R1RowSchedule schedule,
-    int staging_tile, int unroll)
+    int staging_tile, int unroll,
+    R1ReverseSchedule reverse_schedule, bool specialized_radial)
 {
     if (stage == "r1_reverse" && variant == "deterministic")
         // The deterministic device reverse is its own emission (the
         // source-row walk takes the evaluator's index as kernel
         // arguments), not a flat-plane variant.
-        return render_r1_reverse_deterministic_device(model, edge_tile);
+        return specialize_r1_radial_source(
+            render_r1_reverse_deterministic_device_impl(model, edge_tile), specialized_radial);
     const std::string reverse_variant =
         stage == "r1_reverse" ? variant : "baseline";
     const std::string forward_variant =
         stage == "r1_forward" ? variant : "baseline";
-    return render_r1_stage_kernels_impl(
+    return specialize_r1_radial_source(render_r1_stage_kernels_impl(
         model, stage, edge_tile, reverse_variant, forward_variant, schedule,
-        staging_tile, unroll);
+        staging_tile, unroll, reverse_schedule), specialized_radial);
 }
 
 std::string render_r1_forward_host(const nlohmann::json& model)
@@ -4973,7 +5383,8 @@ std::string render_r1_reverse_deterministic_host(const nlohmann::json& model)
 std::string render_r1_reverse_deterministic_device(
     const nlohmann::json& model, const long long edge_tile)
 {
-    return render_r1_reverse_deterministic_device_impl(model, edge_tile);
+    return specialize_r1_radial_source(
+        render_r1_reverse_deterministic_device_impl(model, edge_tile), false);
 }
 
 } // namespace symmetrix::render

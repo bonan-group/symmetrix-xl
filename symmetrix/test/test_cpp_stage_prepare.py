@@ -152,6 +152,8 @@ def test_gfx_stage_metadata_uses_device_linkage_and_closed_vocabulary():
         "gfx906",
         "gfx908",
         "gfx90a",
+        "gfx928",
+        "gfx936",
         "gfx940",
         "gfx942",
         "gfx950",

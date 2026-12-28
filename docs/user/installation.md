@@ -39,6 +39,13 @@ particle-mesh features. Removing a Symmetrix backend does not automatically
 remove shared NVIDIA dependencies. See {doc}`backends` for runtime discovery,
 overrides, and diagnostics.
 
+For Hygon DCUs, follow the {doc}`dcu` guide to build from source or install
+a wheel provided by your cluster. The add-on wheel
+(`symmetrix-xl-dtk<major>-<arch>`) requires a matching DTK major version
+on the host or in the container. For example, `dtk26-gfx928` targets
+K100 AI with DTK 26.x. To build a complete offline wheel directory for
+a cluster, follow {doc}`/developer/dcu_wheels`.
+
 ### Optional Python extras
 
 | Extra | Install command | Purpose |
@@ -57,7 +64,8 @@ symmetrix doctor
 ## Source builds
 
 Build from source for a native CPU target, an unavailable wheel target, Apple
-Silicon Metal ({doc}`metal`), AMD HIP, or native development.
+Silicon Metal ({doc}`metal`), Hygon DCU with DTK ({doc}`dcu`), AMD HIP, or
+native development.
 
 Source builds require Python 3.10+, CMake 3.27+, a C++20 compiler, OpenBLAS (or
 another compatible optimized BLAS), a Fortran compiler (for CPU builds), and a

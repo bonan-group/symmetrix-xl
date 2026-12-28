@@ -504,6 +504,96 @@ For diagnostic runs set `SYMMETRIX_POLAR_PROFILE=1`. Each rank writes
 The timers fence at phase boundaries. Disable them for throughput measurements.
 For standalone MH-1, enable `compute symmetrix/timing` to time hidden exchanges.
 
+#### Experimental HIP overlap of R1 computation and H1 exchange
+
+For untiled FP32 two-layer MH0 runs with `mpi_message_passing`,
+`streamed_edges direct` and `execution_stage_pipeline staged`, select
+`SYMMETRIX_MPI_TRANSPORT=rccl` and set `SYMMETRIX_HIP_H1_OVERLAP` on
+all ranks. The optional LAMMPS atom patch is independent of this setting.
+
+| Value | R1 schedule |
+| --- | --- |
+| `0` (default) | Exchange and compute in sequence, using one R1 launch per direction. |
+| `split` | Use separate interior and boundary launches with serialized transfers as a timing control. |
+| `forward` | Overlap forward RCCL transfer with interior R1 forward. |
+| `both` | Also overlap reverse RCCL transfer with interior R1 reverse. |
+| `queued` | Diagnostic control for both directions with only a device-side wait for packing. |
+
+For `forward` and `both`, the host waits for the HIP pack event before
+submitting each overlapped transfer. This gives RCCL a chance to start
+before interior R1 occupies the device on gfx906. The host can submit
+interior work while the transfer is in flight. A second event orders the
+receive buffer reads on the compute stream. Compare with `queued` when
+testing other HIP devices or runtimes.
+
+At each graph rebuild, any candidate edge to a remote owner marks its
+receiver as a boundary row. This includes skin edges that could enter the
+cutoff before the next rebuild. Forward boundary work waits for remote H1.
+Reverse boundary work produces the outgoing H1 adjoints before the send.
+Received adjoints are merged after interior work finishes. All messages
+retain FP32 precision. Row ordering and atomic accumulation can change
+floating-point rounding.
+
+Check the rank-zero log for `Foundation R1 interior I boundary B split 1`.
+Ranks with an empty partition use the serial schedule. Enabling
+`compute symmetrix/timing` also serializes the exchanges so their counters
+can be interpreted independently. Compare loop times without that compute
+when measuring overlap. The `split` control separates the cost of splitting
+the graph from the benefit of running the transfer on a second HIP stream.
+
+To run `pair_symmetrix/test/test_hip_h1_overlap.py`, set
+`SYMMETRIX_LAMMPS_EXECUTABLE`, `SYMMETRIX_LAMMPS_KOKKOS_GPUS`,
+`SYMMETRIX_TEST_H1_MODEL` (OMAT-0 medium with Sr, Ti, O),
+`SYMMETRIX_TEST_H1_DATA` (a rattled 10 × 10 × 8 periodic SrTiO3 cell
+with 3.905 Å lattice constant and 4,000 atoms), and
+`SYMMETRIX_TEST_H1_JIT` (the prepared device argument fragment).
+Warm the stages in the same private JIT cache before testing.
+
+#### Optional HIP atom communication with RCCL
+
+The patch in `patches/lammps-hip-rccl-atom.patch` targets the 4 Jul 2026
+development version of LAMMPS. It uses the RCCL loader installed by
+`pair_symmetrix/install.sh`. Apply it to a separate LAMMPS source tree from
+the Symmetrix root before configuring a fresh HIP and MPI build.
+
+```sh
+patch -d "$LAMMPS_SRC" -p1 < pair_symmetrix/patches/lammps-hip-rccl-atom.patch
+export CXXFLAGS="${CXXFLAGS:-} -DLMP_ENABLE_RCCL_ATOM_HALO"
+```
+
+Use the same compile definition for all translation units including
+`comm_kokkos.h`. The patch has no effect on CPU or CUDA builds. On HIP,
+set `LAMMPS_KOKKOS_HIP_RCCL=1` on every rank to enable the transport.
+The default is `0`. For example, on four local devices with host MPI:
+
+```sh
+LAMMPS_KOKKOS_HIP_RCCL=1 mpirun -np 4 lmp -k on g 4 -sf kk \
+  -pk kokkos neigh half newton on gpu/aware off -in in.mace
+```
+
+Look for `Kokkos RCCL atom halos enabled` in the startup log. This path
+requires a distinct HIP device per rank and device communication with
+three coordinate and three force components per atom. Ghost velocities
+are optional. Explicit host communication, pair-only mode, incompatible
+atom payloads and unavailable RCCL produce errors when requested on
+multiple ranks. Single-rank runs use the existing local copies.
+
+The new communicator carries double-precision LAMMPS atom buffers. It
+preserves brick swap order, including reverse force accumulation.
+Migration and border construction retain the configured MPI path.
+`SYMMETRIX_MPI_TRANSPORT` controls the separate pair exchange. Compare
+whole-step time along with `Comm` because asynchronous device work can
+finish in the next timer interval.
+
+To exercise periodic crossings and forced rebuilds with a model-free
+Lennard-Jones input, run the following on a four-device node.
+
+```sh
+SYMMETRIX_TEST_RCCL_ATOM=1 SYMMETRIX_LAMMPS_KOKKOS_GPUS=4 \
+  SYMMETRIX_LAMMPS_EXECUTABLE=/path/to/lmp \
+  python -m pytest -n 0 pair_symmetrix/test/test_lammps_rccl_atom.py
+```
+
 #### Staged MACE Polar backbone
 
 `execution_stage_pipeline whole-module` is the default and preserves the

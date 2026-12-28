@@ -1831,7 +1831,18 @@ def validate_artifact_envelope(
             f"{envelope.family} artifact envelope abi_version is not a positive integer"
         )
     artifact_id = metadata.get("artifact_id")
-    if not isinstance(artifact_id, str) or not _ARTIFACT_NAME.fullmatch(artifact_id):
+    # HIP operator IDs include the agent's feature suffix. Preserve it in
+    # the identity, but keep the stricter filename checks for cache paths.
+    name = artifact_id
+    target = metadata.get("target")
+    if (
+        isinstance(artifact_id, str)
+        and isinstance(target, str)
+        and re.fullmatch(r"gfx[0-9a-f]+(?::[a-z][a-z0-9_]*[+-])+", target)
+        and artifact_id.endswith(f"-{target}")
+    ):
+        name = artifact_id.removesuffix(target) + target.split(":", 1)[0]
+    if not isinstance(name, str) or not _ARTIFACT_NAME.fullmatch(name):
         raise JitEnvelopeError(
             f"{envelope.family} artifact envelope artifact_id is not a safe "
             "artifact name"
@@ -3349,6 +3360,21 @@ def _configure_nvcc_adapter(
     )
 
 
+_HYGON_DCU_TARGETS = frozenset({"gfx928", "gfx936"})
+_HIP_SOFTFLOAT_F64_TARGETS = frozenset({"gfx928"})
+
+
+def _hip_target_compile_options(
+    architecture: str, *, is_dtk: bool = False
+) -> tuple[str, ...]:
+    options: list[str] = []
+    if is_dtk or architecture in _HYGON_DCU_TARGETS:
+        options.append("-DSYMMETRIX_DTK_HIP=1")
+    if architecture in _HIP_SOFTFLOAT_F64_TARGETS:
+        options.extend(("-fsoftfloat-f64", "-DSYMMETRIX_HIP_SOFTFLOAT_F64=1"))
+    return tuple(options)
+
+
 def _configure_hipcc_adapter(
     request: CompilerRequest, _diagnostics: list[str]
 ) -> _CompileConfiguration:
@@ -3360,7 +3386,10 @@ def _configure_hipcc_adapter(
             or "hipcc"
         )
     command, compiler = probe_compiler_identity(selected)
-    if "HIP version" not in compiler["version"]:
+    if (
+        "HIP version" not in compiler["version"]
+        and "dcc version:" not in compiler["version"]
+    ):
         raise JitError("selected HIP compiler does not identify as hipcc")
     compiler = {**compiler, "kind": "hipcc"}
     identity = normalize_execution_hip_target_identity(request.target)
@@ -3371,6 +3400,7 @@ def _configure_hipcc_adapter(
             "hipcc_flags must not override the HIP architecture or output path"
         )
     architecture = identity["compiler_offload_target"]
+    is_dtk = "dcc version:" in compiler["version"]
     options = (
         "-x",
         "hip",
@@ -3379,6 +3409,7 @@ def _configure_hipcc_adapter(
         "-fPIC",
         "-shared",
         f"--offload-arch={architecture}",
+        *_hip_target_compile_options(architecture, is_dtk=is_dtk),
         *flags,
     )
     hip_build = {
@@ -3545,10 +3576,17 @@ def _configure_hiprtc_adapter(
             "enable device debug"
         )
     architecture = identity["compiler_offload_target"]
+    library_name = str(information.get("library", ""))
+    is_dtk = "dtk" in library_name.lower() or "galaxyhip" in library_name.lower()
+    if not is_dtk and request.information is None:
+        from . import dtk_runtime
+
+        is_dtk = dtk_runtime.detect_host_dtk() is not None
     options = (
         "--std=c++20",
         "-O3",
         f"--gpu-architecture={architecture}",
+        *_hip_target_compile_options(architecture, is_dtk=is_dtk),
         *flags,
     )
     compiler = {

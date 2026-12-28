@@ -9,7 +9,13 @@
 
 namespace symmetrix::execution {
 
+struct ReceiverDomain {
+    int rank = -1;
+    int nx = 1, ny = 1, nz = 1;
+};
+
 struct KokkosNeighborGraph {
+    Kokkos::View<int*> owners;
     int num_nodes = 0;
     std::size_t num_edges = 0;
     Kokkos::View<int*> num_neigh;
@@ -31,7 +37,8 @@ KokkosNeighborGraph build_periodic_neighbor_graph_kokkos(
     double cutoff,
     bool retain_shifts = true,
     // Invoked after exact counting so production can fill grow-only storage.
-    const KokkosNeighborGraphOutputFactory& output_factory = {});
+    const KokkosNeighborGraphOutputFactory& output_factory = {},
+    ReceiverDomain domain = {});
 
 } // namespace symmetrix::execution
 

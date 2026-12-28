@@ -62,6 +62,8 @@ class Toolchain:
     toolkit_root: str = ""
     toolkit_version: str = ""
     runtime_library_dirs: tuple[str, ...] = ()
+    toolkit_family: str = ""
+    toolkit_release: str = ""
 
 
 @dataclass(frozen=True)

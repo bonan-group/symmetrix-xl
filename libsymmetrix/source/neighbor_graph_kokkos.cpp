@@ -41,7 +41,8 @@ KokkosNeighborGraph build_periodic_neighbor_graph_kokkos(
     const std::span<const double> inverse_cell,
     const double cutoff,
     const bool retain_shifts,
-    const KokkosNeighborGraphOutputFactory& output_factory)
+    const KokkosNeighborGraphOutputFactory& output_factory,
+    const ReceiverDomain domain)
 {
     if (positions.size()%3 != 0 || cell.size() != 9
         || inverse_cell.size() != 9)
@@ -94,6 +95,13 @@ KokkosNeighborGraph build_periodic_neighbor_graph_kokkos(
 
     auto graph = KokkosNeighborGraph{};
     graph.num_nodes = num_nodes;
+    if (domain.rank >= 0) {
+        if (domain.nx <= 0 || domain.ny <= 0 || domain.nz <= 0
+            || domain.nx > std::numeric_limits<int>::max()/domain.ny/domain.nz
+            || domain.rank >= domain.nx*domain.ny*domain.nz)
+            throw std::invalid_argument("Invalid receiver domain");
+        graph.owners = Kokkos::View<int*>("Receiver owners", num_nodes);
+    }
     graph.num_neigh = Kokkos::View<int*>(
         Kokkos::view_alloc(Kokkos::WithoutInitializing,
             "SymmetrixNeighborGraph::num_neigh"), num_nodes);
@@ -113,12 +121,29 @@ KokkosNeighborGraph build_periodic_neighbor_graph_kokkos(
         Kokkos::view_alloc(Kokkos::WithoutInitializing,
             "SymmetrixNeighborGraph::wrap_shifts"), num_nodes);
 
+#if defined(SYMMETRIX_HIP_SOFTFLOAT_F64)
+    // In cutoff units a component of a wrapped point is bounded by the
+    // sum of the absolute lattice components. Each image index is at most
+    // the stencil reach. Bound roundoff using the sum of operand magnitudes,
+    // including cancellation across a periodic boundary.
+    struct DistanceFilter {
+        float lattice[3][3] = {};
+        float inner = 0.0f;
+        float outer = 0.0f;
+    } filter;
+    const double inverse_cutoff = 1.0/cutoff;
+    auto scaled_positions = Kokkos::View<float*[3]>(
+        Kokkos::view_alloc(Kokkos::WithoutInitializing,
+            "SymmetrixNeighborGraph::scaled_positions"), num_nodes);
+#endif
+
     auto execution_space = Kokkos::DefaultExecutionSpace{};
     Kokkos::parallel_for(
         "SymmetrixNeighborGraph::wrap_positions",
         Kokkos::RangePolicy<decltype(execution_space)>(
             execution_space, 0, num_nodes),
         KOKKOS_LAMBDA (const int atom) {
+            int owner = 0;
             double fractional[3];
             for (int axis=0; axis<3; ++axis) {
                 double value = 0.0;
@@ -131,12 +156,22 @@ KokkosNeighborGraph build_periodic_neighbor_graph_kokkos(
                 fractional[axis] = value;
                 wrapped_fractional_positions(atom,axis) = value;
                 wrap_shifts(atom,axis) = wrap;
+                if (domain.rank >= 0) {
+                    const int bins = axis == 0 ? domain.nx : (axis == 1 ? domain.ny : domain.nz);
+                    const int bin = static_cast<int>(value*bins);
+                    owner = owner*bins + (bin < bins ? bin : bins-1);
+                }
             }
+            if (domain.rank >= 0) graph.owners(atom) = owner;
             for (int component=0; component<3; ++component) {
                 double value = 0.0;
                 for (int axis=0; axis<3; ++axis)
                     value += fractional[axis]*device_cell(axis,component);
                 graph.wrapped_positions(atom,component) = value;
+#if defined(SYMMETRIX_HIP_SOFTFLOAT_F64)
+                scaled_positions(atom,component) =
+                    static_cast<float>(value*inverse_cutoff);
+#endif
             }
         });
 
@@ -252,6 +287,27 @@ KokkosNeighborGraph build_periodic_neighbor_graph_kokkos(
     const int reach_y = stencil_reach[1];
     const int reach_z = stencil_reach[2];
     const double cutoff_squared = cutoff*cutoff;
+#if defined(SYMMETRIX_HIP_SOFTFLOAT_F64)
+    // Bound each component's absolute error by 8 float epsilons times
+    // the sum above (two positions, three scaled shifts and their sum).
+    // Allow another factor of four for the norm and threshold rounding.
+    // Keep the original double predicate for the complete uncertainty band.
+    double magnitude = 1.0;
+    for (int axis=0; axis<3; ++axis) {
+        double largest = 0.0;
+        for (int component=0; component<3; ++component) {
+            const double value = cell[3*axis+component]*inverse_cutoff;
+            largest = std::max(largest, std::abs(value));
+            filter.lattice[axis][component] = static_cast<float>(value);
+        }
+        magnitude += (2.0+stencil_reach[axis])*largest;
+    }
+    const double guard = 32.0*std::numeric_limits<float>::epsilon()*magnitude;
+    if (guard < 0.25 && std::isnormal(cutoff_squared)) {
+        filter.inner = static_cast<float>((1.0-guard)*(1.0-guard));
+        filter.outer = static_cast<float>((1.0+guard)*(1.0+guard));
+    }
+#endif
     auto edge_counts = Kokkos::View<long long*>(
         Kokkos::view_alloc(Kokkos::WithoutInitializing,
             "SymmetrixNeighborGraph::edge_counts"), num_nodes);
@@ -261,6 +317,11 @@ KokkosNeighborGraph build_periodic_neighbor_graph_kokkos(
             const Kokkos::View<int*[3],Kokkos::LayoutRight> output_shifts,
             const Kokkos::View<double*[3],Kokkos::LayoutRight>
                 output_fractional_xyz) {
+        // Keeping zero-length rows preserves global source IDs and CSR order.
+        if (domain.rank >= 0 && graph.owners(receiver) != domain.rank) {
+            if (!fill) edge_counts(receiver) = 0;
+            return;
+        }
         const int receiver_bin = atom_bins(receiver);
         const int receiver_x = receiver_bin%bins_x;
         const int receiver_y = (receiver_bin/bins_x)%bins_y;
@@ -289,19 +350,37 @@ KokkosNeighborGraph build_periodic_neighbor_graph_kokkos(
                         if (source == receiver && shift_x == 0
                             && shift_y == 0 && shift_z == 0)
                             continue;
-                        double distance_squared = 0.0;
                         const int image[3] = {shift_x,shift_y,shift_z};
-                        for (int component=0; component<3; ++component) {
-                            double displacement = graph.wrapped_positions(
-                                source,component)-graph.wrapped_positions(
-                                    receiver,component);
-                            for (int axis=0; axis<3; ++axis)
-                                displacement += image[axis]
-                                    *device_cell(axis,component);
-                            distance_squared += displacement*displacement;
+#if defined(SYMMETRIX_HIP_SOFTFLOAT_F64)
+                        float estimate = 0.0f;
+                        if (filter.outer > 0.0f) {
+                            for (int component=0; component<3; ++component) {
+                                float delta = scaled_positions(source,component)
+                                    -scaled_positions(receiver,component);
+                                for (int axis=0; axis<3; ++axis)
+                                    delta += image[axis]
+                                        *filter.lattice[axis][component];
+                                estimate += delta*delta;
+                            }
+                            if (estimate > filter.outer)
+                                continue;
                         }
-                        if (distance_squared > cutoff_squared)
-                            continue;
+                        if (!(estimate < filter.inner))
+#endif
+                        {
+                            double distance_squared = 0.0;
+                            for (int component=0; component<3; ++component) {
+                                double displacement = graph.wrapped_positions(
+                                    source,component)-graph.wrapped_positions(
+                                        receiver,component);
+                                for (int axis=0; axis<3; ++axis)
+                                    displacement += image[axis]
+                                        *device_cell(axis,component);
+                                distance_squared += displacement*displacement;
+                            }
+                            if (distance_squared > cutoff_squared)
+                                continue;
+                        }
                         if (fill) {
                             const std::size_t edge = static_cast<std::size_t>(
                                 graph.receiver_offsets(receiver))

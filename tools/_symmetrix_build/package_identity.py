@@ -60,7 +60,13 @@ def package_identity(manifest: TargetManifest) -> PackageIdentity:
     if manifest.backend == "cuda":
         toolkit = f"cuda{_toolkit_major(manifest)}"
     elif manifest.backend == "hip":
-        toolkit = f"rocm{_toolkit_major(manifest)}"
+        if manifest.toolchain.toolkit_family == "dtk":
+            release = manifest.toolchain.toolkit_release
+            if not re.fullmatch(r"\d{2}", release):
+                raise BuildError(f"cannot derive DTK major generation from {release!r}")
+            toolkit = f"dtk{release}"
+        else:
+            toolkit = f"rocm{_toolkit_major(manifest)}"
     else:
         raise BuildError(f"unsupported manifest backend: {manifest.backend}")
     device_target = manifest.architecture.device_target.lower().replace("_", "")

@@ -1311,6 +1311,10 @@ def test_accelerator_compiler_installs_exact_package_paths(
     if version.returncode != 0:
         pytest.skip(f"{compiler_name} is present but not runnable: {version.stderr}")
 
+    # DTK ships DCU device libraries in place of the RDNA gfx1100 library.
+    if backend == "hip" and "dcc version:" in version.stdout + version.stderr:
+        target = "gfx928"
+
     source = tmp_path / "source"
     source.mkdir()
     manifest = ROOT / "symmetrix/source/symmetrix/foundation_operator_manifest.json"

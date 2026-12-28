@@ -142,9 +142,7 @@ void symmetrix_foundation_readout(SymmetrixFoundationPipelineArgsV1 packet)
         || channel >= @@CHANNELS@@) return;
     const int node = packet.row_to_node[row];
     const int species = packet.node_types[node];
-    const double node_weight = packet.node_weights != nullptr
-        ? packet.node_weights[row] : 1.0;
-    __shared__ float part[@@HIDDEN1@@][@@WARPS@@];
+@@WEIGHT@@    __shared__ float part[@@HIDDEN1@@][@@WARPS@@];
     __shared__ float derivatives[@@HIDDEN@@];
     const float h1 = static_cast<float>(packet.m0[static_cast<long long>(row - packet.slab_row_begin) * @@CHANNELS@@ + channel]);
     const float m1 = static_cast<float>(packet.m1[static_cast<long long>(row - packet.slab_row_begin) * @@CHANNELS@@ + channel]);
@@ -173,27 +171,20 @@ void symmetrix_foundation_readout(SymmetrixFoundationPipelineArgsV1 packet)
     }
     __syncthreads();
     if (channel == 0) {
-        double energy = packet.atomic_energies[species];
-        for (int q = 0; q < @@WARPS@@; ++q)
-            energy += static_cast<double>(part[@@HIDDEN@@][q]);
-        for (int hidden = 0; hidden < @@HIDDEN@@; ++hidden)
-            energy += static_cast<double>(
-                static_cast<float>(packet.readout_last[hidden]))
-                * static_cast<double>(part[hidden][0]);
-        packet.node_energies[node] += energy;
+@@ENERGY@@        packet.node_energies[node] += energy;
         if (packet.node_weights != nullptr)
             packet.node_energies[node] *= node_weight;
     }
     float adjoint = 0.0f;
     for (int hidden = 0; hidden < @@HIDDEN@@; ++hidden)
         adjoint += derivatives[hidden] * static_cast<float>(packet.readout_m1[hidden * @@CHANNELS@@ + channel]);
-    packet.m1_adj[static_cast<long long>(row - packet.slab_row_begin) * @@CHANNELS@@ + channel] = static_cast<float>(node_weight*adjoint);
+    packet.m1_adj[static_cast<long long>(row - packet.slab_row_begin) * @@CHANNELS@@ + channel] = @@ADJOINT@@;
     float scalar_adjoint = static_cast<float>(packet.readout_m0[
         static_cast<long long>(species) * @@CHANNELS@@ + channel]);
     for (int hidden = 0; hidden < @@HIDDEN@@; ++hidden)
         scalar_adjoint += derivatives[hidden] * static_cast<float>(packet.readout_hidden_m0[
             (static_cast<long long>(species) * @@HIDDEN@@ + hidden) * @@CHANNELS@@ + channel]);
-    packet.m0_scalar_adj[static_cast<long long>(row - packet.slab_row_begin) * @@CHANNELS@@ + channel] = static_cast<float>(node_weight*scalar_adjoint);
+    packet.m0_scalar_adj[static_cast<long long>(row - packet.slab_row_begin) * @@CHANNELS@@ + channel] = @@SCALAR_ADJOINT@@;
 }
 )SOURCE";
 
@@ -349,7 +340,8 @@ extern "C" void symmetrix_foundation_stage_launch_v1(
 // Python: render_foundation_pipeline_readout_kernel(variant, channels,
 // hidden) (foundation_pipeline_codegen.py:855-876) plus the hidden guard.
 std::string render_readout_kernel(
-    const std::string& variant, long long channels, long long hidden)
+    const std::string& variant, long long channels, long long hidden,
+    bool soft_fp64)
 {
     if (hidden < 1)
         reject(
@@ -362,9 +354,41 @@ std::string render_readout_kernel(
     if (variant == "warp_double")
         return fill_readout_shape(
             kReadoutWarpDoubleTemplate, channels, hidden);
-    if (variant == "warp_float")
-        return fill_readout_shape(
-            kReadoutWarpFloatTemplate, channels, hidden);
+    if (variant == "warp_float") {
+        // Keep the original double weight and accumulation on targets
+        // with native FP64, including CUDA.
+        std::string source = replace_all(kReadoutWarpFloatTemplate, "@@WEIGHT@@",
+            soft_fp64 ? R"SOURCE(    const float node_weight_f = packet.node_weights != nullptr
+        ? static_cast<float>(packet.node_weights[row]) : 1.0f;
+)SOURCE" : R"SOURCE(    const double node_weight = packet.node_weights != nullptr
+        ? packet.node_weights[row] : 1.0;
+)SOURCE");
+        source = replace_all(source, "@@ENERGY@@",
+            soft_fp64 ? R"SOURCE(        const double node_weight = packet.node_weights != nullptr
+            ? packet.node_weights[row] : 1.0;
+        float delta_energy = 0.0f;
+        for (int q = 0; q < @@WARPS@@; ++q)
+            delta_energy += part[@@HIDDEN@@][q];
+        for (int hidden = 0; hidden < @@HIDDEN@@; ++hidden)
+            delta_energy += static_cast<float>(packet.readout_last[hidden])
+                * part[hidden][0];
+        const double energy = packet.atomic_energies[species]
+            + static_cast<double>(delta_energy);
+)SOURCE" : R"SOURCE(        double energy = packet.atomic_energies[species];
+        for (int q = 0; q < @@WARPS@@; ++q)
+            energy += static_cast<double>(part[@@HIDDEN@@][q]);
+        for (int hidden = 0; hidden < @@HIDDEN@@; ++hidden)
+            energy += static_cast<double>(
+                static_cast<float>(packet.readout_last[hidden]))
+                * static_cast<double>(part[hidden][0]);
+)SOURCE");
+        source = replace_all(source, "@@ADJOINT@@", soft_fp64
+            ? "node_weight_f * adjoint" : "static_cast<float>(node_weight*adjoint)");
+        source = replace_all(source, "@@SCALAR_ADJOINT@@", soft_fp64
+            ? "node_weight_f * scalar_adjoint"
+            : "static_cast<float>(node_weight*scalar_adjoint)");
+        return fill_readout_shape(source, channels, hidden);
+    }
     reject("unknown readout variant '" + variant + "'");
 }
 

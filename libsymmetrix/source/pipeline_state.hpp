@@ -39,6 +39,8 @@ enum class PipelineBackend {
     gfx906,
     gfx908,
     gfx90a,
+    gfx928,
+    gfx936,
     gfx940,
     gfx942,
     gfx1030,

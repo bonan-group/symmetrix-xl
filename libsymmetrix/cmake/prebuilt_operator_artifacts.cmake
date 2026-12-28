@@ -641,6 +641,7 @@ function(symmetrix_add_prebuilt_operator_artifacts)
                     --no-gpu-bundle-output
                     -include hip/hip_runtime.h
                     "--offload-arch=${SYMMETRIX_PREBUILT_OPERATOR_TARGET}"
+                    $<$<STREQUAL:${SYMMETRIX_PREBUILT_OPERATOR_TARGET},gfx928>:-fsoftfloat-f64>
                     "${_symmetrix_generated_source}"
                     -o "${_symmetrix_binary}"
                 DEPENDS

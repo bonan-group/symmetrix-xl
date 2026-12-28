@@ -472,6 +472,35 @@ constexpr int zbl_foundation_rows_per_block = 4;
 constexpr int zbl_foundation_block_threads =
     32*zbl_foundation_rows_per_block;
 
+#if defined(KOKKOS_ENABLE_HIP) && defined(SYMMETRIX_HIP_SOFTFLOAT_F64)
+__device__ __forceinline__ double zbl_fast_f32_to_f64(const float f)
+{
+    const unsigned int u = __float_as_uint(f);
+    const unsigned long long sign = static_cast<unsigned long long>(u >> 31) << 63;
+    const unsigned int exp = (u >> 23) & 0xffu;
+    const unsigned int frac = u & 0x7fffffu;
+    unsigned long long out;
+    if (exp == 0xffu) {
+        out = sign | (0x7ffull << 52)
+            | (frac ? ((1ull << 51) | (static_cast<unsigned long long>(frac) << 29)) : 0ull);
+    } else if (exp == 0u) {
+        if (frac == 0u) {
+            out = sign;
+        } else {
+            const int lz = __clz(frac) - 8;
+            const unsigned long long d_exp = static_cast<unsigned long long>(897 - lz);
+            const unsigned long long d_frac =
+                static_cast<unsigned long long>((frac << lz) & 0x7fffffu) << 29;
+            out = sign | (d_exp << 52) | d_frac;
+        }
+    } else {
+        out = sign | (static_cast<unsigned long long>(exp + 896u) << 52)
+            | (static_cast<unsigned long long>(frac) << 29);
+    }
+    return __longlong_as_double(static_cast<long long>(out));
+}
+#endif
+
 template <typename Precision, bool Weighted>
 __global__ void zbl_foundation_warp_kernel(
     const ZBLKokkos zbl,
@@ -493,6 +522,38 @@ __global__ void zbl_foundation_warp_kernel(
 {
     const int row = (blockIdx.x*blockDim.x + threadIdx.x) >> 5;
     const int lane = threadIdx.x & 31;
+#if defined(KOKKOS_ENABLE_HIP) && defined(SYMMETRIX_HIP_SOFTFLOAT_F64)
+    if constexpr (std::is_same_v<Precision, float> && !Weighted) {
+        int node = 0;
+        float energy_f32 = 0.0f;
+        if (row < num_rows) {
+            node = row_to_node[row];
+            const int Z_receiver = atomic_numbers[node_types[node]];
+            const int begin = receiver_offsets[row];
+            const int end = receiver_offsets[row+1];
+            for (int edge=begin+lane; edge<end; edge+=32) {
+                float force = 0.0f;
+                if (zbl_enabled) {
+                    const int source = neigh_indices[edge];
+                    const int Z_source = atomic_numbers[source_types[source]];
+                    const float distance = geometry[4*edge+3];
+                    const auto result = zbl.compute_value_gradient_f32(
+                        Z_receiver, Z_source, distance);
+                    energy_f32 += result.value;
+                    force = -result.gradient;
+                }
+                directed_forces[3*edge] = force*geometry[4*edge];
+                directed_forces[3*edge+1] = force*geometry[4*edge+1];
+                directed_forces[3*edge+2] = force*geometry[4*edge+2];
+            }
+        }
+        for (int offset=16; offset>0; offset>>=1)
+            energy_f32 += __shfl_xor(energy_f32, offset, 32);
+        if (row < num_rows && lane == 0)
+            node_energies[node] = zbl_fast_f32_to_f64(energy_f32);
+        return;
+    }
+#endif
     int node = 0;
     double energy = 0.0;
     if (row < num_rows) {

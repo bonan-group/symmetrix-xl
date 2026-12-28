@@ -1237,21 +1237,6 @@ def test_pair_symmetrix_mpi_stages_only_boundary_packets():
         )
         == 4
     )
-    # `unpack_forward_comm`, and `unpack_reverse_comm`'s ordinary and staged
-    # `h1_adj` arms (the staged arm returns before the ordinary one).
-    assert (
-        source.count(
-            "execution_mpi_staged_packet_h2d_bytes += num_values * sizeof(double);"
-        )
-        == 3
-    )
-    # `pack_forward_comm` and `unpack_reverse_comm`'s ordinary arm.
-    assert (
-        source.count(
-            "execution_mpi_staged_index_h2d_bytes += num_indices * sizeof(int);"
-        )
-        == 2
-    )
 
     callback_start = source.index(
         "int PairSymmetrixMACEKokkos<DeviceType, Precision>::pack_forward_comm(int"
@@ -1271,6 +1256,41 @@ def test_pair_symmetrix_mpi_stages_only_boundary_packets():
         "reverse-unpack",
     ):
         assert callbacks.count(f'"{operation}"') == 2
+
+    def callback(name):
+        start = callbacks.index(f"::{name}(")
+        return callbacks[start : callbacks.index("\n}", start)]
+
+    packet = "execution_mpi_staged_packet_h2d_bytes += num_values * sizeof(double);"
+    indices = "execution_mpi_staged_index_h2d_bytes += num_indices * sizeof(int);"
+    forward_pack = callback("pack_forward_comm")
+    forward_unpack = callback("unpack_forward_comm")
+    assert forward_pack.count("Kokkos::deep_copy(device_indices, host_indices);") == 1
+    assert forward_pack.count(indices) == 1
+    assert forward_unpack.count("Kokkos::deep_copy(device_packet, host_packet);") == 1
+    assert forward_unpack.count(packet) == 1
+
+    # Both reverse host paths copy one index list and one adjoint packet.
+    # The staged path returns before the ordinary path runs.
+    staged, ordinary = callback("unpack_reverse_comm").split("return;", 1)
+    for path in (staged, ordinary):
+        assert path.count("Kokkos::deep_copy(device_indices, host_indices);") == 1
+        assert path.count("Kokkos::deep_copy(device_packet, host_packet);") == 1
+        assert path.count(indices) == path.count(packet) == 1
+
+    # Kokkos only stages the adjoints across different memory spaces.
+    direct, fallback = callback("unpack_reverse_comm_kokkos").split("} else {", 1)
+    assert "add_foundation_h1_adj_indexed(" in direct
+    assert "Kokkos::deep_copy" not in direct
+    assert "execution_mpi_staged_" not in direct
+    fallback = fallback[: fallback.index("\n    }")]
+    assert "add_foundation_h1_adj_indexed(" in fallback
+    assert fallback.count("Kokkos::deep_copy(device_indices, src_indices);") == 1
+    assert fallback.count("Kokkos::deep_copy(device_packet, src_packet);") == 1
+    assert fallback.count(indices) == fallback.count(packet) == 1
+
+    # No other callback should charge host-to-device transfers.
+    assert source.count(packet) == source.count(indices) == 4
 
 
 def test_pair_symmetrix_contiguous_comm_uses_copy_or_scalar_conversion():

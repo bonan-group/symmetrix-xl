@@ -802,6 +802,27 @@ def test_staged_device_graph_matches_whole_module(
     )
 
 
+def test_device_graph_rebuild_with_empty_and_mixed_species_rows(
+    two_layer_path, monkeypatch
+):
+    """An isolated receiver joins a mixed neighbor list on the second build."""
+
+    _require_device_builder()
+    atoms = Atoms(
+        "HOHOH",
+        positions=[[0, 0, 0], [1, 0, 0], [12, 12, 12], [0, -1, 0], [0, 0, 1]],
+        cell=[24.0] * 3,
+        pbc=True,
+    )
+    inside = atoms.copy()
+    inside.positions[1, 1] += 0.02
+    joined = inside.copy()
+    joined.positions[2] = [-1, 0, 0]
+    _assert_staged_device_graph_parity(
+        two_layer_path, monkeypatch, "kokkos", (atoms, inside, joined), PROPERTIES
+    )
+
+
 def _small_cell_frames(count):
     """A dense H/O cell: base, one atom inside the skin, a strained cell."""
 

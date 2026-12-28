@@ -276,6 +276,8 @@ def lammps_cmake_definitions(
                 "Kokkos_ENABLE_SERIAL": "ON",
                 "Kokkos_ARCH_NATIVE": "OFF",
                 f"Kokkos_ARCH_{manifest.architecture.kokkos_trait}": "ON",
+                "GPU_TARGETS": target,
+                "AMDGPU_TARGETS": target,
                 "Kokkos_IMPL_AMDGPU_FLAGS": f"--offload-arch={target}",
                 "Kokkos_IMPL_AMDGPU_LINK": f"--offload-arch={target}",
                 "SYMMETRIX_HOST_ARCH": "none",
@@ -285,6 +287,9 @@ def lammps_cmake_definitions(
                 "SYMMETRIX_HIP_BLAS": "AUTO",
             }
         )
+        if manifest.toolchain.toolkit_family == "dtk":
+            definitions["SYMMETRIX_DTK_TOOLCHAIN"] = "ON"
+            definitions["BUILD_OMP"] = "OFF"
     else:
         raise BuildError(f"unsupported manifest backend: {manifest.backend}")
     for package in packages:
@@ -539,6 +544,16 @@ def lammps_build_invocation(
     environment = build_environment(manifest)
     if manifest.backend == "cuda":
         environment["CXX"] = definitions["CMAKE_CXX_COMPILER"]
+    elif manifest.backend == "hip" and manifest.toolchain.toolkit_family == "dtk":
+        dtk_flags = [
+            f"--offload-arch={manifest.architecture.compiler_target}",
+            "--gpu-max-threads-per-block=1024",
+            "-DSYMMETRIX_DTK_HIP=1",
+        ]
+        if manifest.architecture.compiler_target == "gfx928":
+            dtk_flags.extend(("-fsoftfloat-f64", "-DSYMMETRIX_HIP_SOFTFLOAT_F64=1"))
+        existing = environment.get("CXXFLAGS", "").strip()
+        environment["CXXFLAGS"] = " ".join(dtk_flags + ([existing] if existing else []))
     record = {
         "build_fingerprint": fingerprint,
         "manifest_fingerprint": manifest.fingerprint,

@@ -228,6 +228,61 @@ set(SYMMETRIX_SPHERICART_SOURCE_DIR
 add_subdirectory(
     "${SYMMETRIX_SPHERICART_SOURCE_DIR}"
     "${CMAKE_CURRENT_BINARY_DIR}/external/sphericart-build")
+set(SYMMETRIX_HYGON_DCU_TARGETS "gfx928" "gfx936")
+set(SYMMETRIX_HIP_SOFTFLOAT_F64_TARGETS "gfx928")
+set(_symmetrix_is_dtk_hip OFF)
+if(SYMMETRIX_DTK_TOOLCHAIN OR SYMMETRIX_DEVICE_COMPILER_TARGET IN_LIST SYMMETRIX_HYGON_DCU_TARGETS)
+    set(_symmetrix_is_dtk_hip ON)
+elseif((Kokkos_ENABLE_HIP OR SYMMETRIX_SPHERICART_HIP) AND CMAKE_CXX_COMPILER)
+    execute_process(
+        COMMAND "${CMAKE_CXX_COMPILER}" --version
+        OUTPUT_VARIABLE _symmetrix_lib_cxx_ver_out
+        ERROR_VARIABLE _symmetrix_lib_cxx_ver_err
+        OUTPUT_STRIP_TRAILING_WHITESPACE)
+    if("${_symmetrix_lib_cxx_ver_out}${_symmetrix_lib_cxx_ver_err}" MATCHES "dcc version:")
+        set(_symmetrix_is_dtk_hip ON)
+    endif()
+endif()
+if(SYMMETRIX_SPHERICART_HIP AND _symmetrix_is_dtk_hip)
+    # DTK hipRTC lacks the masked shuffle used by SpheriCart's backward
+    # kernel. Adapt the generated source before embedding it, keeping each
+    # reduction inside its own row of the block.
+    set(_sphericart_generated
+        "${CMAKE_CURRENT_BINARY_DIR}/external/sphericart-build/sphericart/generated")
+    file(READ "${_sphericart_generated}/tmp.cu" _sphericart_kernel)
+    string(REPLACE "__shfl_down_sync(FULL_MASK, sum, offset)"
+        "__shfl_down(sum, offset, blockDim.x)" _sphericart_dcu "${_sphericart_kernel}")
+    if(_sphericart_dcu STREQUAL _sphericart_kernel)
+        message(FATAL_ERROR "Cannot locate SpheriCart's backward shuffle for DTK.")
+    endif()
+    string(HEX "${_sphericart_dcu}" _sphericart_hex)
+    string(REGEX REPLACE "(..)" "0x\\1," _sphericart_bytes "${_sphericart_hex}")
+    file(WRITE "${_sphericart_generated}/wrapped_sphericart_impl.cu"
+        "${_sphericart_bytes}0x00\n")
+
+    # DTK supports the default shared memory limit but not the opt-in query.
+    set(_sphericart_hip_base "${SYMMETRIX_SPHERICART_SOURCE_DIR}/sphericart/src/hip_base.cpp")
+    file(READ "${_sphericart_hip_base}" _sphericart_host)
+    string(REPLACE "hipDeviceAttributeSharedMemPerBlockOptin"
+        "hipDeviceAttributeMaxSharedMemoryPerBlock" _sphericart_host "${_sphericart_host}")
+    if(SYMMETRIX_DEVICE_COMPILER_TARGET IN_LIST SYMMETRIX_HIP_SOFTFLOAT_F64_TARGETS)
+        # SpheriCart compiles the device source separately at runtime.
+        string(REPLACE "\"--std=c++17\", \"--gpu-architecture=\""
+            "\"--std=c++17\", \"-fsoftfloat-f64\", \"--gpu-architecture=\""
+            _sphericart_dcu_host "${_sphericart_host}")
+        if(_sphericart_dcu_host STREQUAL _sphericart_host)
+            message(FATAL_ERROR "Cannot locate SpheriCart's hipRTC options for DTK.")
+        endif()
+    else()
+        set(_sphericart_dcu_host "${_sphericart_host}")
+    endif()
+    file(WRITE "${_sphericart_generated}/hip_base_dcu.cpp" "${_sphericart_dcu_host}")
+    set_source_files_properties("${_sphericart_hip_base}"
+        TARGET_DIRECTORY sphericart PROPERTIES HEADER_FILE_ONLY ON)
+    target_sources(sphericart PRIVATE "${_sphericart_generated}/hip_base_dcu.cpp")
+    target_include_directories(sphericart PRIVATE
+        "${SYMMETRIX_SPHERICART_SOURCE_DIR}/sphericart/src")
+endif()
 if(_symmetrix_host_arch_flag
         AND NOT _symmetrix_host_arch_applied_globally
         AND NOT Kokkos_ENABLE_CUDA
@@ -1084,6 +1139,16 @@ endif()
 if(Kokkos_ENABLE_HIP)
     target_compile_definitions(symmetrix PRIVATE
         SYMMETRIX_HIP_DEVICE_TARGET="${SYMMETRIX_DEVICE_COMPILER_TARGET}")
+    if(_symmetrix_is_dtk_hip)
+        target_compile_definitions(symmetrix PRIVATE SYMMETRIX_DTK_HIP=1)
+        target_compile_options(symmetrix PRIVATE
+            $<$<COMPILE_LANGUAGE:CXX>:--gpu-max-threads-per-block=1024>)
+        if(SYMMETRIX_DEVICE_COMPILER_TARGET IN_LIST SYMMETRIX_HIP_SOFTFLOAT_F64_TARGETS)
+            target_compile_definitions(symmetrix PRIVATE SYMMETRIX_HIP_SOFTFLOAT_F64=1)
+            target_compile_options(symmetrix PRIVATE
+                $<$<COMPILE_LANGUAGE:CXX>:-fsoftfloat-f64>)
+        endif()
+    endif()
 endif()
 
 # The source tree gates its accelerator batched-BLAS routes on the KokkosKernels

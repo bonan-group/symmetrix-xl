@@ -427,3 +427,171 @@ def test_backend_inventory_marks_v4_preferred_over_baseline(tmp_path, monkeypatc
         "status": "fallback",
         "reason": "usable when explicitly selected",
     }
+
+
+def _dtk_entry_point(tmp_path, release: str):
+    toolkit = f"dtk{release}"
+    selector = f"{toolkit}-gfx928"
+    pkg = f"symmetrix_backend_{toolkit}_gfx928"
+    path = tmp_path / pkg / "backend.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "selector": selector,
+                "backend": "hip",
+                "architecture": "gfx928",
+                "distribution": f"symmetrix-xl-{selector}",
+                "frontend_version": FRONTEND_VERSION,
+                "native_abi": 1,
+                "package": pkg,
+                "module": f"_native_{toolkit}_gfx928",
+                "toolkit": toolkit,
+            }
+        )
+    )
+    distribution = SimpleNamespace(locate_file=lambda relative: tmp_path / relative)
+    return SimpleNamespace(name=selector, value=pkg, dist=distribution)
+
+
+def test_dtk_backend_auto_selects_matching_host_dtk_and_rejects_mismatch(
+    tmp_path, monkeypatch
+):
+    import symmetrix.dtk_runtime as dtk_runtime
+
+    assert dtk_runtime.parse_dtk_major("26.04.1") == "26"
+    assert dtk_runtime.parse_dtk_major("26.10") == "26"
+    assert dtk_runtime.parse_dtk_major("dtk-26.04") == "26"
+    assert dtk_runtime.parse_dtk_major("2604") == "26"
+    assert dtk_runtime.parse_dtk_major("dtk26") == "26"
+    assert dtk_runtime.parse_dtk_major("26") == "26"
+
+    ep25 = _dtk_entry_point(tmp_path, "25")
+    ep26 = _dtk_entry_point(tmp_path, "26")
+    monkeypatch.setattr(backend_loader, "_entry_points", lambda: (ep25, ep26))
+    monkeypatch.setattr(
+        backend_loader, "_visible_targets", lambda: {"cuda": set(), "hip": {"gfx928"}}
+    )
+    monkeypatch.setattr(
+        dtk_runtime,
+        "detect_host_dtk",
+        lambda: {
+            "root": "/opt/dtk-26.10",
+            "major": "26",
+            "release": "26",
+            "toolkit": "dtk26",
+            "source": "/opt/dtk-26.10/.info/version",
+        },
+    )
+
+    assert (
+        backend_loader.select_backend(FRONTEND_VERSION, "auto").selector
+        == "dtk26-gfx928"
+    )
+    with pytest.raises(
+        backend_loader.BackendError,
+        match="requires Hygon DTK 25.x, but host DTK is 26.x",
+    ):
+        backend_loader.select_backend(FRONTEND_VERSION, "dtk25-gfx928")
+
+    inventory = {
+        item["selector"]: item
+        for item in backend_loader.backend_inventory(FRONTEND_VERSION)
+    }
+    assert inventory["dtk26-gfx928"]["availability"]["status"] == "usable"
+    assert inventory["dtk25-gfx928"]["availability"]["status"] == "incompatible"
+    assert "host DTK is 26.x" in inventory["dtk25-gfx928"]["availability"]["reason"]
+
+
+def test_dtk_backend_load_preloads_host_dtk_libraries(tmp_path, monkeypatch):
+    import symmetrix.dtk_runtime as dtk_runtime
+
+    ep26 = _dtk_entry_point(tmp_path, "26")
+    descriptor = backend_loader._read_descriptor(
+        tmp_path / "symmetrix_backend_dtk26_gfx928/backend.json"
+    )
+    preloaded = []
+    monkeypatch.setattr(
+        backend_loader, "select_backend", lambda *_args, **_kwargs: descriptor
+    )
+    monkeypatch.setattr(
+        dtk_runtime,
+        "preload_dtk_libraries",
+        lambda toolkit: preloaded.append(toolkit) or ("/opt/dtk/lib/libamdhip64.so",),
+    )
+    native = SimpleNamespace(
+        _backend_build_info=lambda: {
+            "native_abi": 1,
+            "backend": "hip",
+            "architecture": "gfx928",
+            "distribution": "symmetrix-xl-dtk26-gfx928",
+        }
+    )
+    monkeypatch.setattr(backend_loader.importlib, "import_module", lambda _name: native)
+    monkeypatch.setattr(backend_loader, "_native_module", None)
+    monkeypatch.setattr(backend_loader, "_selected", None)
+    monkeypatch.setattr(backend_loader, "_entry_points", lambda: (ep26,))
+
+    # A successful load replaces this alias. Restore it at teardown so
+    # later compiler calls still reach the real extension.
+    monkeypatch.delitem(sys.modules, "symmetrix.symmetrix", raising=False)
+    loaded = backend_loader.load_backend(FRONTEND_VERSION, "dtk26-gfx928")
+    assert loaded is native
+    assert preloaded == ["dtk26"]
+
+
+def test_cli_auto_backend_resolution_selects_dtk_on_dcu_host(monkeypatch):
+    import symmetrix.cli.main as cli_main
+    import symmetrix.dtk_runtime as dtk_runtime
+
+    assert cli_main._BACKEND_SELECTOR.fullmatch("dtk26-gfx928") is not None
+    assert cli_main._BACKEND_SELECTOR.fullmatch("dtk26-gfx936") is not None
+    assert "dtk" in cli_main._source_build_hint("dtk26-gfx928")
+    assert "gfx936" in cli_main._source_build_hint("dtk26-gfx936")
+    monkeypatch.setattr(
+        backend_loader, "_visible_targets", lambda: {"cuda": set(), "hip": {"gfx928"}}
+    )
+    monkeypatch.setattr(
+        dtk_runtime,
+        "detect_host_dtk",
+        lambda: {
+            "root": "/opt/dtk-26.04",
+            "major": "26",
+            "release": "26",
+            "toolkit": "dtk26",
+            "source": "/opt/dtk-26.04/.info/version",
+        },
+    )
+    selector, info = cli_main._automatic_backend_resolution()
+    assert selector == "dtk26-gfx928"
+    assert "26" in info["toolkit"]
+
+
+def test_dtk_runtime_discovers_dtkroot_and_hyhal_lib_dirs(tmp_path, monkeypatch):
+    import symmetrix.dtk_runtime as dtk_runtime
+
+    dtk_dir = tmp_path / "dtk-26.04"
+    (dtk_dir / "lib").mkdir(parents=True)
+    (dtk_dir / "dcc/bin").mkdir(parents=True)
+    (dtk_dir / "dcc/bin/dcc").write_text("#!/bin/sh\n")
+    hyhal_dir = tmp_path / "hyhal"
+    (hyhal_dir / "lib").mkdir(parents=True)
+    (hyhal_dir / "lib64").mkdir(parents=True)
+
+    for var in ("DTK_ROOT", "ROCM_PATH", "HIP_PATH", "SYMMETRIX_DTK_VERSION"):
+        monkeypatch.delenv(var, raising=False)
+    monkeypatch.setenv("DTKROOT", str(dtk_dir))
+    monkeypatch.setenv("HYHAL_PATH", str(hyhal_dir))
+    monkeypatch.setattr(dtk_runtime.shutil, "which", lambda _name: None)
+
+    host = dtk_runtime.detect_host_dtk()
+    assert host is not None
+    assert host["root"] == str(dtk_dir)
+    assert host["major"] == "26"
+    assert host["toolkit"] == "dtk26"
+
+    dirs = dtk_runtime.dtk_library_directories(host)
+    assert (dtk_dir / "lib").resolve() in dirs
+    assert (hyhal_dir / "lib").resolve() in dirs
+    assert (hyhal_dir / "lib64").resolve() in dirs

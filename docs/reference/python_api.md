@@ -638,6 +638,73 @@ can retain up to the requested number of entries and bytes. Active tables
 required by an evaluation are kept alive independently of these retention
 budgets. The caches are released with their owning evaluator or calculator.
 
+(distributed-ase-api)=
+## DistributedSymmetrix (experimental, single-node HIP)
+
+See {ref}`ase-multi-gpu` for a downloadable MD script and two- and four-GPU launches.
+
+`DistributedSymmetrix(model_file, *, devices, domain_grid=None, neighbor_skin=0.5,
+overlap=True, timeout=300.0)`
+evaluates one structure with persistent local
+workers and RCCL. It requires a rebuilt HIP extension and a staged, field-free,
+two-interaction FP32 MACE model.
+
+Request one Slurm task with all DCUs visible (for example,
+`--nodes=1 --ntasks=1 --gres=dcu:4` at sites using the DCU resource name).
+Run the following script with Python. No MPI launcher or LAMMPS is required.
+
+```python
+from ase import units
+from ase.io import read
+from ase.md.verlet import VelocityVerlet
+from symmetrix import DistributedSymmetrix
+
+
+def main():
+    atoms = read("structure.extxyz")
+    with DistributedSymmetrix(
+        "omat-medium.json", devices=[0, 1, 2, 3], domain_grid=(2, 2, 1)
+    ) as calculator:
+        atoms.calc = calculator
+        VelocityVerlet(atoms, timestep=1.0 * units.fs).run(100)
+
+
+if __name__ == "__main__":
+    main()
+```
+
+Use a guarded script because workers start via Python spawn. Keep imports that
+initialize native devices inside the guard. Device indices select entries in
+the inherited HIP visibility list. Each worker must resolve to a distinct PCI
+device. Use the context manager to stop the workers and release shared memory.
+The timeout in seconds applies to each group of worker replies. A worker
+failure closes the calculator. Use a new calculator to retry.
+
+ASE owns the atoms and dynamics. Each DCU builds Kokkos neighbors for its
+own receivers, keeps edges and image shifts on device and stores one ghost
+feature row per remote atom. Workers exchange features and adjoints through
+RCCL. Shared memory holds atom data. An explicit
+`SYMMETRIX_NEIGHBOR_BACKEND=host` request raises an error.
+
+Periodic, partially periodic and isolated structures use the same device
+planner. Supply independent lattice vectors for periodic directions. For
+each open direction the search adds a vacuum gap larger than the neighbor
+cutoff. This temporary box leaves the ASE cell and positions unchanged.
+Stress requires a nonzero volume in the original cell.
+
+Four devices default to a 2 × 2 × 1 grid. Other counts default to slabs
+along the first axis. The grid product must equal the device count.
+`calculator.domain_edges` reports edge counts in worker order.
+RCCL transfers can overlap interior work from the first graph when a
+domain has both interior and boundary rows. Set `overlap=False` to
+serialize exchanges.
+
+Workers update geometry on device between neighbor builds. A move of half
+the skin (Å) in Cartesian coordinates or a change in cell, periodicity or
+species triggers a rebuild. A zero skin forces a rebuild on each evaluation.
+`calculator.rebuilds` counts completed graph preparations. The calculator
+supplies energy, free energy, atomic energies, forces and stress.
+
 ## Alchemical Message Mixing
 
 Pass one reference-element mapping to apply a shared composition to every atom

@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace symmetrix::execution {
@@ -21,6 +22,16 @@ struct HiprtcCompilation {
     int major = 0;
     int minor = 0;
 };
+
+struct HsacoSpillMetrics {
+    std::uint64_t max_vgpr_spill_count = 0;
+    std::uint64_t max_private_segment_bytes = 0;
+};
+
+HsacoSpillMetrics hsaco_register_spill_metrics(
+    const std::vector<std::uint8_t>& code);
+
+std::pair<std::string, bool> relax_hip_launch_bounds(std::string_view source);
 
 HiprtcInformation hiprtc_information();
 

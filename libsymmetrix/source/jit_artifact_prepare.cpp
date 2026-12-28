@@ -574,6 +574,16 @@ HiprtcIdentity hiprtc_prepare_identity(
     }
     identity.options = {
         "--std=c++20", "-O3", "--gpu-architecture=" + identity.architecture};
+#if defined(SYMMETRIX_DTK_HIP)
+    identity.options.push_back("-DSYMMETRIX_DTK_HIP=1");
+#else
+    if (symmetrix::execution::hip_isa_is_hygon_dcu(identity.architecture))
+        identity.options.push_back("-DSYMMETRIX_DTK_HIP=1");
+#endif
+    if (symmetrix::execution::hip_isa_lacks_native_fp64(identity.architecture)) {
+        identity.options.push_back("-fsoftfloat-f64");
+        identity.options.push_back("-DSYMMETRIX_HIP_SOFTFLOAT_F64=1");
+    }
     identity.options.insert(
         identity.options.end(), hiprtc_options.begin(), hiprtc_options.end());
     identity.compiler = {

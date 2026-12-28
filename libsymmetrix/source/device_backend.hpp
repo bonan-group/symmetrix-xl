@@ -8,6 +8,8 @@
 
 #include <Kokkos_Core.hpp>
 
+#include "hip_target_capabilities.hpp"
+
 namespace symmetrix::execution {
 
 template <typename ExecutionSpace>

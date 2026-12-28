@@ -57,7 +57,9 @@ def _render_module_packet_header(prefix: str, version: int, compiler: str) -> st
     return f"""// Self-contained {compiler} packet ABI.
 namespace std {{
 using int32_t = int;
-#if defined(__INT64_TYPE__)
+#if defined(__HIPCC_RTC__) && (defined(SYMMETRIX_DTK_HIP) || defined(__gfx928__) || defined(__gfx936__))
+// DTK already defines std::int64_t as long long.
+#elif defined(__INT64_TYPE__)
 using int64_t = __INT64_TYPE__;
 #else
 using int64_t = long long;

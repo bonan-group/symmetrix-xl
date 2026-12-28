@@ -1294,13 +1294,69 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::coeff(int narg, char **arg)
   }
   if (dispersion_d3 && mace->has_field_coupling)
     error->all(FLERR, "pair_style symmetrix/mace/kk dispersion d3 is not supported with MACEField models");
+  mh1_halo_.invalidate();
+  mh1_collective_.reset();
   if (mode == "mpi_message_passing") {
     if (mace->single_layer_readout || tile_mode == "tile-v4") {
       comm_forward = 0;
       comm_reverse = 0;
     } else {
-      comm_forward = checked_comm_value_count(1, "per-atom");
-      comm_reverse = comm_forward;
+      const char* transport_env = std::getenv("SYMMETRIX_MPI_TRANSPORT");
+      const bool force_legacy_lammps_comm =
+        transport_env && std::string_view(transport_env) == "lammps-comm";
+      // Default ON on HIP (RCCL P2P / FP32 direct halo); opt-in on CUDA and CPU
+      // via SYMMETRIX_FOUNDATION_DIRECT_HALO=1 so existing CUDA/CPU MPI paths
+      // remain unchanged by default.
+      const char* direct_halo_env = std::getenv("SYMMETRIX_FOUNDATION_DIRECT_HALO");
+#ifdef KOKKOS_ENABLE_HIP
+      const bool direct_halo_enabled =
+        !force_legacy_lammps_comm
+        && (!direct_halo_env || std::string_view(direct_halo_env) != "0");
+#else
+      const bool direct_halo_enabled =
+        !force_legacy_lammps_comm
+        && direct_halo_env && std::string_view(direct_halo_env) == "1";
+#endif
+      const bool want_direct_halo =
+        direct_halo_enabled
+        && std::is_same_v<DeviceType, Kokkos::DefaultExecutionSpace>
+        && std::is_same_v<Precision, float>
+        && comm->nprocs > 1
+        && uses_prepared_execution(mace->streamed_edges)
+        && mace->direct_foundation_pipeline_requested()
+        && !use_tiled_execution
+        && !mace->has_field_coupling;
+      if (want_direct_halo) {
+#ifndef MPI_STUBS
+        try {
+          auto transport = std::make_shared<PolarMeshMPI<Precision>>(
+            world, lmp->kokkos && lmp->kokkos->gpu_aware_flag);
+          if (comm->me == 0)
+            utils::logmesg(lmp, "Foundation H1 halo transport {} ({})\n",
+                           transport->transport_name(), transport->transport_reason());
+#ifdef KOKKOS_ENABLE_HIP
+          const char *setting = std::getenv("SYMMETRIX_HIP_H1_OVERLAP");
+          const std::string_view overlap = setting ? setting : "0";
+          if (overlap != "0" && std::string_view(transport->transport_name()) != "nccl")
+            throw std::invalid_argument("HIP H1 overlap requires direct RCCL");
+          mh1_halo_.configure_overlap(overlap);
+          mace->foundation_partition_halo = overlap != "0";
+          if (comm->me == 0 && mace->foundation_partition_halo)
+            utils::logmesg(lmp, "Foundation HIP H1 overlap {}\n",setting);
+#endif
+          mh1_collective_ = std::move(transport);
+        } catch (const std::exception &exception) {
+          error->one(FLERR, "Foundation MPI transport initialization failed: {}", exception.what());
+        }
+#endif
+      }
+      if (mh1_collective_) {
+        comm_forward = 0;
+        comm_reverse = 0;
+      } else {
+        comm_forward = checked_comm_value_count(1, "per-atom");
+        comm_reverse = comm_forward;
+      }
     }
   } else {
     comm_forward = 0;
@@ -2153,15 +2209,14 @@ int PairSymmetrixMACEKokkos<DeviceType, Precision>::pack_reverse_comm(int n, int
   const auto num_values = static_cast<std::size_t>(value_count);
   ensure_legacy_comm_capacity(0, num_values);
   if (staged_distributed_h1_exchange()) {
-    // The ghosts' adjoint rows live in the native slab; the owner adds the
-    // received rows back into its own rows in the reverse unpack.
-    const auto rows = Kokkos::create_mirror_view_and_copy(
-      Kokkos::HostSpace(), mace->foundation_pipeline_node_to_row);
-    const auto stride = static_cast<std::size_t>(mace->num_LM)
-      *static_cast<std::size_t>(mace->num_channels);
-    for (std::size_t ii=0; ii<static_cast<std::size_t>(n); ++ii)
-      mace->pack_foundation_h1_adj(
-        rows(first+static_cast<int>(ii)), buf + ii*stride);
+    // Batched device pack of ghost adjoint rows into one contiguous D2H transfer.
+    using unmanaged_host_packet = Kokkos::View<
+        double*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+    const unmanaged_host_packet host_packet(buf, num_values);
+    const auto device_packet = Kokkos::subview(
+        legacy_comm_packet, std::pair<std::size_t,std::size_t>{0, num_values});
+    mace->pack_foundation_h1_adj_range(first, n, device_packet);
+    Kokkos::deep_copy(host_packet, device_packet);
     execution_mpi_staged_packet_d2h_bytes += num_values * sizeof(double);
     return value_count;
   }
@@ -2198,16 +2253,22 @@ int PairSymmetrixMACEKokkos<DeviceType, Precision>::pack_reverse_comm_kokkos(
     static_cast<std::size_t>(n), "reverse-pack");
   const auto num_values = static_cast<std::size_t>(value_count);
   if (staged_distributed_h1_exchange()) {
-    const auto rows = Kokkos::create_mirror_view_and_copy(
-      Kokkos::HostSpace(), mace->foundation_pipeline_node_to_row);
-    auto host_buf = Kokkos::create_mirror_view(d_buf);
-    const auto stride = static_cast<std::size_t>(mace->num_LM)
-      *static_cast<std::size_t>(mace->num_channels);
-    for (std::size_t ii=0; ii<static_cast<std::size_t>(n); ++ii)
-      mace->pack_foundation_h1_adj(
-        rows(first+static_cast<int>(ii)), host_buf.data() + ii*stride);
-    Kokkos::deep_copy(d_buf, host_buf);
-    execution_mpi_staged_packet_d2h_bytes += num_values * sizeof(double);
+    if constexpr (std::is_same_v<
+            typename DeviceType::memory_space,
+            typename Kokkos::DefaultExecutionSpace::memory_space>) {
+      const auto device_packet = Kokkos::subview(
+          d_buf, std::pair<std::size_t,std::size_t>{0, num_values});
+      mace->pack_foundation_h1_adj_range(first, n, device_packet);
+    } else {
+      ensure_legacy_comm_capacity(0, num_values);
+      const auto device_packet = Kokkos::subview(
+          legacy_comm_packet, std::pair<std::size_t,std::size_t>{0, num_values});
+      const auto dst_packet = Kokkos::subview(
+          d_buf, std::pair<std::size_t,std::size_t>{0, num_values});
+      mace->pack_foundation_h1_adj_range(first, n, device_packet);
+      Kokkos::deep_copy(dst_packet, device_packet);
+      execution_mpi_staged_packet_d2h_bytes += num_values * sizeof(double);
+    }
     return value_count;
   }
   const auto source = H1_adj.data()
@@ -2247,15 +2308,21 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::unpack_reverse_comm(int n, 
   const auto num_values = static_cast<std::size_t>(value_count);
   ensure_legacy_comm_capacity(num_indices, num_values);
   if (staged_distributed_h1_exchange()) {
-    // Every ghost row that reached this owner is added into the native
-    // adjoint slab row of the owned local atom; the slab itself is never
-    // rewritten from the pair's legacy buffer.
-    const auto rows = Kokkos::create_mirror_view_and_copy(
-      Kokkos::HostSpace(), mace->foundation_pipeline_node_to_row);
-    const auto stride = static_cast<std::size_t>(mace->num_LM)
-      *static_cast<std::size_t>(mace->num_channels);
-    for (std::size_t ii=0; ii<num_indices; ++ii)
-      mace->add_foundation_h1_adj(rows(list[ii]), buf + ii*stride);
+    // Batched H2D transfer + device-side atomic accumulation into H1 adjoint slab.
+    using unmanaged_host_indices = Kokkos::View<
+        const int*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+    using unmanaged_host_packet = Kokkos::View<
+        const double*, Kokkos::HostSpace, Kokkos::MemoryTraits<Kokkos::Unmanaged>>;
+    const unmanaged_host_indices host_indices(list, num_indices);
+    const unmanaged_host_packet host_packet(buf, num_values);
+    const auto device_indices = Kokkos::subview(
+        legacy_comm_indices, std::pair<std::size_t,std::size_t>{0, num_indices});
+    const auto device_packet = Kokkos::subview(
+        legacy_comm_packet, std::pair<std::size_t,std::size_t>{0, num_values});
+    Kokkos::deep_copy(device_indices, host_indices);
+    Kokkos::deep_copy(device_packet, host_packet);
+    mace->add_foundation_h1_adj_indexed(n, device_indices, device_packet);
+    execution_mpi_staged_index_h2d_bytes += num_indices * sizeof(int);
     execution_mpi_staged_packet_h2d_bytes += num_values * sizeof(double);
     return;
   }
@@ -2302,19 +2369,31 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::unpack_reverse_comm_kokkos(
   const auto num_values = static_cast<std::size_t>(
     checked_comm_value_count(static_cast<std::size_t>(n), "reverse-unpack"));
   if (staged_distributed_h1_exchange()) {
-    const auto h_sendlist = Kokkos::create_mirror_view_and_copy(
-      Kokkos::HostSpace(), d_sendlist);
-    const auto h_buf = Kokkos::create_mirror_view_and_copy(
-      Kokkos::HostSpace(), d_buf);
-    const auto rows = Kokkos::create_mirror_view_and_copy(
-      Kokkos::HostSpace(), mace->foundation_pipeline_node_to_row);
-    const auto stride = static_cast<std::size_t>(mace->num_LM)
-      *static_cast<std::size_t>(mace->num_channels);
-    for (std::size_t ii=0; ii<static_cast<std::size_t>(n); ++ii)
-      mace->add_foundation_h1_adj(
-        rows(h_sendlist(ii)), h_buf.data() + ii*stride);
-    execution_mpi_staged_packet_h2d_bytes +=
-      static_cast<std::size_t>(n) * stride * sizeof(double);
+    const auto num_indices = static_cast<std::size_t>(n);
+    if constexpr (std::is_same_v<
+            typename DeviceType::memory_space,
+            typename Kokkos::DefaultExecutionSpace::memory_space>) {
+      const auto device_indices = Kokkos::subview(
+          d_sendlist, std::pair<std::size_t,std::size_t>{0, num_indices});
+      const auto device_packet = Kokkos::subview(
+          d_buf, std::pair<std::size_t,std::size_t>{0, num_values});
+      mace->add_foundation_h1_adj_indexed(n, device_indices, device_packet);
+    } else {
+      ensure_legacy_comm_capacity(num_indices, num_values);
+      const auto src_indices = Kokkos::subview(
+          d_sendlist, std::pair<std::size_t,std::size_t>{0, num_indices});
+      const auto src_packet = Kokkos::subview(
+          d_buf, std::pair<std::size_t,std::size_t>{0, num_values});
+      const auto device_indices = Kokkos::subview(
+          legacy_comm_indices, std::pair<std::size_t,std::size_t>{0, num_indices});
+      const auto device_packet = Kokkos::subview(
+          legacy_comm_packet, std::pair<std::size_t,std::size_t>{0, num_values});
+      Kokkos::deep_copy(device_indices, src_indices);
+      Kokkos::deep_copy(device_packet, src_packet);
+      mace->add_foundation_h1_adj_indexed(n, device_indices, device_packet);
+      execution_mpi_staged_index_h2d_bytes += num_indices * sizeof(int);
+      execution_mpi_staged_packet_h2d_bytes += num_values * sizeof(double);
+    }
     return;
   }
   const int channels = mace->num_channels;
@@ -2355,6 +2434,15 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::compute_no_domain_decomposi
   // must drive it (the untiled entries refuse that graph by name).
   const bool staged_tiled_execution =
     use_tiled_execution && foundation_pipeline;
+  const bool direct_foundation_halo =
+    std::is_same_v<DeviceType, Kokkos::DefaultExecutionSpace>
+    && std::is_same_v<Precision, float>
+    && stable_execution
+    && foundation_pipeline
+    && !staged_tiled_execution
+    && !mace->single_layer_readout
+    && !mace->has_field_coupling
+    && mh1_collective_ != nullptr;
   if (staged_tiled_execution && !stable_execution)
     error->all(
       FLERR,
@@ -2909,6 +2997,15 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::compute_mpi_message_passing
   // on every rank, a rank that owns no row included.
   const bool staged_tiled_execution =
     use_tiled_execution && foundation_pipeline;
+  const bool direct_foundation_halo =
+    std::is_same_v<DeviceType, Kokkos::DefaultExecutionSpace>
+    && std::is_same_v<Precision, float>
+    && stable_execution
+    && foundation_pipeline
+    && !staged_tiled_execution
+    && !mace->single_layer_readout
+    && !mace->has_field_coupling
+    && mh1_collective_ != nullptr;
 
   // node_indices, node_types, and num_neigh
   const double r_cut = mace->r_cut;
@@ -2962,7 +3059,26 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::compute_mpi_message_passing
     rebuild_topology = rebuild_topology
       || feature_fingerprint != execution_topology_fingerprint;
   }
-  if (!mace->single_layer_readout
+  if (direct_foundation_halo) {
+    int local_rebuild = (rebuild_topology || !mh1_halo_.source_index().data()) ? 1 : 0;
+    int any_rebuild = 0;
+    MPI_Allreduce(&local_rebuild, &any_rebuild, 1, MPI_INT, MPI_MAX, world);
+    rebuild_topology = any_rebuild != 0;
+  }
+  int active_feature_nodes = num_feature_nodes;
+  if (direct_foundation_halo) {
+    const bool first_graph = !mh1_halo_.source_index().data();
+    try {
+      active_feature_nodes = mh1_halo_.prepare(
+        comm, world, *mh1_collective_, num_nodes, atom->nghost, rebuild_topology);
+    } catch (const std::exception& exception) {
+      error->one(FLERR, "Foundation H1 halo preparation failed: {}", exception.what());
+    }
+    if (first_graph && comm->me == 0)
+      utils::logmesg(lmp, "Foundation H1 graph receivers {} features {} ghosts {}\n",
+                     num_nodes, active_feature_nodes, atom->nghost);
+  }
+  if (!mace->single_layer_readout && !direct_foundation_halo
       && (execution_graph_generation == 0 || neighbor->ago == 0)) {
     int max_ghost_atoms = 0;
     const int local_ghost_atoms = atom->nghost;
@@ -2976,23 +3092,42 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::compute_mpi_message_passing
   }
   if (node_indices.size() < num_nodes) Kokkos::realloc(node_indices, num_nodes);
   if (node_types.size() < num_nodes) Kokkos::realloc(node_types, num_nodes);
-  if (feature_types.size() < num_feature_nodes)
-    Kokkos::realloc(feature_types, num_feature_nodes);
+  if (feature_types.size() < active_feature_nodes)
+    Kokkos::realloc(feature_types, active_feature_nodes);
   if (num_neigh.size() < num_nodes) Kokkos::realloc(num_neigh, num_nodes);
   auto node_indices = Kokkos::subview(this->node_indices, Kokkos::make_pair(0,num_nodes));
   auto node_types = Kokkos::subview(this->node_types, Kokkos::make_pair(0,num_nodes));
   auto feature_types = Kokkos::subview(
-    this->feature_types, Kokkos::make_pair(0,num_feature_nodes));
+    this->feature_types, Kokkos::make_pair(0,active_feature_nodes));
   auto num_neigh = Kokkos::subview(this->num_neigh, Kokkos::make_pair(0,num_nodes));
   auto mace_types = this->mace_types;
   std::uint64_t num_edges_wide = static_cast<std::uint64_t>(execution_num_edges);
   if (rebuild_topology) {
-    Kokkos::parallel_for(
-      "PairSymmetrixMACEKokkos::set_mpi_feature_types",
-      num_feature_nodes,
-      KOKKOS_LAMBDA (const int i) {
-        feature_types(i) = mace_types(type(i)-1);
-      });
+    if constexpr (std::is_same_v<DeviceType, Kokkos::DefaultExecutionSpace>) {
+      if (direct_foundation_halo) {
+        const auto representative = mh1_halo_.representative();
+        Kokkos::parallel_for(
+          "PairSymmetrixMACEKokkos::set_mpi_compact_feature_types",
+          active_feature_nodes,
+          KOKKOS_LAMBDA (const int k) {
+            feature_types(k) = mace_types(type(representative(k))-1);
+          });
+      } else {
+        Kokkos::parallel_for(
+          "PairSymmetrixMACEKokkos::set_mpi_feature_types",
+          num_feature_nodes,
+          KOKKOS_LAMBDA (const int i) {
+            feature_types(i) = mace_types(type(i)-1);
+          });
+      }
+    } else {
+      Kokkos::parallel_for(
+        "PairSymmetrixMACEKokkos::set_mpi_feature_types",
+        num_feature_nodes,
+        KOKKOS_LAMBDA (const int i) {
+          feature_types(i) = mace_types(type(i)-1);
+        });
+    }
     Kokkos::deep_copy(num_neigh, 0);
     Kokkos::parallel_for("PairSymmetrixMACEKokkos::set_mpi_node_views",
       Kokkos::TeamPolicy<>(num_nodes, Kokkos::AUTO),
@@ -3046,29 +3181,72 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::compute_mpi_message_passing
   if (neigh_types.size() < num_edges) Kokkos::realloc(neigh_types, num_edges);
   auto neigh_indices = Kokkos::subview(this->neigh_indices, Kokkos::make_pair(0,num_edges));
   auto neigh_types = Kokkos::subview(this->neigh_types, Kokkos::make_pair(0,num_edges));
-  if (rebuild_topology)
-    Kokkos::parallel_for(
-      "PairSymmetrixMACEKokkos::set_mpi_edge_topology",
-      num_nodes,
-      KOKKOS_LAMBDA (const int ii) {
-        const int i = d_ilist(ii);
-        int ij = first_neigh(ii);
-        for (int jj=0; jj<d_numneigh(i); ++jj) {
-          const int j = (d_neighbors(i,jj) & NEIGHMASK);
-          bool include_edge = stable_execution;
-          if (!stable_execution) {
-            const double dx = x(j,0) - x(i,0);
-            const double dy = x(j,1) - x(i,1);
-            const double dz = x(j,2) - x(i,2);
-            include_edge = dx*dx + dy*dy + dz*dz < r_cut_squared;
+  if (rebuild_topology) {
+    if constexpr (std::is_same_v<DeviceType, Kokkos::DefaultExecutionSpace>) {
+      if (direct_foundation_halo) {
+        const auto source_index = mh1_halo_.source_index();
+        Kokkos::parallel_for(
+          "PairSymmetrixMACEKokkos::set_mpi_compact_edge_topology",
+          num_nodes,
+          KOKKOS_LAMBDA (const int ii) {
+            const int i = d_ilist(ii);
+            int ij = first_neigh(ii);
+            for (int jj=0; jj<d_numneigh(i); ++jj) {
+              const int j = (d_neighbors(i,jj) & NEIGHMASK);
+              neigh_indices(ij) = source_index(j);
+              neigh_types(ij) = mace_types(type(j)-1);
+              ij += 1;
+            }
+          });
+      } else {
+        Kokkos::parallel_for(
+          "PairSymmetrixMACEKokkos::set_mpi_edge_topology",
+          num_nodes,
+          KOKKOS_LAMBDA (const int ii) {
+            const int i = d_ilist(ii);
+            int ij = first_neigh(ii);
+            for (int jj=0; jj<d_numneigh(i); ++jj) {
+              const int j = (d_neighbors(i,jj) & NEIGHMASK);
+              bool include_edge = stable_execution;
+              if (!stable_execution) {
+                const double dx = x(j,0) - x(i,0);
+                const double dy = x(j,1) - x(i,1);
+                const double dz = x(j,2) - x(i,2);
+                include_edge = dx*dx + dy*dy + dz*dz < r_cut_squared;
+              }
+              if (include_edge) {
+                neigh_indices(ij) = j;
+                neigh_types(ij) = mace_types(type(j)-1);
+                ij += 1;
+              }
+            }
+          });
+      }
+    } else {
+      Kokkos::parallel_for(
+        "PairSymmetrixMACEKokkos::set_mpi_edge_topology",
+        num_nodes,
+        KOKKOS_LAMBDA (const int ii) {
+          const int i = d_ilist(ii);
+          int ij = first_neigh(ii);
+          for (int jj=0; jj<d_numneigh(i); ++jj) {
+            const int j = (d_neighbors(i,jj) & NEIGHMASK);
+            bool include_edge = stable_execution;
+            if (!stable_execution) {
+              const double dx = x(j,0) - x(i,0);
+              const double dy = x(j,1) - x(i,1);
+              const double dz = x(j,2) - x(i,2);
+              include_edge = dx*dx + dy*dy + dz*dz < r_cut_squared;
+            }
+            if (include_edge) {
+              neigh_indices(ij) = j;
+              neigh_types(ij) = mace_types(type(j)-1);
+              ij += 1;
+            }
           }
-          if (include_edge) {
-            neigh_indices(ij) = j;
-            neigh_types(ij) = mace_types(type(j)-1);
-            ij += 1;
-          }
-        }
-      });
+        });
+    }
+  }
 
   if (stable_execution) {
     if (rebuild_topology) {
@@ -3078,7 +3256,7 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::compute_mpi_message_passing
         // and the native reason instead of letting the exception escape.
         try {
           execution_graph_generation = mace->prepare_factorized_graph_device(
-            num_nodes, num_feature_nodes,
+            num_nodes, active_feature_nodes,
             node_indices, node_types, feature_types,
             num_neigh, neigh_indices, neigh_types);
         } catch (const std::exception& exception) {
@@ -3089,7 +3267,7 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::compute_mpi_message_passing
         }
       } else
         execution_graph_generation = mace->prepare_factorized_graph_device(
-          num_nodes, num_feature_nodes,
+          num_nodes, active_feature_nodes,
           node_indices, node_types, feature_types,
           num_neigh, neigh_indices, neigh_types);
       execution_num_nodes = num_nodes;
@@ -3262,7 +3440,7 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::compute_mpi_message_passing
       execution_geometry_only_update_count += 1.0;
 
     const bool single_layer = mace->single_layer_readout;
-    if (!single_layer) {
+    if (!single_layer && !direct_foundation_halo) {
       if (dual_layer_tiled) {
         H1 = mace->H1;
       } else {
@@ -3351,6 +3529,85 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::compute_mpi_message_passing
       }
     }
     if (!single_layer) {
+      if (direct_foundation_halo) {
+        if constexpr (std::is_same_v<Precision, float>
+            && std::is_same_v<DeviceType, Kokkos::DefaultExecutionSpace>) {
+          const bool timed = execution_timing_enabled != 0.0;
+#ifdef KOKKOS_ENABLE_HIP
+          // Synchronized SxH1Comm diagnostics need isolated exchange times.
+          // Unsplit ranks still participate in both transfers, in order.
+          const int interior = mace->foundation_interior_rows;
+          const bool split = mace->foundation_partition_halo && !timed
+            && interior > 0 && interior < num_nodes;
+          if (mace->foundation_partition_halo && rebuild_topology && comm->me == 0)
+            utils::logmesg(lmp, "Foundation R1 interior {} boundary {} split {}\n",
+                           interior,num_nodes-interior,split ? 1 : 0);
+          if (split) {
+            mace->foundation_halo_exchange = [this](
+                bool reverse, const std::function<void()>& launch_interior) {
+              mh1_halo_.exchange_foundation_h1(*mh1_collective_,
+                mace->factorized_execution_space, *mace, reverse, launch_interior);
+            };
+            try {
+              mace->continue_foundation_distributed_evaluation_in_place();
+              mace->foundation_halo_exchange = {};
+            } catch (const std::exception& exception) {
+              mace->foundation_halo_exchange = {};
+              error->one(FLERR,"Foundation R1 overlap failed: {}",exception.what());
+            }
+            execution_mpi_hidden_state_forward_calls += 1.0;
+          } else
+#endif
+          {
+            if (timed)
+              mace->factorized_execution_space.fence(
+                "Foundation before forward H1 halo");
+            const double forward_start = timed ? platform::walltime() : 0.0;
+            mh1_halo_.exchange_foundation_h1(
+              *mh1_collective_, mace->factorized_execution_space, *mace, false);
+            if (timed) {
+              mace->factorized_execution_space.fence(
+                "Foundation after forward H1 halo");
+              const double forward_seconds = platform::walltime() - forward_start;
+              execution_mpi_hidden_state_forward_seconds += forward_seconds;
+              execution_mpi_hidden_state_seconds += forward_seconds;
+            }
+            execution_mpi_hidden_state_forward_calls += 1.0;
+            try {
+              mace->continue_foundation_distributed_evaluation_in_place();
+            } catch (const std::exception& exception) {
+              error->one(
+                FLERR,
+                "pair_style symmetrix/mace/kk staged distributed evaluation "
+                "failed: {}",
+                exception.what());
+            }
+            if (timed)
+              mace->factorized_execution_space.fence(
+                "Foundation before reverse H1 halo");
+            const double reverse_start = timed ? platform::walltime() : 0.0;
+            mh1_halo_.exchange_foundation_h1(
+              *mh1_collective_, mace->factorized_execution_space, *mace, true);
+            if (timed) {
+              mace->factorized_execution_space.fence(
+                "Foundation after reverse H1 halo");
+              const double reverse_seconds = platform::walltime() - reverse_start;
+              execution_mpi_hidden_state_reverse_seconds += reverse_seconds;
+              execution_mpi_hidden_state_seconds += reverse_seconds;
+            }
+          }
+          execution_mpi_hidden_state_reverse_calls += 1.0;
+          try {
+            mace->finish_foundation_distributed_evaluation();
+          } catch (const std::exception& exception) {
+            error->one(
+              FLERR,
+              "pair_style symmetrix/mace/kk staged distributed finish failed: "
+              "{}",
+              exception.what());
+          }
+        }
+      } else {
       if (!dual_layer_tiled) {
         if (!foundation_pipeline) {
           Kokkos::deep_copy(H1, Precision(0));
@@ -3366,27 +3623,9 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::compute_mpi_message_passing
               communicated_H1(node_indices(ii),LM,k) = mace_H1(ii,LM,k);
             });
         } else {
-          // Seed the pair's communicated buffer with every owned row from the
-          // native slab. Forward communication then propagates those rows
-          // through the ghost-of-ghost swaps exactly as the whole-module
-          // caller does, and `continue` reads the received ghost local rows
-          // back by local feature id.
-          const auto rows = Kokkos::create_mirror_view_and_copy(
-            Kokkos::HostSpace(), mace->foundation_pipeline_node_to_row);
-          auto host_H1 = Kokkos::create_mirror_view(H1);
-          Kokkos::deep_copy(host_H1, Precision(0));
-          const auto row_stride = static_cast<std::size_t>(mace->num_LM)
-            *static_cast<std::size_t>(mace->num_channels);
-          std::vector<double> row(row_stride);
-          for (int ii=0; ii<num_nodes; ++ii) {
-            mace->pack_foundation_h1(rows(ii), row.data());
-            for (int LM=0; LM<mace->num_LM; ++LM)
-              for (int k=0; k<mace->num_channels; ++k)
-                host_H1(ii,LM,k) = static_cast<Precision>(
-                  row[static_cast<std::size_t>(LM)*mace->num_channels
-                    + static_cast<std::size_t>(k)]);
-          }
-          Kokkos::deep_copy(H1, host_H1);
+          // Batched device scatter of owned rows from the native angular slab
+          // into the communicated H1 buffer (zero host staging).
+          mace->scatter_foundation_h1_to_comm(num_nodes, H1);
         }
       }
       Kokkos::fence();
@@ -3466,6 +3705,7 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::compute_mpi_message_passing
         H1_adj = {};
         mace->finish_factorized_distributed_evaluation();
       }
+      }
     }
   }
 
@@ -3509,14 +3749,38 @@ void PairSymmetrixMACEKokkos<DeviceType, Precision>::compute_mpi_message_passing
     // the local atom of the same index: an owned row holds the full force, a
     // ghost row holds the source terms of the edges it feeds, and LAMMPS's own
     // force reverse communication returns the ghost rows to their owners.
-    if (!empty_single_layer_rank)
-      Kokkos::parallel_for(
-        "Extract Foundation Pipeline Forces", num_feature_nodes,
-        KOKKOS_LAMBDA (const int i) {
-          Kokkos::atomic_add(&f(i,0), reduced_forces(3*i));
-          Kokkos::atomic_add(&f(i,1), reduced_forces(3*i+1));
-          Kokkos::atomic_add(&f(i,2), reduced_forces(3*i+2));
-        });
+    if (!empty_single_layer_rank) {
+      if constexpr (std::is_same_v<DeviceType, Kokkos::DefaultExecutionSpace>) {
+        if (direct_foundation_halo) {
+          const auto representative = mh1_halo_.representative();
+          const int force_nodes = static_cast<int>(representative.extent(0));
+          Kokkos::parallel_for(
+            "Extract Foundation Pipeline Forces (direct halo)", force_nodes,
+            KOKKOS_LAMBDA (const int k) {
+              const int lam_idx = representative(k);
+              f(lam_idx,0) += reduced_forces(3*k);
+              f(lam_idx,1) += reduced_forces(3*k+1);
+              f(lam_idx,2) += reduced_forces(3*k+2);
+            });
+        } else {
+          Kokkos::parallel_for(
+            "Extract Foundation Pipeline Forces", num_feature_nodes,
+            KOKKOS_LAMBDA (const int i) {
+              f(i,0) += reduced_forces(3*i);
+              f(i,1) += reduced_forces(3*i+1);
+              f(i,2) += reduced_forces(3*i+2);
+            });
+        }
+      } else {
+        Kokkos::parallel_for(
+          "Extract Foundation Pipeline Forces", num_feature_nodes,
+          KOKKOS_LAMBDA (const int i) {
+            f(i,0) += reduced_forces(3*i);
+            f(i,1) += reduced_forces(3*i+1);
+            f(i,2) += reduced_forces(3*i+2);
+          });
+      }
+    }
   } else if (fixed_workspace_tiled) {
     const auto reduced_forces = mace->atom_forces;
     Kokkos::parallel_for(

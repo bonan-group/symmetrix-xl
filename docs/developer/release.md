@@ -58,6 +58,33 @@ and dispatch **from the matching tag** (`v<version>`).
    jobs use Trusted Publishing (OIDC); no tokens are stored in the repository.
 7. **Open the next section**: add `## X.Y.Z+1 - Unreleased` to the changelog.
 
+### Optional DCU wheels for GitHub Releases
+
+PR CI runs without DTK. Build and audit the wheels from the release tag on
+a DTK host using {doc}`dcu_wheels`. For RCCL parity, run
+`symmetrix/test/test_distributed_ase.py` with `SYMMETRIX_TEST_DCU_COUNT`
+set to the number of allocated devices.
+
+Once the matching GitHub Release exists, attach the Sugon frontend, three
+DCU add-ons and their checksums manually. From the tagged checkout on a
+connected host, use the same `STAGE` directory as the build guide.
+
+```bash
+set -eo pipefail
+tag=$(git describe --tags --exact-match HEAD)
+test "$(git rev-parse HEAD)" = "$(cat "$STAGE/COMMIT")"
+python tools/check_release_metadata.py --require-tag --ref-type tag --ref-name "$tag"
+cd "$STAGE/wheels"
+sha256sum -c SHA256SUMS
+suffix="${tag#v}-cp312-cp312-linux_x86_64.whl"
+wheels=(symmetrix_xl-"$suffix" symmetrix_xl_dtk26_gfx{906,928,936}-"$suffix")
+sha256sum "${wheels[@]}" > SHA256SUMS-dtk26-cp312
+gh release upload "$tag" --repo bonan-group/symmetrix-xl "${wheels[@]}" SHA256SUMS-dtk26-cp312
+```
+
+List the Python, glibc, compiler, OpenBLAS and DTK requirements in the
+release notes. The offline dependency wheels stay in the local kit.
+
 ### Self-hosted qualification runners
 
 Repo-level qualification runners are kept **disabled and stopped by default**

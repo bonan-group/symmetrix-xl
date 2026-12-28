@@ -116,6 +116,20 @@ def probe_devices(runner: CommandRunner) -> DeviceProbe:
                 except BuildError:
                     continue
 
+    # DTK's enumerator can list every architecture in the toolkit. rocminfo
+    # reports the actual GPU agents, including the device visible in a container.
+    if len(_unique(amd)) > 1:
+        rocminfo = runner.which("rocminfo")
+        if rocminfo:
+            result = runner.run((rocminfo,))
+            if result.returncode == 0:
+                visible = re.findall(
+                    r"^\s*Name:\s*(gfx[0-9a-f]+)\b", result.stdout, re.MULTILINE
+                )
+                if visible:
+                    amd = visible
+                    amd_command = rocminfo
+
     return DeviceProbe(
         _unique(nvidia),
         _unique(amd),
@@ -237,6 +251,61 @@ def _cuda_toolchain(
     )
 
 
+def _parse_dtk_release_tag(text: str) -> str:
+    """Normalize a Hygon DTK version string to its major version (e.g. '26')."""
+
+    cleaned = text.strip()
+    if not cleaned:
+        return ""
+    match = re.search(r"(?:^|[^0-9])(\d{2})[.]\d{2}(?:[^0-9]|$)", cleaned)
+    if match:
+        return match.group(1)
+    match = re.search(r"dtk[-_]?(\d{2})(?:\d{2})?(?:[^0-9]|$)", cleaned, re.IGNORECASE)
+    if match:
+        return match.group(1)
+    match = re.fullmatch(r"(\d{2})(?:\d{2})?", cleaned)
+    if match:
+        return match.group(1)
+    return ""
+
+
+def _detect_dtk_release(rocm_root: Path, dcc_output: str) -> str:
+    override = os.environ.get("SYMMETRIX_DTK_VERSION", "").strip()
+    if override:
+        tag = _parse_dtk_release_tag(override)
+        if not tag:
+            raise BuildError(
+                f"invalid SYMMETRIX_DTK_VERSION {override!r}; expected a DTK "
+                "major or release version (for example 26 or 26.04)"
+            )
+        return tag
+    for candidate in (
+        rocm_root / ".dtk_version",
+        rocm_root / ".info/version",
+        rocm_root / ".info/rocm_version",
+        rocm_root / "version",
+        rocm_root / "dtk_version",
+    ):
+        try:
+            if candidate.is_file():
+                tag = _parse_dtk_release_tag(candidate.read_text(errors="ignore"))
+                if tag:
+                    return tag
+        except OSError:
+            continue
+    for path_candidate in (rocm_root, rocm_root.resolve()):
+        tag = _parse_dtk_release_tag(path_candidate.name)
+        if tag:
+            return tag
+    tag = _parse_dtk_release_tag(dcc_output)
+    if tag:
+        return tag
+    raise BuildError(
+        f"cannot determine Hygon DTK major version at {rocm_root}; "
+        "set SYMMETRIX_DTK_VERSION (for example 26 or 26.04)"
+    )
+
+
 def _hip_toolchain(
     request: DetectionRequest,
     runner: CommandRunner,
@@ -250,14 +319,26 @@ def _hip_toolchain(
         runner,
         request.cxx or (str(rocm_root / "bin/hipcc") if rocm_root else ""),
         ("hipcc",),
-        ("/opt/rocm/bin/hipcc",),
+        ("/opt/rocm/bin/hipcc", "/opt/dtk/bin/hipcc"),
     )
     if not hipcc:
         raise BuildError(
-            "an AMD GPU is selected but hipcc was not found; pass --rocm-root"
+            "an AMD/DCU GPU is selected but hipcc was not found; pass --rocm-root"
         )
     output = _version_output(runner, hipcc)
     match = re.search(r"HIP version:\s*([0-9]+)[.]([0-9]+)", output)
+    toolkit_family = ""
+    toolkit_release = ""
+    if not match and "dcc version:" in output:
+        # DTK's hipcc resolves to llvm/bin/dcc. Its version is the compiler
+        # release, whereas hipconfig reports the HIP API version.
+        if rocm_root is None:
+            rocm_root = Path(hipcc).resolve().parents[2]
+        hipconfig = rocm_root / "bin/hipconfig"
+        version = _version_output(runner, str(hipconfig))
+        match = re.match(r"([0-9]+)[.]([0-9]+)", version)
+        toolkit_family = "dtk"
+        toolkit_release = _detect_dtk_release(rocm_root, output)
     if not match:
         raise BuildError(f"cannot determine HIP version from: {_first_line(output)}")
     major, minor = int(match.group(1)), int(match.group(2))
@@ -280,6 +361,8 @@ def _hip_toolchain(
         runtime_library_dirs=_runtime_library_directories(
             Path(hipcc).resolve().parent.parent, rocm_root
         ),
+        toolkit_family=toolkit_family,
+        toolkit_release=toolkit_release,
     )
 
 

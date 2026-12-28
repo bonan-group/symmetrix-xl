@@ -5,7 +5,7 @@ These pages cover installation, model conversion, common simulation workflows
 high-throughput geometry optimization via TorchSim and AtomBatch), dispersion
 corrections, backend selection, and troubleshooting.
 
-- **Setup**: {doc}`overview`, {doc}`getting_started`, {doc}`installation`, {doc}`backends`, {doc}`metal`
+- **Setup**: {doc}`overview`, {doc}`getting_started`, {doc}`installation`, {doc}`backends`, {doc}`dcu`, {doc}`metal`
 - **Common usage**: {doc}`ase_md`, {doc}`lammps_md`, {doc}`batch_md`, {doc}`batch_relaxation`, {doc}`batch_evaluation`
 - **Models & chemistry**: {doc}`models` (including {ref}`metatrain-export` and {ref}`model-committees`), {doc}`/mace_les`, {doc}`dispersion_corrections`
 - **Execution & integrations**: {doc}`execution`, {doc}`lammps`, {doc}`troubleshooting`, {doc}`source_guides`
@@ -18,6 +18,7 @@ overview
 getting_started
 installation
 backends
+dcu
 metal
 ```
 

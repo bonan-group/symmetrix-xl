@@ -105,6 +105,28 @@ double foundation_cutoff_admission_threshold(const double cutoff)
     return threshold;
 }
 
+float foundation_cutoff_admission_threshold_f32(const float cutoff)
+{
+    float threshold = cutoff * cutoff;
+    if (std::sqrt(threshold) >= cutoff) {
+        for (;;) {
+            const float lower = std::nextafterf(
+                threshold, -std::numeric_limits<float>::infinity());
+            if (!(lower > 0.0f) || std::sqrt(lower) < cutoff)
+                break;
+            threshold = lower;
+        }
+    } else {
+        for (;;) {
+            threshold = std::nextafterf(
+                threshold, std::numeric_limits<float>::infinity());
+            if (std::sqrt(threshold) >= cutoff)
+                break;
+        }
+    }
+    return threshold;
+}
+
 // The staged route is templated on Precision exactly as the whole-module
 // evaluator is. Every staged admission and loader reads this one policy
 // instead of carrying an FP32-only refusal; a scalar outside it is refused by
@@ -1201,9 +1223,8 @@ __device__ __forceinline__ double foundation_pipeline_forces_warp_sum(
     double value)
 {
 #if defined(KOKKOS_ENABLE_HIP)
-    constexpr unsigned long long mask = 0xffffffffffffffffull;
     for (int offset=16; offset>0; offset>>=1)
-        value += __shfl_xor_sync(mask, value, offset, 32);
+        value += __shfl_xor(value, offset, 32);
 #else
     constexpr unsigned mask = ~0u;
     for (int offset=16; offset>0; offset>>=1)
@@ -1219,8 +1240,8 @@ __device__ __forceinline__ double foundation_pipeline_forces_warp_sum(
 // force is scattered to its source atom with FP64 atomics while each lane
 // accumulates a double partial, and the full 32-lane group sum becomes one
 // receiver subtraction issued by lane 0. The row guard and density gate are
-// uniform within each group; HIP uses a 64-bit mask and an explicit 32-lane
-// shuffle width on its 64-lane wavefronts. Rows without edges contribute an
+// uniform within each group; HIP uses an explicit 32-lane shuffle width
+// on its 64-lane wavefronts. Rows without edges contribute an
 // exactly zero receiver correction.
 template <typename Precision>
 __global__ void foundation_pipeline_forces_kernel(
@@ -1327,6 +1348,296 @@ __global__ void foundation_pipeline_forces_kernel(
         atomicAdd(atom_forces+3*receiver+2, -fz);
     }
 }
+
+#if defined(KOKKOS_ENABLE_HIP)
+__device__ __forceinline__ float foundation_fast_f64_to_f32(const double d)
+{
+#if defined(SYMMETRIX_HIP_SOFTFLOAT_F64)
+    const unsigned long long u =
+        static_cast<unsigned long long>(__double_as_longlong(d));
+    const unsigned int sign = static_cast<unsigned int>(u >> 32) & 0x80000000u;
+    const unsigned int exp = static_cast<unsigned int>((u >> 52) & 0x7ffu);
+    const unsigned long long frac = u & 0x000fffffffffffffull;
+    unsigned int out;
+    if (exp == 0x7ffu) {
+        out = sign | 0x7f800000u
+            | (frac ? (0x00400000u | static_cast<unsigned int>(frac >> 29)) : 0u);
+    } else if (exp > 1150u) {
+        out = sign | 0x7f800000u;
+    } else if (exp >= 897u) {
+        const unsigned int f_exp = exp - 896u;
+        const unsigned int f_mant = static_cast<unsigned int>(frac >> 29);
+        const unsigned long long rem = frac & 0x1fffffffull;
+        constexpr unsigned long long half = 0x10000000ull;
+        unsigned int mag = (f_exp << 23) | f_mant;
+        if (rem > half || (rem == half && (f_mant & 1u)))
+            mag += 1u;
+        out = sign | mag;
+    } else if (exp >= 872u) {
+        const unsigned long long sig = (1ull << 52) | frac;
+        const unsigned int shift = 897u - exp + 29u;
+        unsigned int f_mant = static_cast<unsigned int>(sig >> shift);
+        const unsigned long long mask = (1ull << shift) - 1ull;
+        const unsigned long long rem = sig & mask;
+        const unsigned long long half = 1ull << (shift - 1u);
+        if (rem > half || (rem == half && (f_mant & 1u)))
+            f_mant += 1u;
+        out = sign | f_mant;
+    } else {
+        out = sign;
+    }
+    return __uint_as_float(out);
+#else
+    return static_cast<float>(d);
+#endif
+}
+
+__device__ __forceinline__ double foundation_fast_f32_to_f64(const float f)
+{
+#if defined(SYMMETRIX_HIP_SOFTFLOAT_F64)
+    const unsigned int u = __float_as_uint(f);
+    const unsigned long long sign =
+        static_cast<unsigned long long>(u >> 31) << 63;
+    const unsigned int exp = (u >> 23) & 0xffu;
+    const unsigned int frac = u & 0x7fffffu;
+    unsigned long long out;
+    if (exp == 0xffu) {
+        out = sign | (0x7ffull << 52)
+            | (frac ? ((1ull << 51)
+                | (static_cast<unsigned long long>(frac) << 29)) : 0ull);
+    } else if (exp == 0u) {
+        if (frac == 0u) {
+            out = sign;
+        } else {
+            const int lz = __clz(frac) - 8;
+            const unsigned long long d_exp =
+                static_cast<unsigned long long>(897 - lz);
+            const unsigned long long d_frac =
+                static_cast<unsigned long long>((frac << lz) & 0x7fffffu) << 29;
+            out = sign | (d_exp << 52) | d_frac;
+        }
+    } else {
+        out = sign | (static_cast<unsigned long long>(exp + 896u) << 52)
+            | (static_cast<unsigned long long>(frac) << 29);
+    }
+    return __longlong_as_double(static_cast<long long>(out));
+#else
+    return static_cast<double>(f);
+#endif
+}
+
+__global__ void __launch_bounds__(256)
+foundation_convert_f64_to_f32_kernel(
+    const double* __restrict__ src,
+    float* __restrict__ dst,
+    const std::size_t count)
+{
+    const std::size_t idx =
+        static_cast<std::size_t>(blockIdx.x)*blockDim.x + threadIdx.x;
+    if (idx < count)
+        dst[idx] = foundation_fast_f64_to_f32(src[idx]);
+}
+
+__global__ void __launch_bounds__(256)
+foundation_convert_f32_to_f64_kernel(
+    const float* __restrict__ src,
+    double* __restrict__ dst,
+    const std::size_t count)
+{
+    const std::size_t idx =
+        static_cast<std::size_t>(blockIdx.x)*blockDim.x + threadIdx.x;
+    if (idx < count)
+        dst[idx] = foundation_fast_f32_to_f64(src[idx]);
+}
+
+__global__ void __launch_bounds__(256)
+foundation_pack_density_spline_f32_kernel(
+    const double* __restrict__ src,
+    float* __restrict__ dst,
+    const int pair_count,
+    const int interval_count,
+    const int func_count)
+{
+    const int total = pair_count * interval_count;
+    const int idx = static_cast<int>(blockIdx.x*blockDim.x + threadIdx.x);
+    if (idx >= total)
+        return;
+    const std::size_t base = static_cast<std::size_t>(idx) * 4u
+        * static_cast<std::size_t>(func_count);
+    dst[idx*4 + 0] = foundation_fast_f64_to_f32(src[base + 0u * func_count]);
+    dst[idx*4 + 1] = foundation_fast_f64_to_f32(src[base + 1u * func_count]);
+    dst[idx*4 + 2] = foundation_fast_f64_to_f32(src[base + 2u * func_count]);
+    dst[idx*4 + 3] = foundation_fast_f64_to_f32(src[base + 3u * func_count]);
+}
+
+__device__ __forceinline__ void foundation_eval_density_spline_f32(
+    const float* __restrict__ coeffs,
+    const int interval_count,
+    const int pair,
+    const int interval,
+    const float x,
+    float& value,
+    float& derivative)
+{
+    if (interval < 0) {
+        value = 0.0f;
+        derivative = 0.0f;
+        return;
+    }
+    const float4 c = *reinterpret_cast<const float4*>(
+        coeffs + (static_cast<std::size_t>(pair) * interval_count + interval) * 4u);
+    value = c.x + x*(c.y + x*(c.z + x*c.w));
+    derivative = c.y + x*(2.0f*c.z + 3.0f*x*c.w);
+}
+
+__device__ __forceinline__ float foundation_pipeline_forces_warp_sum_f32(
+    float value)
+{
+    for (int offset=16; offset>0; offset>>=1)
+        value += __shfl_xor(value, offset, 32);
+    return value;
+}
+
+__device__ __forceinline__ void foundation_atomic_add3_f32_pipelined(
+    float* dst, const float v0, const float v1, const float v2)
+{
+    unsigned int* u = reinterpret_cast<unsigned int*>(dst);
+    unsigned int o0 =
+        __hip_atomic_load(u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    unsigned int o1 =
+        __hip_atomic_load(u + 1, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    unsigned int o2 =
+        __hip_atomic_load(u + 2, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
+    unsigned int r0 =
+        atomicCAS(u, o0, __float_as_uint(__uint_as_float(o0) + v0));
+    unsigned int r1 =
+        atomicCAS(u + 1, o1, __float_as_uint(__uint_as_float(o1) + v1));
+    unsigned int r2 =
+        atomicCAS(u + 2, o2, __float_as_uint(__uint_as_float(o2) + v2));
+    if (__builtin_expect((r0 ^ o0) | (r1 ^ o1) | (r2 ^ o2), 0)) {
+        while (r0 != o0) {
+            o0 = r0;
+            r0 = atomicCAS(u, o0, __float_as_uint(__uint_as_float(o0) + v0));
+        }
+        while (r1 != o1) {
+            o1 = r1;
+            r1 = atomicCAS(
+                u + 1, o1, __float_as_uint(__uint_as_float(o1) + v1));
+        }
+        while (r2 != o2) {
+            o2 = r2;
+            r2 = atomicCAS(
+                u + 2, o2, __float_as_uint(__uint_as_float(o2) + v2));
+        }
+    }
+}
+
+template <bool PipelinedCas = false>
+__global__ void __launch_bounds__(foundation_pipeline_force_block_threads)
+foundation_pipeline_forces_f32_kernel(
+    const int* __restrict__ row_to_node,
+    const int* __restrict__ receiver_feature_indices,
+    const int* __restrict__ receiver_offsets,
+    const int* __restrict__ neigh_indices,
+    const int* __restrict__ pair_types,
+    const float* __restrict__ geometry,
+    const int* __restrict__ r0_spline_intervals,
+    const float* __restrict__ r0_spline_coordinates,
+    const int* __restrict__ r1_spline_intervals,
+    const float* __restrict__ r1_spline_coordinates,
+    const float* __restrict__ density0_coeffs,
+    const int density0_intervals,
+    const float* __restrict__ density1_coeffs,
+    const int density1_intervals,
+    const float* __restrict__ density_dot0,
+    const float* __restrict__ density_dot1,
+    const float* __restrict__ inverse_density0,
+    const float* __restrict__ inverse_density1,
+    float* __restrict__ compact_forces,
+    float* __restrict__ atom_forces_f32,
+    const bool a0_scaled,
+    const bool a1_scaled,
+    const int num_rows)
+{
+    const int row = (blockIdx.x*blockDim.x + threadIdx.x) >> 5;
+    const int lane = threadIdx.x & 31;
+    if (row >= num_rows) return;
+    const int node = row_to_node[row];
+    const float density_scale0 = a0_scaled ? density_dot0[node] : 0.0f;
+    const float density_scale1 = a1_scaled ? density_dot1[node] : 0.0f;
+    const float inverse_scale0 = a0_scaled
+        ? inverse_density0[node]*inverse_density0[node] : 0.0f;
+    const float inverse_scale1 = a1_scaled
+        ? inverse_density1[node]*inverse_density1[node] : 0.0f;
+    const bool apply_density =
+        density_scale0 != 0.0f || density_scale1 != 0.0f;
+    float fx = 0.0f;
+    float fy = 0.0f;
+    float fz = 0.0f;
+    const int begin = receiver_offsets[row];
+    const int end = receiver_offsets[row+1];
+    for (int edge=begin+lane; edge<end; edge+=32) {
+        float cf0 = compact_forces[3*edge];
+        float cf1 = compact_forces[3*edge+1];
+        float cf2 = compact_forces[3*edge+2];
+        if (apply_density) {
+            const int pair = pair_types[edge];
+            float scale = 0.0f;
+            if (a0_scaled) {
+                float value = 0.0f;
+                float derivative = 0.0f;
+                foundation_eval_density_spline_f32(
+                    density0_coeffs, density0_intervals, pair,
+                    r0_spline_intervals[edge], r0_spline_coordinates[edge],
+                    value, derivative);
+                scale += density_scale0*inverse_scale0*derivative;
+            }
+            if (a1_scaled) {
+                float value = 0.0f;
+                float derivative = 0.0f;
+                foundation_eval_density_spline_f32(
+                    density1_coeffs, density1_intervals, pair,
+                    r1_spline_intervals[edge], r1_spline_coordinates[edge],
+                    value, derivative);
+                scale += density_scale1*inverse_scale1*derivative;
+            }
+            const float4 g = *reinterpret_cast<const float4*>(geometry + 4*edge);
+            cf0 += scale*g.x;
+            cf1 += scale*g.y;
+            cf2 += scale*g.z;
+            compact_forces[3*edge] = cf0;
+            compact_forces[3*edge+1] = cf1;
+            compact_forces[3*edge+2] = cf2;
+        }
+        const int source = neigh_indices[edge];
+        if constexpr (PipelinedCas) {
+            foundation_atomic_add3_f32_pipelined(
+                atom_forces_f32 + 3*source, cf0, cf1, cf2);
+        } else {
+            atomicAdd(atom_forces_f32 + 3*source, cf0);
+            atomicAdd(atom_forces_f32 + 3*source + 1, cf1);
+            atomicAdd(atom_forces_f32 + 3*source + 2, cf2);
+        }
+        fx += cf0;
+        fy += cf1;
+        fz += cf2;
+    }
+    fx = foundation_pipeline_forces_warp_sum_f32(fx);
+    fy = foundation_pipeline_forces_warp_sum_f32(fy);
+    fz = foundation_pipeline_forces_warp_sum_f32(fz);
+    if (lane == 0) {
+        const int receiver = receiver_feature_indices[node];
+        if constexpr (PipelinedCas) {
+            foundation_atomic_add3_f32_pipelined(
+                atom_forces_f32 + 3*receiver, -fx, -fy, -fz);
+        } else {
+            atomicAdd(atom_forces_f32 + 3*receiver, -fx);
+            atomicAdd(atom_forces_f32 + 3*receiver + 1, -fy);
+            atomicAdd(atom_forces_f32 + 3*receiver + 2, -fz);
+        }
+    }
+}
+#endif
 
 // Opt-in ordered companions of the kernel above, selected at the finalize
 // transition when the loaded bundle carries a deterministic reverse-stage
@@ -1565,6 +1876,21 @@ struct FoundationActiveEdgeParams {
     RadialFunctionSetKokkos<double> spline1;
     bool density0_enabled = false;
     bool density1_enabled = false;
+    bool use_f32_edge_path = false;
+    const float* reference_xyz_f32 = nullptr;
+    const float* displacements_f32 = nullptr;
+    const float* cell_f32 = nullptr;
+    float cutoff_f32 = 0.0f;
+    float cutoff_squared_f32 = 0.0f;
+    float spline_min_f32 = 0.0f;
+    float r0_spline_h_f32 = 0.0f;
+    float r1_spline_h_f32 = 0.0f;
+    float r0_inv_h_f32 = 0.0f;
+    float r1_inv_h_f32 = 0.0f;
+    const float* density0_coeffs_f32 = nullptr;
+    int density0_intervals = 0;
+    const float* density1_coeffs_f32 = nullptr;
+    int density1_intervals = 0;
 };
 
 __device__ __forceinline__ void foundation_pipeline_edge_warp_sync()
@@ -1581,9 +1907,16 @@ __device__ __forceinline__ void foundation_pipeline_edge_warp_sync()
 __device__ __forceinline__ unsigned foundation_pipeline_edge_warp_match(
     const int key)
 {
-#if defined(KOKKOS_ENABLE_HIP)
-    // Block threads 32..63 start a new wave on wave32 devices. Their
-    // match mask occupies the low bits again, unlike the upper half of wave64.
+#if defined(KOKKOS_ENABLE_HIP) && (defined(SYMMETRIX_DTK_HIP) || defined(__gfx928__) || defined(__gfx936__) || !defined(__HIP_DEVICE_COMPILE__))
+    // DTK lacks __match_any_sync. The entire 32-lane group participates,
+    // including inactive edges with key -1, so each lane can inspect its peers.
+    unsigned peers = 0;
+    for (int lane = 0; lane < 32; ++lane)
+        if (__shfl(key, lane, 32) == key)
+            peers |= 1u << lane;
+    return peers;
+#elif defined(KOKKOS_ENABLE_HIP)
+    // The upper half of a wave64 has its match mask in the high bits.
     const unsigned base = __lane_id() & ~31u;
     const unsigned long long group = 0xffffffffull << base;
     const unsigned long long peers = __match_any_sync(group, key);
@@ -1597,9 +1930,8 @@ template <typename T>
 __device__ __forceinline__ T foundation_pipeline_edge_warp_sum(T value)
 {
 #if defined(KOKKOS_ENABLE_HIP)
-    constexpr unsigned long long mask = 0xffffffffffffffffull;
     for (int offset=16; offset>0; offset>>=1)
-        value += __shfl_xor_sync(mask, value, offset, 32);
+        value += __shfl_xor(value, offset, 32);
 #else
     constexpr unsigned mask = ~0u;
     for (int offset=16; offset>0; offset>>=1)
@@ -2018,6 +2350,266 @@ foundation_pipeline_active_fill_kernel(
     }
 }
 
+#if defined(KOKKOS_ENABLE_HIP)
+__device__ __forceinline__ float foundation_pipeline_wave64_sum_f32(float value)
+{
+    value += __shfl_xor(value, 32, 64);
+    value += __shfl_xor(value, 16, 64);
+    value += __shfl_xor(value, 8, 64);
+    value += __shfl_xor(value, 4, 64);
+    value += __shfl_xor(value, 2, 64);
+    value += __shfl_xor(value, 1, 64);
+    return value;
+}
+
+template <FoundationEdgeGeometryMode Mode>
+__global__ void __launch_bounds__(foundation_pipeline_edge_block_threads)
+foundation_pipeline_active_count_f32_kernel(
+    const FoundationActiveEdgeParams<float> p)
+{
+    extern __shared__ int shared[];
+    const int global_thread =
+        static_cast<int>(blockIdx.x*blockDim.x + threadIdx.x);
+    const int row = global_thread >> 6;
+    const int lane = static_cast<int>(threadIdx.x) & 63;
+    const int wave_in_block = static_cast<int>(threadIdx.x) >> 6;
+    if (row >= p.num_nodes)
+        return;
+    const bool use_reg = p.active_count <= 64;
+    int my_tally = 0;
+    int* tallies = shared + wave_in_block*p.active_count;
+    if (!use_reg) {
+        for (int slot = lane; slot < p.active_count; slot += 64)
+            tallies[slot] = 0;
+    }
+    const int node = p.row_to_node[row];
+    const int begin = p.first_neigh[node];
+    const int end = begin + p.neigh_count[node];
+    const float node_dx = p.displacements_f32[3*node];
+    const float node_dy = p.displacements_f32[3*node+1];
+    const float node_dz = p.displacements_f32[3*node+2];
+    float cell0 = 0.0f, cell1 = 0.0f, cell2 = 0.0f;
+    float cell3 = 0.0f, cell4 = 0.0f, cell5 = 0.0f;
+    float cell6 = 0.0f, cell7 = 0.0f, cell8 = 0.0f;
+    if constexpr (Mode == FoundationEdgeGeometryMode::Fractional) {
+        cell0 = p.cell_f32[0]; cell1 = p.cell_f32[1]; cell2 = p.cell_f32[2];
+        cell3 = p.cell_f32[3]; cell4 = p.cell_f32[4]; cell5 = p.cell_f32[5];
+        cell6 = p.cell_f32[6]; cell7 = p.cell_f32[7]; cell8 = p.cell_f32[8];
+    }
+    for (int tile = begin; tile < end; tile += 64) {
+        const int edge = tile + lane;
+        int species = -1;
+        if (edge < end) {
+            const int source = p.neigh_indices[edge];
+            float dx, dy, dz;
+            if constexpr (Mode == FoundationEdgeGeometryMode::Fractional) {
+                const float rx = p.reference_xyz_f32[3*edge];
+                const float ry = p.reference_xyz_f32[3*edge+1];
+                const float rz = p.reference_xyz_f32[3*edge+2];
+                const float sx = p.displacements_f32[3*source];
+                const float sy = p.displacements_f32[3*source+1];
+                const float sz = p.displacements_f32[3*source+2];
+                dx = rx*cell0 + ry*cell3 + rz*cell6 + sx - node_dx;
+                dy = rx*cell1 + ry*cell4 + rz*cell7 + sy - node_dy;
+                dz = rx*cell2 + ry*cell5 + rz*cell8 + sz - node_dz;
+            } else {
+                dx = p.reference_xyz_f32[3*edge]
+                    + p.displacements_f32[3*source] - node_dx;
+                dy = p.reference_xyz_f32[3*edge+1]
+                    + p.displacements_f32[3*source+1] - node_dy;
+                dz = p.reference_xyz_f32[3*edge+2]
+                    + p.displacements_f32[3*source+2] - node_dz;
+            }
+            const float squared = dx*dx + dy*dy + dz*dz;
+            if (!isfinite(squared) || !(squared > 0.0f)) {
+                if (p.invalid != nullptr)
+                    atomicAdd(p.invalid, 1);
+            } else if (squared < p.cutoff_squared_f32) {
+                species = p.type_to_active[p.neigh_types[edge]];
+            }
+        }
+        if (use_reg) {
+            for (int s = 0; s < p.active_count; ++s) {
+                const unsigned long long m = __ballot(species == s);
+                if (lane == s)
+                    my_tally += __popcll(m);
+            }
+        } else if (species >= 0) {
+            atomicAdd(&tallies[species], 1);
+        }
+    }
+    const int stride = p.active_count + 1;
+    if (use_reg) {
+        for (int slot = lane; slot < stride; slot += 64)
+            p.counts[row*stride+slot] =
+                slot < p.active_count ? my_tally : 0;
+    } else {
+        for (int slot = lane; slot < stride; slot += 64)
+            p.counts[row*stride+slot] =
+                slot < p.active_count ? tallies[slot] : 0;
+    }
+}
+
+template <FoundationEdgeGeometryMode Mode>
+__global__ void __launch_bounds__(foundation_pipeline_edge_block_threads)
+foundation_pipeline_active_fill_f32_kernel(
+    const FoundationActiveEdgeParams<float> p)
+{
+    extern __shared__ int shared[];
+    const int global_thread =
+        static_cast<int>(blockIdx.x*blockDim.x + threadIdx.x);
+    const int local_row = global_thread >> 6;
+    const int lane = static_cast<int>(threadIdx.x) & 63;
+    const int wave_in_block = static_cast<int>(threadIdx.x) >> 6;
+    if (local_row >= p.window_count)
+        return;
+    const int row = p.window_begin + local_row;
+    const int stride = p.active_count + 1;
+    const bool use_reg = p.active_count <= 8;
+    int cur_reg[8];
+    int* cursors = shared + wave_in_block*p.active_count;
+    if (use_reg) {
+        for (int s = 0; s < p.active_count; ++s)
+            cur_reg[s] =
+                p.neighbor_offsets[row*stride+s] - p.window_edge_base;
+    } else {
+        for (int s = lane; s < p.active_count; s += 64)
+            cursors[s] =
+                p.neighbor_offsets[row*stride+s] - p.window_edge_base;
+    }
+    const int node = p.row_to_node[row];
+    const int receiver_type = p.type_to_active[p.node_types[node]];
+    const int begin = p.first_neigh[node];
+    const int end = begin + p.neigh_count[node];
+    const float node_dx = p.displacements_f32[3*node];
+    const float node_dy = p.displacements_f32[3*node+1];
+    const float node_dz = p.displacements_f32[3*node+2];
+    float cell0 = 0.0f, cell1 = 0.0f, cell2 = 0.0f;
+    float cell3 = 0.0f, cell4 = 0.0f, cell5 = 0.0f;
+    float cell6 = 0.0f, cell7 = 0.0f, cell8 = 0.0f;
+    if constexpr (Mode == FoundationEdgeGeometryMode::Fractional) {
+        cell0 = p.cell_f32[0]; cell1 = p.cell_f32[1]; cell2 = p.cell_f32[2];
+        cell3 = p.cell_f32[3]; cell4 = p.cell_f32[4]; cell5 = p.cell_f32[5];
+        cell6 = p.cell_f32[6]; cell7 = p.cell_f32[7]; cell8 = p.cell_f32[8];
+    }
+    const unsigned long long lane_mask = (1ull << lane) - 1ull;
+    float partial0 = 0.0f;
+    float partial1 = 0.0f;
+    for (int tile = begin; tile < end; tile += 64) {
+        const int edge = tile + lane;
+        int species = -1;
+        int source = 0;
+        float dx = 0.0f, dy = 0.0f, dz = 0.0f;
+        float squared = 0.0f;
+        if (edge < end) {
+            source = p.neigh_indices[edge];
+            if constexpr (Mode == FoundationEdgeGeometryMode::Fractional) {
+                const float rx = p.reference_xyz_f32[3*edge];
+                const float ry = p.reference_xyz_f32[3*edge+1];
+                const float rz = p.reference_xyz_f32[3*edge+2];
+                const float sx = p.displacements_f32[3*source];
+                const float sy = p.displacements_f32[3*source+1];
+                const float sz = p.displacements_f32[3*source+2];
+                dx = rx*cell0 + ry*cell3 + rz*cell6 + sx - node_dx;
+                dy = rx*cell1 + ry*cell4 + rz*cell7 + sy - node_dy;
+                dz = rx*cell2 + ry*cell5 + rz*cell8 + sz - node_dz;
+            } else {
+                dx = p.reference_xyz_f32[3*edge]
+                    + p.displacements_f32[3*source] - node_dx;
+                dy = p.reference_xyz_f32[3*edge+1]
+                    + p.displacements_f32[3*source+1] - node_dy;
+                dz = p.reference_xyz_f32[3*edge+2]
+                    + p.displacements_f32[3*source+2] - node_dz;
+            }
+            squared = dx*dx + dy*dy + dz*dz;
+            if (isfinite(squared) && squared > 0.0f
+                    && squared < p.cutoff_squared_f32)
+                species = p.type_to_active[p.neigh_types[edge]];
+        }
+        int compact = -1;
+        if (use_reg) {
+            for (int s = 0; s < p.active_count; ++s) {
+                const unsigned long long m = __ballot(species == s);
+                if (species == s)
+                    compact = cur_reg[s] + __popcll(m & lane_mask);
+                cur_reg[s] += __popcll(m);
+            }
+        } else {
+            for (int s = 0; s < p.active_count; ++s) {
+                const unsigned long long m = __ballot(species == s);
+                if (m != 0ull) {
+                    const int base_c = cursors[s];
+                    if (species == s)
+                        compact = base_c + __popcll(m & lane_mask);
+                    if (lane == 0)
+                        cursors[s] = base_c + __popcll(m);
+                }
+            }
+        }
+        if (species >= 0) {
+            p.compact_indices[compact] = source;
+            p.compact_rows[compact] = p.node_to_row[source];
+            p.packed_receivers[compact] = row;
+            const int lo = receiver_type < species ? receiver_type : species;
+            const int hi = receiver_type < species ? species : receiver_type;
+            const int pair = lo*(2*p.active_count-lo-1)/2 + hi;
+            p.compact_pairs[compact] = pair;
+            p.compact_originals[compact] = edge;
+            const float radius = sqrtf(squared);
+            const float inv_radius = 1.0f / radius;
+            *reinterpret_cast<float4*>(p.geometry + 4*compact) =
+                make_float4(dx*inv_radius, dy*inv_radius, dz*inv_radius, radius);
+            int interval0 = static_cast<int>(floorf(
+                (radius - p.spline_min_f32)*p.r0_inv_h_f32));
+            float local0 = radius - p.spline_min_f32
+                - p.r0_spline_h_f32*static_cast<float>(interval0);
+            if (interval0 < 0) {
+                interval0 = 0;
+                local0 = 0.0f;
+            } else if (interval0 >= p.r0_spline_interval_count) {
+                interval0 = p.r0_spline_interval_count - 1;
+                local0 = p.r0_spline_h_f32;
+            }
+            p.r0_intervals[compact] = interval0;
+            p.r0_coordinates[compact] = local0;
+            int interval1 = static_cast<int>(floorf(
+                (radius - p.spline_min_f32)*p.r1_inv_h_f32));
+            float local1 = radius - p.spline_min_f32
+                - p.r1_spline_h_f32*static_cast<float>(interval1);
+            if (interval1 < 0) {
+                interval1 = 0;
+                local1 = 0.0f;
+            } else if (interval1 >= p.r1_spline_interval_count) {
+                interval1 = p.r1_spline_interval_count - 1;
+                local1 = p.r1_spline_h_f32;
+            }
+            p.r1_intervals[compact] = interval1;
+            p.r1_coordinates[compact] = local1;
+            if (p.density0_enabled) {
+                float value = 0.0f, derivative = 0.0f;
+                foundation_eval_density_spline_f32(
+                    p.density0_coeffs_f32, p.density0_intervals,
+                    pair, interval0, local0, value, derivative);
+                partial0 += value;
+            }
+            if (p.density1_enabled) {
+                float value = 0.0f, derivative = 0.0f;
+                foundation_eval_density_spline_f32(
+                    p.density1_coeffs_f32, p.density1_intervals,
+                    pair, interval1, local1, value, derivative);
+                partial1 += value;
+            }
+        }
+    }
+    partial0 = foundation_pipeline_wave64_sum_f32(partial0);
+    partial1 = foundation_pipeline_wave64_sum_f32(partial1);
+    if (lane == 0) {
+        p.inverse_density0[node] = 1.0f / (1.0f + partial0);
+        p.inverse_density1[node] = 1.0f / (1.0f + partial1);
+    }
+}
+#endif
+
 template <typename Precision, FoundationEdgeGeometryMode Mode,
           typename ExecutionSpace>
 void launch_foundation_pipeline_active_count(
@@ -2046,9 +2638,33 @@ void launch_foundation_pipeline_active_count(
 #if defined(KOKKOS_ENABLE_HIP)
     if constexpr (std::is_same_v<
             std::remove_cvref_t<ExecutionSpace>, Kokkos::HIP>) {
-        foundation_pipeline_active_count_kernel<Precision, Mode><<<
-            grid, foundation_pipeline_edge_block_threads, shared_bytes,
-            space.hip_stream()>>>(params);
+        if constexpr (std::is_same_v<Precision, float>
+                && (Mode == FoundationEdgeGeometryMode::Fractional
+                    || Mode == FoundationEdgeGeometryMode::Plain)) {
+            if (params.use_f32_edge_path) {
+                constexpr int wave64_per_block =
+                    foundation_pipeline_edge_block_threads / 64;
+                const unsigned grid_w64 = static_cast<unsigned>(
+                    (params.num_nodes + wave64_per_block - 1)
+                    / wave64_per_block);
+                const std::size_t shared_w64 = params.active_count > 64
+                    ? static_cast<std::size_t>(wave64_per_block)
+                        * static_cast<std::size_t>(params.active_count)
+                        * sizeof(int)
+                    : 0u;
+                foundation_pipeline_active_count_f32_kernel<Mode><<<
+                    grid_w64, foundation_pipeline_edge_block_threads, shared_w64,
+                    space.hip_stream()>>>(params);
+            } else {
+                foundation_pipeline_active_count_kernel<Precision, Mode><<<
+                    grid, foundation_pipeline_edge_block_threads, shared_bytes,
+                    space.hip_stream()>>>(params);
+            }
+        } else {
+            foundation_pipeline_active_count_kernel<Precision, Mode><<<
+                grid, foundation_pipeline_edge_block_threads, shared_bytes,
+                space.hip_stream()>>>(params);
+        }
         const hipError_t status = hipPeekAtLastError();
         if (status != hipSuccess)
             throw std::runtime_error(
@@ -2088,9 +2704,33 @@ void launch_foundation_pipeline_active_fill(
 #if defined(KOKKOS_ENABLE_HIP)
     if constexpr (std::is_same_v<
             std::remove_cvref_t<ExecutionSpace>, Kokkos::HIP>) {
-        foundation_pipeline_active_fill_kernel<Precision, Mode><<<
-            grid, foundation_pipeline_edge_block_threads, shared_bytes,
-            space.hip_stream()>>>(params);
+        if constexpr (std::is_same_v<Precision, float>
+                && (Mode == FoundationEdgeGeometryMode::Fractional
+                    || Mode == FoundationEdgeGeometryMode::Plain)) {
+            if (params.use_f32_edge_path) {
+                constexpr int wave64_per_block =
+                    foundation_pipeline_edge_block_threads / 64;
+                const unsigned grid_w64 = static_cast<unsigned>(
+                    (params.window_count + wave64_per_block - 1)
+                    / wave64_per_block);
+                const std::size_t shared_w64 = params.active_count > 8
+                    ? static_cast<std::size_t>(wave64_per_block)
+                        * static_cast<std::size_t>(params.active_count)
+                        * sizeof(int)
+                    : 0u;
+                foundation_pipeline_active_fill_f32_kernel<Mode><<<
+                    grid_w64, foundation_pipeline_edge_block_threads, shared_w64,
+                    space.hip_stream()>>>(params);
+            } else {
+                foundation_pipeline_active_fill_kernel<Precision, Mode><<<
+                    grid, foundation_pipeline_edge_block_threads, shared_bytes,
+                    space.hip_stream()>>>(params);
+            }
+        } else {
+            foundation_pipeline_active_fill_kernel<Precision, Mode><<<
+                grid, foundation_pipeline_edge_block_threads, shared_bytes,
+                space.hip_stream()>>>(params);
+        }
         const hipError_t status = hipPeekAtLastError();
         if (status != hipSuccess)
             throw std::runtime_error(
@@ -2312,6 +2952,101 @@ void MACEKokkos<Precision>::refresh_foundation_pipeline_active_tables(
             q, "foundation_pipeline_q");
         symmetrix::foundation_fp16x3::check_weight_values(
             q_trans, "foundation_pipeline_q_trans");
+#if defined(KOKKOS_ENABLE_HIP)
+        if constexpr (std::is_same_v<Precision, float>) {
+            const auto& hip_prop = Kokkos::HIP().hip_device_prop();
+            const auto hip_caps =
+                symmetrix::execution::hip_target_capabilities(
+                    normalize_hip_agent_target(hip_prop.gcnArchName).base_isa,
+                    hip_prop.warpSize);
+            const bool r1_shape_valid =
+                !single_layer
+                && !r1_coefficients.empty()
+                && foundation_stage_topology.channels > 0
+                && foundation_stage_topology.r1_outputs > 0
+                && (foundation_stage_topology.r1_outputs
+                    % foundation_stage_topology.channels) == 0;
+            const std::size_t r1_ch = r1_shape_valid
+                ? static_cast<std::size_t>(foundation_stage_topology.channels)
+                : 0u;
+            const std::size_t r1_paths = r1_shape_valid
+                ? static_cast<std::size_t>(foundation_stage_topology.r1_outputs)
+                    / r1_ch
+                : 0u;
+            const bool pack_r1_bp8 =
+                r1_shape_valid && hip_caps.should_pack_r1_bp8(r1_ch, r1_paths);
+            if (pack_r1_bp8) {
+                const std::size_t scale_bytes =
+                    ((r1_paths * 16u + 63u) / 64u) * 64u;
+                const std::size_t scale_floats = scale_bytes / sizeof(float);
+                const std::size_t data_floats = r1_paths * r1_ch * 2u;
+                const std::size_t block_floats = scale_floats + data_floats;
+                const std::size_t n_blocks =
+                    pair_count * static_cast<std::size_t>(r1_intervals);
+                std::vector<float> packed_r1(n_blocks * block_floats, 0.0f);
+                constexpr double kQMax0 = 1048575.0; // 21-bit signed
+                constexpr double kQMax1 = 1048575.0; // 21-bit signed
+                constexpr double kQMax2 = 4095.0;    // 13-bit signed
+                constexpr double kQMax3 = 255.0;     // 9-bit signed
+                for (std::size_t b = 0; b < n_blocks; ++b) {
+                    const float* src_blk =
+                        r1_coefficients.data() + b * r1_paths * r1_ch * 4u;
+                    float* dst_blk = packed_r1.data() + b * block_floats;
+                    std::uint32_t* dst_q = reinterpret_cast<std::uint32_t*>(
+                        dst_blk + scale_floats);
+                    for (std::size_t p = 0; p < r1_paths; ++p) {
+                        const float* sp = src_blk + p * r1_ch * 4u;
+                        double m0 = 0.0, m1 = 0.0, m2 = 0.0, m3 = 0.0;
+                        for (std::size_t c = 0; c < r1_ch; ++c) {
+                            const double v0 = std::abs(static_cast<double>(sp[c * 4u + 0u]));
+                            const double v1 = std::abs(static_cast<double>(sp[c * 4u + 1u]));
+                            const double v2 = std::abs(static_cast<double>(sp[c * 4u + 2u]));
+                            const double v3 = std::abs(static_cast<double>(sp[c * 4u + 3u]));
+                            if (v0 > m0) m0 = v0;
+                            if (v1 > m1) m1 = v1;
+                            if (v2 > m2) m2 = v2;
+                            if (v3 > m3) m3 = v3;
+                        }
+                        const float s0 = m0 > 0.0 ? static_cast<float>(m0 / kQMax0) : 0.0f;
+                        const float s1 = m1 > 0.0 ? static_cast<float>(m1 / kQMax1) : 0.0f;
+                        const float s2 = m2 > 0.0 ? static_cast<float>(m2 / kQMax2) : 0.0f;
+                        const float s3 = m3 > 0.0 ? static_cast<float>(m3 / kQMax3) : 0.0f;
+                        dst_blk[p * 4u + 0u] = s0;
+                        dst_blk[p * 4u + 1u] = s1;
+                        dst_blk[p * 4u + 2u] = s2;
+                        dst_blk[p * 4u + 3u] = s3;
+                        const double inv0 = s0 > 0.0f ? 1.0 / static_cast<double>(s0) : 0.0;
+                        const double inv1 = s1 > 0.0f ? 1.0 / static_cast<double>(s1) : 0.0;
+                        const double inv2 = s2 > 0.0f ? 1.0 / static_cast<double>(s2) : 0.0;
+                        const double inv3 = s3 > 0.0f ? 1.0 / static_cast<double>(s3) : 0.0;
+                        auto quant = [] (double val, double inv_s, long long lim) -> std::int32_t {
+                            if (inv_s == 0.0) return 0;
+                            long long q = std::llround(val * inv_s);
+                            if (q > lim) q = lim;
+                            if (q < -lim) q = -lim;
+                            return static_cast<std::int32_t>(q);
+                        };
+                        std::uint32_t* qp = dst_q + p * r1_ch * 2u;
+                        for (std::size_t c = 0; c < r1_ch; ++c) {
+                            const std::int32_t q0 = quant(sp[c * 4u + 0u], inv0, 1048575LL);
+                            const std::int32_t q1 = quant(sp[c * 4u + 1u], inv1, 1048575LL);
+                            const std::int32_t q2 = quant(sp[c * 4u + 2u], inv2, 4095LL);
+                            const std::int32_t q3 = quant(sp[c * 4u + 3u], inv3, 255LL);
+                            const std::uint32_t q2_u = static_cast<std::uint32_t>(q2);
+                            qp[c * 2u + 0u] =
+                                (static_cast<std::uint32_t>(q0) << 11)
+                                | ((q2_u >> 2) & 0x7FFu);
+                            qp[c * 2u + 1u] =
+                                ((q2_u & 0x3u) << 30)
+                                | ((static_cast<std::uint32_t>(q1) & 0x1FFFFFu) << 9)
+                                | (static_cast<std::uint32_t>(q3) & 0x1FFu);
+                        }
+                    }
+                }
+                r1_coefficients.swap(packed_r1);
+            }
+        }
+#endif
         FoundationRadialTableSet table;
         upload_vector(table.r0, r0_coefficients);
         upload_vector(table.r1, r1_coefficients);
@@ -4034,6 +4769,9 @@ void MACEKokkos<Precision>::prepare_foundation_pipeline_graph_state()
     // count, scan and density fill write the new graph's nodes.
     foundation_pipeline_tile_row_capacity = 0;
     foundation_pipeline_tile_edge_capacity = 0;
+#ifdef KOKKOS_ENABLE_HIP
+    foundation_interior_rows = 0;
+#endif
     const auto& receivers = execution_prepared_receiver_feature_indices_host;
     const auto& types = execution_prepared_node_types_host;
     if (receivers.size() != types.size())
@@ -4056,12 +4794,69 @@ void MACEKokkos<Precision>::prepare_foundation_pipeline_graph_state()
         foundation_pipeline_active_stream_valid = false;
         return;
     }
+    const int owned_receivers = std::clamp(
+        execution_prepared_owned_receivers,
+        0, static_cast<int>(receivers.size()));
     std::vector<int> order(receivers.size());
     std::iota(order.begin(), order.end(), 0);
     std::stable_sort(order.begin(), order.end(), [&] (const int left, const int right) {
+        const bool left_ghost = left >= owned_receivers;
+        const bool right_ghost = right >= owned_receivers;
+        if (left_ghost != right_ghost)
+            return !left_ghost;
         return types[static_cast<std::size_t>(left)]
             < types[static_cast<std::size_t>(right)];
     });
+#ifdef KOKKOS_ENABLE_HIP
+    if (foundation_partition_halo && owned_receivers > 0
+        && owned_receivers < static_cast<int>(order.size())) {
+        // Classify the entire Verlet list, including inactive skin edges.
+        // No new remote dependency can appear before the next rebuild.
+        const auto& sources = execution_prepared_neigh_indices_host;
+        const auto& counts = execution_prepared_num_neigh_host;
+        std::vector<unsigned char> interior(owned_receivers, 1);
+        if (sources.empty() && execution_prepared_neigh_indices.extent(0)) {
+            // Device-built domains only need a per-row flag for the GEMM order.
+            const auto first = streamed_first_neigh;
+            const auto degrees = execution_prepared_num_neigh;
+            const auto neighbors = execution_prepared_neigh_indices;
+            Kokkos::View<unsigned char*> flags("Interior receivers", owned_receivers);
+            Kokkos::parallel_for("Classify device halo",
+                Kokkos::RangePolicy<decltype(factorized_execution_space)>(
+                    factorized_execution_space, 0, owned_receivers),
+                KOKKOS_LAMBDA (int i) {
+                    const int end = first(i) + degrees(i);
+                    int edge = first(i);
+                    while (edge < end && neighbors(edge) < owned_receivers) ++edge;
+                    flags(i) = edge == end;
+                });
+            Kokkos::deep_copy(factorized_execution_space,
+                Kokkos::View<unsigned char*, Kokkos::HostSpace, Kokkos::MemoryUnmanaged>(
+                    interior.data(), interior.size()), flags);
+            factorized_execution_space.fence("Read halo classification");
+        } else {
+            std::size_t offset = 0;
+            for (int i = 0; i < owned_receivers; ++i) {
+                const auto end = offset + static_cast<std::size_t>(counts.at(i));
+                if (end > sources.size())
+                    throw std::logic_error("Incomplete R1 halo candidate list");
+                for (auto edge = offset; edge < end; ++edge) {
+                    if (sources[edge] >= owned_receivers) {
+                        interior[i] = 0;
+                        break;
+                    }
+                }
+                offset = end;
+            }
+        }
+        // Preserve species runs inside each window. The group builder
+        // below emits the matching R0 GEMMs for both sets of rows.
+        const auto cut = std::stable_partition(
+            order.begin(), order.begin()+owned_receivers,
+            [&](int i) { return interior[i] != 0; });
+        foundation_interior_rows = static_cast<int>(cut-order.begin());
+    }
+#endif
     if (foundation_pipeline_row_to_node.extent(0) < order.size())
         foundation_pipeline_row_to_node = Kokkos::View<int*>(
             Kokkos::view_alloc("foundation pipeline row permutation",
@@ -4083,8 +4878,11 @@ void MACEKokkos<Precision>::prepare_foundation_pipeline_graph_state()
         row_host(row) = receiver;
         inverse_host(receivers[static_cast<std::size_t>(receiver)]) =
             static_cast<int>(row);
-        if (row == 0 || types[static_cast<std::size_t>(receiver)]
-                != foundation_pipeline_row_group_types.back()) {
+        const bool owned_boundary =
+            (row == static_cast<std::size_t>(owned_receivers)) && row != 0;
+        if (row == 0 || owned_boundary
+                || types[static_cast<std::size_t>(receiver)]
+                    != foundation_pipeline_row_group_types.back()) {
             foundation_pipeline_row_group_types.push_back(
                 types[static_cast<std::size_t>(receiver)]);
             if (row != 0)
@@ -5981,6 +6779,96 @@ void MACEKokkos<Precision>::prepare_foundation_pipeline_active_stream(
         edge_params.active_count = active_count;
         edge_params.num_nodes = num_nodes;
         edge_params.counts = counts.data();
+#if defined(KOKKOS_ENABLE_HIP)
+        if constexpr (std::is_same_v<execution_space_type, Kokkos::HIP>
+                && std::is_same_v<Precision, float>) {
+            const auto& hip_prop = execution_space.hip_device_prop();
+            const auto hip_caps =
+                symmetrix::execution::hip_target_capabilities(
+                    normalize_hip_agent_target(hip_prop.gcnArchName).base_isa,
+                    hip_prop.warpSize);
+            const bool wave64_f32_edge_eligible =
+                positions_mode && !segmented_geometry && !shift_geometry
+                && !weighted
+                && hip_caps.prefer_wave64_f32_edges;
+            if (wave64_f32_edge_eligible) {
+                const auto stream = execution_space.hip_stream();
+                const std::size_t ref_count = reference_xyz.extent(0);
+                if (foundation_pipeline_reference_xyz_f32_generation
+                        != factorized_prepared_graph_generation
+                    || foundation_pipeline_reference_xyz_f32.extent(0)
+                        != ref_count) {
+                    if (foundation_pipeline_reference_xyz_f32.extent(0)
+                            != ref_count)
+                        Kokkos::realloc(
+                            foundation_pipeline_reference_xyz_f32, ref_count);
+                    if (ref_count > 0) {
+                        const unsigned cvt_blocks = static_cast<unsigned>(
+                            (ref_count + 255u) / 256u);
+                        foundation_convert_f64_to_f32_kernel<<<
+                            cvt_blocks, 256u, 0, stream>>>(
+                            reference_xyz.data(),
+                            foundation_pipeline_reference_xyz_f32.data(),
+                            ref_count);
+                    }
+                    foundation_pipeline_reference_xyz_f32_generation =
+                        factorized_prepared_graph_generation;
+                }
+                const std::size_t disp_count = displacements.extent(0);
+                const bool need_disp_update = !reuse_offsets
+                    || foundation_pipeline_displacements_f32.extent(0)
+                        != disp_count;
+                if (need_disp_update) {
+                    if (foundation_pipeline_displacements_f32.extent(0)
+                            != disp_count)
+                        Kokkos::realloc(
+                            foundation_pipeline_displacements_f32, disp_count);
+                    if (disp_count > 0) {
+                        const unsigned cvt_blocks = static_cast<unsigned>(
+                            (disp_count + 255u) / 256u);
+                        foundation_convert_f64_to_f32_kernel<<<
+                            cvt_blocks, 256u, 0, stream>>>(
+                            displacements.data(),
+                            foundation_pipeline_displacements_f32.data(),
+                            disp_count);
+                    }
+                }
+                if (fractional_geometry) {
+                    const std::size_t cell_count = cell.extent(0);
+                    const bool need_cell_update = !reuse_offsets
+                        || foundation_pipeline_cell_f32.extent(0) != cell_count;
+                    if (need_cell_update) {
+                        if (foundation_pipeline_cell_f32.extent(0) != cell_count)
+                            Kokkos::realloc(
+                                foundation_pipeline_cell_f32, cell_count);
+                        if (cell_count > 0)
+                            foundation_convert_f64_to_f32_kernel<<<
+                                1u, 256u, 0, stream>>>(
+                                cell.data(),
+                                foundation_pipeline_cell_f32.data(),
+                                cell_count);
+                    }
+                    edge_params.cell_f32 = foundation_pipeline_cell_f32.data();
+                }
+                edge_params.use_f32_edge_path = true;
+                edge_params.reference_xyz_f32 =
+                    foundation_pipeline_reference_xyz_f32.data();
+                edge_params.displacements_f32 =
+                    foundation_pipeline_displacements_f32.data();
+                edge_params.cutoff_f32 = static_cast<float>(cutoff);
+                edge_params.cutoff_squared_f32 =
+                    foundation_cutoff_admission_threshold_f32(
+                        edge_params.cutoff_f32);
+                edge_params.spline_min_f32 = static_cast<float>(spline_min);
+                edge_params.r0_spline_h_f32 = static_cast<float>(r0_spline_h);
+                edge_params.r1_spline_h_f32 = static_cast<float>(r1_spline_h);
+                edge_params.r0_inv_h_f32 =
+                    static_cast<float>(1.0 / r0_spline_h);
+                edge_params.r1_inv_h_f32 =
+                    static_cast<float>(1.0 / r1_spline_h);
+            }
+        }
+#endif
 #endif
         // The count, scan and receiver-offset kernels are whole-graph and
         // run once: the tiled walk's empty first call produces them, the
@@ -6239,6 +7127,66 @@ void MACEKokkos<Precision>::prepare_foundation_pipeline_active_stream(
         edge_params.window_begin = window_begin;
         edge_params.window_count = window_count;
         edge_params.window_edge_base = window_edge_base;
+#if defined(KOKKOS_ENABLE_HIP)
+        if constexpr (std::is_same_v<execution_space_type, Kokkos::HIP>
+                && std::is_same_v<Precision, float>) {
+            if (edge_params.use_f32_edge_path) {
+                const auto stream = execution_space.hip_stream();
+                auto ensure_density_f32 = [&] (
+                        const RadialFunctionSetKokkos<double>& sp,
+                        Kokkos::View<float*>& cache,
+                        const double*& src_key,
+                        int& intervals_out) {
+                    const int pairs = sp.edge_type_count();
+                    const int intervals = sp.interval_count();
+                    const int funcs = sp.function_count();
+                    const double* ptr = sp.coefficient_data();
+                    if (pairs <= 0 || intervals <= 0 || funcs <= 0
+                            || ptr == nullptr) {
+                        intervals_out = 0;
+                        return;
+                    }
+                    const std::size_t needed =
+                        static_cast<std::size_t>(pairs)*intervals*4u;
+                    if (src_key != ptr || cache.extent(0) != needed
+                            || intervals_out != intervals) {
+                        if (cache.extent(0) != needed)
+                            Kokkos::realloc(cache, needed);
+                        const unsigned blk = static_cast<unsigned>(
+                            (static_cast<std::size_t>(pairs)*intervals + 255u)
+                            / 256u);
+                        foundation_pack_density_spline_f32_kernel<<<
+                            blk, 256u, 0, stream>>>(
+                            ptr, cache.data(), pairs, intervals, funcs);
+                        src_key = ptr;
+                        intervals_out = intervals;
+                    }
+                };
+                if (fill_density0_enabled) {
+                    ensure_density_f32(
+                        fill_density0,
+                        foundation_pipeline_a0_density_coeffs_f32,
+                        foundation_pipeline_a0_density_coeffs_source,
+                        foundation_pipeline_a0_density_intervals_f32);
+                    edge_params.density0_coeffs_f32 =
+                        foundation_pipeline_a0_density_coeffs_f32.data();
+                    edge_params.density0_intervals =
+                        foundation_pipeline_a0_density_intervals_f32;
+                }
+                if (fill_density1_enabled) {
+                    ensure_density_f32(
+                        fill_density1,
+                        foundation_pipeline_a1_density_coeffs_f32,
+                        foundation_pipeline_a1_density_coeffs_source,
+                        foundation_pipeline_a1_density_intervals_f32);
+                    edge_params.density1_coeffs_f32 =
+                        foundation_pipeline_a1_density_coeffs_f32.data();
+                    edge_params.density1_intervals =
+                        foundation_pipeline_a1_density_intervals_f32;
+                }
+            }
+        }
+#endif
         dispatch_foundation_pipeline_active_fill(execution_space, edge_params);
 #else
         // Two lane-sized density-partial regions per team, plus the integer
@@ -6972,13 +7920,22 @@ void MACEKokkos<Precision>::execute_foundation_pipeline_impl(
         // The emitters keep the window's rows for their intersection and
         // index the slabs from the slab's first row (the tile's first row
         // under the walk; the graph's first row everywhere else).
+        // On an untiled distributed graph, ghost rows sit after owned rows
+        // (`[execution_prepared_owned_receivers, num_nodes)`) and own no edges;
+        // restrict node-level GEMMs and stages to owned rows while keeping
+        // whole-graph `h1` / `h1_adj` slabs addressable for ghost sources.
         const bool windowed_rows = foundation_pipeline_tile_row_count > 0;
+        const bool distributed_owned_only = !windowed_rows
+            && execution_prepared_owned_receivers > 0
+            && execution_prepared_owned_receivers < num_nodes;
         const int gemm_row_begin = windowed_rows
             ? static_cast<int>(foundation_pipeline_tile_row_begin) : 0;
         const int gemm_row_end = windowed_rows
             ? gemm_row_begin
                 + static_cast<int>(foundation_pipeline_tile_row_count)
-            : num_nodes;
+            : (distributed_owned_only
+                ? execution_prepared_owned_receivers
+                : num_nodes);
         const int gemm_slab_base = slab_row_begin;
         using Matrix = FoundationGemmMatrix<Precision>;
         const auto active_receiver_index = [&] (const int global_type) {
@@ -7792,10 +8749,16 @@ void MACEKokkos<Precision>::execute_foundation_pipeline_impl(
         // a partial window additionally hands the packet build the mirror
         // itself so it can refuse an edge window that reaches outside the
         // row window.
-        packet_storage.window_row_begin = foundation_pipeline_tile_row_begin;
-        packet_storage.window_row_count = foundation_pipeline_tile_row_count;
-        packet_storage.window_edge_begin = foundation_pipeline_tile_edge_begin;
-        packet_storage.window_edge_count = foundation_pipeline_tile_edge_count;
+        packet_storage.window_row_begin = distributed_owned_only
+            ? 0 : foundation_pipeline_tile_row_begin;
+        packet_storage.window_row_count = distributed_owned_only
+            ? static_cast<std::int64_t>(execution_prepared_owned_receivers)
+            : foundation_pipeline_tile_row_count;
+        packet_storage.window_edge_begin = distributed_owned_only
+            ? 0 : foundation_pipeline_tile_edge_begin;
+        packet_storage.window_edge_count = distributed_owned_only
+            ? foundation_pipeline_active_compact_edges
+            : foundation_pipeline_tile_edge_count;
         // Slab origin (ABI 8): the discriminator is the file's established
         // one — tile slabs are in use only when a window is declared and
         // the carving published a row capacity (only the walk's fills keep
@@ -7964,6 +8927,43 @@ void MACEKokkos<Precision>::execute_foundation_pipeline_impl(
             // deterministic r1_reverse device variant) receives the two
             // index arrays as kernel arguments after the packet.
             const auto& module = cursor->module(stage);
+#ifdef KOKKOS_ENABLE_HIP
+            if ((stage == 2 || stage == 6) && foundation_halo_exchange) {
+                if (!distributed_owned_only || foundation_interior_rows <= 0
+                    || foundation_interior_rows >= execution_prepared_owned_receivers
+                    || module.foundation_stage_needs_source_row_index())
+                    throw std::logic_error("Invalid distributed R1 overlap window");
+                const auto launch_rows = [&](int first, int end) {
+                    // Keep the global slab stride. Only the R1 row and
+                    // compact edge ranges change within this transition.
+                    const auto& offsets = foundation_pipeline_graph_offsets_host;
+                    auto window = packet_storage;
+                    window.window_row_begin = first;
+                    window.window_row_count = end-first;
+                    window.window_edge_begin = offsets.at(first);
+                    window.window_edge_count = offsets.at(end)-offsets.at(first);
+                    const auto slice = build_foundation_pipeline_packet(
+                        window, foundation_pipeline_read_only_tables());
+                    module.launch_foundation_stage(slice, stream,
+                        {foundation_pipeline_phi1.extent(0),
+                         foundation_pipeline_h1_adj.extent(0),
+                         foundation_pipeline_directed_forces.extent(0),
+                         foundation_pipeline_phi0.extent(0)});
+                    ++foundation_pipeline_stage_launch_count;
+                };
+                const int split = foundation_interior_rows;
+                const auto boundary = [&] {
+                    launch_rows(split, execution_prepared_owned_receivers);
+                };
+                // Only boundary receivers touch remote H1 slots. Complete
+                // their reverse contributions before sending any adjoints.
+                const bool reverse = stage == 6;
+                if (reverse) boundary();
+                foundation_halo_exchange(reverse, [&] { launch_rows(0, split); });
+                if (!reverse) boundary();
+                return;
+            }
+#endif
             if (module.foundation_stage_needs_source_row_index()) {
                 // The index is built under any loaded deterministic
                 // variant, which is loaded before the first preparation
@@ -8124,9 +9124,11 @@ void MACEKokkos<Precision>::execute_foundation_pipeline_impl(
         if (atom_forces.extent(0) != force_rows)
             Kokkos::realloc(atom_forces, force_rows);
         Kokkos::deep_copy(execution_space, atom_forces, 0.0);
-        if (num_nodes > 0) {
+        const int force_receivers = distributed_owned_only
+            ? execution_prepared_owned_receivers : num_nodes;
+        if (force_receivers > 0) {
             const std::size_t force_threads =
-                32*static_cast<std::size_t>(num_nodes);
+                32*static_cast<std::size_t>(force_receivers);
             const unsigned force_grid = static_cast<unsigned>(
                 (force_threads + foundation_pipeline_force_block_threads - 1)
                     / foundation_pipeline_force_block_threads);
@@ -8219,7 +9221,7 @@ void MACEKokkos<Precision>::execute_foundation_pipeline_impl(
                     A1_scaled,
                     alchemical_weights_active()
                         ? foundation_pipeline_edge_weights.data() : nullptr,
-                    num_nodes);
+                    force_receivers);
             };
 #if defined(KOKKOS_ENABLE_CUDA)
             if constexpr (std::is_same_v<
@@ -8240,10 +9242,133 @@ void MACEKokkos<Precision>::execute_foundation_pipeline_impl(
             if constexpr (std::is_same_v<
                     std::remove_cvref_t<decltype(execution_space)>,
                     Kokkos::HIP>) {
-                if (ordered_finalize)
+                const auto& hip_prop = execution_space.hip_device_prop();
+                const auto hip_caps =
+                    symmetrix::execution::hip_target_capabilities(
+                        normalize_hip_agent_target(hip_prop.gcnArchName)
+                            .base_isa,
+                        hip_prop.warpSize);
+                const bool use_f32_forces =
+                    std::is_same_v<Precision, float>
+                    && !ordered_finalize
+                    && !alchemical_weights_active()
+                    && (!hip_caps.has_native_fp64
+                        || !hip_caps.has_native_fp64_atomics);
+                if (ordered_finalize) {
                     launch_ordered_forces(execution_space.hip_stream());
-                else
+                } else if (use_f32_forces) {
+                    if constexpr (std::is_same_v<Precision, float>) {
+                        const auto stream = execution_space.hip_stream();
+                        auto ensure_density_f32 = [&] (
+                                const RadialFunctionSetKokkos<double>& sp,
+                                Kokkos::View<float*>& cache,
+                                const double*& src_key,
+                                int& intervals_out) {
+                            const int pairs = sp.edge_type_count();
+                            const int intervals = sp.interval_count();
+                            const int funcs = sp.function_count();
+                            const double* ptr = sp.coefficient_data();
+                            if (pairs <= 0 || intervals <= 0 || funcs <= 0
+                                    || ptr == nullptr) {
+                                intervals_out = 0;
+                                return;
+                            }
+                            const std::size_t needed =
+                                static_cast<std::size_t>(pairs)*intervals*4u;
+                            if (src_key != ptr || cache.extent(0) != needed
+                                    || intervals_out != intervals) {
+                                if (cache.extent(0) != needed)
+                                    Kokkos::realloc(cache, needed);
+                                const unsigned blk = static_cast<unsigned>(
+                                    (static_cast<std::size_t>(pairs)*intervals
+                                     + 255u) / 256u);
+                                foundation_pack_density_spline_f32_kernel<<<
+                                    blk, 256u, 0, stream>>>(
+                                    ptr, cache.data(), pairs, intervals, funcs);
+                                src_key = ptr;
+                                intervals_out = intervals;
+                            }
+                        };
+                        if (A0_scaled)
+                            ensure_density_f32(
+                                A0_splines,
+                                foundation_pipeline_a0_density_coeffs_f32,
+                                foundation_pipeline_a0_density_coeffs_source,
+                                foundation_pipeline_a0_density_intervals_f32);
+                        if (A1_scaled)
+                            ensure_density_f32(
+                                A1_splines,
+                                foundation_pipeline_a1_density_coeffs_f32,
+                                foundation_pipeline_a1_density_coeffs_source,
+                                foundation_pipeline_a1_density_intervals_f32);
+                        if (foundation_pipeline_atom_forces_f32.extent(0)
+                                != force_rows)
+                            Kokkos::realloc(
+                                foundation_pipeline_atom_forces_f32, force_rows);
+                        if (force_rows > 0) {
+                            const hipError_t memset_status = hipMemsetAsync(
+                                foundation_pipeline_atom_forces_f32.data(), 0,
+                                force_rows * sizeof(float), stream);
+                            if (memset_status != hipSuccess)
+                                throw std::runtime_error(
+                                    std::string(
+                                        "Foundation pipeline FP32 force memset "
+                                        "failed: ")
+                                    + hipGetErrorString(memset_status));
+                        }
+                        const auto launch_forces_f32 = [&] (auto kernel_fn) {
+                            kernel_fn<<<
+                                force_grid,
+                                foundation_pipeline_force_block_threads,
+                                0,
+                                stream>>>(
+                                foundation_pipeline_row_to_node.data(),
+                                execution_prepared_receiver_feature_indices.data(),
+                                foundation_pipeline_receiver_offsets.data(),
+                                foundation_pipeline_active_neigh_indices.data(),
+                                foundation_pipeline_pair_types.data(),
+                                foundation_pipeline_geometry.data(),
+                                foundation_pipeline_r0_spline_intervals.data(),
+                                foundation_pipeline_r0_spline_coordinates.data(),
+                                foundation_pipeline_r1_spline_intervals.data(),
+                                foundation_pipeline_r1_spline_coordinates.data(),
+                                A0_scaled
+                                    ? foundation_pipeline_a0_density_coeffs_f32.data()
+                                    : nullptr,
+                                foundation_pipeline_a0_density_intervals_f32,
+                                A1_scaled
+                                    ? foundation_pipeline_a1_density_coeffs_f32.data()
+                                    : nullptr,
+                                foundation_pipeline_a1_density_intervals_f32,
+                                foundation_pipeline_density_dot0.data(),
+                                foundation_pipeline_density_dot1.data(),
+                                foundation_pipeline_inverse_density0.data(),
+                                foundation_pipeline_inverse_density1.data(),
+                                foundation_pipeline_directed_forces.data(),
+                                foundation_pipeline_atom_forces_f32.data(),
+                                A0_scaled,
+                                A1_scaled,
+                                force_receivers);
+                        };
+                        if (!hip_caps.has_native_fp32_atomics)
+                            launch_forces_f32(
+                                foundation_pipeline_forces_f32_kernel<true>);
+                        else
+                            launch_forces_f32(
+                                foundation_pipeline_forces_f32_kernel<false>);
+                        if (force_rows > 0) {
+                            const unsigned cvt_blocks = static_cast<unsigned>(
+                                (force_rows + 255u) / 256u);
+                            foundation_convert_f32_to_f64_kernel<<<
+                                cvt_blocks, 256u, 0, stream>>>(
+                                foundation_pipeline_atom_forces_f32.data(),
+                                atom_forces.data(),
+                                force_rows);
+                        }
+                    }
+                } else {
                     launch_forces(execution_space.hip_stream());
+                }
                 const hipError_t force_launch_status = hipGetLastError();
                 if (force_launch_status != hipSuccess)
                     throw std::runtime_error(
@@ -10903,6 +12028,305 @@ void MACEKokkos<Precision>::add_foundation_h1_adj(
 }
 
 template <typename Precision>
+void MACEKokkos<Precision>::scatter_foundation_h1_to_comm(
+    const int num_owned,
+    const Kokkos::View<Precision***, Kokkos::LayoutRight> communicated_h1) const
+{
+    Kokkos::deep_copy(factorized_execution_space, communicated_h1, Precision(0));
+    if (num_owned <= 0) {
+        factorized_execution_space.fence("Foundation h1 comm scatter empty");
+        return;
+    }
+    const std::size_t logical_nodes =
+        static_cast<std::size_t>(execution_prepared_node_types.extent(0));
+    const int channels = foundation_stage_topology.channels;
+    const int hidden = (L_max + 1) * (L_max + 1);
+    const std::size_t row_width =
+        static_cast<std::size_t>(hidden) * static_cast<std::size_t>(channels);
+    const std::size_t total =
+        static_cast<std::size_t>(num_owned) * row_width;
+    const auto node_to_row = foundation_pipeline_node_to_row;
+    const auto h1_slab = foundation_pipeline_h1;
+    Kokkos::parallel_for(
+        "MACEKokkos::scatter_foundation_h1_to_comm",
+        Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace,
+            Kokkos::IndexType<std::size_t>>(
+                factorized_execution_space, 0, total),
+        KOKKOS_LAMBDA(const std::size_t idx) {
+            const int ii = static_cast<int>(idx / row_width);
+            const std::size_t rem = idx % row_width;
+            const int lm = static_cast<int>(rem / static_cast<std::size_t>(channels));
+            const int k = static_cast<int>(rem % static_cast<std::size_t>(channels));
+            const int row = node_to_row(ii);
+            int l = 0;
+            while ((l + 1) * (l + 1) <= lm)
+                ++l;
+            const int m = lm - l * l;
+            const std::size_t slab_idx =
+                (logical_nodes * static_cast<std::size_t>(l * l)
+                 + static_cast<std::size_t>(row) * static_cast<std::size_t>(2 * l + 1)
+                 + static_cast<std::size_t>(m))
+                    * static_cast<std::size_t>(channels)
+                + static_cast<std::size_t>(k);
+            communicated_h1(ii, lm, k) = h1_slab(slab_idx);
+        });
+    factorized_execution_space.fence("Foundation h1 comm scatter");
+}
+
+template <typename Precision>
+void MACEKokkos<Precision>::pack_foundation_h1_adj_range(
+    const int first, const int n,
+    const Kokkos::View<double*> device_packet) const
+{
+    if (n <= 0)
+        return;
+    const std::size_t logical_nodes =
+        static_cast<std::size_t>(execution_prepared_node_types.extent(0));
+    const int channels = foundation_stage_topology.channels;
+    const int hidden = (L_max + 1) * (L_max + 1);
+    const std::size_t row_width =
+        static_cast<std::size_t>(hidden) * static_cast<std::size_t>(channels);
+    const std::size_t total = static_cast<std::size_t>(n) * row_width;
+    const auto node_to_row = foundation_pipeline_node_to_row;
+    const auto h1_adj_slab = foundation_pipeline_h1_adj;
+    Kokkos::parallel_for(
+        "MACEKokkos::pack_foundation_h1_adj_range",
+        Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace,
+            Kokkos::IndexType<std::size_t>>(
+                factorized_execution_space, 0, total),
+        KOKKOS_LAMBDA(const std::size_t offset) {
+            const int atom = static_cast<int>(offset / row_width);
+            const std::size_t rem = offset % row_width;
+            const int lm = static_cast<int>(rem / static_cast<std::size_t>(channels));
+            const int k = static_cast<int>(rem % static_cast<std::size_t>(channels));
+            const int row = node_to_row(first + atom);
+            int l = 0;
+            while ((l + 1) * (l + 1) <= lm)
+                ++l;
+            const int m = lm - l * l;
+            const std::size_t slab_idx =
+                (logical_nodes * static_cast<std::size_t>(l * l)
+                 + static_cast<std::size_t>(row) * static_cast<std::size_t>(2 * l + 1)
+                 + static_cast<std::size_t>(m))
+                    * static_cast<std::size_t>(channels)
+                + static_cast<std::size_t>(k);
+            device_packet(offset) = static_cast<double>(h1_adj_slab(slab_idx));
+        });
+    factorized_execution_space.fence("Foundation h1 adjoint range pack");
+}
+
+template <typename Precision>
+void MACEKokkos<Precision>::add_foundation_h1_adj_indexed(
+    const int n,
+    const Kokkos::View<const int*> device_indices,
+    const Kokkos::View<const double*> device_packet)
+{
+    if (n <= 0)
+        return;
+    const std::size_t logical_nodes =
+        static_cast<std::size_t>(execution_prepared_node_types.extent(0));
+    const int channels = foundation_stage_topology.channels;
+    const int hidden = (L_max + 1) * (L_max + 1);
+    const std::size_t row_width =
+        static_cast<std::size_t>(hidden) * static_cast<std::size_t>(channels);
+    const std::size_t total = static_cast<std::size_t>(n) * row_width;
+    const auto node_to_row = foundation_pipeline_node_to_row;
+    auto h1_adj_slab = foundation_pipeline_h1_adj;
+    Kokkos::parallel_for(
+        "MACEKokkos::add_foundation_h1_adj_indexed",
+        Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace,
+            Kokkos::IndexType<std::size_t>>(
+                factorized_execution_space, 0, total),
+        KOKKOS_LAMBDA(const std::size_t offset) {
+            const int atom = static_cast<int>(offset / row_width);
+            const std::size_t rem = offset % row_width;
+            const int lm = static_cast<int>(rem / static_cast<std::size_t>(channels));
+            const int k = static_cast<int>(rem % static_cast<std::size_t>(channels));
+            const int row = node_to_row(device_indices(atom));
+            int l = 0;
+            while ((l + 1) * (l + 1) <= lm)
+                ++l;
+            const int m = lm - l * l;
+            const std::size_t slab_idx =
+                (logical_nodes * static_cast<std::size_t>(l * l)
+                 + static_cast<std::size_t>(row) * static_cast<std::size_t>(2 * l + 1)
+                 + static_cast<std::size_t>(m))
+                    * static_cast<std::size_t>(channels)
+                + static_cast<std::size_t>(k);
+            Kokkos::atomic_add(
+                &h1_adj_slab(slab_idx),
+                static_cast<Precision>(device_packet(offset)));
+        });
+    factorized_execution_space.fence("Foundation h1 adjoint indexed add");
+}
+
+template <typename Precision>
+void MACEKokkos<Precision>::pack_foundation_h1_indexed_native(
+    const int n,
+    const Kokkos::View<const int*> device_indices,
+    const Kokkos::View<Precision*> device_packet) const
+{
+    if (n <= 0)
+        return;
+    const std::size_t logical_nodes =
+        static_cast<std::size_t>(execution_prepared_node_types.extent(0));
+    const int channels = foundation_stage_topology.channels;
+    const int hidden = (L_max + 1) * (L_max + 1);
+    const std::size_t row_width =
+        static_cast<std::size_t>(hidden) * static_cast<std::size_t>(channels);
+    const std::size_t total = static_cast<std::size_t>(n) * row_width;
+    const auto node_to_row = foundation_pipeline_node_to_row;
+    const auto h1_slab = foundation_pipeline_h1;
+    Kokkos::parallel_for(
+        "MACEKokkos::pack_foundation_h1_indexed_native",
+        Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace,
+            Kokkos::IndexType<std::size_t>>(
+                factorized_execution_space, 0, total),
+        KOKKOS_LAMBDA(const std::size_t offset) {
+            const int atom = static_cast<int>(offset / row_width);
+            const std::size_t rem = offset % row_width;
+            const int lm = static_cast<int>(rem / static_cast<std::size_t>(channels));
+            const int k = static_cast<int>(rem % static_cast<std::size_t>(channels));
+            const int row = node_to_row(device_indices(atom));
+            int l = 0;
+            while ((l + 1) * (l + 1) <= lm)
+                ++l;
+            const int m = lm - l * l;
+            const std::size_t slab_idx =
+                (logical_nodes * static_cast<std::size_t>(l * l)
+                 + static_cast<std::size_t>(row) * static_cast<std::size_t>(2 * l + 1)
+                 + static_cast<std::size_t>(m))
+                    * static_cast<std::size_t>(channels)
+                + static_cast<std::size_t>(k);
+            device_packet(offset) = h1_slab(slab_idx);
+        });
+}
+
+template <typename Precision>
+void MACEKokkos<Precision>::unpack_foundation_h1_range_native(
+    const int first, const int n,
+    const Kokkos::View<const Precision*> device_packet)
+{
+    if (n <= 0)
+        return;
+    const std::size_t logical_nodes =
+        static_cast<std::size_t>(execution_prepared_node_types.extent(0));
+    const int channels = foundation_stage_topology.channels;
+    const int hidden = (L_max + 1) * (L_max + 1);
+    const std::size_t row_width =
+        static_cast<std::size_t>(hidden) * static_cast<std::size_t>(channels);
+    const std::size_t total = static_cast<std::size_t>(n) * row_width;
+    const auto node_to_row = foundation_pipeline_node_to_row;
+    auto h1_slab = foundation_pipeline_h1;
+    Kokkos::parallel_for(
+        "MACEKokkos::unpack_foundation_h1_range_native",
+        Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace,
+            Kokkos::IndexType<std::size_t>>(
+                factorized_execution_space, 0, total),
+        KOKKOS_LAMBDA(const std::size_t offset) {
+            const int atom = static_cast<int>(offset / row_width);
+            const std::size_t rem = offset % row_width;
+            const int lm = static_cast<int>(rem / static_cast<std::size_t>(channels));
+            const int k = static_cast<int>(rem % static_cast<std::size_t>(channels));
+            const int row = node_to_row(first + atom);
+            int l = 0;
+            while ((l + 1) * (l + 1) <= lm)
+                ++l;
+            const int m = lm - l * l;
+            const std::size_t slab_idx =
+                (logical_nodes * static_cast<std::size_t>(l * l)
+                 + static_cast<std::size_t>(row) * static_cast<std::size_t>(2 * l + 1)
+                 + static_cast<std::size_t>(m))
+                    * static_cast<std::size_t>(channels)
+                + static_cast<std::size_t>(k);
+            h1_slab(slab_idx) = device_packet(offset);
+        });
+}
+
+template <typename Precision>
+void MACEKokkos<Precision>::pack_foundation_h1_adj_range_native(
+    const int first, const int n,
+    const Kokkos::View<Precision*> device_packet) const
+{
+    if (n <= 0)
+        return;
+    const std::size_t logical_nodes =
+        static_cast<std::size_t>(execution_prepared_node_types.extent(0));
+    const int channels = foundation_stage_topology.channels;
+    const int hidden = (L_max + 1) * (L_max + 1);
+    const std::size_t row_width =
+        static_cast<std::size_t>(hidden) * static_cast<std::size_t>(channels);
+    const std::size_t total = static_cast<std::size_t>(n) * row_width;
+    const auto node_to_row = foundation_pipeline_node_to_row;
+    const auto h1_adj_slab = foundation_pipeline_h1_adj;
+    Kokkos::parallel_for(
+        "MACEKokkos::pack_foundation_h1_adj_range_native",
+        Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace,
+            Kokkos::IndexType<std::size_t>>(
+                factorized_execution_space, 0, total),
+        KOKKOS_LAMBDA(const std::size_t offset) {
+            const int atom = static_cast<int>(offset / row_width);
+            const std::size_t rem = offset % row_width;
+            const int lm = static_cast<int>(rem / static_cast<std::size_t>(channels));
+            const int k = static_cast<int>(rem % static_cast<std::size_t>(channels));
+            const int row = node_to_row(first + atom);
+            int l = 0;
+            while ((l + 1) * (l + 1) <= lm)
+                ++l;
+            const int m = lm - l * l;
+            const std::size_t slab_idx =
+                (logical_nodes * static_cast<std::size_t>(l * l)
+                 + static_cast<std::size_t>(row) * static_cast<std::size_t>(2 * l + 1)
+                 + static_cast<std::size_t>(m))
+                    * static_cast<std::size_t>(channels)
+                + static_cast<std::size_t>(k);
+            device_packet(offset) = h1_adj_slab(slab_idx);
+        });
+}
+
+template <typename Precision>
+void MACEKokkos<Precision>::add_foundation_h1_adj_indexed_native(
+    const int n,
+    const Kokkos::View<const int*> device_indices,
+    const Kokkos::View<const Precision*> device_packet)
+{
+    if (n <= 0)
+        return;
+    const std::size_t logical_nodes =
+        static_cast<std::size_t>(execution_prepared_node_types.extent(0));
+    const int channels = foundation_stage_topology.channels;
+    const int hidden = (L_max + 1) * (L_max + 1);
+    const std::size_t row_width =
+        static_cast<std::size_t>(hidden) * static_cast<std::size_t>(channels);
+    const std::size_t total = static_cast<std::size_t>(n) * row_width;
+    const auto node_to_row = foundation_pipeline_node_to_row;
+    auto h1_adj_slab = foundation_pipeline_h1_adj;
+    Kokkos::parallel_for(
+        "MACEKokkos::add_foundation_h1_adj_indexed_native",
+        Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace,
+            Kokkos::IndexType<std::size_t>>(
+                factorized_execution_space, 0, total),
+        KOKKOS_LAMBDA(const std::size_t offset) {
+            const int atom = static_cast<int>(offset / row_width);
+            const std::size_t rem = offset % row_width;
+            const int lm = static_cast<int>(rem / static_cast<std::size_t>(channels));
+            const int k = static_cast<int>(rem % static_cast<std::size_t>(channels));
+            const int row = node_to_row(device_indices(atom));
+            int l = 0;
+            while ((l + 1) * (l + 1) <= lm)
+                ++l;
+            const int m = lm - l * l;
+            const std::size_t slab_idx =
+                (logical_nodes * static_cast<std::size_t>(l * l)
+                 + static_cast<std::size_t>(row) * static_cast<std::size_t>(2 * l + 1)
+                 + static_cast<std::size_t>(m))
+                    * static_cast<std::size_t>(channels)
+                + static_cast<std::size_t>(k);
+            Kokkos::atomic_add(&h1_adj_slab(slab_idx), device_packet(offset));
+        });
+}
+
+template <typename Precision>
 void MACEKokkos<Precision>::require_foundation_distributed_phase(
     const FoundationDistributedPhase phase, const char* name,
     const char* previous) const
@@ -11080,17 +12504,14 @@ void MACEKokkos<Precision>::begin_foundation_distributed_evaluation(
                 xyz, r))
             throw std::runtime_error(
                 "Staged distributed execution requires an admitted prepared graph.");
-        const auto host_copy = [] (const Kokkos::View<const double*>& view) {
-            const auto host = Kokkos::create_mirror_view_and_copy(
-                Kokkos::HostSpace(), view);
-            return std::vector<double>(host.data(), host.data()+host.size());
-        };
+        // Hold the caller's device coordinate views directly (refcounted by
+        // Kokkos::View) instead of staging xyz/r through HostSpace on every step.
         foundation_distributed_begin_active = true;
         try {
             auto cursor = std::make_shared<
                 symmetrix::foundation_pipeline::
                     FoundationPipelineCursor<Precision>>(
-                *this, host_copy(xyz), host_copy(r), std::vector<double>());
+                *this, xyz, r, std::vector<double>());
             cursor->run_until("gemm_h1_forward");
             foundation_distributed_cursor = std::move(cursor);
             foundation_distributed_graph_generation =
@@ -11102,6 +12523,32 @@ void MACEKokkos<Precision>::begin_foundation_distributed_evaluation(
             throw;
         }
         foundation_distributed_begin_active = false;
+    }
+}
+
+template <typename Precision>
+void MACEKokkos<Precision>::continue_foundation_distributed_evaluation_in_place()
+{
+    if constexpr (!std::is_same_v<Precision,float>) {
+        throw std::logic_error("Foundation pipeline execution requires FP32.");
+    } else {
+        if (foundation_tiled_distributed_phase
+                != FoundationTiledDistributedPhase::idle)
+            throw std::logic_error(
+                "A staged tiled distributed evaluation is already active.");
+        if (execution_prepared_node_types.extent(0) == 0)
+            return;
+        require_foundation_distributed_phase(
+            FoundationDistributedPhase::prefix_complete, "middle", "prefix");
+        require_foundation_distributed_graph();
+        try {
+            foundation_distributed_cursor->run_until("r1_reverse");
+            foundation_distributed_phase =
+                FoundationDistributedPhase::middle_complete;
+        } catch (...) {
+            reset_foundation_distributed_evaluation();
+            throw;
+        }
     }
 }
 
@@ -11137,38 +12584,46 @@ void MACEKokkos<Precision>::continue_foundation_distributed_evaluation(
             // exchange. Each ghost row is written at its pipeline row of the
             // angular slab, one (2l+1)*channels block per l.
             const int owned = execution_prepared_owned_receivers;
-            if (owned < num_nodes) {
-                const auto layout = make_h1_layout(num_nodes,
-                    foundation_pipeline_workspace_capacity_nodes, L_max,
-                    foundation_stage_topology.channels);
-                const auto inverse = Kokkos::create_mirror_view_and_copy(
-                    Kokkos::HostSpace(), foundation_pipeline_node_to_row);
-                const std::size_t hidden =
-                    static_cast<std::size_t>(layout.l_max+1)
-                    *static_cast<std::size_t>(layout.l_max+1);
-                for (int local=std::max(owned, 0); local<num_nodes; ++local) {
-                    const int row = inverse(
-                        static_cast<std::size_t>(local));
-                    for (int l=0; l<=layout.l_max; ++l) {
-                        const std::size_t count = h1_block_size(layout, l);
-                        const std::size_t start =
-                            h1_block_start(layout, l, row);
-                        const std::size_t source_start =
-                            (static_cast<std::size_t>(local)*hidden
-                                +static_cast<std::size_t>(l*l))
-                            *static_cast<std::size_t>(layout.channels);
-                        Kokkos::View<const float*,
-                            Kokkos::DefaultExecutionSpace::memory_space,
-                            Kokkos::MemoryUnmanaged> source(
-                                communicated_h1.data()+source_start, count);
-                        Kokkos::View<float*,
-                            Kokkos::DefaultExecutionSpace::memory_space,
-                            Kokkos::MemoryUnmanaged> target(
-                                foundation_pipeline_h1.data()+start, count);
-                        Kokkos::deep_copy(factorized_execution_space,
-                            target, source);
-                    }
-                }
+            const int ghost_begin = std::max(owned, 0);
+            if (ghost_begin < num_nodes) {
+                const std::size_t logical_nodes =
+                    static_cast<std::size_t>(num_nodes);
+                const int channels = foundation_stage_topology.channels;
+                const int hidden = (L_max + 1) * (L_max + 1);
+                const std::size_t row_width =
+                    static_cast<std::size_t>(hidden)
+                    * static_cast<std::size_t>(channels);
+                const std::size_t total =
+                    static_cast<std::size_t>(num_nodes - ghost_begin) * row_width;
+                const auto node_to_row = foundation_pipeline_node_to_row;
+                auto h1_slab = foundation_pipeline_h1;
+                Kokkos::parallel_for(
+                    "MACEKokkos::gather_ghost_h1_to_slab",
+                    Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace,
+                        Kokkos::IndexType<std::size_t>>(
+                            factorized_execution_space, 0, total),
+                    KOKKOS_LAMBDA(const std::size_t idx) {
+                        const int local =
+                            ghost_begin + static_cast<int>(idx / row_width);
+                        const std::size_t rem = idx % row_width;
+                        const int lm = static_cast<int>(
+                            rem / static_cast<std::size_t>(channels));
+                        const int k = static_cast<int>(
+                            rem % static_cast<std::size_t>(channels));
+                        const int row = node_to_row(local);
+                        int l = 0;
+                        while ((l + 1) * (l + 1) <= lm)
+                            ++l;
+                        const int m = lm - l * l;
+                        const std::size_t slab_idx =
+                            (logical_nodes * static_cast<std::size_t>(l * l)
+                             + static_cast<std::size_t>(row)
+                                 * static_cast<std::size_t>(2 * l + 1)
+                             + static_cast<std::size_t>(m))
+                                * static_cast<std::size_t>(channels)
+                            + static_cast<std::size_t>(k);
+                        h1_slab(slab_idx) = communicated_h1(local, lm, k);
+                    });
             }
             foundation_distributed_cursor->run_until("r1_reverse");
             foundation_distributed_phase =
@@ -11420,38 +12875,46 @@ void MACEKokkos<Precision>::continue_tiled_foundation_pipeline_evaluation(
             // the angular slab, one (2l+1)*channels block per l, at the
             // graph-sized slab capacity the protocol publishes.
             const int owned = execution_prepared_owned_receivers;
-            if (owned < num_nodes) {
-                const auto layout = make_h1_layout(num_nodes,
-                    foundation_h1_layout_capacity(), L_max,
-                    foundation_stage_topology.channels);
-                const auto inverse = Kokkos::create_mirror_view_and_copy(
-                    Kokkos::HostSpace(), foundation_pipeline_node_to_row);
-                const std::size_t hidden =
-                    static_cast<std::size_t>(layout.l_max+1)
-                    *static_cast<std::size_t>(layout.l_max+1);
-                for (int local=std::max(owned, 0); local<num_nodes; ++local) {
-                    const int row = inverse(
-                        static_cast<std::size_t>(local));
-                    for (int l=0; l<=layout.l_max; ++l) {
-                        const std::size_t count = h1_block_size(layout, l);
-                        const std::size_t start =
-                            h1_block_start(layout, l, row);
-                        const std::size_t source_start =
-                            (static_cast<std::size_t>(local)*hidden
-                                +static_cast<std::size_t>(l*l))
-                            *static_cast<std::size_t>(layout.channels);
-                        Kokkos::View<const float*,
-                            Kokkos::DefaultExecutionSpace::memory_space,
-                            Kokkos::MemoryUnmanaged> source(
-                                communicated_h1.data()+source_start, count);
-                        Kokkos::View<float*,
-                            Kokkos::DefaultExecutionSpace::memory_space,
-                            Kokkos::MemoryUnmanaged> target(
-                                foundation_pipeline_h1.data()+start, count);
-                        Kokkos::deep_copy(factorized_execution_space,
-                            target, source);
-                    }
-                }
+            const int ghost_begin = std::max(owned, 0);
+            if (ghost_begin < num_nodes) {
+                const std::size_t logical_nodes =
+                    static_cast<std::size_t>(num_nodes);
+                const int channels = foundation_stage_topology.channels;
+                const int hidden = (L_max + 1) * (L_max + 1);
+                const std::size_t row_width =
+                    static_cast<std::size_t>(hidden)
+                    * static_cast<std::size_t>(channels);
+                const std::size_t total =
+                    static_cast<std::size_t>(num_nodes - ghost_begin) * row_width;
+                const auto node_to_row = foundation_pipeline_node_to_row;
+                auto h1_slab = foundation_pipeline_h1;
+                Kokkos::parallel_for(
+                    "MACEKokkos::gather_tiled_ghost_h1_to_slab",
+                    Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace,
+                        Kokkos::IndexType<std::size_t>>(
+                            factorized_execution_space, 0, total),
+                    KOKKOS_LAMBDA(const std::size_t idx) {
+                        const int local =
+                            ghost_begin + static_cast<int>(idx / row_width);
+                        const std::size_t rem = idx % row_width;
+                        const int lm = static_cast<int>(
+                            rem / static_cast<std::size_t>(channels));
+                        const int k = static_cast<int>(
+                            rem % static_cast<std::size_t>(channels));
+                        const int row = node_to_row(local);
+                        int l = 0;
+                        while ((l + 1) * (l + 1) <= lm)
+                            ++l;
+                        const int m = lm - l * l;
+                        const std::size_t slab_idx =
+                            (logical_nodes * static_cast<std::size_t>(l * l)
+                             + static_cast<std::size_t>(row)
+                                 * static_cast<std::size_t>(2 * l + 1)
+                             + static_cast<std::size_t>(m))
+                                * static_cast<std::size_t>(channels)
+                            + static_cast<std::size_t>(k);
+                        h1_slab(slab_idx) = communicated_h1(local, lm, k);
+                    });
             }
             // The H1 boundary: every phase-A gemm_h1_forward completes,
             // and the graph-sized h1_adj is zeroed once before phase B's

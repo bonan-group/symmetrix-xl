@@ -687,6 +687,16 @@ MonopoleDeviceResult LESMonopoleKokkos<Precision>::compute_periodic_device(
     const auto active_indices = reciprocal_active_indices_;
     const auto real = structure_real_;
     const auto imaginary = structure_imaginary_;
+    // DTK's clang does not deduce the aggregate reduction templates.
+    using ScalarView = Kokkos::View<double*>;
+    using VectorView = Kokkos::View<double**, Kokkos::LayoutRight>;
+    using IndexView = Kokkos::View<std::size_t*>;
+    using StructureReduction =
+        StructureFactorAtomReduction<ScalarView, ScalarView, VectorView>;
+    using OutputReduction = PeriodicAtomOutputReduction<
+        ScalarView, ScalarView, VectorView, ScalarView, IndexView, ScalarView, ScalarView>;
+    using StrainReduction = PeriodicStrainReduction<
+        VectorView, ScalarView, ScalarView, IndexView, ScalarView, ScalarView>;
     const std::size_t active_count = reciprocal_vector_count_;
     if (active_count > 0) {
         using team_policy = Kokkos::TeamPolicy<
@@ -701,7 +711,7 @@ MonopoleDeviceResult LESMonopoleKokkos<Precision>::compute_periodic_device(
                 StructureFactorSum sum;
                 Kokkos::parallel_reduce(
                     Kokkos::TeamThreadRange(team, count),
-                    StructureFactorAtomReduction{
+                    StructureReduction{
                         charges, positions, vectors, k_index},
                     sum);
                 Kokkos::single(Kokkos::PerTeam(team), [=] () {
@@ -728,7 +738,7 @@ MonopoleDeviceResult LESMonopoleKokkos<Precision>::compute_periodic_device(
             const double prefactor = norm_factor/cell(9);
             const double qi = charges(atom);
             const double self_sign = remove_self ? -1.0 : 1.0;
-            const PeriodicAtomOutputReduction reduction{
+            const OutputReduction reduction{
                 charges, positions, vectors, kernels, active_indices,
                 real, imaginary, atom, prefactor};
             PeriodicAtomOutputSum sum;
@@ -769,7 +779,7 @@ MonopoleDeviceResult LESMonopoleKokkos<Precision>::compute_periodic_device(
                 double derivative;
                 Kokkos::parallel_reduce(
                     Kokkos::TeamThreadRange(team, active_count),
-                    PeriodicStrainReduction{
+                    StrainReduction{
                         vectors, squared, kernels, active_indices,
                         real, imaginary, row, column, prefactor, sigma*sigma},
                     derivative);

@@ -6,10 +6,18 @@
 
 #include <algorithm>
 #include <array>
+#include <functional>
 #include <limits>
+#include <memory>
+#include <optional>
+#include <string_view>
 #include <stdexcept>
 #include <utility>
 #include <vector>
+
+#ifdef KOKKOS_ENABLE_HIP
+#include "hip_halo_stream.hpp"
+#endif
 
 namespace LAMMPS_NS {
 
@@ -55,8 +63,14 @@ class Mh1HaloPlan {
 
   Peers request_, supply_;
   Indices source_index_, representative_, supply_row_;
-  Packet supply_packet_;
+  Packet supply_packet_, request_packet_;
   int owned_ = -1;
+
+#ifdef KOKKOS_ENABLE_HIP
+  using HaloStream = symmetrix::HaloStream;
+  std::unique_ptr<HaloStream> halo_stream_;
+  bool overlap_reverse_ = false;
+#endif
 
   static Indices upload(const std::vector<int>& ids)
   {
@@ -132,6 +146,22 @@ class Mh1HaloPlan {
  public:
   void invalidate() { owned_ = -1; }
 
+#ifdef KOKKOS_ENABLE_HIP
+  void configure_overlap(std::string_view mode)
+  {
+    if (mode != "0" && mode != "split" && mode != "forward" && mode != "both" && mode != "queued")
+      throw std::invalid_argument(
+        "SYMMETRIX_HIP_H1_OVERLAP must be 0, split, forward, both or queued");
+    overlap_reverse_ = mode == "both" || mode == "queued";
+    halo_stream_.reset();
+    if (mode == "forward" || overlap_reverse_) {
+      halo_stream_ = std::make_unique<HaloStream>();
+      halo_stream_->wait_for_pack = mode != "queued";
+      halo_stream_->initialize();
+    }
+  }
+#endif
+
   Indices source_index() const { return source_index_; }
   Indices representative() const { return representative_; }
 
@@ -141,7 +171,7 @@ class Mh1HaloPlan {
 #ifdef MPI_STUBS
     throw std::logic_error("MH-1 halo preparation requires MPI");
 #else
-    if (owned <= 0 || ghosts < 0 || ghosts > std::numeric_limits<int>::max()-owned)
+    if (owned < 0 || ghosts < 0 || ghosts > std::numeric_limits<int>::max()-owned)
       throw std::overflow_error("MH-1 halo exceeds local index capacity");
     if (owned_ < 0 || rebuild_topology) rebuild(comm,world,transport,owned,ghosts);
     if (owned_ != owned || source_index_.extent_int(0) != owned+ghosts)
@@ -180,6 +210,61 @@ class Mh1HaloPlan {
           Kokkos::atomic_add(&rows(owners(i/width),i%width),supply(i));
         });
     }
+  }
+
+  // Direct-to-slab native-precision H1 / H1-adjoint exchange for MH-0
+  // foundation pipeline models (stream-ordered on `exec`, zero host staging
+  // under RCCL/NCCL or GPU-aware MPI).
+  template<class Evaluator>
+  void exchange_foundation_h1(Transport& transport,
+                              const Kokkos::DefaultExecutionSpace& exec,
+                              Evaluator& mace, bool reverse,
+                              [[maybe_unused]] const std::function<void()>& interior = {})
+  {
+    if (owned_ < 0)
+      throw std::logic_error("Foundation halo plan has not been prepared");
+    const std::size_t width = static_cast<std::size_t>(mace.num_LM)
+      * static_cast<std::size_t>(mace.num_channels);
+    const std::size_t sent = supply_.prepare(width);
+    const std::size_t received = request_.prepare(width);
+    if (!supply_packet_.data() || supply_packet_.extent(0) < sent)
+      supply_packet_ = Packet(
+        Kokkos::view_alloc(Kokkos::WithoutInitializing, "Foundation halo supply"),
+        std::max<std::size_t>(sent, 1));
+    if (!request_packet_.data() || request_packet_.extent(0) < received)
+      request_packet_ = Packet(
+        Kokkos::view_alloc(Kokkos::WithoutInitializing, "Foundation halo request"),
+        std::max<std::size_t>(received, 1));
+    if (!reverse && supply_.count > 0)
+      mace.pack_foundation_h1_indexed_native(supply_.count, supply_row_, supply_packet_);
+    if (reverse && request_.count > 0)
+      mace.pack_foundation_h1_adj_range_native(owned_, request_.count, request_packet_);
+
+    const auto transfer = [&](const Kokkos::DefaultExecutionSpace& space) {
+      if (!reverse)
+        transport.exchange(space, supply_packet_.data(), supply_.scalars,
+                           request_packet_.data(), request_.scalars);
+      else
+        transport.exchange(space, request_packet_.data(), request_.scalars,
+                           supply_packet_.data(), supply_.scalars);
+    };
+#ifdef KOKKOS_ENABLE_HIP
+    if (interior && halo_stream_ && (!reverse || overlap_reverse_)) {
+      halo_stream_->run(exec.hip_stream(),transfer,interior);
+    } else if (interior) {
+      // Same two R1 windows and packet operations, serialized control.
+      transfer(exec);
+      interior();
+    } else
+#endif
+      transfer(exec);
+
+    // The reverse receive buffer is separate from the owned adjoints.
+    // Merge only once all local R1 contributions are complete.
+    if (!reverse && request_.count > 0)
+      mace.unpack_foundation_h1_range_native(owned_, request_.count, request_packet_);
+    if (reverse && supply_.count > 0)
+      mace.add_foundation_h1_adj_indexed_native(supply_.count, supply_row_, supply_packet_);
   }
 };
 
