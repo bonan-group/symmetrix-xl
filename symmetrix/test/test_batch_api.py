@@ -705,6 +705,53 @@ def test_interleaved_single_evaluation_rebuilds_staged_joined_graph(
         np.testing.assert_allclose(result["forces"], expected["forces"], atol=1e-4)
 
 
+@pytest.mark.parametrize("backend", ["host", "kokkos"])
+def test_single_crystal_restores_tables_after_batch(
+    foundation_model_path, backend, monkeypatch
+):
+    monkeypatch.setenv("SYMMETRIX_NEIGHBOR_BACKEND", backend)
+    calc = Symmetrix(
+        str(foundation_model_path), dtype="float32", execution_pipeline="staged"
+    )
+    calc.set_radial_table_cache_limits(256 * 1024**2, 64, 128 * 1024**2, 4)
+    properties = ("energy", "forces", "stress")
+    crystal = Atoms("HO", positions=[[0, 0, 0], [1.1, 0, 0]], cell=[6] * 3, pbc=True)
+    other = crystal.copy()
+    other.numbers[:] = 8
+    frames = _with_sources([other, other.repeat((2, 1, 1))])
+    batch = JoinedBatchEvaluator(calc)
+
+    def single():
+        calc.calculate(crystal, list(properties))
+        return {key: np.array(calc.results[key]) for key in (*properties, "energies")}
+
+    original = single()
+    evaluator = calc.evaluator
+    first_generation = evaluator.factorized_graph_generation
+    joined = batch.evaluate(frames, properties)
+    assert calc.neighbor_graph_backend == backend
+    assert evaluator.active_atomic_numbers == [8]
+    batch_generation = evaluator.factorized_graph_generation
+    assert batch_generation != first_generation
+    before = calc.radial_table_cache_report()["set"]
+
+    # The ASE geometry is unchanged, but the batch replaced the native graph.
+    restored = single()
+    assert evaluator.factorized_graph_generation != batch_generation
+    assert evaluator.active_atomic_numbers == [1, 8]
+    after = calc.radial_table_cache_report()["set"]
+    assert after["hits"] > before["hits"]
+    assert after["misses"] == before["misses"]
+    for key, expected in original.items():
+        np.testing.assert_allclose(restored[key], expected, atol=1e-5, rtol=0)
+
+    again = batch.evaluate(frames, properties)
+    assert batch.joined_graph_prepare_count == 2
+    for result, expected in zip(again, joined, strict=True):
+        for key in original:
+            np.testing.assert_allclose(result[key], expected[key], atol=1e-5, rtol=0)
+
+
 @pytest.mark.parametrize("pipeline", ["whole-module", "staged"])
 def test_joined_batches_release_source_state_on_gc(foundation_model_path, pipeline):
     structures = _with_sources(_water_structures(3, seed=19))
