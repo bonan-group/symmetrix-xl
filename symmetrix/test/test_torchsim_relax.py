@@ -191,7 +191,7 @@ def _real_cells():
     return cells
 
 
-def _ase_model(calculator, torchsim, cells, *, dtype):
+def _ase_model(calculator, torchsim, cells, *, dtype, variable_cell=False):
     """Serial ASE calculator reference that does not use a native batch session."""
     torch, device = torchsim
     from torch_sim.models.interface import ModelInterface
@@ -200,7 +200,7 @@ def _ase_model(calculator, torchsim, cells, *, dtype):
         _device = device
         _dtype = dtype
         _compute_forces = True
-        _compute_stress = False
+        _compute_stress = variable_cell
 
         def __init__(self):
             super().__init__()
@@ -211,8 +211,12 @@ def _ase_model(calculator, torchsim, cells, *, dtype):
             (index,) = state.system_extras["trajectory"].tolist()
             atoms = cells[index].copy()
             atoms.positions[:] = state.positions.detach().cpu().numpy()
-            self.calc.calculate(atoms, ["energy", "forces"])
-            return {
+            properties = ["energy", "forces"]
+            if variable_cell:
+                atoms.set_cell(state.cell[0].T.cpu().numpy())
+                properties.append("stress")
+            self.calc.calculate(atoms, properties)
+            result = {
                 "energy": torch.tensor(
                     [self.calc.results["energy"]], device=device, dtype=dtype
                 ),
@@ -220,8 +224,121 @@ def _ase_model(calculator, torchsim, cells, *, dtype):
                     self.calc.results["forces"], device=device, dtype=dtype
                 ),
             }
+            if variable_cell:
+                from ase.stress import voigt_6_to_full_3x3_stress
+
+                result["stress"] = torch.as_tensor(
+                    voigt_6_to_full_3x3_stress(self.calc.results["stress"])[None],
+                    device=device,
+                    dtype=dtype,
+                )
+            return result
 
     return Serial()
+
+
+@pytest.mark.parametrize("dtype_name", ["float32", "float64"])
+def test_variable_cell_fire_matches_serial_with_refill(
+    torchsim, staged_mh0, dtype_name
+):
+    from ase.stress import full_3x3_to_voigt_6_stress
+    from symmetrix import Symmetrix
+    from symmetrix.torchsim import TorchSimModel, relax
+    from torch_sim.io import atoms_to_state
+    from torch_sim.optimizers.cell_filters import CellFilter
+    from torch_sim.optimizers.fire import fire_init, fire_step
+
+    torch, device = torchsim
+    dtype = getattr(torch, dtype_name)
+    cells = _real_cells()
+    originals = [a.copy() for a in cells]
+    with TorchSimModel(
+        staged_mh0, cells, device=device, dtype=dtype, variable_cell=True
+    ) as model:
+        assert model.bridge == "host" and model.compute_stress
+        output = relax(model, cells, steps=3, fmax=1e-6, max_active=2, max_atoms=4)
+    calculator = Symmetrix(
+        str(staged_mh0), dtype="float32", execution_pipeline="staged"
+    )
+    serial = _ase_model(calculator, torchsim, cells, dtype=dtype, variable_cell=True)
+    for i, (atoms, original, result) in enumerate(
+        zip(cells, originals, output, strict=True)
+    ):
+        assert atoms == original
+        assert result.info["input_index"] == i
+        state = atoms_to_state([atoms], device=device, dtype=dtype)
+        state.system_extras["trajectory"] = torch.tensor([i], device=device)
+        state = fire_init(state, serial, cell_filter=CellFilter.frechet)
+        # The isolated first atom has zero stress and converges immediately.
+        expected_steps = 0 if i == 0 else 3
+        for _ in range(expected_steps):
+            state = fire_step(state, serial, fire_flavor="ase_fire")
+        assert result.info["steps"] == expected_steps
+        assert result.info["converged"] == (i == 0)
+        assert result.get_potential_energy() == pytest.approx(
+            float(state.energy[0]), abs=3e-5
+        )
+        np.testing.assert_allclose(result.positions, state.positions.cpu(), atol=3e-5)
+        np.testing.assert_allclose(result.cell.array, state.cell[0].T.cpu(), atol=3e-5)
+        np.testing.assert_allclose(result.get_forces(), state.forces.cpu(), atol=3e-5)
+        np.testing.assert_allclose(
+            result.get_stress(),
+            full_3x3_to_voigt_6_stress(state.stress[0].cpu().numpy()),
+            atol=3e-5,
+        )
+        assert result.info["max_force"] == pytest.approx(
+            float(state.forces.norm(dim=1).max()), abs=3e-5
+        )
+        assert result.info["max_gradient"] == pytest.approx(
+            max(
+                float(state.deform_grad_forces().norm(dim=1).max()),
+                float(state.cell_forces.norm(dim=2).max()),
+            ),
+            abs=3e-5,
+        )
+    assert not np.allclose(output[1].cell.array, cells[1].cell.array)
+
+
+def test_variable_cell_stress_controls_convergence_and_refills(torchsim):
+    from symmetrix.torchsim import relax
+
+    torch, device = torchsim
+    cells, targets = _harmonic_cells()
+    model = _harmonic_model(torchsim, targets)
+    model._compute_stress = True
+
+    def forward(state):
+        ids = state.system_extras["trajectory"]
+        stress = torch.eye(3, device=device, dtype=model.dtype)
+        return dict(
+            energy=torch.zeros(len(ids), device=device, dtype=model.dtype),
+            forces=torch.zeros_like(state.positions),
+            stress=stress * (ids != 1)[:, None, None] * 0.01,
+        )
+
+    model.forward = forward
+    output = relax(model, cells, variable_cell=True, steps=2, max_active=2)
+    assert [a.info["steps"] for a in output] == [2, 0, 2, 2, 2]
+    assert [a.info["converged"] for a in output] == [False, True, False, False, False]
+    assert all(a.info["max_force"] == 0 for a in output)
+    assert output[0].info["max_gradient"] > 0.05
+    assert output[0].get_volume() < cells[0].get_volume()
+    np.testing.assert_allclose(output[1].get_stress(), 0)
+    np.testing.assert_allclose(output[0].get_stress(), [0.01] * 3 + [0] * 3)
+
+
+def test_variable_cell_refuses_unsupported_bridge_and_geometry(torchsim, staged_mh0):
+    from symmetrix.torchsim import TorchSimModel, relax
+
+    cells = _real_cells()
+    with pytest.raises(ValueError, match="host bridge"):
+        TorchSimModel(staged_mh0, cells, variable_cell=True, bridge="native")
+    with TorchSimModel(staged_mh0, cells, bridge="host") as model:
+        with pytest.raises(ValueError, match="stress-capable"):
+            relax(model, cells, variable_cell=True)
+    cells[0].pbc = False
+    with pytest.raises(ValueError, match="fully periodic"):
+        TorchSimModel(staged_mh0, cells, variable_cell=True)
 
 
 @pytest.mark.parametrize("bridge", ["native", "host"])

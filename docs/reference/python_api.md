@@ -527,7 +527,7 @@ sequentially and a single remaining structure uses the ordinary calculator.
 The default evaluates the entire collection together. See
 {doc}`/user/batch_relaxation` for an example.
 
-### In-flight fixed-cell relaxation with TorchSim
+### In-flight relaxation with TorchSim
 
 Install the optional `torch-sim-atomistic==0.7.0` package alongside
 Symmetrix-XL. On CUDA, use a CUDA-enabled PyTorch installation with the same
@@ -536,7 +536,7 @@ visible device as the selected Symmetrix backend. Select
 `SYMMETRIX_BACKEND=cpu` before starting Python.
 
 `symmetrix.torchsim` provides an adapter for models admitted by the public
-batch-evaluation API and an in-flight scheduler for independent fixed-cell
+batch-evaluation API and an in-flight scheduler for independent
 FIRE relaxations. Supply nonempty, unconstrained structures and either a model
 JSON (staged FP32 defaults) or a configured `Symmetrix` calculator. The
 configured calculator retains its family, route, precision, head, field and
@@ -554,6 +554,16 @@ with TorchSimModel("model.json", cells, skin=0.5) as model:
     )
 write("relaxed.extxyz", relaxed)
 ```
+
+For variable-cell FIRE, construct `TorchSimModel("model.json", cells,
+variable_cell=True)` and call `relax` as above. This selects the host bridge
+and TorchSim's Fréchet cell filter. Use fully periodic cells with positive
+volume. The model returns stress tensors of shape `(n_systems, 3, 3)` in
+eV/Å³. Each snapshot contains the final cell, ASE Voigt stress, and
+`atoms.info["max_gradient"]`, the largest row norm across the transformed
+atomic forces and the three cell-force rows. This value controls convergence
+while `max_force` reports the largest physical atomic force. For a custom
+stress-capable TorchSim model, use `relax(model, cells, variable_cell=True)`.
 
 The scheduler initializes an active batch, completes trajectories whose
 maximum atomic force is below `fmax` (eV/Å) or whose individual `steps` limit
@@ -603,10 +613,9 @@ neighbor-list rebuilds follow the evolving positions, with synchronized
 scalar status and edge-count reductions. The optimizer supplies current
 coordinates on the device after a repack. On the host bridge, trajectory
 source tokens permit reuse of per-system graphs even as batch membership
-changes. Singleton requests use the ordinary calculator. The adapter
-provides energy and forces for fixed-cell FIRE. The native evaluator also
-computes stress internally. Stress-dependent optimization and variable cell
-filters require a TorchSim model that returns stress.
+changes. Singleton requests use the ordinary calculator. Variable-cell
+evaluations also transfer the current lattice and stress through the host
+bridge. An explicit `bridge="native"` requires fixed cells.
 
 The underlying `symmetrix.simulation.SimulationBatch` also exposes a
 synchronous tensor interface for custom fixed-cell drivers:
