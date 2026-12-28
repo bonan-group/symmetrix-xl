@@ -35,8 +35,8 @@ Symmetrix(
     neighbor_skin=0.5, joined_neighbor_skin=None,
     head=None, alchemical=None,
     polar_electrostatics="auto", polar_pme_mesh=(64, 64, 64),
-    polar_pme_order=6, total_charge=None, total_spin=None,
-    fermi_level=None,
+    polar_pme_order=6, polar_shared_batches=False,
+    total_charge=None, total_spin=None, fermi_level=None,
     les_electrostatics="auto", les_pme_mesh=None, les_pme_order=6,
     corrections=None,
     dispersion=False, dispersion_damping="bj", dispersion_xc="pbe",
@@ -71,7 +71,7 @@ driven by `symmetrix.family_registry` (`mace_family.py`,
 | `head` | `None` | Prediction head name for multi-head models (defaults to the JSON's declared default head). |
 | `alchemical` | `None` | `dict`, `ElementMixture`, or `AlchemicalConfig` for training-free alchemical message mixing. |
 | `corrections` | `None` | Sequence of native dispersion correction objects (`D2Correction`, `D3Correction`, `FourierD3Correction`). |
-| `metal` | `False` | Enables Apple Silicon Metal GPU stages (FP32 whole-module two-layer standard MACE only). |
+| `metal` | `False` | Enables Apple Silicon Metal GPU stages (FP32 whole-module; two-layer standard MACE, or the backbone tensor products of `MACE_Polar`). |
 
 `direct` is the only retained routing and requires a contract-bound artifact
 for two-interaction models (admitted single-layer models have no R1 stage and
@@ -350,7 +350,7 @@ options are rejected for other families.
 
 ### Neighbor graphs and `sm_80` FP16x3 GEMM
 
-With `neighbor_skin > 0`, fully periodic `direct` Kokkos evaluations can build
+For single structures with `neighbor_skin > 0`, fully periodic `direct` Kokkos evaluations can build
 and retain the candidate neighbor graph natively on CUDA/HIP:
 
 - `SYMMETRIX_NEIGHBOR_BACKEND=automatic` (default): uses the host builder on
@@ -396,7 +396,7 @@ before splitting the results back per structure:
   contract). `native_atoms` optionally routes structures at or above that atom
   count through `calculator.calculate()`.
 
-Each returned dict carries `energy` (the FP64 sum of that structure's node
+Without corrections, each returned dict carries `energy` (the FP64 sum of that structure's node
 energies, plus the polar long-range energy for `MACE_Polar`), `free_energy`
 (the same float), `energies` (per-atom, shape `(n,)`, for non-polar families),
 and `forces` (shape `(n, 3)`); `stress` (ASE Voigt 6) is present only when
@@ -422,6 +422,10 @@ Admitted routes are:
   strain) on the selected execution space, runs one retained foundation cursor,
   and reduces per-structure forces, stress, and (for `MACEField`) `polarization`
   natively without downloading compact edge arrays.
+  For direct fixed-weight two-layer `MACE` with positive `neighbor_skin`,
+  the automatic CUDA and HIP path builds the candidate graph with Kokkos
+  across the batch. Cells and PBC are independent, including open axes.
+  Use `SYMMETRIX_NEIGHBOR_BACKEND=host` for per-structure host lists.
 - Staged MH-1 (`execution_pipeline="staged"`, `staged_mechanism="mh1-bundle"`)
   for `MACE_Nonlinear` in `float32` or `float64` where admitted. The native
   walk (`execution_staged={"pipeline_walk": "native"}`) requires an untiled
@@ -444,18 +448,37 @@ Admitted routes are:
   particle-mesh FFT batch at the configured mesh dimensions, spline order,
   and precision. Each segment retains its own cell geometry, reciprocal
   vectors, mesh amplitudes and energy/force/stress reductions. Other solver
-  requests continue to evaluate the Polar delta chain per segment.
+  requests evaluate the Polar delta chain per segment by default. With
+  `polar_shared_batches=True`, consecutive segments that have the same PBC
+  pattern and resolve the same direct-reciprocal or real-space solver share
+  one evaluation, up to a fixed number of atom-mode (or atom-atom) pairs.
+  Batches of small cells run much faster on GPUs, and results differ from
+  separate evaluation by rounding. Segments for which `auto` selects PME are
+  still evaluated one at a time.
 
 `joined_neighbor_skin=None` uses at least 1 Angstrom of topology reserve for
 source-keyed trajectories while leaving ordinary single-structure calculations
 at `neighbor_skin`; an explicit value must be at least `neighbor_skin`.
+
+With `corrections=[D3Correction()]`, joined structures share one native D3
+evaluation. Each system has its own neighbors, cell and stress volume.
+The joined path rebuilds its packed correction graph when evaluating a batch.
+Single structures, corrections such as D2 and FourierD3, and periodic
+systems requiring the native periodic graph builder use scalar evaluation.
+Both routes return the same additive fields for the
+same request, regardless of `native_atoms`. The default request returns
+`energy`, `free_energy` (equal to the corrected energy), and `forces`.
+An energy-only request returns both energy fields. A forces-only request
+returns just `forces`. Request `stress` to include corrected stress. Family-specific
+outputs follow the same rules as without corrections. The batch API omits
+per-atom `energies` because it only applies the energy correction to the total.
 
 Every other route refuses by name with a `ValueError`: the staged MH-1
 Python reference walk or an explicit Kokkos neighbor request on staged MH-1,
 unmatched staged mechanisms, non-direct execution modes,
 second-order field responses (`polarizability`, `becs`), mismatched family
 properties, `MACE_Polar` without configured polar deltas, mixed-axis PBC on
-`MACELES`, dispersion corrections, fixed-workspace tiled plans
+`MACELES`, fixed-workspace tiled plans
 (`use_tiled_execution=True`), missing evaluator batch surfaces, per-structure
 `atoms.info` keys (`total_charge`, `total_spin`, `electric_field`) on non-polar
 families, stress without a 3D cell, unsupported atomic numbers, and
@@ -491,7 +514,7 @@ Useful properties, attributes, and methods on `Symmetrix` include:
 - **Model & inputs**: read-only `head`, `available_heads`, `alchemical`,
   `polar_electrostatics_diagnostics`; read-write properties `electric_field`,
   `total_charge`, `total_spin`, `fermi_level`, `polar_electrostatics`,
-  `polar_pme_mesh`, `polar_pme_order`.
+  `polar_pme_mesh`, `polar_pme_order`, `polar_shared_batches`.
 - **Post-evaluation diagnostics** (populated after the first `calculate()`):
   `correction_diagnostics`, `les_diagnostics`.
 - **Apple Metal**: read-only `metal_status`, `metal_device`, `metal_stages`,
@@ -505,7 +528,29 @@ families without a candidate space), and per-operator tier bindings
 indicates the pre-binding state before prepared direct execution is active.
 
 
-### In-flight fixed-cell relaxation with TorchSim
+### ASE batch snapshots and relaxation
+
+`symmetrix.singlepoint_batch(calculator, structures, *, properties=("energy", "forces"), batch_size=None)`
+returns a list of ASE `Atoms` copies with a `SinglePointCalculator` on each.
+Request any combination of `energy`, `forces` and `stress`. The output order
+matches the input, with the original index in `atoms.info["input_index"]`.
+
+`symmetrix.relax_batch(calculator, structures, *, optimizer="fire", variable_cell=False, fmax=0.05, steps=200, batch_size=None)`
+uses independent ASE FIRE or LBFGS optimizers with joined model evaluations.
+The final snapshots include energy, forces and, for variable cells, stress.
+Each structure stops independently at the tolerance or step limit. The
+`steps`, `converged`, `max_force` and `max_gradient` fields in `atoms.info`
+describe the final geometry. With `variable_cell=True`, ASE's
+`FrechetCellFilter` includes the cell gradient in the stopping criterion.
+Use `steps=0` to evaluate the starting geometries.
+
+Both functions accept one `Atoms` or an iterable of structures. A positive
+`batch_size` bounds the number of structures evaluated together. Groups run
+sequentially and a single remaining structure uses the ordinary calculator.
+The default evaluates the entire collection together. See
+{doc}`/user/batch_relaxation` for an example.
+
+### In-flight relaxation with TorchSim
 
 Install the optional `torch-sim-atomistic==0.7.0` package alongside
 Symmetrix-XL. On CUDA, use a CUDA-enabled PyTorch installation with the same
@@ -514,7 +559,7 @@ visible device as the selected Symmetrix backend. Select
 `SYMMETRIX_BACKEND=cpu` before starting Python.
 
 `symmetrix.torchsim` provides an adapter for models admitted by the public
-batch-evaluation API and an in-flight scheduler for independent fixed-cell
+batch-evaluation API and an in-flight scheduler for independent
 FIRE relaxations. Supply nonempty, unconstrained structures and either a model
 JSON (staged FP32 defaults) or a configured `Symmetrix` calculator. The
 configured calculator retains its family, route, precision, head, field and
@@ -532,6 +577,16 @@ with TorchSimModel("model.json", cells, skin=0.5) as model:
     )
 write("relaxed.extxyz", relaxed)
 ```
+
+For variable-cell FIRE, construct `TorchSimModel("model.json", cells,
+variable_cell=True)` and call `relax` as above. This selects the host bridge
+and TorchSim's Fréchet cell filter. Use fully periodic cells with positive
+volume. The model returns stress tensors of shape `(n_systems, 3, 3)` in
+eV/Å³. Each snapshot contains the final cell, ASE Voigt stress, and
+`atoms.info["max_gradient"]`, the largest row norm across the transformed
+atomic forces and the three cell-force rows. This value controls convergence
+while `max_force` reports the largest physical atomic force. For a custom
+stress-capable TorchSim model, use `relax(model, cells, variable_cell=True)`.
 
 The scheduler initializes an active batch, completes trajectories whose
 maximum atomic force is below `fmax` (eV/Å) or whose individual `steps` limit
@@ -581,10 +636,9 @@ neighbor-list rebuilds follow the evolving positions, with synchronized
 scalar status and edge-count reductions. The optimizer supplies current
 coordinates on the device after a repack. On the host bridge, trajectory
 source tokens permit reuse of per-system graphs even as batch membership
-changes. Singleton requests use the ordinary calculator. The adapter
-provides energy and forces for fixed-cell FIRE. The native evaluator also
-computes stress internally. Stress-dependent optimization and variable cell
-filters require a TorchSim model that returns stress.
+changes. Singleton requests use the ordinary calculator. Variable-cell
+evaluations also transfer the current lattice and stress through the host
+bridge. An explicit `bridge="native"` requires fixed cells.
 
 The underlying `symmetrix.simulation.SimulationBatch` also exposes a
 synchronous tensor interface for custom fixed-cell drivers:
@@ -1606,6 +1660,23 @@ uses larger directional steps to limit cancellation.
   `save_training_state(path)` / `load_training_state(path)` persist NPZ
   checkpoints, and `save_model(path)` writes compact JSON with updated
   polynomial weights and stage fingerprints.
+
+## MACE-POLAR-1 fine-tuning
+
+`MacePolarTrainer(model_file, *, dtype="float64", learning_rate=1e-4,
+betas=(0.9, 0.999), epsilon=1e-8, energy_weight=1.0, forces_weight=1.0,
+displacement=None, energy_key="REF_energy", forces_key="REF_forces",
+**calculator_options)` (exported as `symmetrix.MacePolarTrainer`) trains the
+local-electron-energy MLP of a `MACE_Polar` model with Adam. All other weights
+stay fixed, and stress is not part of the loss. Reference energies are read from
+`atoms.info[energy_key]` and forces from `atoms.arrays[forces_key]`, or from the
+results of an attached calculator.
+
+`step(structures)` makes one update and `loss(structures)` evaluates the loss.
+`loss_and_gradient(structures)` also returns the gradient. `parameters` and
+`set_parameters(array)` access the flat weights, and `save_model(path)` writes
+a model JSON for `Symmetrix`. Training takes the force term's gradient from a
+central-difference pair of joined energy evaluations.
 
 ## Runtime Environment Variables
 

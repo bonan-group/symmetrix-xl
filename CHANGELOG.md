@@ -6,6 +6,16 @@ All notable changes to Symmetrix-XL are documented in this file.
 
 - Added staged LAMMPS execution for Polar S, M, and L, single-rank Polar
   node tiling, distributed Polar PME, and multi-GPU MH-1 halo exchange.
+- Added `polar_shared_batches=True`, which evaluates the direct-reciprocal and
+  real-space electrostatics of compatible `MACE_Polar` batch structures in
+  shared calls.
+- Skipped a backbone reverse pass whose result `MACE_Polar` energy and force
+  evaluations discarded.
+- Added dispersion corrections to joined batch results. Eligible D3 batches
+  share one native evaluation with separate cells, forces and stress per system.
+- Added `MacePolarTrainer` for energy and force fine-tuning of the
+  MACE-POLAR-1 local-electron-energy MLP.
+- Added Metal execution of the MACE-POLAR-1 backbone tensor products.
 - Added [joined MH-0 examples](benchmarks/README.md#four-way-mh0-molecular-dynamics)
   for molecular dynamics and fixed-cell FIRE relaxation.
 

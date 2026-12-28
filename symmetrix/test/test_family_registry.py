@@ -623,6 +623,7 @@ def _mh1_calculator(tmp_path, dtype="float64", model_path=None):
         {"polar_electrostatics": "auto"},
         {"polar_pme_mesh": (64, 64, 64)},
         {"polar_pme_order": 6},
+        {"polar_shared_batches": False},
         {"total_charge": 0.0},
         {"total_spin": 0.0},
         {"fermi_level": 0.0},
@@ -662,6 +663,7 @@ def test_nonpolar_family_keeps_omitted_polar_defaults_inert(tmp_path):
         ("polar_electrostatics", "realspace"),
         ("polar_pme_mesh", (32, 32, 32)),
         ("polar_pme_order", 5),
+        ("polar_shared_batches", True),
         ("electric_field", (0.0, 0.0, 0.0)),
     ),
 )

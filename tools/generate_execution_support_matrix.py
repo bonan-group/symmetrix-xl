@@ -1141,7 +1141,7 @@ def render_matrix(entries: Sequence | None = None) -> str:
             "family-mismatched properties (`polarization`, `dipole`, "
             "`latent_charges`); `MACE_Polar` evaluators without configured "
             "polar deltas or empty structures; mixed-axis PBC on `MACELES`; "
-            "a configured dispersion correction; a selected fixed-workspace "
+            "a selected fixed-workspace "
             "tiled plan (`use_tiled_execution=True`); a missing evaluator "
             "batch surface (the message names the missing surface); a "
             "non-polar structure carrying `atoms.info` keys `total_charge`, "
@@ -1343,7 +1343,9 @@ def render_matrix(entries: Sequence | None = None) -> str:
             "central-difference pair. Gradient accumulation and optimizer "
             "updates run in the evaluator's Kokkos execution space. "
             "Single-layer, residual-first, field, LES, MH-1 and Polar "
-            "training are unsupported."
+            "models are unsupported. `MacePolarTrainer` separately trains "
+            "the local-electron-energy MLP of `MACE_Polar` on energies and "
+            "forces."
         ),
         "",
         "## Staged parameter gradients",

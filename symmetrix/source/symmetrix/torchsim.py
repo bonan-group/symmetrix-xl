@@ -1,4 +1,4 @@
-"""Optional TorchSim fixed-cell FIRE driver for Symmetrix joined batches.
+"""Optional TorchSim FIRE driver for Symmetrix joined batches.
 
 Import this module explicitly with torch-sim-atomistic 0.7.0 installed.
 """
@@ -10,8 +10,10 @@ import numpy as np
 import torch
 from ase import Atoms
 from ase.calculators.singlepoint import SinglePointCalculator
+from ase.stress import full_3x3_to_voigt_6_stress, voigt_6_to_full_3x3_stress
 from torch_sim.io import atoms_to_state
 from torch_sim.models.interface import ModelInterface
+from torch_sim.optimizers.cell_filters import CellFilter
 from torch_sim.optimizers.fire import fire_init, fire_step
 from torch_sim.state import concatenate_states
 
@@ -84,8 +86,15 @@ def _native_bridge_device(calc, route, frames, device, execution_space):
     return native_device, None
 
 
+def _validate_variable_cells(cells):
+    if any(not a.pbc.all() or np.linalg.det(a.cell.array) <= 0 for a in cells):
+        raise ValueError(
+            "Variable-cell FIRE requires fully periodic positive-volume cells"
+        )
+
+
 class TorchSimModel(ModelInterface):
-    """Fixed-cell, ordered trajectories with one exclusively used calculator.
+    """Ordered trajectories with one exclusively used calculator.
 
     ``model`` is a model path (staged float32 by default) or a configured
     ``Symmetrix`` calculator. Pass a calculator to select a different potential
@@ -102,12 +111,24 @@ class TorchSimModel(ModelInterface):
     host staging when TorchSim is on CUDA. The resolved bridge is reported by
     ``model.bridge``.
 
+    Set ``variable_cell=True`` for fully periodic cells that can change during
+    optimization. This selects the host bridge and returns the full stress
+    tensor for each system. The default fixed-cell mode returns energy and forces.
+
     ``skin`` defaults to 0.5 angstrom for a model path. A configured calculator
     retains its neighbor skins; an explicit skin must match its joined skin.
     """
 
     def __init__(
-        self, model, structures, *, device=None, dtype=None, skin=None, bridge="auto"
+        self,
+        model,
+        structures,
+        *,
+        device=None,
+        dtype=None,
+        skin=None,
+        bridge="auto",
+        variable_cell=False,
     ):
         super().__init__()
         if bridge not in ("auto", "native", "host"):
@@ -116,8 +137,12 @@ class TorchSimModel(ModelInterface):
         if self.dtype not in (torch.float32, torch.float64):
             raise ValueError("TorchSimModel requires torch.float32 or torch.float64")
         self._compute_forces = True
-        self._compute_stress = False
+        self._compute_stress = variable_cell
         self._frames = [a.copy() for a in _structures(structures)]
+        if variable_cell:
+            _validate_variable_cells(self._frames)
+            if bridge == "native":
+                raise ValueError("Variable-cell FIRE requires the host bridge")
         self._owner_thread = threading.get_ident()
         self._active_ids = None
         self._expected = None
@@ -144,7 +169,7 @@ class TorchSimModel(ModelInterface):
         route = _admit_route(calc)
         if calc.alchemical is None:
             _admit_structures(
-                calc, route, self._frames, ("energy", "forces"), allow_single=True
+                calc, route, self._frames, self._properties, allow_single=True
             )
             for i, frame in enumerate(self._frames):
                 if "head" in frame.info and frame.info["head"] != calc.head:
@@ -155,7 +180,7 @@ class TorchSimModel(ModelInterface):
             _check_alchemical_structures(calc, self._frames)
         execution_space = load_backend()._kokkos_default_execution_space()
         native_device = None
-        if bridge != "host":
+        if bridge != "host" and not variable_cell:
             native_device, reason = _native_bridge_device(
                 calc, route, self._frames, device, execution_space
             )
@@ -195,6 +220,14 @@ class TorchSimModel(ModelInterface):
         elif selected.type == "cpu":
             selected = torch.device("cpu")
         self._device = selected
+
+    @property
+    def _properties(self):
+        return (
+            ("energy", "forces", "stress")
+            if self.compute_stress
+            else ("energy", "forces")
+        )
 
     def _check_thread(self):
         if threading.get_ident() != self._owner_thread:
@@ -250,7 +283,7 @@ class TorchSimModel(ModelInterface):
             or not bool(
                 (state.atomic_numbers == numbers).all()
                 & (state.system_idx == systems).all()
-                & (state.cell == cells).all()
+                & (self.compute_stress or (state.cell == cells).all())
                 & (state.pbc == pbc).all()
             )
         ):
@@ -287,35 +320,55 @@ class TorchSimModel(ModelInterface):
             energy, forces = self._simulation.evaluate_tensors(
                 state.positions.contiguous()
             )
+            return {"energy": energy, "forces": forces}
+        if self.compute_stress:
+            cells = state.cell.detach().cpu().numpy().transpose(0, 2, 1)
+            if not np.isfinite(cells).all() or np.any(np.linalg.det(cells) <= 0):
+                raise ValueError("Expected finite positive-volume cells")
+            for frame, cell in zip(frames, cells, strict=True):
+                frame.set_cell(cell)
+        positions = state.positions.detach().cpu().numpy()
+        bounds = np.cumsum([len(a) for a in frames])[:-1]
+        for frame, xyz in zip(frames, np.split(positions, bounds), strict=True):
+            frame.positions[:] = xyz
+        if len(frames) == 1:
+            calc = self._joined.calculator
+            calc.calculate(frames[0], list(self._properties))
+            rows = [calc.results]
         else:
-            positions = state.positions.detach().cpu().numpy()
-            bounds = np.cumsum([len(a) for a in frames])[:-1]
-            for frame, xyz in zip(frames, np.split(positions, bounds), strict=True):
-                frame.positions[:] = xyz
-            if len(frames) == 1:
-                calc = self._joined.calculator
-                calc.calculate(frames[0], ["energy", "forces"])
-                rows = [calc.results]
-            else:
-                rows = self._joined.evaluate(frames, ("energy", "forces"))
-            energy = torch.as_tensor(
+            rows = self._joined.evaluate(frames, self._properties)
+        result = {
+            "energy": torch.as_tensor(
                 [r["energy"] for r in rows], dtype=self.dtype, device=self.device
-            )
-            forces = torch.as_tensor(
+            ),
+            "forces": torch.as_tensor(
                 np.concatenate([r["forces"] for r in rows]),
                 dtype=self.dtype,
                 device=self.device,
+            ),
+        }
+        if self.compute_stress:
+            result["stress"] = torch.as_tensor(
+                voigt_6_to_full_3x3_stress(np.stack([r["stress"] for r in rows])),
+                dtype=self.dtype,
+                device=self.device,
             )
-        return {"energy": energy, "forces": forces}
+        return result
 
 
-def _completed_snapshots(state, cells, active, done, counts, peaks, fmax, output):
+def _completed_snapshots(
+    state, cells, active, done, counts, peaks, gradients, fmax, output
+):
     completed = state[done]
     positions = completed.positions.detach().cpu().numpy()
     forces = completed.forces.detach().cpu().numpy()
     energies = completed.energy.detach().cpu().numpy()
+    variable_cell = gradients is not None
+    if variable_cell:
+        lattices = completed.cell.detach().cpu().numpy().transpose(0, 2, 1)
+        stresses = full_3x3_to_voigt_6_stress(completed.stress.detach().cpu().numpy())
     start = 0
-    for slot, energy in zip(done, energies, strict=True):
+    for j, (slot, energy) in enumerate(zip(done, energies, strict=True)):
         i = active[slot]
         frame = cells[i].copy()
         end = start + len(frame)
@@ -325,19 +378,39 @@ def _completed_snapshots(state, cells, active, done, counts, peaks, fmax, output
             input_index=i,
             steps=counts[i],
             max_force=float(peaks[slot]),
-            converged=bool(peaks[slot] < fmax),
+            converged=bool((gradients if variable_cell else peaks)[slot] < fmax),
         )
-        frame.calc = SinglePointCalculator(
-            frame, energy=float(energy), forces=forces[start:end]
-        )
+        results = dict(energy=float(energy), forces=forces[start:end])
+        if variable_cell:
+            frame.set_cell(lattices[j])
+            frame.info["max_gradient"] = float(gradients[slot])
+            results["stress"] = stresses[j]
+        frame.calc = SinglePointCalculator(frame, **results)
         output[i] = frame
         start = end
 
 
-@torch.no_grad()
-def relax(model, structures, *, fmax=0.05, steps=200, max_active=32, max_atoms=None):
-    """Relax independent fixed cells using TorchSim's ASE-style FIRE.
+def _max_norms(forces, state):
+    norms = torch.linalg.vector_norm(forces, dim=1)
+    peaks = norms.new_zeros(state.n_systems)
+    return peaks.scatter_reduce_(0, state.system_idx, norms, reduce="amax")
 
+
+@torch.no_grad()
+def relax(
+    model,
+    structures,
+    *,
+    fmax=0.05,
+    steps=200,
+    max_active=32,
+    max_atoms=None,
+    variable_cell=None,
+):
+    """Relax independent structures using TorchSim's ASE-style FIRE.
+
+    A variable-cell TorchSimModel selects TorchSim's Frechet cell filter.
+    For a custom stress-capable model, pass ``variable_cell=True`` explicitly.
     Each structure has its own force tolerance test and step limit. Admit new
     structures in input order whenever the active system and atom budgets allow
     it, preserving the optimizer state of surviving systems. Return detached
@@ -355,6 +428,14 @@ def relax(model, structures, *, fmax=0.05, steps=200, max_active=32, max_atoms=N
         raise ValueError("Active budgets must admit at least one structure at a time")
     if not model.compute_forces:
         raise ValueError("FIRE requires a model with forces")
+    if variable_cell is None:
+        variable_cell = isinstance(model, TorchSimModel) and model.compute_stress
+    if variable_cell:
+        if not model.compute_stress:
+            raise ValueError(
+                "Variable-cell FIRE requires a stress-capable model; use TorchSimModel(..., variable_cell=True)"
+            )
+        _validate_variable_cells(cells)
 
     output = [None] * len(cells)
     counts = [0] * len(cells)
@@ -380,7 +461,11 @@ def relax(model, structures, *, fmax=0.05, steps=200, max_active=32, max_atoms=N
             initial.system_extras["trajectory"] = torch.tensor(
                 incoming, device=model.device, dtype=torch.int64
             )
-            new_state = fire_init(initial, model)
+            new_state = fire_init(
+                initial,
+                model,
+                cell_filter=CellFilter.frechet if variable_cell else None,
+            )
             state = (
                 new_state if state is None else concatenate_states([state, new_state])
             )
@@ -389,26 +474,35 @@ def relax(model, structures, *, fmax=0.05, steps=200, max_active=32, max_atoms=N
         # Reduce forces to one number per system on the optimizer's device.
         # Python only needs the scalar peaks and completion decisions until a
         # trajectory is finished and its snapshot is materialized on the host.
-        atom_norms = torch.linalg.vector_norm(state.forces, dim=1)
-        peaks = torch.zeros(len(active), dtype=atom_norms.dtype, device=state.device)
-        peaks.scatter_reduce_(0, state.system_idx, atom_norms, reduce="amax")
+        peaks = _max_norms(state.forces, state)
         peaks.masked_fill_(~torch.isfinite(state.energy), torch.nan)
-        peaks = peaks.detach().cpu().numpy()
-        if not np.isfinite(peaks).all():
+        gradients = None
+        if variable_cell:
+            atomic = _max_norms(state.deform_grad_forces(), state)
+            lattice = torch.linalg.vector_norm(state.cell_forces, dim=2).amax(dim=1)
+            gradient = torch.maximum(atomic, lattice)
+            gradient.masked_fill_(
+                ~torch.isfinite(state.stress).all(dim=(1, 2)), torch.nan
+            )
+            peaks, gradients = torch.stack((peaks, gradient)).cpu().numpy()
+        else:
+            peaks = peaks.cpu().numpy()
+        residuals = gradients if variable_cell else peaks
+        if not np.isfinite(peaks).all() or not np.isfinite(residuals).all():
             bad = [
                 i
-                for i, peak in zip(active, peaks, strict=True)
-                if not np.isfinite(peak)
+                for i, peak, residual in zip(active, peaks, residuals, strict=True)
+                if not np.isfinite(peak) or not np.isfinite(residual)
             ]
-            raise ValueError(f"Nonfinite energy or force in trajectories {bad}")
+            raise ValueError(f"Nonfinite energy, force or stress in trajectories {bad}")
         done = [
             slot
             for slot, i in enumerate(active)
-            if peaks[slot] < fmax or counts[i] == steps
+            if residuals[slot] < fmax or counts[i] == steps
         ]
         if done:
             _completed_snapshots(
-                state, cells, active, done, counts, peaks, fmax, output
+                state, cells, active, done, counts, peaks, gradients, fmax, output
             )
             finished = set(done)
             keep = [slot for slot in range(len(active)) if slot not in finished]

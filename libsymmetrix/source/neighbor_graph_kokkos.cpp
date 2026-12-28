@@ -3,7 +3,7 @@
 #include <Kokkos_Core.hpp>
 
 #include <algorithm>
-#include <array>
+#include <vector>
 #include <cmath>
 #include <cstddef>
 #include <limits>
@@ -33,6 +33,12 @@ int flatten_bin(
     return static_cast<int>(flattened);
 }
 
+struct CellGrid {
+    int bins[3];
+    int reach[3];
+    int offset;
+};
+
 } // namespace
 
 KokkosNeighborGraph build_periodic_neighbor_graph_kokkos(
@@ -42,10 +48,16 @@ KokkosNeighborGraph build_periodic_neighbor_graph_kokkos(
     const double cutoff,
     const bool retain_shifts,
     const KokkosNeighborGraphOutputFactory& output_factory,
-    const ReceiverDomain domain)
+    const ReceiverDomain domain,
+    const std::span<const int> atom_offsets,
+    const std::span<const int> periodic)
 {
-    if (positions.size()%3 != 0 || cell.size() != 9
-        || inverse_cell.size() != 9)
+    const bool segmented = !atom_offsets.empty();
+    const std::size_t systems = segmented ? atom_offsets.size()-1 : 1;
+    if (positions.size()%3 != 0 || systems == 0
+        || cell.size() != 9*systems || inverse_cell.size() != cell.size()
+        || (segmented && (periodic.size() != 3*systems || domain.rank >= 0))
+        || (!segmented && !periodic.empty()))
         throw std::invalid_argument(
             "Kokkos neighbor graph input extents are inconsistent.");
     if (!std::isfinite(cutoff) || !(cutoff > 0.0))
@@ -67,25 +79,78 @@ KokkosNeighborGraph build_periodic_neighbor_graph_kokkos(
         if (!std::isfinite(value))
             throw std::invalid_argument(
                 "Kokkos neighbor graph inverse cell must be finite.");
-    for (int row=0; row<3; ++row)
-        for (int column=0; column<3; ++column) {
-            double product = 0.0;
-            for (int inner=0; inner<3; ++inner)
-                product += cell[3*row+inner]*inverse_cell[3*inner+column];
-            const double expected = row == column ? 1.0 : 0.0;
-            if (std::abs(product-expected) > 1e-9)
-                throw std::invalid_argument(
-                    "Kokkos neighbor graph cell and inverse cell are inconsistent.");
-        }
-
     const int num_nodes = static_cast<int>(positions.size()/3);
+    if (segmented && (atom_offsets.front() != 0 || atom_offsets.back() != num_nodes
+        || !std::is_sorted(atom_offsets.begin(), atom_offsets.end())))
+        throw std::invalid_argument("Invalid Kokkos neighbor graph atom offsets.");
+
+    std::vector<CellGrid> grids(systems);
+    int num_bins = 0;
+    constexpr int limit = std::numeric_limits<int>::max();
+    for (std::size_t system=0; system<systems; ++system) {
+        const auto lattice = cell.subspan(9*system, 9);
+        const auto inverse = inverse_cell.subspan(9*system, 9);
+        auto& grid = grids[system];
+        grid.offset = num_bins;
+        int count = 1;
+        for (int axis=0; axis<3; ++axis) {
+            double norm_squared = 0.0;
+            for (int column=0; column<3; ++column) {
+                double product = 0.0;
+                for (int inner=0; inner<3; ++inner)
+                    product += lattice[3*axis+inner]*inverse[3*inner+column];
+                if (!(std::abs(product-(axis == column ? 1.0 : 0.0)) <= 1e-9))
+                    throw std::invalid_argument(
+                        "Kokkos neighbor graph cell and inverse cell are inconsistent.");
+                const double value = inverse[3*column+axis];
+                norm_squared += value*value;
+            }
+            // An open direction has one bin and no periodic images.
+            if (segmented && !periodic[3*system+axis]) {
+                grid.bins[axis] = 1;
+                grid.reach[axis] = 0;
+                continue;
+            }
+            const double norm = std::sqrt(norm_squared);
+            const double bins = std::floor((1.0/norm)/cutoff);
+            if (!(bins < limit))
+                throw std::length_error("Kokkos neighbor graph bin extent exceeds 32-bit indexing.");
+            grid.bins[axis] = std::max(1, static_cast<int>(bins));
+            const double reach = std::ceil(cutoff*norm*grid.bins[axis])+1.0;
+            if (!(reach < limit/2) || grid.bins[axis] > limit/count)
+                throw std::length_error("Kokkos neighbor graph grid exceeds 32-bit indexing.");
+            grid.reach[axis] = static_cast<int>(reach);
+            count *= grid.bins[axis];
+        }
+        if (count >= limit-num_bins)
+            throw std::length_error("Kokkos neighbor graph bin count exceeds 32-bit indexing.");
+        num_bins += count;
+    }
+    const auto device_grids = Kokkos::create_mirror_view_and_copy(
+        Kokkos::DefaultExecutionSpace::memory_space(),
+        Kokkos::View<CellGrid*,Kokkos::HostSpace,Kokkos::MemoryUnmanaged>(
+            grids.data(), systems));
+    Kokkos::View<int*> atom_system;
+    if (segmented) {
+        atom_system = Kokkos::View<int*>(
+            Kokkos::view_alloc(Kokkos::WithoutInitializing, "Neighbor atom systems"), num_nodes);
+        const auto offsets = Kokkos::create_mirror_view_and_copy(
+            Kokkos::DefaultExecutionSpace::memory_space(),
+            Kokkos::View<const int*,Kokkos::HostSpace,Kokkos::MemoryUnmanaged>(
+                atom_offsets.data(), atom_offsets.size()));
+        Kokkos::parallel_for("SymmetrixNeighborGraph::assign_systems",
+            static_cast<int>(systems), KOKKOS_LAMBDA (int system) {
+                for (int atom=offsets(system); atom<offsets(system+1); ++atom)
+                    atom_system(atom) = system;
+            });
+    }
     auto host_positions = Kokkos::View<double*[3],Kokkos::HostSpace,
         Kokkos::MemoryUnmanaged>(
             const_cast<double*>(positions.data()), num_nodes);
     auto host_cell = Kokkos::View<double*[3],Kokkos::HostSpace,
-        Kokkos::MemoryUnmanaged>(const_cast<double*>(cell.data()), 3);
+        Kokkos::MemoryUnmanaged>(const_cast<double*>(cell.data()), 3*systems);
     auto host_inverse_cell = Kokkos::View<double*[3],Kokkos::HostSpace,
-        Kokkos::MemoryUnmanaged>(const_cast<double*>(inverse_cell.data()), 3);
+        Kokkos::MemoryUnmanaged>(const_cast<double*>(inverse_cell.data()), 3*systems);
     auto device_positions = Kokkos::create_mirror_view_and_copy(
         Kokkos::DefaultExecutionSpace::memory_space(), host_positions);
     auto device_cell = Kokkos::create_mirror_view_and_copy(
@@ -143,18 +208,20 @@ KokkosNeighborGraph build_periodic_neighbor_graph_kokkos(
         Kokkos::RangePolicy<decltype(execution_space)>(
             execution_space, 0, num_nodes),
         KOKKOS_LAMBDA (const int atom) {
+            const int system = segmented ? atom_system(atom) : 0;
             int owner = 0;
             double fractional[3];
             for (int axis=0; axis<3; ++axis) {
                 double value = 0.0;
                 for (int component=0; component<3; ++component)
                     value += device_positions(atom,component)
-                        *device_inverse_cell(component,axis);
+                        *device_inverse_cell(3*system+component,axis);
                 graph.fractional_positions(atom,axis) = value;
-                const int wrap = static_cast<int>(floor(value));
+                const int wrap = device_grids(system).reach[axis] == 0
+                    ? 0 : static_cast<int>(floor(value));
                 value -= wrap;
                 fractional[axis] = value;
-                wrapped_fractional_positions(atom,axis) = value;
+                wrapped_fractional_positions(atom,axis) = device_grids(system).reach[axis] == 0 ? 0.0 : value;
                 wrap_shifts(atom,axis) = wrap;
                 if (domain.rank >= 0) {
                     const int bins = axis == 0 ? domain.nx : (axis == 1 ? domain.ny : domain.nz);
@@ -166,7 +233,7 @@ KokkosNeighborGraph build_periodic_neighbor_graph_kokkos(
             for (int component=0; component<3; ++component) {
                 double value = 0.0;
                 for (int axis=0; axis<3; ++axis)
-                    value += fractional[axis]*device_cell(axis,component);
+                    value += fractional[axis]*device_cell(3*system+axis,component);
                 graph.wrapped_positions(atom,component) = value;
 #if defined(SYMMETRIX_HIP_SOFTFLOAT_F64)
                 scaled_positions(atom,component) =
@@ -175,50 +242,17 @@ KokkosNeighborGraph build_periodic_neighbor_graph_kokkos(
             }
         });
 
-    std::array<int,3> bin_counts{};
-    std::array<int,3> stencil_reach{};
-    for (int axis=0; axis<3; ++axis) {
-        double inverse_norm_squared = 0.0;
-        for (int component=0; component<3; ++component) {
-            const double value = inverse_cell[3*component+axis];
-            inverse_norm_squared += value*value;
-        }
-        if (!(inverse_norm_squared > 0.0))
-            throw std::invalid_argument(
-                "Kokkos neighbor graph cell must be invertible.");
-        const double face_height = 1.0/std::sqrt(inverse_norm_squared);
-        const double bins = std::floor(face_height/cutoff);
-        if (bins >= static_cast<double>(std::numeric_limits<int>::max()))
-            throw std::length_error(
-                "Kokkos neighbor graph bin extent exceeds 32-bit indexing.");
-        bin_counts[axis] = std::max(1, static_cast<int>(bins));
-        const double reach = std::ceil(
-            cutoff*std::sqrt(inverse_norm_squared)*bin_counts[axis])+1.0;
-        if (reach >= static_cast<double>(std::numeric_limits<int>::max()/2))
-            throw std::length_error(
-                "Kokkos neighbor graph stencil exceeds 32-bit indexing.");
-        stencil_reach[axis] = std::max(1, static_cast<int>(reach));
-    }
-    const std::size_t num_bins_size = static_cast<std::size_t>(bin_counts[0])
-        *static_cast<std::size_t>(bin_counts[1])
-        *static_cast<std::size_t>(bin_counts[2]);
-    if (num_bins_size
-            >= static_cast<std::size_t>(std::numeric_limits<int>::max()))
-        throw std::length_error(
-            "Kokkos neighbor graph bin count exceeds 32-bit indexing.");
-    const int num_bins = static_cast<int>(num_bins_size);
     auto atom_bins = Kokkos::View<int*>(
         Kokkos::view_alloc(Kokkos::WithoutInitializing,
             "SymmetrixNeighborGraph::atom_bins"), num_nodes);
     auto bin_sizes = Kokkos::View<int*>("SymmetrixNeighborGraph::bin_sizes", num_bins);
-    const int bins_x = bin_counts[0];
-    const int bins_y = bin_counts[1];
-    const int bins_z = bin_counts[2];
     Kokkos::parallel_for(
         "SymmetrixNeighborGraph::count_bins",
         Kokkos::RangePolicy<decltype(execution_space)>(
             execution_space, 0, num_nodes),
         KOKKOS_LAMBDA (const int atom) {
+            const auto grid = device_grids(segmented ? atom_system(atom) : 0);
+            const int bins_x = grid.bins[0], bins_y = grid.bins[1], bins_z = grid.bins[2];
             const int x = Kokkos::min(
                 bins_x-1,
                 static_cast<int>(wrapped_fractional_positions(atom,0)*bins_x));
@@ -228,7 +262,7 @@ KokkosNeighborGraph build_periodic_neighbor_graph_kokkos(
             const int z = Kokkos::min(
                 bins_z-1,
                 static_cast<int>(wrapped_fractional_positions(atom,2)*bins_z));
-            const int bin = flatten_bin(x,y,z,bins_x,bins_y);
+            const int bin = grid.offset + flatten_bin(x,y,z,bins_x,bins_y);
             atom_bins(atom) = bin;
             Kokkos::atomic_fetch_add(&bin_sizes(bin), 1);
         });
@@ -283,9 +317,6 @@ KokkosNeighborGraph build_periodic_neighbor_graph_kokkos(
             }
         });
 
-    const int reach_x = stencil_reach[0];
-    const int reach_y = stencil_reach[1];
-    const int reach_z = stencil_reach[2];
     const double cutoff_squared = cutoff*cutoff;
 #if defined(SYMMETRIX_HIP_SOFTFLOAT_F64)
     // Bound each component's absolute error by 8 float epsilons times
@@ -300,29 +331,46 @@ KokkosNeighborGraph build_periodic_neighbor_graph_kokkos(
             largest = std::max(largest, std::abs(value));
             filter.lattice[axis][component] = static_cast<float>(value);
         }
-        magnitude += (2.0+stencil_reach[axis])*largest;
+        magnitude += (2.0+grids[0].reach[axis])*largest;
     }
     const double guard = 32.0*std::numeric_limits<float>::epsilon()*magnitude;
-    if (guard < 0.25 && std::isnormal(cutoff_squared)) {
+    if (!segmented && guard < 0.25 && std::isnormal(cutoff_squared)) {
         filter.inner = static_cast<float>((1.0-guard)*(1.0-guard));
         filter.outer = static_cast<float>((1.0+guard)*(1.0+guard));
     }
 #endif
+    // Small batches otherwise launch just a few blocks. Split each receiver's
+    // z/y stencil into consecutive stripes so the prefix scan also preserves
+    // the scalar builder's receiver and periodic-image order.
+    int lanes = 1;
+#if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
+    if (segmented && num_nodes < 8192)
+        lanes = 32;
+#endif
+    const int work_items = num_nodes*lanes;
+    auto edge_offsets = Kokkos::View<long long*>(
+        Kokkos::view_alloc(Kokkos::WithoutInitializing,
+            "SymmetrixNeighborGraph::edge_offsets"), work_items+1);
     auto edge_counts = Kokkos::View<long long*>(
         Kokkos::view_alloc(Kokkos::WithoutInitializing,
-            "SymmetrixNeighborGraph::edge_counts"), num_nodes);
+            "SymmetrixNeighborGraph::edge_counts"), work_items);
     const auto count_or_fill = KOKKOS_LAMBDA (
-            const int receiver, const bool fill,
+            const int work, const bool fill,
             const Kokkos::View<int*> output_sources,
             const Kokkos::View<int*[3],Kokkos::LayoutRight> output_shifts,
             const Kokkos::View<double*[3],Kokkos::LayoutRight>
                 output_fractional_xyz) {
+        const int receiver = work/lanes;
         // Keeping zero-length rows preserves global source IDs and CSR order.
         if (domain.rank >= 0 && graph.owners(receiver) != domain.rank) {
-            if (!fill) edge_counts(receiver) = 0;
+            if (!fill) edge_counts(work) = 0;
             return;
         }
-        const int receiver_bin = atom_bins(receiver);
+        const int system = segmented ? atom_system(receiver) : 0;
+        const auto grid = device_grids(system);
+        const int bins_x = grid.bins[0], bins_y = grid.bins[1], bins_z = grid.bins[2];
+        const int reach_x = grid.reach[0], reach_y = grid.reach[1], reach_z = grid.reach[2];
+        const int receiver_bin = atom_bins(receiver)-grid.offset;
         const int receiver_x = receiver_bin%bins_x;
         const int receiver_y = (receiver_bin/bins_x)%bins_y;
         const std::size_t bins_xy = static_cast<std::size_t>(bins_x)
@@ -330,107 +378,107 @@ KokkosNeighborGraph build_periodic_neighbor_graph_kokkos(
         const int receiver_z = static_cast<int>(
             static_cast<std::size_t>(receiver_bin)/bins_xy);
         long long local_edge = 0;
-        for (int dz=-reach_z; dz<=reach_z; ++dz) {
-            const int raw_z = receiver_z+dz;
+        const std::size_t rows_y = 2*reach_y+1;
+        const std::size_t rows = rows_y*(2*reach_z+1);
+        const int lane = work%lanes;
+        const auto begin = rows*lane/lanes;
+        const auto end = rows*(lane+1)/lanes;
+        for (std::size_t row=begin; row<end; ++row) {
+            const int raw_z = receiver_z + static_cast<int>(row/rows_y)-reach_z;
             const int shift_z = floor_div(raw_z,bins_z);
             const int source_z = raw_z-shift_z*bins_z;
-            for (int dy=-reach_y; dy<=reach_y; ++dy) {
-                const int raw_y = receiver_y+dy;
-                const int shift_y = floor_div(raw_y,bins_y);
-                const int source_y = raw_y-shift_y*bins_y;
-                for (int dx=-reach_x; dx<=reach_x; ++dx) {
-                    const int raw_x = receiver_x+dx;
-                    const int shift_x = floor_div(raw_x,bins_x);
-                    const int source_x = raw_x-shift_x*bins_x;
-                    const int source_bin = flatten_bin(
-                        source_x,source_y,source_z,bins_x,bins_y);
-                    for (int index=bin_offsets(source_bin);
-                         index<bin_offsets(source_bin+1); ++index) {
-                        const int source = bin_atoms(index);
-                        if (source == receiver && shift_x == 0
-                            && shift_y == 0 && shift_z == 0)
-                            continue;
-                        const int image[3] = {shift_x,shift_y,shift_z};
+            const int raw_y = receiver_y + static_cast<int>(row%rows_y)-reach_y;
+            const int shift_y = floor_div(raw_y,bins_y);
+            const int source_y = raw_y-shift_y*bins_y;
+            for (int dx=-reach_x; dx<=reach_x; ++dx) {
+                const int raw_x = receiver_x+dx;
+                const int shift_x = floor_div(raw_x,bins_x);
+                const int source_x = raw_x-shift_x*bins_x;
+                const int source_bin = grid.offset + flatten_bin(
+                    source_x,source_y,source_z,bins_x,bins_y);
+                for (int index=bin_offsets(source_bin);
+                     index<bin_offsets(source_bin+1); ++index) {
+                    const int source = bin_atoms(index);
+                    if (source == receiver && shift_x == 0
+                        && shift_y == 0 && shift_z == 0)
+                        continue;
+                    const int image[3] = {shift_x,shift_y,shift_z};
 #if defined(SYMMETRIX_HIP_SOFTFLOAT_F64)
-                        float estimate = 0.0f;
-                        if (filter.outer > 0.0f) {
-                            for (int component=0; component<3; ++component) {
-                                float delta = scaled_positions(source,component)
-                                    -scaled_positions(receiver,component);
-                                for (int axis=0; axis<3; ++axis)
-                                    delta += image[axis]
-                                        *filter.lattice[axis][component];
-                                estimate += delta*delta;
-                            }
-                            if (estimate > filter.outer)
-                                continue;
+                    float estimate = 0.0f;
+                    if (filter.outer > 0.0f) {
+                        for (int component=0; component<3; ++component) {
+                            float delta = scaled_positions(source,component)
+                                -scaled_positions(receiver,component);
+                            for (int axis=0; axis<3; ++axis)
+                                delta += image[axis]
+                                    *filter.lattice[axis][component];
+                            estimate += delta*delta;
                         }
-                        if (!(estimate < filter.inner))
-#endif
-                        {
-                            double distance_squared = 0.0;
-                            for (int component=0; component<3; ++component) {
-                                double displacement = graph.wrapped_positions(
-                                    source,component)-graph.wrapped_positions(
-                                        receiver,component);
-                                for (int axis=0; axis<3; ++axis)
-                                    displacement += image[axis]
-                                        *device_cell(axis,component);
-                                distance_squared += displacement*displacement;
-                            }
-                            if (distance_squared > cutoff_squared)
-                                continue;
-                        }
-                        if (fill) {
-                            const std::size_t edge = static_cast<std::size_t>(
-                                graph.receiver_offsets(receiver))
-                                +static_cast<std::size_t>(local_edge);
-                            const std::size_t coordinate_offset =
-                                std::size_t(3)*edge;
-                            output_sources(edge) = source;
-                            if (output_shifts.extent(0) != 0)
-                                for (int axis=0; axis<3; ++axis)
-                                    output_shifts.data()[coordinate_offset+axis] =
-                                        image[axis]-wrap_shifts(source,axis)
-                                        +wrap_shifts(receiver,axis);
-                            if (output_fractional_xyz.extent(0) != 0)
-                                for (int axis=0; axis<3; ++axis)
-                                    output_fractional_xyz.data()[
-                                        coordinate_offset+axis] =
-                                        wrapped_fractional_positions(source,axis)
-                                        -wrapped_fractional_positions(receiver,axis)
-                                        +image[axis];
-                        }
-                        ++local_edge;
+                        if (estimate > filter.outer)
+                            continue;
                     }
+                    if (!(estimate < filter.inner))
+#endif
+                    {
+                        double distance_squared = 0.0;
+                        for (int component=0; component<3; ++component) {
+                            double displacement = graph.wrapped_positions(
+                                source,component)-graph.wrapped_positions(
+                                    receiver,component);
+                            for (int axis=0; axis<3; ++axis)
+                                displacement += image[axis]
+                                    *device_cell(3*system+axis,component);
+                            distance_squared += displacement*displacement;
+                        }
+                        if (distance_squared > cutoff_squared)
+                            continue;
+                    }
+                    if (fill) {
+                        const std::size_t edge = static_cast<std::size_t>(
+                            edge_offsets(work))
+                            +static_cast<std::size_t>(local_edge);
+                        const std::size_t coordinate_offset =
+                            std::size_t(3)*edge;
+                        output_sources(edge) = source;
+                        if (output_shifts.extent(0) != 0)
+                            for (int axis=0; axis<3; ++axis)
+                                output_shifts.data()[coordinate_offset+axis] =
+                                    image[axis]-wrap_shifts(source,axis)
+                                    +wrap_shifts(receiver,axis);
+                        if (output_fractional_xyz.extent(0) != 0)
+                            for (int axis=0; axis<3; ++axis)
+                                output_fractional_xyz.data()[
+                                    coordinate_offset+axis] =
+                                    wrapped_fractional_positions(source,axis)
+                                    -wrapped_fractional_positions(receiver,axis)
+                                    +image[axis];
+                    }
+                    ++local_edge;
                 }
             }
         }
         if (!fill)
-            edge_counts(receiver) = local_edge;
+            edge_counts(work) = local_edge;
     };
     Kokkos::parallel_for(
         "SymmetrixNeighborGraph::count_edges",
         Kokkos::RangePolicy<decltype(execution_space)>(
-            execution_space, 0, num_nodes),
-        KOKKOS_LAMBDA (const int receiver) {
-            count_or_fill(receiver, false, {}, {}, {});
+            execution_space, 0, work_items),
+        KOKKOS_LAMBDA (const int work) {
+            count_or_fill(work, false, {}, {}, {});
         });
-    auto edge_offsets = Kokkos::View<long long*>(
-        Kokkos::view_alloc(Kokkos::WithoutInitializing,
-            "SymmetrixNeighborGraph::edge_offsets"), num_nodes+1);
     Kokkos::parallel_scan(
         "SymmetrixNeighborGraph::scan_receivers",
         Kokkos::RangePolicy<decltype(execution_space)>(
-            execution_space, 0, num_nodes+1),
-        KOKKOS_LAMBDA (const int receiver, long long& update, const bool final) {
+            execution_space, 0, work_items+1),
+        KOKKOS_LAMBDA (const int work, long long& update, const bool final) {
             if (final)
-                edge_offsets(receiver) = update;
-            if (receiver < num_nodes)
-                update += edge_counts(receiver);
+                edge_offsets(work) = update;
+            if (work < work_items)
+                update += edge_counts(work);
         });
     auto host_edge_count = Kokkos::create_mirror_view_and_copy(
-        Kokkos::HostSpace(), Kokkos::subview(edge_offsets,num_nodes));
+        Kokkos::HostSpace(), Kokkos::subview(edge_offsets,work_items));
     if (host_edge_count()
             > static_cast<long long>(std::numeric_limits<int>::max()))
         throw std::length_error(
@@ -441,11 +489,11 @@ KokkosNeighborGraph build_periodic_neighbor_graph_kokkos(
         Kokkos::RangePolicy<decltype(execution_space)>(
             execution_space, 0, num_nodes+1),
         KOKKOS_LAMBDA (const int receiver) {
-            graph.receiver_offsets(receiver) = static_cast<int>(
-                edge_offsets(receiver));
+            const auto begin = edge_offsets(receiver*lanes);
+            graph.receiver_offsets(receiver) = static_cast<int>(begin);
             if (receiver < num_nodes)
                 graph.num_neigh(receiver) = static_cast<int>(
-                    edge_counts(receiver));
+                    edge_offsets((receiver+1)*lanes)-begin);
         });
     if (output_factory) {
         output_factory(graph);
@@ -473,10 +521,10 @@ KokkosNeighborGraph build_periodic_neighbor_graph_kokkos(
     Kokkos::parallel_for(
         "SymmetrixNeighborGraph::fill_edges",
         Kokkos::RangePolicy<decltype(execution_space)>(
-            execution_space, 0, num_nodes),
-        KOKKOS_LAMBDA (const int receiver) {
+            execution_space, 0, work_items),
+        KOKKOS_LAMBDA (const int work) {
             count_or_fill(
-                receiver, true, graph.sources, graph.shifts,
+                work, true, graph.sources, graph.shifts,
                 graph.fractional_xyz);
         });
     execution_space.fence("Symmetrix Kokkos neighbor graph construction");
