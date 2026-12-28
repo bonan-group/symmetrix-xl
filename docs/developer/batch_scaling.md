@@ -42,7 +42,44 @@ These are fixed-length timings. Convergence and changing group membership
 can change throughput. Validation and model loading take place outside the
 timed interval.
 
-## Reference measurements
+## Device neighbor construction
+
+For staged two-layer MACE, the CUDA builder now constructs one segmented
+neighbor graph for the batch. It keeps the edge indices and image shifts on
+the GPU. The host supplies positions, cells and periodic axes and reads
+receiver counts for scheduling. For small batches the builder splits each
+receiver's search across threads and scans the counts in image order.
+
+The following RTX 5090 comparison uses the same model and timing protocol
+as the scaling sweep below. Both arms use source fingerprint
+`c8884df1e94bb197`. Each pair gives the host builder followed by the Kokkos
+builder, in µs/atom for evaluations and µs/atom/step for relaxation.
+
+| Systems | Atoms | Joined | Single point | Fixed FIRE | Cell FIRE |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 12 | 140 | 3.49 / 3.47 | 23.13 / 20.92 | 13.37 / 12.93 | 38.22 / 36.46 |
+| 96 | 1120 | 1.86 / 1.78 | 19.43 / 5.80 | 11.45 / 7.60 | 33.16 / 29.11 |
+| 192 | 2240 | 1.72 / 1.61 | 18.58 / 4.76 | 10.27 / 7.19 | 33.11 / 28.69 |
+
+At 96 systems the public single-point call is 3.35× faster. A warm joined
+call already reuses its graph. A five-update relaxation builds the graph
+once and can reuse it for the remaining evaluations. Those workflows spend
+less of their time constructing neighbors.
+
+To repeat the comparison, use the CUDA setup below and run each arm in a
+fresh process. Check `neighbor` in each record for `host` or `kokkos`.
+
+```bash
+for backend in host automatic; do
+    for n in 12 96 192; do
+        SYMMETRIX_NEIGHBOR_BACKEND="$backend" timeout -k 1 56 taskset -c "$core" \
+            python benchmarks/mh0_batch_scaling.py model.json --count "$n" \
+            --out "$out/compare-$backend-$n.json" || break
+    done
+done
+```
+
+## Reference measurements with host neighbor construction
 
 The CPU used one physical core of an AMD Ryzen 9 9950X3D2. The GPU used
 an NVIDIA GeForce RTX 5090 (32 GB, driver 610.43.02, CUDA 13.3) with the
@@ -82,7 +119,7 @@ All values are in µs/atom for evaluations and µs/atom/step for relaxation.
 | 96 | 1120 | 93.74 | 111.97 | 119.16 | 143.08 |
 | 192 | 2240 | 97.72 | 114.86 | 123.20 | 146.80 |
 
-## Choosing a batch size
+## Choosing a batch size with host neighbor construction
 
 For repeated evaluations on the GPU, going from 3 to 96 systems raises
 throughput from about 96,000 to 541,000 atoms/s. At 384 systems it reaches
@@ -124,6 +161,8 @@ core=4
 out=benchmarks/.artifacts/batch-scaling
 export SYMMETRIX_BACKEND=cuda13-sm120
 python tools/symmetrix_build.py verify --backend "$SYMMETRIX_BACKEND"
+# For the historical sweep, use the source fingerprint listed above.
+# Keep automatic selection on that revision to reproduce the GPU singleton.
 for n in 1 3 6 12 24 48 96 192 384; do
     timeout -k 1 56 taskset -c "$core" python benchmarks/mh0_batch_scaling.py \
         model.json --count "$n" --torchsim --out "$out/cuda-$n.json" || break

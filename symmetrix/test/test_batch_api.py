@@ -713,7 +713,10 @@ def test_joined_batches_release_source_state_on_gc(foundation_model_path, pipeli
     )
     batcher = JoinedBatchEvaluator(calculator)
     batcher.evaluate(structures, ("energy", "forces"))
-    assert calculator._trajectory_neighbor_caches
+    if calculator.neighbor_graph_backend == "kokkos":
+        assert batcher._joined_graph.device_topology is not None
+    else:
+        assert calculator._trajectory_neighbor_caches
     sources = [atoms.info[SOURCE_KEY] for atoms in structures]
     references = [weakref.ref(source) for source in sources]
     for atoms in structures:

@@ -350,7 +350,7 @@ options are rejected for other families.
 
 ### Neighbor graphs and `sm_80` FP16x3 GEMM
 
-With `neighbor_skin > 0`, fully periodic `direct` Kokkos evaluations can build
+For single structures with `neighbor_skin > 0`, fully periodic `direct` Kokkos evaluations can build
 and retain the candidate neighbor graph natively on CUDA/HIP:
 
 - `SYMMETRIX_NEIGHBOR_BACKEND=automatic` (default): uses the host builder on
@@ -422,6 +422,10 @@ Admitted routes are:
   strain) on the selected execution space, runs one retained foundation cursor,
   and reduces per-structure forces, stress, and (for `MACEField`) `polarization`
   natively without downloading compact edge arrays.
+  For direct fixed-weight two-layer `MACE` with positive `neighbor_skin`,
+  the automatic CUDA and HIP path builds the candidate graph with Kokkos
+  across the batch. Cells and PBC are independent, including open axes.
+  Use `SYMMETRIX_NEIGHBOR_BACKEND=host` for per-structure host lists.
 - Staged MH-1 (`execution_pipeline="staged"`, `staged_mechanism="mh1-bundle"`)
   for `MACE_Nonlinear` in `float32` or `float64` where admitted. The native
   walk (`execution_staged={"pipeline_walk": "native"}`) requires an untiled
