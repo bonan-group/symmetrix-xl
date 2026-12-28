@@ -82,62 +82,6 @@ public:
         collective.initialize_rank(id, rank, size);
     }
 
-    void prepare(Model& model, int owners, const std::vector<int>& rows,
-                 const std::vector<int>& outgoing, const std::vector<int>& incoming,
-                 std::span<const int> targets, std::span<const double> images)
-    {
-        generation = 0;
-        if (owners <= 0 || outgoing.size() != static_cast<std::size_t>(size)
-            || incoming.size() != outgoing.size() || outgoing[rank] || incoming[rank])
-            throw std::invalid_argument("Invalid local halo partition");
-        const auto width = static_cast<std::size_t>(model.num_LM) * model.num_channels;
-        send.reset(outgoing, width);
-        receive.reset(incoming, width);
-        if (rows.size() != static_cast<std::size_t>(send.rows)
-            || std::any_of(rows.begin(), rows.end(), [owners](int i) {
-                return i < 0 || i >= owners;
-            })
-            || model.execution_prepared_owned_receivers != owners
-            || model.execution_prepared_node_types.extent(0)
-                != static_cast<std::size_t>(owners) + receive.rows)
-            throw std::invalid_argument("Halo does not match prepared graph");
-        const auto edges = model.execution_prepared_neigh_indices.extent(0);
-        if (targets.size() != edges || images.size() != 3 * edges
-            || std::any_of(targets.begin(), targets.end(), [owners](int i) {
-                return i < 0 || i >= owners;
-            }))
-            throw std::invalid_argument("Invalid halo edge geometry");
-        model.foundation_partition_halo = overlap;
-        receivers = Kokkos::View<int*>("Local receivers", edges);
-        offsets = Kokkos::View<double*>("Local image offsets", 3 * edges);
-        Kokkos::deep_copy(receivers,
-            Kokkos::View<const int*, Kokkos::HostSpace, Kokkos::MemoryUnmanaged>(
-                targets.data(), edges));
-        Kokkos::deep_copy(offsets,
-            Kokkos::View<const double*, Kokkos::HostSpace, Kokkos::MemoryUnmanaged>(
-                images.data(), images.size()));
-        owned = owners;
-        indices = Kokkos::View<int*>("Local halo owner indices", rows.size());
-        auto host = Kokkos::create_mirror_view(indices);
-        std::copy(rows.begin(), rows.end(), host.data());
-        Kokkos::deep_copy(indices, host);
-        allocate_workspace(model, edges, width);
-    }
-
-private:
-    void allocate_workspace(Model& model, std::size_t edges, std::size_t width)
-    {
-        prepared_model = &model;
-        coordinates = Kokkos::View<double*>("Local positions",
-            3 * model.execution_prepared_node_types.extent(0));
-        xyz = Kokkos::View<double*>("Local edge vectors", 3 * edges);
-        radii = Kokkos::View<double*>("Local distances", edges);
-        supply = Kokkos::View<float*>("Local halo supply", width * send.rows);
-        request = Kokkos::View<float*>("Local halo request", width * receive.rows);
-        generation = model.factorized_prepared_graph_generation;
-    }
-
-public:
     struct Domain {
         int owners;
         std::size_t edges;
@@ -256,7 +200,14 @@ public:
         const auto width = static_cast<std::size_t>(model.num_LM) * model.num_channels;
         send.reset(outgoing, width);
         receive.reset(incoming, width);
-        allocate_workspace(model, graph.num_edges, width);
+        prepared_model = &model;
+        coordinates = Kokkos::View<double*>("Local positions",
+            3 * model.execution_prepared_node_types.extent(0));
+        xyz = Kokkos::View<double*>("Local edge vectors", 3 * graph.num_edges);
+        radii = Kokkos::View<double*>("Local distances", graph.num_edges);
+        supply = Kokkos::View<float*>("Local halo supply", width * send.rows);
+        request = Kokkos::View<float*>("Local halo request", width * receive.rows);
+        generation = model.factorized_prepared_graph_generation;
         return result;
     }
 

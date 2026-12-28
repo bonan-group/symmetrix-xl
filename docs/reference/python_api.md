@@ -644,7 +644,7 @@ budgets. The caches are released with their owning evaluator or calculator.
 See {ref}`ase-multi-gpu` for a downloadable MD script and two- and four-GPU launches.
 
 `DistributedSymmetrix(model_file, *, devices, domain_grid=None, neighbor_skin=0.5,
-neighbor_backend=None, decomposition="cpu", overlap=True, timeout=300.0)`
+overlap=True, timeout=300.0)`
 evaluates one structure with persistent local
 workers and RCCL. It requires a rebuilt HIP extension and a staged, field-free,
 two-interaction FP32 MACE model.
@@ -680,46 +680,30 @@ device. Use the context manager to stop the workers and release shared memory.
 The timeout in seconds applies to each group of worker replies. A worker
 failure closes the calculator. Use a new calculator to retry.
 
-ASE owns the atoms and dynamics. With `neighbor_backend=None`, the calculator
-reads `SYMMETRIX_NEIGHBOR_BACKEND` at construction (default `automatic`).
-An explicit argument takes precedence.
+ASE owns the atoms and dynamics. Each DCU builds Kokkos neighbors for its
+own receivers, keeps edges and image shifts on device and stores one ghost
+feature row per remote atom. Workers exchange features and adjoints through
+RCCL. Shared memory holds atom data. An explicit
+`SYMMETRIX_NEIGHBOR_BACKEND=host` request raises an error.
 
-- `automatic` uses Kokkos for fully periodic cells and ASE otherwise.
-- `kokkos` requires full periodicity.
-- `host` uses ASE's neighbor list, including for periodic cells.
+Periodic, partially periodic and isolated structures use the same device
+planner. Supply independent lattice vectors for periodic directions. For
+each open direction the search adds a vacuum gap larger than the neighbor
+cutoff. This temporary box leaves the ASE cell and positions unchanged.
+Stress requires a nonzero volume in the original cell.
 
-The `decomposition` argument selects how workers build their domains.
+Four devices default to a 2 × 2 × 1 grid. Other counts default to slabs
+along the first axis. The grid product must equal the device count.
+`calculator.domain_edges` reports edge counts in worker order.
+RCCL transfers can overlap interior work from the first graph when a
+domain has both interior and boundary rows. Set `overlap=False` to
+serialize exchanges.
 
-- `"cpu"` (default) builds the full graph on the first worker with the selected
-  neighbor backend. A C++ CPU planner writes each domain's edges and periodic
-  shifts to shared memory.
-- `"device"` requires full periodicity and Kokkos neighbors. Each DCU bins
-  the global coordinates, builds edges only for its owned receivers, and
-  compacts remote sources into ghost rows. Workers exchange requests over
-  RCCL. Edge lists and image shifts stay on each DCU. The host still handles
-  per-atom metadata, model row ordering, ASE coordinates and results.
-  Incompatible inputs raise an error. For a periodic structure use
-  `DistributedSymmetrix(path, devices=range(4), decomposition="device")`.
-
-After a successful build, `calculator.neighbor_graph_backend` reports
-`kokkos` or `host` and `calculator.domain_edges` gives edge counts in worker
-order. Both paths reuse the graph between rebuilds and update geometry on
-each device. Different images of a remote atom share one ghost feature row.
-Workers exchange the first interaction's features and adjoints through RCCL.
-Four devices default to a 2 × 2 × 1 grid.
-Other counts default to slabs along the first axis. The grid product must equal
-the number of devices. Set `overlap=False` to serialize communication and
-interior computation. With overlap enabled, device decomposition can overlap
-communication from the first graph. CPU decomposition uses serialized
-exchanges until the first rebuild. Domains without both interior and boundary
-rows always use serialized exchanges.
-
-The list includes a pair-distance skin in Å. Positions are compared against
-the last build using raw Cartesian displacements. Moving by half the skin,
-changing the cell, PBC or species, or using a zero skin triggers a rebuild.
-`calculator.rebuilds` counts completed graph preparations. Both modes require shared memory for
-atom data. CPU decomposition also needs space for the neighbor list. Stress requires a nonzero cell volume.
-The calculator also supplies energy, free energy, atomic energies and forces.
+Workers update geometry on device between neighbor builds. A move of half
+the skin (Å) in Cartesian coordinates or a change in cell, periodicity or
+species triggers a rebuild. A zero skin forces a rebuild on each evaluation.
+`calculator.rebuilds` counts completed graph preparations. The calculator
+supplies energy, free energy, atomic energies, forces and stress.
 
 ## Alchemical Message Mixing
 

@@ -88,8 +88,7 @@ NATIVE_UNPREFIXED = frozenset(
         "cuda_r1_identity.hpp",
         "device_backend.cpp",
         "device_backend.hpp",
-        # CSR partitioning, collective transport and stream ordering are model-independent.
-        "cpu_domain_plan.hpp",
+        # Collective transport and stream ordering are model-independent.
         "device_collective.hpp",
         "hip_halo_stream.hpp",
         "hip_target_capabilities.hpp",

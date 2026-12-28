@@ -1,8 +1,7 @@
 # Release runbook
 
 This is the operational procedure for cutting a `symmetrix-xl` release. The
-machinery lives in three dispatch workflows (published in order: base CPU
-wheels first, then CPU backend add-ons, then CUDA add-ons):
+base CPU wheels must be published before the backend add-ons.
 
 | Workflow | Artifacts | Publication index |
 | --- | --- | --- |
@@ -11,7 +10,7 @@ wheels first, then CPU backend add-ons, then CUDA add-ons):
 | `release-cuda-wheels.yaml` | `symmetrix-xl-cuda<MAJOR>-<TARGET>` add-on wheels (`full` + MH0 stage package on `cuda13-sm120`; `r0` on other targets) | PyPI + TestPyPI |
 | `release-dcu-wheels.yaml` | `symmetrix-xl-dtk<MAJOR>-<TARGET>` Hygon DCU add-on wheels (host DTK runtime excluded and major-validated at import time; `r0` prebuilt operators) | PyPI + TestPyPI |
 
-All three open with the same `release-metadata` gate
+Each workflow starts with the same `release-metadata` gate
 (`.github/actions/release-metadata`): version agreement across
 `symmetrix/pyproject.toml`, `symmetrix/source/symmetrix/__init__.py`,
 `symmetrix/CMakeLists.txt` and `docs/conf.py`, plus a dated CHANGELOG heading.
@@ -38,6 +37,16 @@ and dispatch **from the matching tag** (`v<version>`).
   `self-hosted,linux,x64,cuda` (`cuda-qualification.yaml`) and
   `self-hosted,linux,x64,hip,gfx1151` (`hip-qualification.yaml`).
 
+### Optional DCU wheels
+
+Pull request CI runs without DTK. Manually dispatch `release-dcu-wheels.yaml`
+on a manylinux-compatible runner labeled `self-hosted,linux,x64,hip,dtk`
+with the requested DTK version installed at `DTK_ROOT` (default `/opt/dtk`).
+The workflow builds and audits one wheel per dispatch. For runtime parity,
+run `symmetrix/test/test_distributed_ase.py` with `SYMMETRIX_TEST_DCU_COUNT`
+set to the number of allocated devices on an RCCL host. For offline cluster
+builds see {doc}`dcu_wheels`.
+
 ## Cutting a release
 
 1. **Close the changelog.** Replace `## X.Y.Z - Unreleased` with
@@ -53,7 +62,7 @@ and dispatch **from the matching tag** (`v<version>`).
 5. **TestPyPI rehearsal** (CPU and CUDA workflows): dispatch each workflow
    **on the tag ref** with `publish_testpypi=true`. Inspect the uploaded
    wheels from the TestPyPI project page.
-6. **Publish**: dispatch the three workflows on the tag ref with
+6. **Publish**: dispatch the standard workflows on the tag ref with
    `publish_pypi=true` (`release-cpu-wheels.yaml` first, then
    `release-backend-wheels.yaml`, then `release-cuda-wheels.yaml`). Publication
    jobs use Trusted Publishing (OIDC); no tokens are stored in the repository.

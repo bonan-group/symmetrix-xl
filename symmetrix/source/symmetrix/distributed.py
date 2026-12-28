@@ -13,9 +13,7 @@ from operator import index
 from pathlib import Path
 
 import numpy as np
-from ase import Atoms
 from ase.calculators.calculator import Calculator, all_changes
-from ase.neighborlist import neighbor_list
 from ase.stress import full_3x3_to_voigt_6_stress
 
 
@@ -30,46 +28,20 @@ def _model_types(numbers, species):
     return types
 
 
-def _partition_graph(native, atoms, grid, cutoff, species, use_device):
-    from .neighbor_graph import validate_graph_cardinality
+def _domain_geometry(atoms, cutoff):
+    """Enclose open axes for the periodic device search, without changing ASE."""
+    if atoms.pbc.all():
+        return atoms.positions, atoms.cell.array
 
-    # Fractional bins handle tilted cells. Nonperiodic axes use the occupied span.
-    scaled = atoms.get_scaled_positions(wrap=True)
-    for axis in np.flatnonzero(~atoms.pbc):
-        x = scaled[:, axis]
-        x -= x.min()
-        x /= x.max() or 1.0
-    bins = np.clip(np.floor(scaled * grid).astype(int), 0, np.array(grid) - 1)
-    owner = np.ravel_multi_index(bins.T, grid).astype(np.int32)
-    size = math.prod(grid)
-    types = _model_types(atoms.numbers, species)
-
-    if use_device:
-        cell = atoms.cell.array
-        graph = native._kokkos_periodic_neighbor_graph(
-            atoms.positions, cell, np.linalg.inv(cell), cutoff, topology_only=True
-        )
-        offsets, counts = graph["receiver_offsets"], graph["num_neigh"]
-        sources, shifts = graph["sources"], graph["shifts"]
-    else:
-        i, j, images = neighbor_list("ijS", atoms, cutoff)
-        validate_graph_cardinality(len(atoms), len(j))
-        counts = np.bincount(i, minlength=len(atoms)).astype(np.int32)
-        offsets = np.empty(len(atoms) + 1, dtype=np.int32)
-        offsets[0] = 0
-        np.cumsum(counts, out=offsets[1:])
-        sources = np.ascontiguousarray(j, dtype=np.int32)
-        shifts = np.ascontiguousarray(images, dtype=np.int32)
-
-    plan = native._CpuDomainPlan(size, owner, offsets, sources)
-    parts = []
-    for rank in range(size):
-        owned, edges, part = plan.metadata(rank)
-        local = part["local"]
-        part["types"] = types[local]
-        part["counts"] = counts[local[:owned]]
-        parts.append((part, edges))
-    return plan, parts, sources, shifts
+    # Complete the periodic subspace with orthogonal unit vectors. A gap of
+    # two search radii between copies excludes every image along an open axis.
+    cell = atoms.cell.uncomplete(atoms.pbc).complete().array
+    normals = cell[~atoms.pbc]
+    projections = atoms.positions @ normals.T
+    shift = (cutoff - projections.min(axis=0)) @ normals
+    cell[~atoms.pbc] = normals * (np.ptp(projections, axis=0) + 2 * cutoff)[:, None]
+    cell[atoms.pbc] = atoms.cell.array[atoms.pbc]
+    return atoms.positions + shift, cell
 
 
 def _map(buffer, layout):
@@ -77,21 +49,6 @@ def _map(buffer, layout):
         key: np.ndarray(shape, dtype, buffer, offset)
         for key, (shape, dtype, offset) in layout.items()
     }
-
-
-def _layout(part, edges):
-    # Size the shared buffers without allocating temporary edge arrays.
-    n = len(part["local"])
-    fields = {key: (a.shape, a.dtype) for key, a in part.items()}
-    fields.update(
-        receivers=((edges,), np.int32),
-        sources=((edges,), np.int32),
-        shifts=((edges, 3), np.int32),
-        positions=((n, 3), np.float64),
-        forces=((n, 3), np.float64),
-        energies=((len(part["counts"]),), np.float64),
-    )
-    return _buffer_layout(fields)
 
 
 def _buffer_layout(fields):
@@ -117,61 +74,6 @@ def _allocate(layout, size):
         memory.unlink()
         memory.close()
         raise
-
-
-def _write_partition(plan, rank, part, sources, shifts, views):
-    for key, array in part.items():
-        views[key][:] = array
-    plan.write_edges(
-        rank, sources, shifts, views["receivers"], views["sources"], views["shifts"]
-    )
-
-
-def _build_partitions(pipe, native, species, payload):
-    positions, numbers, cell, pbc, grid, cutoff, use_device = payload
-    atoms = Atoms(numbers=numbers, positions=positions, cell=cell, pbc=pbc)
-    plan, parts, sources, shifts = _partition_graph(
-        native, atoms, grid, cutoff, species, use_device
-    )
-    # The driver owns and unlinks all allocations even on a worker failure.
-    pipe.send((True, [_layout(part, edges) for part, edges in parts]))
-    for rank, ((name, layout), (part, _)) in enumerate(
-        zip(pipe.recv(), parts, strict=True)
-    ):
-        memory = SharedMemory(name=name)
-        try:
-            _write_partition(
-                plan, rank, part, sources, shifts, _map(memory.buf, layout)
-            )
-        finally:
-            memory.close()
-
-
-def _prepare(model, halo, data, cell):
-    n = len(data["counts"])
-    if not n:
-        return
-    types = data["types"]
-    sources = data["sources"]
-    model._prepare_factorized_graph(
-        len(types),
-        types[:n],
-        data["counts"],
-        sources,
-        types[sources],
-        num_receivers=n,
-        receiver_feature_indices=np.arange(n, dtype=np.int32),
-        feature_types=types,
-    )
-    halo.prepare(
-        model,
-        n,
-        data["supply"],
-        data["outgoing"],
-        data["incoming"],
-        data["receivers"],
-        data["shifts"] @ cell,
-    )
 
 
 def _evaluate(model, halo, data, volume):
@@ -255,15 +157,6 @@ def _worker(pipe, rank, devices, model_file, overlap):
                 memory = SharedMemory(name=name)
                 data = _map(memory.buf, layout)
                 pipe.send((True, None))
-            elif command == "build":
-                _build_partitions(pipe, native, metadata[0], payload)
-                pipe.send((True, None))
-            elif command == "prepare":
-                (name, layout), cell = payload
-                memory = SharedMemory(name=name)
-                data = _map(memory.buf, layout)
-                _prepare(model, halo, data, cell)
-                pipe.send((True, None))
             elif command == "evaluate":
                 pipe.send((True, _evaluate(model, halo, data, payload)))
             else:
@@ -282,8 +175,8 @@ class DistributedSymmetrix(Calculator):
     """Evaluate one ASE structure on local HIP devices with direct RCCL halos.
 
     Use as a context manager inside a guarded main function. Device indices
-    refer to the inherited HIP visibility list. With device decomposition each worker builds
-    its own periodic domain. The ASE driver never needs to load a native backend.
+    refer to the inherited HIP visibility list. Each worker builds its own
+    domain on the device. Only periodic directions need lattice vectors.
     """
 
     implemented_properties = ("energy", "free_energy", "energies", "forces", "stress")
@@ -295,8 +188,6 @@ class DistributedSymmetrix(Calculator):
         devices,
         domain_grid=None,
         neighbor_skin=0.5,
-        neighbor_backend=None,
-        decomposition="cpu",
         overlap=True,
         timeout=300.0,
     ):
@@ -325,19 +216,11 @@ class DistributedSymmetrix(Calculator):
             raise ValueError(
                 "domain_grid must have three positive factors of the device count"
             )
-        from .neighbor_graph import NEIGHBOR_BACKENDS, neighbor_backend_request
+        from .neighbor_graph import neighbor_backend_request
 
-        if neighbor_backend is None:
-            neighbor_backend = neighbor_backend_request()
-        if neighbor_backend not in NEIGHBOR_BACKENDS:
-            raise ValueError("neighbor_backend must be automatic, host or kokkos")
-        if decomposition not in ("cpu", "device"):
-            raise ValueError("decomposition must be cpu or device")
-        if decomposition == "device" and neighbor_backend == "host":
-            raise ValueError("Device decomposition requires Kokkos neighbors")
-        self.decomposition = decomposition
+        if neighbor_backend_request() == "host":
+            raise ValueError("DistributedSymmetrix requires Kokkos neighbors")
         self.domain_edges = ()
-        self._neighbor_backend = neighbor_backend
         self.neighbor_graph_backend = None
         self.skin = float(neighbor_skin)
         self.timeout = float(timeout)
@@ -359,10 +242,9 @@ class DistributedSymmetrix(Calculator):
     def __exit__(self, *exc):
         self.close()
 
-    def _receive(self, *, leader_only=False):
+    def _receive(self):
         deadline = time.monotonic() + self.timeout
-        workers = self._workers[:1] if leader_only else self._workers
-        pending = {pipe: rank for rank, (_, pipe) in enumerate(workers)}
+        pending = {pipe: rank for rank, (_, pipe) in enumerate(self._workers)}
         responses = [None] * len(pending)
         while pending:
             ready = wait(list(pending), timeout=max(0, deadline - time.monotonic()))
@@ -455,32 +337,15 @@ class DistributedSymmetrix(Calculator):
         )
 
     def _prepare(self, atoms):
-        use_device = self._neighbor_backend != "host" and atoms.pbc.all()
-        if not use_device and (
-            self._neighbor_backend == "kokkos" or self.decomposition == "device"
-        ):
-            raise ValueError("Kokkos neighbor construction requires full periodicity")
         cutoff = self.cutoff + self.skin
         if self._buffers:
             for _, pipe in self._workers:
                 pipe.send(("release", None))
             self._receive()
             self._release_buffers()
-        if self.decomposition == "device":
-            self._prepare_domains(atoms, cutoff)
-        else:
-            self._prepare_cpu(atoms, cutoff, use_device)
-            self.domain_edges = tuple(
-                len(data["sources"]) for _, data, _ in self._buffers
-            )
-        self.neighbor_graph_backend = "kokkos" if use_device else "host"
-        self._reference = atoms.copy()
-        self.rebuilds += 1
-
-    def _prepare_domains(self, atoms, cutoff):
         # Only O(N) ASE inputs and outputs cross the process boundary.
         n = len(atoms)
-        cell = atoms.cell.array
+        positions, cell = _domain_geometry(atoms, cutoff)
         inverse = np.linalg.inv(cell)
         types = _model_types(atoms.numbers, self._species)
         layout = _buffer_layout(
@@ -488,7 +353,7 @@ class DistributedSymmetrix(Calculator):
         )
         memory, inputs, descriptor = _allocate(*layout)
         try:
-            inputs["positions"][:] = atoms.positions
+            inputs["positions"][:] = positions
             inputs["types"][:] = types
             for _, pipe in self._workers:
                 pipe.send(("domain", (descriptor, cell, inverse, cutoff, self.grid)))
@@ -501,7 +366,6 @@ class DistributedSymmetrix(Calculator):
             shape = (len(local), 3), np.float64
             layout = _buffer_layout(
                 dict(
-                    local=(local.shape, local.dtype),
                     positions=shape,
                     forces=shape,
                     energies=((owned,), np.float64),
@@ -509,30 +373,13 @@ class DistributedSymmetrix(Calculator):
             )
             block = _allocate(*layout)
             self._buffers.append(block)
-            block[1]["local"][:] = local
+            block[1]["local"] = local
             pipe.send(("attach", block[2]))
         self._receive()
 
-    def _prepare_cpu(self, atoms, cutoff, use_device):
-        leader = self._workers[0][1]
-        payload = (
-            atoms.positions,
-            atoms.numbers,
-            atoms.cell.array,
-            atoms.pbc,
-            self.grid,
-            cutoff,
-            bool(use_device),
-        )
-        leader.send(("build", payload))
-        (layouts,) = self._receive(leader_only=True)
-        for layout, size in layouts:
-            self._buffers.append(_allocate(layout, size))
-        leader.send([block[2] for block in self._buffers])
-        self._receive(leader_only=True)
-        for (_, pipe), block in zip(self._workers, self._buffers, strict=True):
-            pipe.send(("prepare", (block[2], atoms.cell.array)))
-        self._receive()
+        self.neighbor_graph_backend = "kokkos"
+        self._reference = atoms.copy()
+        self.rebuilds += 1
 
     def calculate(self, atoms=None, properties=("energy",), system_changes=all_changes):
         if self._closed:
@@ -546,8 +393,16 @@ class DistributedSymmetrix(Calculator):
         volume = abs(float(np.linalg.det(cell)))
         if not np.isfinite(volume) or not np.isfinite(atoms.positions).all():
             raise ValueError("Nonfinite cell or coordinates")
-        if not volume and "stress" in properties:
-            raise ValueError("Distributed stress requires a cell with nonzero volume")
+        if not volume:
+            if (
+                np.linalg.matrix_rank(atoms.cell.uncomplete(atoms.pbc))
+                < atoms.pbc.sum()
+            ):
+                raise ValueError("Periodic directions require independent cell vectors")
+            if "stress" in properties:
+                raise ValueError(
+                    "Distributed stress requires a cell with nonzero volume"
+                )
         try:
             if not self._workers:
                 self._start()

@@ -10,7 +10,6 @@ def main():
     )
     parser.add_argument("structure", help="Initial structure readable by ASE")
     parser.add_argument("--devices", type=int, nargs="+", required=True)
-    parser.add_argument("--decomposition", choices=("cpu", "device"), default="cpu")
     parser.add_argument("--no-overlap", action="store_true")
     parser.add_argument("--steps", type=int, default=100)
     parser.add_argument("--trajectory", default="multi_gpu.traj")
@@ -26,7 +25,6 @@ def main():
     with DistributedSymmetrix(
         args.model,
         devices=args.devices,
-        decomposition=args.decomposition,
         overlap=not args.no_overlap,
     ) as calc:
         atoms.calc = calc

@@ -802,16 +802,6 @@ void bind_foundation_pipeline_state_snapshot(py::module_& m)
             std::copy(domain.local.begin(), domain.local.end(), local.mutable_data());
             return py::make_tuple(domain.owners, domain.edges, local);
         })
-        .def("prepare", [](Halo& halo, MACEKokkos<float>& model, int owned,
-                const std::vector<int>& rows, const std::vector<int>& outgoing,
-                const std::vector<int>& incoming,
-                py::array_t<int, py::array::c_style> targets,
-                py::array_t<double, py::array::c_style> images) {
-            const std::span<const int> receivers(targets.data(), targets.size());
-            const std::span<const double> offsets(images.data(), images.size());
-            py::gil_scoped_release release;
-            halo.prepare(model, owned, rows, outgoing, incoming, receivers, offsets);
-        })
         .def("evaluate", [finish_distributed](Halo& halo, py::object evaluator,
                 py::array_t<double, py::array::c_style> positions, double volume) {
             auto& model = evaluator.cast<MACEKokkos<float>&>();

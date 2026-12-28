@@ -273,13 +273,13 @@ a 1 fs timestep. It preserves input momenta and starts from rest if none
 are present. Choose a timestep suitable for your model and structure.
 
 ```bash
-# Two GPUs, default CPU domain planning and a 2 × 1 × 1 grid
+# Two GPUs with a 2 × 1 × 1 grid
 python multi_gpu_ase.py model.json initial.extxyz --devices 0 1 \
     --steps 100 --trajectory two.traj
 
-# Four GPUs, fully periodic cell, Kokkos neighbors and a 2 × 2 × 1 grid
+# Four GPUs with a 2 × 2 × 1 grid
 python multi_gpu_ase.py model.json initial.extxyz --devices 0 1 2 3 \
-    --decomposition device --steps 100 --trajectory four.traj
+    --steps 100 --trajectory four.traj
 ```
 
 Check the initial energy against a single-device calculation on the same
@@ -287,16 +287,16 @@ structure. The script prints edge counts in device order. If one domain has
 most of the edges, try a different `domain_grid` in the calculator call.
 Its three dimensions must multiply to the number of devices.
 
-CPU planning still evaluates the model on the GPUs. It enables overlap of
-RCCL transfers with interior computation after the first graph rebuild.
-Device planning can overlap from the first graph. Domains need both interior
-and boundary rows for overlap. Add `--no-overlap` to measure a serialized
+Each GPU builds its own domain using Kokkos for bulk cells, slabs, wires
+and isolated structures. Stress requires a nonzero ASE cell volume.
+RCCL transfers can overlap computation from the first graph when a domain
+has both interior and boundary rows. Add `--no-overlap` for a serialized
 baseline with the same devices and input.
 
 When adapting the script, keep the `if __name__ == "__main__":` guard so
 spawned workers do not launch more workers. Use the calculator as a context
 manager to release workers and shared memory. See {ref}`distributed-ase-api`
-for the Python example, neighbor options and timeout behavior.
+for the Python example, neighbor rebuilds and timeout behavior.
 
 ## Model-family and performance options
 
