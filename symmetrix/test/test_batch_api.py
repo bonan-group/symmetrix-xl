@@ -27,6 +27,8 @@ from symmetrix import (
     JoinedBatchEvaluator,
     JoinedBatchSource,
     Symmetrix,
+    relax_batch,
+    singlepoint_batch,
 )
 from symmetrix.batch import SOURCE_KEY, Source
 
@@ -745,6 +747,119 @@ def test_joined_batch_native_atoms_routes_large_structures(
         assert result["energy"] == pytest.approx(float(expected["energy"]), abs=1e-4)
         np.testing.assert_allclose(result["forces"], expected["forces"], atol=1e-4)
         np.testing.assert_allclose(result["stress"], expected["stress"], atol=1e-5)
+
+
+@pytest.mark.parametrize("pipeline", ["whole-module", "staged"])
+def test_singlepoint_batch_returns_ordered_detached_snapshots(
+    foundation_model_path, pipeline
+):
+    calc = Symmetrix(
+        str(foundation_model_path), dtype="float32", execution_pipeline=pipeline
+    )
+    frames = _water_structures(3, seed=51)
+    frames[0].calc = calc
+    properties = ("energy", "forces", "stress")
+    results = singlepoint_batch(calc, iter(frames), properties=properties, batch_size=2)
+    assert frames[0].calc is calc and frames[1].calc is None
+    assert singlepoint_batch(calc, []) == []
+    assert len(singlepoint_batch(calc, frames[0])) == 1
+    for i, (frame, result) in enumerate(zip(frames, results, strict=True)):
+        assert result.info["input_index"] == i
+        assert SOURCE_KEY not in result.info and SOURCE_KEY not in frame.info
+        assert result.calc is not calc
+        np.testing.assert_array_equal(frame.positions, result.positions)
+        expected = _reference_results(calc, frame, properties)
+        for key in properties:
+            np.testing.assert_allclose(
+                result.calc.results[key], expected[key], atol=1e-4
+            )
+
+
+@pytest.mark.parametrize("optimizer", ["fire", "lbfgs"])
+@pytest.mark.parametrize("variable_cell", [False, True])
+def test_relax_batch_matches_independent_ase(
+    foundation_model_path, optimizer, variable_cell
+):
+    from ase.filters import FrechetCellFilter
+    from ase.optimize import FIRE, LBFGS
+
+    calc = Symmetrix(
+        str(foundation_model_path), dtype="float64", execution_pipeline="staged"
+    )
+    frames = _water_structures(3, seed=52)
+    initial = [a.copy() for a in frames]
+    results = relax_batch(
+        calc,
+        frames,
+        optimizer=optimizer,
+        variable_cell=variable_cell,
+        fmax=1e-8,
+        steps=2,
+        batch_size=2,
+    )
+    for i, (frame, start, result) in enumerate(
+        zip(frames, initial, results, strict=True)
+    ):
+        assert frame == start and frame.calc is None
+        assert result.info["input_index"] == i and SOURCE_KEY not in result.info
+        reference = start.copy()
+        reference.calc = calc
+        target = FrechetCellFilter(reference) if variable_cell else reference
+        opt = {"fire": FIRE, "lbfgs": LBFGS}[optimizer](target, logfile=None)
+        converged = opt.run(fmax=1e-8, steps=2)
+        assert result.info["converged"] == converged
+        assert result.info["steps"] == opt.nsteps
+        np.testing.assert_allclose(result.positions, reference.positions, atol=1e-8)
+        np.testing.assert_allclose(result.cell.array, reference.cell.array, atol=1e-8)
+        np.testing.assert_allclose(
+            result.get_forces(), reference.get_forces(), atol=1e-8
+        )
+        assert result.get_potential_energy() == pytest.approx(
+            reference.get_potential_energy()
+        )
+        if variable_cell:
+            np.testing.assert_allclose(
+                result.get_stress(), reference.get_stress(), atol=1e-8
+            )
+
+
+def test_relax_batch_handles_zero_steps_and_singleton_tail(monkeypatch):
+    from symmetrix import ase_batch
+
+    calls = []
+
+    def evaluate(frames):
+        calls.append(len(frames))
+        return [
+            dict(energy=float((a.positions**2).sum() / 2), forces=-a.positions)
+            for a in frames
+        ]
+
+    class Batch:
+        def __init__(self, calculator):
+            pass
+
+        def evaluate(self, frames, properties):
+            return evaluate(frames)
+
+    class Scalar:
+        def calculate(self, atoms, properties, system_changes):
+            self.results = evaluate([atoms])[0]
+
+    monkeypatch.setattr(ase_batch, "JoinedBatchEvaluator", Batch)
+    frames = [Atoms("H", positions=[[x, 0, 0]]) for x in (0.5, 0.0)]
+    results = relax_batch(Scalar(), frames, steps=2)
+    assert calls == [2, 1, 1]
+    assert [a.info["steps"] for a in results] == [2, 0]
+    assert [a.info["converged"] for a in results] == [False, True]
+    assert results[0].positions[0, 0] < 0.5
+    zero = relax_batch(Scalar(), frames[0], steps=0)
+    assert zero[0].info["steps"] == 0 and not zero[0].info["converged"]
+    assert zero[0].get_potential_energy() == pytest.approx(0.125)
+    with pytest.raises(ValueError, match="fully periodic"):
+        relax_batch(Scalar(), frames, variable_cell=True)
+    with pytest.raises(ValueError, match="batch_size"):
+        singlepoint_batch(Scalar(), frames, batch_size=0)
 
 
 def test_ase_neighbor_list_warns_on_evaluator_construction(

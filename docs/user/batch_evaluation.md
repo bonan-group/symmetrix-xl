@@ -5,6 +5,7 @@ Choose the interface according to what changes from one evaluation to the next.
 | Task | Interface |
 |---|---|
 | Score a collection once | `calc.evaluate_batch` |
+| Return detached ASE structures with cached properties | `symmetrix.singlepoint_batch` |
 | Advance independent trajectories with a shared calculator | `JoinedBatchEvaluator` |
 | Update a fixed set of periodic systems and get detached ASE snapshots | `SimulationBatch` |
 | Run batched small-cell NVE, NVT, or NPT MD | {doc}`batch_md` |
@@ -40,6 +41,18 @@ for atoms, row in zip(cells, rows, strict=True):
 For one structure, attach `calc` to the ASE object and use
 `atoms.get_forces()`. The {doc}`/reference/python_api` lists batch properties
 and restrictions for each model family, including field and dipole outputs.
+
+For a benchmark that expects ASE structures, use `singlepoint_batch`. It
+accepts one structure, a list or an iterator, and handles a final group of
+one. Each output has its own `SinglePointCalculator`, so reading an energy,
+force or stress uses the saved result.
+
+```python
+from symmetrix import singlepoint_batch
+
+scored = singlepoint_batch(calc, cells, properties=properties, batch_size=32)
+print(scored[0].get_potential_energy())
+```
 
 ## Reuse neighbors across steps
 

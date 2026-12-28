@@ -1,4 +1,4 @@
-# High-Throughput Geometry Optimization with TorchSim and AtomBatch
+# Batch geometry optimization
 
 Use one Symmetrix calculator with an admitted batch route to relax large
 libraries of independent structures (for example screening, defect libraries,
@@ -9,6 +9,7 @@ downloadable drivers write the final geometry, energy, and forces for
 
 | Choose | How it runs | Ensembles & filters | How to limit the batch |
 |---|---|---|---|
+| **ASE** (`symmetrix.relax_batch`) | Independent FIRE or LBFGS optimizers share a joined evaluation at each step. | Fixed-cell and variable-cell relaxation with `FrechetCellFilter`. | Set `batch_size` to process fixed groups sequentially. |
 | **TorchSim** (`symmetrix.torchsim`) | In-flight FIRE advances packed device tensors; converged structures leave and pending structures refill immediately. | Fixed-cell relaxation (`energy`, `forces`). | Set `--max-active` and optionally `--max-atoms`. |
 | **AtomBatch** (`atombatch` + `JoinedBatchEvaluator`) | Scheduler groups force/stress requests from independent ASE optimizers. | Fixed-cell **and variable-cell** relaxation (any ASE optimizer and `cell_filter`, e.g. `FrechetCellFilter`). | Adjust `max_active` in `ab.Scheduler` (32 by default). |
 
@@ -22,7 +23,33 @@ For batched small-cell molecular dynamics on the same drivers, see
 {doc}`batch_md`. For single-shot or custom batch evaluation, see
 {doc}`batch_evaluation`.
 
-## Install one driver
+## Relax a collection with ASE
+
+Use the built-in function with a Symmetrix calculator and a collection of
+ASE structures. The standard installation includes the optimizer dependencies.
+
+```python
+from ase.io import read, write
+from symmetrix import Symmetrix, relax_batch
+
+calc = Symmetrix("model.json", dtype="float32", execution_pipeline="staged")
+cells = read("input.extxyz", index=":")
+relaxed = relax_batch(
+    calc, cells, optimizer="lbfgs", variable_cell=True,
+    fmax=0.05, steps=200, batch_size=32,
+)
+write("relaxed.extxyz", relaxed)
+```
+
+Use `optimizer="fire"` for the default FIRE optimizer. For molecules, omit
+`variable_cell` to keep the cell fixed. Variable-cell relaxation requires
+fully periodic three-dimensional cells. It uses the maximum row norm of the
+ASE filter gradient, which includes lattice degrees of freedom, for stopping.
+Each result has a cached energy and forces, plus stress for variable-cell runs.
+Read `converged`, `steps`, `max_force`, and `max_gradient` from `atoms.info`.
+The input structures and their attached calculators stay intact.
+
+## Install an optional driver
 
 Start with Python 3.12 and a working Symmetrix installation from
 {doc}`installation`. The following versions were used for the CPU example.

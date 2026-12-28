@@ -505,6 +505,28 @@ families without a candidate space), and per-operator tier bindings
 indicates the pre-binding state before prepared direct execution is active.
 
 
+### ASE batch snapshots and relaxation
+
+`symmetrix.singlepoint_batch(calculator, structures, *, properties=("energy", "forces"), batch_size=None)`
+returns a list of ASE `Atoms` copies with a `SinglePointCalculator` on each.
+Request any combination of `energy`, `forces` and `stress`. The output order
+matches the input, with the original index in `atoms.info["input_index"]`.
+
+`symmetrix.relax_batch(calculator, structures, *, optimizer="fire", variable_cell=False, fmax=0.05, steps=200, batch_size=None)`
+uses independent ASE FIRE or LBFGS optimizers with joined model evaluations.
+The final snapshots include energy, forces and, for variable cells, stress.
+Each structure stops independently at the tolerance or step limit. The
+`steps`, `converged`, `max_force` and `max_gradient` fields in `atoms.info`
+describe the final geometry. With `variable_cell=True`, ASE's
+`FrechetCellFilter` includes the cell gradient in the stopping criterion.
+Use `steps=0` to evaluate the starting geometries.
+
+Both functions accept one `Atoms` or an iterable of structures. A positive
+`batch_size` bounds the number of structures evaluated together. Groups run
+sequentially and a single remaining structure uses the ordinary calculator.
+The default evaluates the entire collection together. See
+{doc}`/user/batch_relaxation` for an example.
+
 ### In-flight fixed-cell relaxation with TorchSim
 
 Install the optional `torch-sim-atomistic==0.7.0` package alongside
