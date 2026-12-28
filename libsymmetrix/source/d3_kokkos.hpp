@@ -43,6 +43,20 @@ public:
         std::span<const double> cell,
         std::span<const double> inverse_cell);
     void compute(bool compute_forces, bool compute_stress);
+    struct BatchResult {
+        Kokkos::View<double*> energies;
+        Kokkos::View<double*[3]> forces;
+        Kokkos::View<double*[6],Kokkos::LayoutRight> stresses;
+    };
+    BatchResult compute_batch(
+        std::span<const int> atomic_numbers,
+        std::span<const int> system_offsets,
+        std::span<const int> receiver_offsets,
+        std::span<const int> sources,
+        std::span<const int> shifts,
+        std::span<const double> positions,
+        std::span<const double> cells,
+        double build_cutoff, bool compute_forces, bool compute_stress);
     [[nodiscard]] std::array<double,6> interpolation_diagnostics(
         int receiver_atomic_number, int source_atomic_number,
         double receiver_coordination, double source_coordination) const;
@@ -230,6 +244,7 @@ private:
     void validate_build_cutoff(double build_cutoff) const;
     void validate_atomic_numbers(std::span<const int> atomic_numbers) const;
     void ensure_workspace_capacity(std::size_t nodes, std::size_t edges);
+    void compute_atoms(bool compute_forces, bool compute_stress);
     void compute_coordination_team();
     void compute_coordination_serial_oracle();
     void compute_reference_weights();

@@ -45,7 +45,8 @@ public:
         std::span<const int> shifts,
         std::span<const double> reference_positions,
         std::span<const double> cell,
-        double build_cutoff);
+        double build_cutoff,
+        std::span<const int> system_offsets = {});
     void update_geometry(
         std::span<const double> positions,
         std::span<const double> cell,
@@ -54,6 +55,9 @@ public:
     [[nodiscard]] int num_nodes() const { return num_nodes_; }
     [[nodiscard]] std::size_t num_edges() const { return num_edges_; }
     [[nodiscard]] bool prepared() const { return generation_ != 0; }
+    [[nodiscard]] const IntView& system_offsets() const { return system_offsets_; }
+    [[nodiscard]] const DoubleView& system_volumes() const { return system_volumes_; }
+    [[nodiscard]] std::size_t num_systems() const { return num_systems_; }
 
     // Consumer views always expose active ranges, never retained capacity.
     [[nodiscard]] auto atomic_numbers() const
@@ -134,16 +138,21 @@ private:
     void copy_atomic_numbers(std::span<const int> atomic_numbers);
     void build_receivers();
     void update_geometry_impl(
-        std::span<const double> positions, std::span<const double> cell);
+        std::span<const double> positions, std::span<const double> cell,
+        std::span<const int> system_offsets = {});
 
     int num_nodes_ = 0;
     std::size_t num_edges_ = 0;
+    std::size_t num_systems_ = 0;
     std::uint64_t generation_ = 0;
     std::uint64_t geometry_update_count_ = 0;
     double build_cutoff_ = 0.0;
     std::string graph_backend_;
     IntView atomic_numbers_;
     IntView receiver_offsets_;
+    IntView system_offsets_;
+    IntView node_system_;
+    DoubleView system_volumes_;
     IntView receivers_;
     IntView sources_;
     Int3View shifts_;

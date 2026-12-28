@@ -396,12 +396,16 @@ def test_evaluate_batch_refuses_mismatched_family_property(prop, match):
         calculator.evaluate_batch(_two_cu_atoms(), ("energy", prop))
 
 
-def test_evaluate_batch_refuses_dispersion():
+def test_native_simulation_refuses_corrections():
+    from symmetrix.simulation import SimulationBatch
+
     calculator = _bare_calculator(
-        _BatchEvaluator(), _correction_configurations=(object(),)
+        _BatchEvaluator(),
+        _native_model_type="MACE",
+        _correction_configurations=(object(),),
     )
-    with pytest.raises(ValueError, match="dispersion"):
-        calculator.evaluate_batch(_two_cu_atoms(), ("energy",))
+    reason = SimulationBatch._calculator_rejection_reason(calculator, route="staged")
+    assert "D3" in reason
 
 
 def test_evaluate_batch_refuses_fixed_workspace_tiled_plan():
@@ -745,6 +749,70 @@ def test_joined_batch_native_atoms_routes_large_structures(
         assert result["energy"] == pytest.approx(float(expected["energy"]), abs=1e-4)
         np.testing.assert_allclose(result["forces"], expected["forces"], atol=1e-4)
         np.testing.assert_allclose(result["stress"], expected["stress"], atol=1e-5)
+
+
+@pytest.mark.parametrize("pipeline", ["whole-module", "staged"])
+@pytest.mark.parametrize(
+    "properties, expected_keys",
+    [
+        (("energy",), {"energy", "free_energy"}),
+        (("forces",), {"forces"}),
+        (("energy", "forces"), {"energy", "free_energy", "forces"}),
+        (("energy", "forces", "stress"), {"energy", "free_energy", "forces", "stress"}),
+    ],
+)
+def test_corrected_batch_keys_match_across_native_atoms_cutoff(
+    foundation_model_path, pipeline, properties, expected_keys
+):
+    from symmetrix.corrections import D3Correction
+
+    structures = _water_structures(3, seed=23)
+    calculator = Symmetrix(
+        str(foundation_model_path),
+        dtype="float32",
+        execution_pipeline=pipeline,
+        corrections=[D3Correction()],
+    )
+    batcher = JoinedBatchEvaluator(calculator, native_atoms=5)
+    results = batcher.evaluate(structures, properties)
+    for result, atoms in zip(results, structures, strict=True):
+        assert result.keys() == expected_keys
+        if "energy" in properties:
+            assert result["free_energy"] == result["energy"]
+        expected = _reference_results(calculator, atoms, properties)
+        for key in properties:
+            np.testing.assert_allclose(result[key], expected[key], atol=1e-4)
+
+
+@pytest.mark.parametrize("persistent", [False, True])
+def test_d3_batch_entry_points_share_one_native_evaluation(
+    foundation_model_path, persistent
+):
+    from symmetrix.corrections import D3Correction
+
+    calculator = Symmetrix(
+        str(foundation_model_path),
+        dtype="float64",
+        corrections=[D3Correction(cutoff=5.0, coordination_cutoff=4.0)],
+    )
+    evaluator = calculator._correction_pipeline._runtimes[0].evaluator
+    evaluate = (
+        JoinedBatchEvaluator(calculator).evaluate
+        if persistent
+        else calculator.evaluate_batch
+    )
+    structures = _with_sources(_water_structures(4, seed=23))
+    properties = ("energy", "forces", "stress")
+    for frames in (structures, structures[1:3], structures[::-1]):
+        count = evaluator._coordination_path_diagnostics()["team_launch_count"]
+        results = evaluate(frames, properties)
+        assert (
+            evaluator._coordination_path_diagnostics()["team_launch_count"] == count + 1
+        )
+        for result, atoms in zip(results, frames, strict=True):
+            expected = _reference_results(calculator, atoms, properties)
+            for key in properties:
+                np.testing.assert_allclose(result[key], expected[key], atol=1e-8)
 
 
 def test_ase_neighbor_list_warns_on_evaluator_construction(

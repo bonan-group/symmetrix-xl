@@ -1539,6 +1539,8 @@ void D3Kokkos<Precision>::compute(
     stress_available_ = false;
     if (!graph_.prepared())
         throw std::logic_error("D3 graph must be prepared before compute.");
+    if (graph_.num_systems() != 0)
+        throw std::logic_error("D3 scalar compute requires a single graph.");
     double volume = 0.0;
     if (compute_stress) {
         volume = graph_.cell_volume();
@@ -1546,26 +1548,10 @@ void D3Kokkos<Precision>::compute(
             throw std::invalid_argument(
                 "D3 stress requires a finite positive cell volume.");
     }
+    compute_atoms(compute_forces,compute_stress);
     const std::size_t nodes = static_cast<std::size_t>(graph_.num_nodes());
-    const std::size_t edges = graph_.num_edges();
-    ensure_workspace_capacity(nodes,edges);
-    const auto coordination_numbers = Kokkos::subview(
-        coordination_numbers_storage_,std::make_pair(std::size_t(0),nodes));
-    const auto energy_coordination_derivatives = Kokkos::subview(
-        energy_coordination_derivatives_storage_,
-        std::make_pair(std::size_t(0),nodes));
-
-    compute_coordination_team();
-    coordination_production_path_ = CoordinationProductionPath::team;
-    ++coordination_team_launch_count_;
-    compute_reference_weights();
     const auto atomic_energies = result_.atomic_energies;
-    const auto forces = result_.forces;
     const auto virial = virial_storage_;
-    compute_pair_team(compute_forces,compute_stress);
-
-    if (compute_forces || compute_stress)
-        compute_adjoint_team(compute_forces,compute_stress);
 
     double energy = 0.0;
     Kokkos::parallel_reduce(
@@ -1589,6 +1575,85 @@ void D3Kokkos<Precision>::compute(
     computed_ = true;
     forces_available_ = compute_forces;
     stress_available_ = compute_stress;
+}
+
+template<class Precision>
+void D3Kokkos<Precision>::compute_atoms(
+    const bool compute_forces, const bool compute_stress)
+{
+    ensure_workspace_capacity(graph_.num_nodes(),graph_.num_edges());
+    compute_coordination_team();
+    coordination_production_path_ = CoordinationProductionPath::team;
+    ++coordination_team_launch_count_;
+    compute_reference_weights();
+    compute_pair_team(compute_forces,compute_stress);
+    if (compute_forces || compute_stress)
+        compute_adjoint_team(compute_forces,compute_stress);
+}
+
+template<class Precision>
+typename D3Kokkos<Precision>::BatchResult D3Kokkos<Precision>::compute_batch(
+    const std::span<const int> atomic_numbers,
+    const std::span<const int> system_offsets,
+    const std::span<const int> receiver_offsets,
+    const std::span<const int> sources,
+    const std::span<const int> shifts,
+    const std::span<const double> positions,
+    const std::span<const double> cells,
+    const double build_cutoff, const bool compute_forces, const bool compute_stress)
+{
+    computed_ = false;
+    forces_available_ = false;
+    stress_available_ = false;
+    if (system_offsets.size() < 2)
+        throw std::invalid_argument("D3 batch requires at least one system.");
+    validate_build_cutoff(build_cutoff);
+    validate_atomic_numbers(atomic_numbers);
+    graph_.prepare_host(atomic_numbers,receiver_offsets,sources,shifts,
+        positions,cells,build_cutoff,system_offsets);
+    const auto systems = graph_.num_systems();
+    const auto offsets = graph_.system_offsets();
+    const auto volumes = graph_.system_volumes();
+    if (compute_stress) {
+        const auto host = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(),volumes);
+        for (std::size_t g=0; g<systems; ++g)
+            if (!std::isfinite(host(g)) || !(host(g) > 0.0))
+                throw std::invalid_argument(
+                    "D3 stress requires a finite positive cell volume.");
+    }
+    compute_atoms(compute_forces,compute_stress);
+    BatchResult batch;
+    batch.energies = Kokkos::View<double*>("D3::batch_energies",systems);
+    if (compute_forces)
+        batch.forces = result_.forces;
+    if (compute_stress) {
+        batch.stresses = Kokkos::View<double*[6],Kokkos::LayoutRight>(
+            "D3::batch_stresses",systems);
+        ++stress_reduction_launch_count_;
+    }
+    const auto energies = batch.energies;
+    const auto stresses = batch.stresses;
+    const auto atomic_energies = result_.atomic_energies;
+    const auto virial = virial_storage_;
+    Kokkos::parallel_for(
+        "D3::segmented_totals",
+        Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(0,systems),
+        KOKKOS_LAMBDA (const std::size_t g) {
+            double energy = 0.0;
+            double stress[6] = {};
+            for (int atom=offsets(g); atom<offsets(g+1); ++atom) {
+                energy += atomic_energies(atom);
+                if (compute_stress)
+                    for (int c=0; c<6; ++c)
+                        stress[c] += virial(atom,c);
+            }
+            energies(g) = energy;
+            if (compute_stress)
+                for (int c=0; c<6; ++c)
+                    stresses(g,c) = stress[c]/volumes(g);
+        });
+    Kokkos::DefaultExecutionSpace().fence("Symmetrix D3 batch compute");
+    return batch;
 }
 
 template<class Precision>

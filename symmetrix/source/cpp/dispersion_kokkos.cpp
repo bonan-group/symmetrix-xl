@@ -115,6 +115,10 @@ template<class View>
 py::array_t<typename View::non_const_value_type> export_2d3(
     const View& view, const std::size_t count)
 {
+    // A smaller active range of a retained LayoutLeft workspace has gaps
+    // between columns. CUDA cannot copy that subview directly to the host.
+    if (!view.span_is_contiguous())
+        return export_packed_fixed_2d<3>(view,count,"Dispersion vector export");
     using Value = typename View::non_const_value_type;
     auto host = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(),view);
     py::array_t<Value> result(
@@ -130,6 +134,8 @@ template<class View>
 py::array_t<typename View::non_const_value_type> export_2d6(
     const View& view, const std::size_t count)
 {
+    if (!view.span_is_contiguous())
+        return export_packed_fixed_2d<6>(view,count,"Dispersion virial export");
     using Value = typename View::non_const_value_type;
     auto host = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(),view);
     py::array_t<Value> result(
@@ -411,6 +417,39 @@ void bind_d3_kokkos(py::module_& module, const char* name)
             },
             py::arg("positions"),py::arg("cell"),py::arg("inverse_cell"))
         .def("compute",&Evaluator::compute,
+            py::arg("compute_forces"),py::arg("compute_stress"))
+        .def("compute_batch",
+            [] (Evaluator& self, const IntegerArray& atomic_numbers,
+                const IntegerArray& system_offsets,
+                const IntegerArray& receiver_offsets,
+                const IntegerArray& sources, const IntegerArray& shifts,
+                const DoubleArray& positions, const DoubleArray& cells,
+                double build_cutoff, bool compute_forces, bool compute_stress) {
+                const auto numbers = checked_integers(atomic_numbers,"atomic number");
+                const auto systems = checked_integers(system_offsets,"system offset");
+                const auto offsets = checked_integers(receiver_offsets,"receiver offset");
+                const auto indices = checked_integers(sources,"source index");
+                const auto images = checked_integers(shifts,"shift");
+                const std::span<const double> xyz(positions.data(),positions.size());
+                const std::span<const double> lattice(cells.data(),cells.size());
+                typename Evaluator::BatchResult batch;
+                {
+                    py::gil_scoped_release release;
+                    batch = self.compute_batch(numbers,systems,offsets,indices,images,
+                        xyz,lattice,build_cutoff,compute_forces,compute_stress);
+                }
+                const auto count = batch.energies.extent(0);
+                py::dict result;
+                result["energy"] = export_1d(batch.energies,count);
+                if (compute_forces)
+                    result["forces"] = export_2d3(batch.forces,numbers.size());
+                if (compute_stress)
+                    result["stress"] = export_2d6(batch.stresses,count);
+                return result;
+            },
+            py::arg("atomic_numbers"),py::arg("system_offsets"),
+            py::arg("receiver_offsets"),py::arg("sources"),py::arg("shifts"),
+            py::arg("positions"),py::arg("cells"),py::arg("build_cutoff"),
             py::arg("compute_forces"),py::arg("compute_stress"))
         .def(
             "_interpolation_diagnostics",

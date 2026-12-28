@@ -911,6 +911,83 @@ def test_mace_polar_batch_matches_single_structure(polar_batch_model_path, dtype
             _assert_polar_field(result[key], expected[key], dtype, key)
 
 
+def test_mace_polar_batch_adds_d3_as_single_structures_do(polar_batch_model_path):
+    from symmetrix.corrections import D3Correction
+
+    props = ("energy", "forces", "stress", "dipole")
+
+    def make_calc(**options):
+        return Symmetrix(
+            str(polar_batch_model_path),
+            dtype="float64",
+            streamed_edges="direct",
+            execution_pipeline="whole-module",
+            polar_electrostatics="direct_reciprocal",
+            **options,
+        )
+
+    structures = _polar_structures()
+    corrected = make_calc(corrections=[D3Correction()]).evaluate_batch(
+        structures, props
+    )
+    bare = make_calc().evaluate_batch(structures, props)
+    reference = make_calc(corrections=[D3Correction()])
+    for result, model, atoms in zip(corrected, bare, structures, strict=True):
+        expected = _single_reference(reference, atoms, props)
+        for key in props:
+            # The added D3 terms round differently at forces near 1,000.
+            scale = max(1.0, float(np.max(np.abs(expected[key]))))
+            np.testing.assert_allclose(
+                result[key], expected[key], rtol=0.0, atol=1e-12 * scale, err_msg=key
+            )
+        assert result["free_energy"] == result["energy"]
+        # D3 changes the energy and leaves the dipole to the model.
+        assert abs(result["energy"] - model["energy"]) > 1e-6
+        np.testing.assert_array_equal(result["dipole"], model["dipole"])
+
+    # Drivers that admit a group once call evaluate_joined directly.
+    evaluator = JoinedBatchEvaluator(make_calc(corrections=[D3Correction()]))
+    direct = evaluator.evaluate_joined(structures, props, "polar")
+    for result, expected in zip(direct, corrected, strict=True):
+        for key in props:
+            scale = max(1.0, float(np.max(np.abs(expected[key]))))
+            np.testing.assert_allclose(
+                result[key], expected[key], rtol=0.0, atol=1e-12 * scale, err_msg=key
+            )
+
+
+def test_corrected_batch_drops_unrequested_uncorrected_fields():
+    from types import SimpleNamespace
+
+    from symmetrix import load_backend
+    from symmetrix.batch import _add_corrections
+    from symmetrix.corrections import CorrectionPipeline, D3Correction
+
+    atoms = _polar_structures()[0]
+    pipeline = CorrectionPipeline(
+        (D3Correction(),), native=load_backend(), dtype="float64"
+    )
+    calculator = SimpleNamespace(_correction_pipeline=pipeline)
+    d3 = pipeline.calculate(atoms, ("energy", "forces"))
+
+    def joined():
+        return {
+            "energy": 1.0,
+            "free_energy": 1.0,
+            "energies": np.zeros(3),
+            "forces": np.zeros((3, 3)),
+            "dipole": np.ones(3),
+        }
+
+    (result,) = _add_corrections(calculator, [atoms], [joined()], ("energy",))
+    assert set(result) == {"energy", "free_energy", "dipole"}
+    assert result["energy"] == result["free_energy"]
+    assert result["energy"] == pytest.approx(1.0 + d3["energy"], abs=1e-12)
+    (result,) = _add_corrections(calculator, [atoms], [joined()], ("forces",))
+    assert set(result) == {"forces", "dipole"}
+    np.testing.assert_allclose(result["forces"], d3["forces"], atol=1e-12)
+
+
 @pytest.mark.parametrize("dtype", ("float32", "float64"))
 def test_mace_polar_staged_batch_matches_single_structure(
     polar_batch_model_path, dtype
@@ -956,6 +1033,72 @@ def test_mace_polar_staged_batch_matches_single_structure(
                 atol=5e-5 if dtype == "float32" else 1e-11,
                 err_msg=key,
             )
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+@pytest.mark.parametrize("pipeline", ["whole-module", "staged"])
+def test_polar_batch_groups_direct_and_isolated_structures(
+    polar_batch_model_path, dtype, pipeline
+):
+    def make_calc(solver):
+        return Symmetrix(
+            str(polar_batch_model_path),
+            dtype=dtype,
+            streamed_edges="direct",
+            execution_pipeline=pipeline,
+            polar_electrostatics=solver,
+        )
+
+    def check(actual, expected, key):
+        if dtype == "float32":
+            _assert_polar_field(actual, expected, dtype, key)
+            return
+        # Grouping changes reduction order, so FP64 rounding follows the
+        # largest value of the field.
+        atol = 1e-12 * max(1.0, float(np.max(np.abs(expected))))
+        np.testing.assert_allclose(actual, expected, rtol=0.0, atol=atol, err_msg=key)
+
+    a, b = _polar_structures()
+    a.info["electric_field"] = [0.02, -0.01, 0.03]
+    b.info.update(total_charge=1.0, total_spin=1.0)
+    # Different cells give the structures different reciprocal grids.
+    c = b.copy()
+    c.set_cell(np.asarray(b.cell) * [[1.3], [1.1], [0.9]] + 0.2)
+    periodic = [a, b, c, a.copy()]
+    for atoms in periodic:
+        atoms.pbc = True
+    # FP32 evaluates the isolated SiH2 molecule only to about 3e-4 of its
+    # forces, whether or not it is batched, so FP64 covers that structure.
+    isolated = [(c if dtype == "float32" else a).copy(), b.copy()]
+    for atoms in isolated:
+        atoms.pbc = False
+    properties = ("energy", "forces", "stress", "dipole")
+
+    for solver, structures, groups in (
+        ("direct_reciprocal", periodic, [4]),
+        ("auto", periodic + isolated, [4, 2]),
+        ("auto", [periodic[0], *isolated, periodic[1]], [1, 2, 1]),
+    ):
+        calc, separate, single = (make_calc(solver) for _ in range(3))
+        assert separate.polar_shared_batches is False
+        calc.polar_shared_batches = True
+        rows = calc.evaluate_batch(structures, properties)
+        assert calc.evaluator.polar_batch_groups == groups
+        separate_rows = separate.evaluate_batch(structures, properties)
+        assert separate.evaluator.polar_batch_groups == [1] * len(structures)
+        for row, alone, atoms in zip(rows, separate_rows, structures, strict=True):
+            expected = _single_reference(single, atoms, properties)
+            for key in properties:
+                check(row[key], alone[key], key)
+                check(row[key], expected[key], key)
+
+    calc = make_calc("direct_reciprocal")
+    calc.polar_shared_batches = True
+    pairs = sum(map(len, periodic)) ** 2
+    calc.evaluator._set_polar_batch_pair_limit(pairs)
+    calc.evaluate_batch(periodic * 3, ("energy",))
+    split = calc.evaluator.polar_batch_groups
+    assert sum(split) == 12 and len(split) > 1
 
 
 @pytest.mark.parametrize("dtype", ["float32", "float64"])

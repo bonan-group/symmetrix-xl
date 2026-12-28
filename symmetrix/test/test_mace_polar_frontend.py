@@ -491,7 +491,8 @@ def test_scalar_single_layer_retains_features_without_generated_artifacts(
     assert not evaluator.jit_mh1_cuda_plugin_ready
     assert evaluator.factorized_fallback_evaluation_count == 0
     assert evaluator.factorized_forward_evaluation_count == 2
-    assert evaluator.factorized_reverse_evaluation_count == 2
+    # The first backbone pass only supplies features to the polar chain.
+    assert evaluator.factorized_reverse_evaluation_count == 1
 
     graph_builds = evaluator.factorized_prepared_graph_count
     calculator.calculate(atoms.copy(), properties=["energy", "forces"])
@@ -4006,8 +4007,9 @@ def test_native_whole_model_matches_the_staged_polar_transaction(
     assert diagnostics["backbone_forward_layer_count"] == (
         expected_evaluations * interaction_count
     )
+    # Only the seeded backbone pass runs a reverse.
     assert diagnostics["backbone_reverse_layer_count"] == (
-        expected_evaluations * interaction_count
+        interaction_count if reverse_requested else 0
     )
     assert diagnostics["seeded_backbone_evaluation_count"] == (
         1 if reverse_requested else 0

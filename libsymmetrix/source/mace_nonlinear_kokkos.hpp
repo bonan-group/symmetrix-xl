@@ -498,6 +498,22 @@ public:
     void compute_prepared_factorized_positions(
         std::uint64_t graph_generation,
         std::span<const double> positions);
+    // Evaluations end after the node energies and skip the reverse pass
+    // (forces, stress, and retained adjoints are not produced). Models with
+    // ZBL repulsion still run the full evaluation.
+    void compute_prepared_factorized_positions_forward(
+        std::uint64_t graph_generation,
+        std::span<const double> positions)
+    {
+        forward_only_evaluation_=true;
+        try {
+            compute_prepared_factorized_positions(graph_generation,positions);
+        } catch(...) {
+            forward_only_evaluation_=false;
+            throw;
+        }
+        forward_only_evaluation_=false;
+    }
     void reduce_node_forces(
         int num_nodes,
         Kokkos::View<const int*> edge_receivers,
@@ -521,6 +537,15 @@ public:
     std::uint64_t factorized_graph_generation() const {
         return factorized_prepared_graph_generation;
     }
+    // Runs the direct-execution tensor products of every interaction on the
+    // Apple GPU (FP32 builds with the Metal layer). Returns the number of
+    // tensor products moved; the rest of the backbone stays on the host.
+    int load_metal_tensor_products();
+    bool metal_tensor_products_ready() const {
+        return static_cast<bool>(metal_tensor_products_);
+    }
+    // forward launches, reverse launches, GPU seconds, staging seconds
+    std::vector<double> metal_tensor_product_statistics() const;
     void validate_factorized_prepared_system(
         std::uint64_t graph_generation,std::span<const int> node_types,
         std::span<const double> cell,std::span<const int> pbc) const;
@@ -1201,6 +1226,7 @@ private:
     bool factorized_prepared_geometry_segmented=false;
     bool factorized_geometry_prepare_failure_armed_=false;
     std::uint64_t factorized_completed_evaluation_graph_generation=0;
+    bool forward_only_evaluation_=false;
     std::size_t factorized_prepared_graphs=0;
     std::size_t factorized_prepared_evaluations=0;
     std::size_t factorized_topology_validations=0;
@@ -1607,6 +1633,10 @@ private:
         conditioned_mlp_workspace;
     E3LinearKokkosT<Precision> node_embedding;
     std::vector<Interaction> interactions;
+    std::shared_ptr<symmetrix::execution::metal::MetalTensorProductModule>
+        metal_tensor_products_;
+    std::shared_ptr<symmetrix::execution::metal::MetalViewRegistry>
+        metal_tensor_product_views_;
     std::vector<E3ProductBasisKokkosT<Precision>> products;
     std::vector<Readout> readouts;
     std::vector<LayerState> states;

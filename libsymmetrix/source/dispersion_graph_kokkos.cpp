@@ -91,6 +91,7 @@ void launch_build_receivers(
 void launch_update_geometry(
     const DispersionGraphKokkos::Double3View& positions,
     const DispersionGraphKokkos::Double3View& cell,
+    const DispersionGraphKokkos::IntView& node_system,
     const DispersionGraphKokkos::IntView& receivers,
     const DispersionGraphKokkos::IntView& sources,
     const DispersionGraphKokkos::Int3View& shifts,
@@ -103,13 +104,15 @@ void launch_update_geometry(
         Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace>(0,edges),
         KOKKOS_LAMBDA (const std::size_t edge) {
             const std::size_t coordinate_offset = std::size_t(3)*edge;
+            const std::size_t cell_row = node_system.data()
+                ? std::size_t(3)*node_system(receivers(edge)) : 0;
             double squared_distance = 0.0;
             for (std::size_t component=0; component<3; ++component) {
                 double displacement = positions(sources(edge),component)
                     -positions(receivers(edge),component);
                 for (std::size_t axis=0; axis<3; ++axis)
                     displacement += shifts.data()[coordinate_offset+axis]
-                        *cell(axis,component);
+                        *cell(cell_row+axis,component);
                 edge_vectors.data()[coordinate_offset+component] = displacement;
                 squared_distance += displacement*displacement;
             }
@@ -218,7 +221,8 @@ void DispersionGraphKokkos::prepare_host(
     const std::span<const int> shifts,
     const std::span<const double> reference_positions,
     const std::span<const double> cell,
-    const double build_cutoff)
+    const double build_cutoff,
+    const std::span<const int> system_offsets)
 {
     validate_atomic_numbers(atomic_numbers);
     validate_cutoff(build_cutoff);
@@ -230,7 +234,8 @@ void DispersionGraphKokkos::prepare_host(
     if (reference_positions.size() != std::size_t(3)*nodes)
         throw std::invalid_argument(
             "Dispersion graph reference positions extent is inconsistent.");
-    if (cell.size() != 9)
+    const std::size_t systems = system_offsets.empty() ? 1 : system_offsets.size()-1;
+    if (cell.size() != 9*systems)
         throw std::invalid_argument(
             "Dispersion graph cell extent is inconsistent.");
     if (shifts.size() != std::size_t(3)*edges)
@@ -251,6 +256,23 @@ void DispersionGraphKokkos::prepare_host(
         if (source < 0 || static_cast<std::size_t>(source) >= nodes)
             throw std::invalid_argument(
                 "Dispersion graph source index is out of range.");
+    if (!system_offsets.empty()) {
+        if (systems == 0 || system_offsets.front() != 0
+                || system_offsets.back() != static_cast<int>(nodes))
+            throw std::invalid_argument(
+                "Dispersion system offsets must span all atoms.");
+        for (std::size_t g=0; g<systems; ++g) {
+            const int begin = system_offsets[g];
+            const int end = system_offsets[g+1];
+            if (end <= begin || end > static_cast<int>(nodes))
+                throw std::invalid_argument(
+                    "Dispersion system offsets must be strictly increasing.");
+            for (int edge=receiver_offsets[begin]; edge<receiver_offsets[end]; ++edge)
+                if (sources[edge] < begin || sources[edge] >= end)
+                    throw std::invalid_argument(
+                        "Dispersion edge crosses system boundaries.");
+        }
+    }
     validate_finite(reference_positions,"reference positions");
     validate_finite(cell,"cell");
     ensure_node_capacity(nodes);
@@ -280,11 +302,11 @@ void DispersionGraphKokkos::prepare_host(
 
     num_nodes_ = static_cast<int>(nodes);
     num_edges_ = edges;
-    graph_backend_ = "host";
+    graph_backend_ = system_offsets.empty() ? "host" : "host-batch";
     build_cutoff_ = build_cutoff;
     ++generation_;
     build_receivers();
-    update_geometry_impl(reference_positions,cell);
+    update_geometry_impl(reference_positions,cell,system_offsets);
 }
 
 void DispersionGraphKokkos::build_receivers()
@@ -300,6 +322,8 @@ void DispersionGraphKokkos::update_geometry(
     if (generation_ == 0)
         throw std::logic_error(
             "Dispersion graph must be prepared before updating geometry.");
+    if (system_offsets_.extent(0) != 0)
+        throw std::logic_error("A batched dispersion graph requires a new packing.");
     validate_geometry_extents(
         positions,cell,inverse_cell,static_cast<std::size_t>(num_nodes_));
     update_geometry_impl(positions,cell);
@@ -307,7 +331,8 @@ void DispersionGraphKokkos::update_geometry(
 
 void DispersionGraphKokkos::update_geometry_impl(
     const std::span<const double> positions,
-    const std::span<const double> cell)
+    const std::span<const double> cell,
+    const std::span<const int> system_offsets)
 {
     auto active_positions = Kokkos::subview(
         positions_,
@@ -323,30 +348,53 @@ void DispersionGraphKokkos::update_geometry_impl(
         std::make_pair(std::size_t(0),static_cast<std::size_t>(num_nodes_)),
         Kokkos::ALL());
     Kokkos::deep_copy(active_positions,active_host_positions);
-    if (cell_.extent(0) == 0) {
-        cell_ = Double3View(
-            Kokkos::view_alloc(Kokkos::WithoutInitializing,
-                "DispersionGraph::cell"),3);
-        ++view_allocation_count_;
-    }
-    if (host_cell_.extent(0) == 0) {
-        host_cell_ = HostDouble3View(
-            Kokkos::view_alloc(Kokkos::WithoutInitializing,
-                "DispersionGraph::host_cell"),3);
-        ++view_allocation_count_;
-    }
-    for (std::size_t row=0; row<3; ++row)
+    const std::size_t rows = cell.size()/3;
+    view_allocation_count_ += grow_view(cell_,rows,"DispersionGraph::cell");
+    view_allocation_count_ += grow_view(host_cell_,rows,"DispersionGraph::host_cell");
+    for (std::size_t row=0; row<rows; ++row)
         for (std::size_t column=0; column<3; ++column)
             host_cell_(row,column) = cell[std::size_t(3)*row+column];
-    Kokkos::deep_copy(cell_,host_cell_);
-    const double determinant =
-        cell[0]*(cell[4]*cell[8]-cell[5]*cell[7])
-        -cell[1]*(cell[3]*cell[8]-cell[5]*cell[6])
-        +cell[2]*(cell[3]*cell[7]-cell[4]*cell[6]);
-    cell_volume_ = std::abs(determinant);
+    const auto range = std::make_pair(std::size_t(0),rows);
+    Kokkos::deep_copy(Kokkos::subview(cell_,range,Kokkos::ALL()),
+        Kokkos::subview(host_cell_,range,Kokkos::ALL()));
+    const auto volume = [](const double* c) {
+        return std::abs(c[0]*(c[4]*c[8]-c[5]*c[7])
+            -c[1]*(c[3]*c[8]-c[5]*c[6])
+            +c[2]*(c[3]*c[7]-c[4]*c[6]));
+    };
+    if (system_offsets.empty()) {
+        num_systems_ = 0;
+        system_offsets_ = {};
+        node_system_ = {};
+        system_volumes_ = {};
+        cell_volume_ = volume(cell.data());
+    } else {
+        const std::size_t systems = system_offsets.size()-1;
+        num_systems_ = systems;
+        view_allocation_count_ += grow_view(
+            system_offsets_,systems+1,"DispersionGraph::system_offsets");
+        view_allocation_count_ += grow_view(
+            system_volumes_,systems,"DispersionGraph::system_volumes");
+        view_allocation_count_ += grow_view(
+            node_system_,num_nodes_,"DispersionGraph::node_system");
+        auto offsets = Kokkos::create_mirror_view(system_offsets_);
+        auto volumes = Kokkos::create_mirror_view(system_volumes_);
+        auto owners = Kokkos::create_mirror_view(node_system_);
+        for (std::size_t g=0; g<systems; ++g) {
+            offsets(g) = system_offsets[g];
+            volumes(g) = volume(cell.data()+9*g);
+            for (int atom=system_offsets[g]; atom<system_offsets[g+1]; ++atom)
+                owners(atom) = static_cast<int>(g);
+        }
+        offsets(systems) = num_nodes_;
+        Kokkos::deep_copy(system_offsets_,offsets);
+        Kokkos::deep_copy(system_volumes_,volumes);
+        Kokkos::deep_copy(node_system_,owners);
+        cell_volume_ = 0.0;
+    }
 
     launch_update_geometry(
-        positions_,cell_,receivers_,sources_,shifts_,edge_vectors_,distances_,
+        positions_,cell_,node_system_,receivers_,sources_,shifts_,edge_vectors_,distances_,
         num_edges_);
     Kokkos::DefaultExecutionSpace().fence(
         "Symmetrix dispersion graph geometry update");

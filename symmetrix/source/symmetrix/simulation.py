@@ -50,6 +50,8 @@ class SimulationBatch:
             return "native simulation requires standard staged MH0"
         if calc.alchemical is not None:
             return "native simulation does not support alchemical weights"
+        if getattr(calc, "_correction_configurations", ()):
+            return "native simulation does not add corrections such as D3"
         evaluator = calc.evaluator
         if not isinstance(evaluator, native.MACEKokkosFloat):
             return "native simulation requires float32 potential precision"
