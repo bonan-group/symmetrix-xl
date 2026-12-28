@@ -29,10 +29,13 @@ def harmonic(cell):
     # Only the first system starts at equilibrium. Its removal exercises
     # packed-state slicing and reassignment of scheduler slots.
     delta = cell.positions - cell.info["target"]
+    stress = np.zeros(6)
+    if "target_volume" in cell.info:
+        stress[:3] = 0.01 * (cell.get_volume() - cell.info["target_volume"])
     return {
         "energy": float((delta**2).sum() / 2),
         "forces": -delta,
-        "stress": np.zeros(6),
+        "stress": stress,
     }
 
 
@@ -58,7 +61,14 @@ def test_application_matches_independent(driver, job, method):
     if method != "ase":
         pytest.importorskip("torch_sim" if method == "torchsim" else "atombatch")
     group, cells = make_group(driver)
-    args = SimpleNamespace(job=job, steps=4, active=3, workflow=False)
+    args = SimpleNamespace(
+        job=job,
+        steps=4,
+        active=3,
+        workflow=False,
+        optimizer="fire",
+        variable_cell=False,
+    )
     reference = driver.independent(*make_group(driver), args)
     if method == "torchsim":
         actual = driver.torch_driver(group, cells, args, "OpenMP")
@@ -73,6 +83,36 @@ def test_application_matches_independent(driver, job, method):
         for x, y in zip(frames, reference[k], strict=True):
             for name in y:
                 np.testing.assert_allclose(x[name], y[name], atol=1e-12, rtol=0)
+
+
+@pytest.mark.parametrize("optimizer", ["fire", "lbfgs"])
+@pytest.mark.parametrize("variable_cell", [False, True])
+def test_ase_relaxation_matches_serial(driver, optimizer, variable_cell):
+    args = SimpleNamespace(
+        job="relax", steps=4, optimizer=optimizer, variable_cell=variable_cell
+    )
+
+    def setup():
+        group, cells = make_group(driver)
+        # Only stress drives the second cell. The first cell is already relaxed.
+        cells[1].info["target"] = cells[1].positions.copy()
+        cells[1].info["target_volume"] = 0.99 * cells[1].get_volume()
+        return group, cells
+
+    group, cells = setup()
+    original_cell = cells[1].cell.array.copy()
+    reference = driver.independent(*setup(), args)
+    actual = driver.ase_group(group, cells, args)
+    assert group.calls[0] == [0, 1, 2]
+    assert group.calls[1] == ([1, 2] if variable_cell else [2])
+    for k in reference:
+        for name, value in reference[k][0].items():
+            np.testing.assert_allclose(actual[k][0][name], value, atol=1e-12, rtol=0)
+    if variable_cell:
+        assert not np.allclose(actual[1][0]["cell"], original_cell)
+        assert actual[0][0]["max_gradient"] == 0
+    else:
+        np.testing.assert_array_equal(cells[1].cell.array, original_cell)
 
 
 def test_scheduler_identity_and_result_order(driver):

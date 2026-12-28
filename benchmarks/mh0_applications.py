@@ -1,4 +1,4 @@
-"""Independent fixed-cell FIRE and NVE with installed ASE, atombatch and TorchSim."""
+"""Independent ASE relaxations and fixed-cell NVE with optional comparison drivers."""
 
 import argparse
 import gc
@@ -14,7 +14,8 @@ import numpy as np
 from ase import Atoms, units
 from ase.calculators.singlepoint import SinglePointCalculator
 from ase.md.verlet import VelocityVerlet
-from ase.optimize import FIRE
+from ase.filters import FrechetCellFilter
+from ase.optimize import FIRE, LBFGS
 from mh0_batch_md import (
     DT,
     PROPERTIES,
@@ -25,6 +26,7 @@ from mh0_batch_md import (
 )
 
 FMAX = 0.05
+OPTIMIZERS = {"fire": FIRE, "lbfgs": LBFGS}
 
 
 def structure(index, md):
@@ -137,6 +139,24 @@ class Group:
         return result
 
 
+def ase_optimizer(atoms, args):
+    target = FrechetCellFilter(atoms) if args.variable_cell else atoms
+    return OPTIMIZERS[args.optimizer](target, logfile=None)
+
+
+def gradient_norm(optimizer):
+    target = optimizer.optimizable
+    return float(target.gradient_norm(target.get_gradient()))
+
+
+def relaxation_snapshot(atoms, result, max_gradient=None):
+    frame = snapshot(atoms, result)
+    if max_gradient is not None:
+        frame["cell"] = atoms.cell.array.copy()
+        frame["max_gradient"] = max_gradient
+    return frame
+
+
 def ase_group(group, cells, args):
     def evaluate(frames):
         return group.evaluate(frames, PROPERTIES)
@@ -155,17 +175,25 @@ def ase_group(group, cells, args):
                 results = nve_step(cells, results, evaluate, DT)
                 save()
         return out
-    optimizers = {k: FIRE(c, logfile=None) for k, c in group.cells.items()}
+    optimizers = {k: ase_optimizer(c, args) for k, c in group.cells.items()}
     out = {}
     for step in range(args.steps + 1):
         active = []
         for c, r in zip(cells, results, strict=True):
             k = c.info["trajectory"]
-            if peak(r) < FMAX or step == args.steps:
-                out[k] = [snapshot(c, r)]
-            else:
+            optimizer = optimizers[k]
+            max_gradient = None
+            # Cell stress contributes to convergence even at zero atomic force.
+            if args.variable_cell:
                 c.calc = SinglePointCalculator(c, **{p: r[p] for p in PROPERTIES})
-                optimizers[k].step()
+                max_gradient = gradient_norm(optimizer)
+            residual = max_gradient if args.variable_cell else peak(r)
+            if residual < FMAX or step == args.steps:
+                out[k] = [relaxation_snapshot(c, r, max_gradient)]
+            else:
+                if not args.variable_cell:
+                    c.calc = SinglePointCalculator(c, **{p: r[p] for p in PROPERTIES})
+                optimizer.step()
                 active.append(c)
         if not active:
             break
@@ -253,8 +281,10 @@ def independent(group, cells, args):
         if args.job == "md":
             history = verlet(c, args.steps)
         else:
-            FIRE(c, logfile=None).run(fmax=FMAX, steps=args.steps)
-            history = [snapshot(c, c.calc.results)]
+            optimizer = ase_optimizer(c, args)
+            optimizer.run(fmax=FMAX, steps=args.steps)
+            max_gradient = gradient_norm(optimizer) if args.variable_cell else None
+            history = [relaxation_snapshot(c, c.calc.results, max_gradient)]
         out[c.info["trajectory"]] = history
     return out
 
@@ -438,7 +468,11 @@ def run(args, barrier=None):
             e = np.array([h["energy"] + h["kinetic"] for h in history])
             entry["max_drift_ev_atom"] = float(np.max(np.abs(e - e[0])) / len(c))
         else:
-            entry["converged"] = bool(peak(last) < FMAX)
+            if args.variable_cell:
+                entry["max_gradient"] = last["max_gradient"]
+            entry["converged"] = bool(
+                last.get("max_gradient", entry["max_force"]) < FMAX
+            )
             assert entry["converged"] or steps == args.steps
         summaries.append(entry)
         for field in last:
@@ -502,6 +536,17 @@ if __name__ == "__main__":
     parser.add_argument("model")
     parser.add_argument("driver", choices=["serial", "ase", "atombatch", "torchsim"])
     parser.add_argument("job", choices=["relax", "md"])
+    parser.add_argument(
+        "--optimizer",
+        choices=OPTIMIZERS,
+        default="fire",
+        help="ASE optimizer for ase or serial relax (default: fire)",
+    )
+    parser.add_argument(
+        "--variable-cell",
+        action="store_true",
+        help="Relax lattice and atoms together with FrechetCellFilter",
+    )
     parser.add_argument("--count", type=int, required=True)
     parser.add_argument("--steps", type=int, required=True)
     parser.add_argument("--start", type=int, default=0)
@@ -515,6 +560,12 @@ if __name__ == "__main__":
     parser.add_argument("--fixed", action="store_true")
     parser.add_argument("--out", required=True)
     args = parser.parse_args()
+    if (args.variable_cell or args.optimizer != "fire") and (
+        args.job != "relax" or args.driver not in ("ase", "serial")
+    ):
+        parser.error(
+            "--variable-cell and --optimizer lbfgs require ase or serial relax"
+        )
     if args.workflow and (args.driver != "atombatch" or args.job != "md"):
         parser.error("--workflow requires atombatch md")
     record = run(args)

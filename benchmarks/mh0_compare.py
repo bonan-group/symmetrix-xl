@@ -13,6 +13,9 @@ def load(files):
         record = json.loads(path.read_text())
         if len(record["cells"]) != record["args"]["count"]:
             raise ValueError("incomplete record")
+        fields = ["energy", "positions", "forces", "stress", "momenta", "kinetic"]
+        if record["args"].get("variable_cell"):
+            fields.extend(["cell", "max_gradient"])
         with np.load(path.with_suffix(".npz")) as samples:
             for cell in record["cells"]:
                 k = cell["id"]
@@ -21,17 +24,7 @@ def load(files):
                 data[k] = (
                     record,
                     cell,
-                    {
-                        p: samples[f"{k}_{p}"]
-                        for p in (
-                            "energy",
-                            "positions",
-                            "forces",
-                            "stress",
-                            "momenta",
-                            "kinetic",
-                        )
-                    },
+                    {p: samples[f"{k}_{p}"] for p in fields},
                 )
     return data
 
@@ -55,6 +48,10 @@ def compare(reference, candidate):
                 raise ValueError(f"{field} mismatch")
         if (
             any(rec["args"][k] != baseline["args"][k] for k in ("job", "steps"))
+            or rec["args"].get("optimizer", "fire")
+            != baseline["args"].get("optimizer", "fire")
+            or rec["args"].get("variable_cell", False)
+            != baseline["args"].get("variable_cell", False)
             or c["atoms"] != ref["atoms"]
         ):
             raise ValueError("workload mismatch")

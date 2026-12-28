@@ -20,8 +20,8 @@ current release gates.
 
 - [`mh0_batch_md.py`](#four-way-mh0-molecular-dynamics) runs joined NVE
   trajectories and compares them with serial and other reference runs.
-- [`mh0_applications.py`](#independent-fire-and-nve-workflows) runs fixed-cell
-  FIRE relaxations and NVE trajectories. Use `mh0_compare.py` to compare
+- [`mh0_applications.py`](#independent-fire-and-nve-workflows) runs fixed- or
+  variable-cell ASE relaxations and fixed-cell NVE. Use `mh0_compare.py` to compare
   saved results and `mh0_torchsim.py` for the optional TorchSim adapter.
 - `readme_srtio3_speed.py` — measures warm FP32 ASE energy, forces, and stress
   on cubic SrTiO₃ for the README speed tables.
@@ -182,7 +182,7 @@ To run fixed-cell FIRE on your own ASE files, see the
 [batch relaxation guide](../docs/user/batch_relaxation.md) and its
 [standalone script](../docs/user/examples/relax_batch.py).
 
-`mh0_applications.py` runs fixed-cell periodic SrTiO3 with one staged FP32
+`mh0_applications.py` runs periodic SrTiO3 with one staged FP32
 MH0 model, including energy, forces and ASE stress at every evaluation.
 Use the verified environment, thread limits and free core above, plus
 `ase==3.30.0` and `matscipy==1.3.1`. Only the corresponding optional arms
@@ -204,15 +204,36 @@ python benchmarks/mh0_compare.py --reference "$out/serial-md.json" \
     --candidate "$out/atombatch-md.json"
 ```
 
+For a lightweight relaxation benchmark, use `ase` for joined evaluations
+or `serial` for independent evaluations. Both use ASE FIRE by default.
+Select `--optimizer lbfgs` for LBFGS and add `--variable-cell` to optimize
+the lattice and atomic positions together with ASE's `FrechetCellFilter`.
+These runs need neither AtomBatch nor TorchSim.
+
+```bash
+for driver in serial ase; do
+    timeout -k 1 57 taskset -c 4 python benchmarks/mh0_applications.py model.json \
+        "$driver" relax --optimizer lbfgs --variable-cell --count 12 --steps 5 \
+        --out "$out/$driver-cell"
+done
+python benchmarks/mh0_compare.py --reference "$out/serial-cell.json" \
+    --candidate "$out/ase-cell.json"
+```
+
+Variable-cell convergence uses the largest row norm of the filter gradient,
+including the three lattice rows. The JSON reports `max_gradient` alongside
+the physical `max_force`. The NPZ stores the final cell and gradient norm
+for each trajectory. Compare runs with the same optimizer and cell mode.
+
 The seed is 75100 plus the trajectory ID. For 1024 relaxations, repeat
 128-cell commands with `--start` at multiples of 128 and distinct output
 prefixes. Both comparison arguments accept multiple files. The comparator
 reports changed stopping steps and maximum absolute differences at the final
-FIRE geometries or across every MD frame. It checks membership and metadata.
+relaxed geometries or across every MD frame. It checks membership and metadata.
 Inspect these errors and the individual convergence flags before using rates.
 
-* `serial` uses an independent ASE FIRE or VelocityVerlet instance per cell,
-  reusing one Symmetrix calculator sequentially. `ase` feeds real FIRE steps
+* `serial` uses an independent ASE optimizer or VelocityVerlet instance per cell,
+  reusing one Symmetrix calculator sequentially. `ase` feeds ASE optimizer steps
   via SinglePointCalculator or uses the joined Verlet helper above.
 * `atombatch` schedules `relax` or ASE VelocityVerlet with a FunctionBackend.
   Snapshots are sorted by trajectory ID for evaluation and results returned
@@ -224,7 +245,7 @@ Inspect these errors and the individual convergence flags before using rates.
   float64 state. The model bridge retains ASE cells, validates IDs, and
   reports synchronized conversion times in microseconds per call.
 
-FIRE drops systems below 0.05 eV/Å and sends a singleton tail to the
+Relaxation drops systems below the 0.05 optimizer threshold and sends a singleton tail to the
 single calculator. The 5, 10 and 20 atom cells differ in strain and
 displacements. MD uses ten independently strained 400-atom cells at
 0.5 fs with thermal momenta sampled at 300 K and zero net momentum.
