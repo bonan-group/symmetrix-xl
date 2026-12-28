@@ -784,6 +784,37 @@ def test_corrected_batch_keys_match_across_native_atoms_cutoff(
             np.testing.assert_allclose(result[key], expected[key], atol=1e-4)
 
 
+@pytest.mark.parametrize("persistent", [False, True])
+def test_d3_batch_entry_points_share_one_native_evaluation(
+    foundation_model_path, persistent
+):
+    from symmetrix.corrections import D3Correction
+
+    calculator = Symmetrix(
+        str(foundation_model_path),
+        dtype="float64",
+        corrections=[D3Correction(cutoff=5.0, coordination_cutoff=4.0)],
+    )
+    evaluator = calculator._correction_pipeline._runtimes[0].evaluator
+    evaluate = (
+        JoinedBatchEvaluator(calculator).evaluate
+        if persistent
+        else calculator.evaluate_batch
+    )
+    structures = _with_sources(_water_structures(4, seed=23))
+    properties = ("energy", "forces", "stress")
+    for frames in (structures, structures[1:3], structures[::-1]):
+        count = evaluator._coordination_path_diagnostics()["team_launch_count"]
+        results = evaluate(frames, properties)
+        assert (
+            evaluator._coordination_path_diagnostics()["team_launch_count"] == count + 1
+        )
+        for result, atoms in zip(results, frames, strict=True):
+            expected = _reference_results(calculator, atoms, properties)
+            for key in properties:
+                np.testing.assert_allclose(result[key], expected[key], atol=1e-8)
+
+
 def test_ase_neighbor_list_warns_on_evaluator_construction(
     foundation_model_path, monkeypatch
 ):

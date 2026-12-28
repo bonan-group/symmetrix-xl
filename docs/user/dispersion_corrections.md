@@ -154,6 +154,16 @@ and `host` forces the host builder. Partial or nonperiodic cells use the host
 builder and upload receiver-major topology once. A requested Kokkos build
 failure is reported; it is not silently retried on the host.
 
+For `evaluate_batch` and `JoinedBatchEvaluator`, two-body D3 packs the
+joined structures into one graph and runs the coordination, pair and adjoint
+kernels once over the batch. Each structure uses its own PBC, cell and volume.
+Small isolated clusters use all directed pairs within each cluster, with both
+cutoffs applied by the kernels. Other eligible batches use the host neighbor
+builder for each structure. The packed graph is rebuilt on each call, including
+when the active structures change. If a periodic structure requires native
+neighbor construction, the correction uses individual evaluations for that
+batch. D2 and FourierD3 also use individual evaluations.
+
 The D3 evaluator uses the same source on every Kokkos backend. It evaluates
 the coordination switching function and its radial derivative once per
 directed edge and caches both for the coordination and force-adjoint passes.

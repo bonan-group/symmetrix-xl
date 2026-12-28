@@ -451,11 +451,11 @@ def _add_corrections(calculator, structures, results, properties):
     kept = set(additive)
     if kept & {"energy", "free_energy"}:
         kept |= {"energy", "free_energy"}
-    for atoms, result in zip(structures, results):
+    for result in results:
         for name in _FIELD_ADDITIVE_PROPERTIES:
             if name not in kept:
                 result.pop(name, None)
-        pipeline.add_results(atoms, result, additive)
+    pipeline.add_batch_results(structures, results, additive)
     return results
 
 

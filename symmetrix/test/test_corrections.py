@@ -45,6 +45,113 @@ class _FakeRuntime:
         return {"runtime": "fake", "calls": len(self.requested_properties)}
 
 
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+@pytest.mark.parametrize("periodic", [False, True])
+def test_native_d3_batch_parity_and_isolation(dtype, periodic):
+    native = native_symmetrix.load_backend()
+    config = D3Correction(cutoff=5.0, coordination_cutoff=4.0, skin=0.3)
+    batch = CorrectionPipeline([config], native=native, dtype=dtype)
+    scalar = CorrectionPipeline([config], native=native, dtype=dtype)
+    evaluator = batch._runtimes[0].evaluator
+    properties = ("energy", "forces", "stress")
+    rng = np.random.default_rng(28)
+    structures = [
+        Atoms(
+            numbers=([8, 1, 6, 1] * 2)[:size],
+            positions=rng.uniform(0.0, 2.5, (size, 3)),
+            cell=[7.0, 8.0, 9.0],
+        )
+        for size in (3, 8, 5, 4)
+    ]
+    if periodic:
+        structures[1].set_cell([[3.6, 0.2, 0], [0, 4.2, 0.4], [0, 0, 5.1]])
+        structures[1].pbc = True
+        structures[2].set_cell([4.1, 5.2, 7.3])
+        structures[2].pbc = [True, False, True]
+    tolerance = 2e-5 if dtype == "float32" else 4e-11
+
+    def evaluate(frames):
+        rows = [
+            dict(
+                energy=0.0,
+                free_energy=0.0,
+                forces=np.zeros((len(a), 3)),
+                stress=np.zeros(6),
+            )
+            for a in frames
+        ]
+        count = evaluator._coordination_path_diagnostics()["team_launch_count"]
+        batch.add_batch_results(frames, rows, properties)
+        assert (
+            evaluator._coordination_path_diagnostics()["team_launch_count"] == count + 1
+        )
+        assert batch.diagnostics()[0]["graph_nodes"] == sum(map(len, frames))
+        for atoms, row in zip(frames, rows, strict=True):
+            expected = scalar.calculate(atoms, properties)
+            assert row["free_energy"] == row["energy"]
+            for key in properties:
+                np.testing.assert_allclose(
+                    row[key], expected[key], rtol=tolerance, atol=tolerance
+                )
+        return rows
+
+    # A scalar graph may have been cached before the first joined call.
+    batch.calculate(structures[0], properties)
+    first = evaluate(structures)
+    structures[1].positions[0] += [0.4, 0.2, -0.1]
+    structures[1].cell[0, 0] += 0.15
+    moved = evaluate(structures)
+    assert moved[1]["energy"] != first[1]["energy"]
+    for index in (0, 2, 3):
+        for key in properties:
+            np.testing.assert_array_equal(first[index][key], moved[index][key])
+    evaluate([structures[2], structures[0]])
+    evaluate([structures[3], *structures[:3]])
+    single = batch.calculate(structures[0], properties)
+    for key in properties:
+        np.testing.assert_allclose(single[key], first[0][key], atol=tolerance)
+
+
+def test_native_d3_batch_rejects_cross_system_edges():
+    native = native_symmetrix.load_backend()
+    evaluator = native.D3Kokkos("bj", "pbe", 4.0, 4.0)
+    with pytest.raises(ValueError, match="crosses system boundaries"):
+        evaluator.compute_batch(
+            [1, 1],
+            [0, 1, 2],
+            [0, 1, 2],
+            [1, 0],
+            np.zeros((2, 3)),
+            np.zeros((2, 3)),
+            np.stack([np.eye(3)] * 2),
+            4.0,
+            True,
+            True,
+        )
+
+
+@pytest.mark.parametrize("method", ["d2", "kokkos"])
+def test_batch_correction_scalar_fallback(method, monkeypatch):
+    config = D2Correction(cutoff=4.0)
+    if method == "kokkos":
+        monkeypatch.setenv("SYMMETRIX_NEIGHBOR_BACKEND", "kokkos")
+        config = D3Correction(cutoff=4.0, coordination_cutoff=3.0)
+    pipeline = CorrectionPipeline(
+        [config], native=native_symmetrix.load_backend(), dtype="float64"
+    )
+    frames = [
+        Atoms("H2", positions=[[0, 0, 0], [distance, 0, 0]], cell=[8] * 3, pbc=True)
+        for distance in (0.8, 1.2)
+    ]
+    rows = [dict(energy=0.0) for _ in frames]
+    pipeline.add_batch_results(frames, rows, ("energy",))
+    assert pipeline.diagnostics()[0]["graph_build_count"] == 2
+    for row, atoms in zip(rows, frames, strict=True):
+        assert row["energy"] == pytest.approx(
+            pipeline.calculate(atoms, ("energy",))["energy"]
+        )
+
+
 class _RecordingNativeEvaluator:
     def __init__(self, *_args):
         self.compute_calls = []

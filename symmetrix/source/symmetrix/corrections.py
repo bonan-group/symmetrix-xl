@@ -728,6 +728,96 @@ class _NativeGraphCorrectionRuntime:
 class _NativePairCorrectionRuntime(_NativeGraphCorrectionRuntime):
     """Own one eagerly allocated native pair evaluator and its Verlet graph."""
 
+    def calculate_batch(self, structures, properties):
+        """Evaluate one disjoint D3 graph, or defer to scalar evaluation."""
+        compute = getattr(self.evaluator, "compute_batch", None)
+        if self.method != "d3" or not callable(compute) or len(structures) < 2:
+            return None
+        if not properties or "energies" in properties:
+            return None
+        from .calculator import _neighbor_backend_request, _use_device_neighbor_graph
+
+        request = _neighbor_backend_request()
+        space = getattr(self._native, "_kokkos_default_execution_space", lambda: None)()
+        counts = np.fromiter(map(len, structures), dtype=np.int64)
+        if not counts.all():
+            return None
+        offsets = np.empty(len(counts) + 1, dtype=np.int64)
+        offsets[0] = 0
+        np.cumsum(counts, out=offsets[1:])
+        numbers = np.concatenate([atoms.numbers for atoms in structures])
+        positions = np.concatenate([atoms.positions for atoms in structures])
+        cells = np.asarray([atoms.cell.array for atoms in structures])
+        cutoff = self._exact_cutoff + self.graph_requirement.skin
+        if (
+            request != "host"
+            and counts.max() <= 128
+            and not any(atoms.pbc.any() for atoms in structures)
+        ):
+            # Small isolated clusters need no neighbor search. D3 already
+            # gates both radial terms by their respective cutoffs.
+            degrees = np.repeat(counts - 1, counts)
+            receiver_offsets = np.zeros(len(numbers) + 1, dtype=np.int64)
+            np.cumsum(degrees, out=receiver_offsets[1:])
+            receivers = np.repeat(np.arange(len(numbers)), degrees)
+            starts = np.repeat(offsets[:-1], counts)
+            sources = starts[receivers] + np.arange(len(receivers))
+            sources -= receiver_offsets[receivers]
+            sources += sources >= receivers
+            shifts = np.zeros((len(sources), 3), dtype=np.int32)
+        else:
+            graphs = []
+            for index, atoms in enumerate(structures):
+                if _use_device_neighbor_graph(
+                    request, bool(atoms.pbc.all()), len(atoms), space
+                ):
+                    return None
+                graphs.append(build_host_neighbor_graph(atoms, cutoff))
+                if atoms.cell.rank < 3:
+                    cells[index] = atoms.cell.complete()
+            receiver_offsets = np.zeros(len(numbers) + 1, dtype=np.int64)
+            np.cumsum(
+                np.concatenate([graph.num_neigh for graph in graphs]),
+                out=receiver_offsets[1:],
+            )
+            sources = np.concatenate(
+                [graph.sources + start for graph, start in zip(graphs, offsets)]
+            )
+            shifts = np.concatenate([graph.shifts for graph in graphs])
+
+        # The evaluator owns a single graph. A following scalar call must
+        # rebuild its topology even if its atoms match the last scalar call.
+        self._topology_reference = None
+        try:
+            result = compute(
+                numbers,
+                offsets,
+                receiver_offsets,
+                sources,
+                shifts,
+                positions,
+                cells,
+                cutoff,
+                "forces" in properties,
+                "stress" in properties,
+            )
+        except Exception:
+            self._failed_compute_count += 1
+            raise
+        self._graph_build_count += 1
+        self._geometry_update_count += 1
+        rows = []
+        for index, (start, stop) in enumerate(zip(offsets, offsets[1:])):
+            row = {}
+            if "energy" in properties:
+                row["energy"] = float(result["energy"][index])
+            if "forces" in properties:
+                row["forces"] = result["forces"][start:stop]
+            if "stress" in properties:
+                row["stress"] = result["stress"][index]
+            rows.append(row)
+        return rows
+
     def diagnostics(self):
         result = dict(super().diagnostics())
         if self.method == "d3":
@@ -1356,6 +1446,31 @@ class CorrectionPipeline:
         properties: Sequence[str],
     ) -> None:
         corrections = self.calculate(atoms, properties)
+        self._add_values(results, properties, corrections)
+
+    def add_batch_results(self, structures, results, properties):
+        """Compose a native batch when the configured runtime supports it."""
+        required = self._runtime_properties(properties)
+        if not required:
+            return
+        batch = None
+        if len(self._runtimes) == 1:
+            calculate = getattr(self._runtimes[0], "calculate_batch", None)
+            if callable(calculate):
+                batch = calculate(structures, required)
+        if batch is None:
+            for atoms, result in zip(structures, results, strict=True):
+                self.add_results(atoms, result, properties)
+            return
+        for atoms, result, row in zip(structures, results, batch, strict=True):
+            values = {
+                name: self._validated_result(name, row[name], len(atoms))
+                for name in required
+            }
+            self._add_values(result, properties, values)
+
+    @staticmethod
+    def _add_values(results, properties, corrections):
         if "energy" in corrections and (
             "energy" in properties or "free_energy" in properties
         ):

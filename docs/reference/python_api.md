@@ -456,8 +456,12 @@ Admitted routes are:
 source-keyed trajectories while leaving ordinary single-structure calculations
 at `neighbor_skin`; an explicit value must be at least `neighbor_skin`.
 
-With `corrections=`, the calculator evaluates corrections such as `D3Correction`
-one structure at a time. Both routes return the same additive fields for the
+With `corrections=[D3Correction()]`, joined structures share one native D3
+evaluation. Each system has its own neighbors, cell and stress volume.
+The joined path rebuilds its packed correction graph when evaluating a batch.
+Single structures, corrections such as D2 and FourierD3, and periodic
+systems requiring the native periodic graph builder use scalar evaluation.
+Both routes return the same additive fields for the
 same request, regardless of `native_atoms`. The default request returns
 `energy`, `free_energy` (equal to the corrected energy), and `forces`.
 An energy-only request returns both energy fields. A forces-only request
