@@ -139,8 +139,8 @@ class Group:
         return result
 
 
-def ase_optimizer(atoms, args):
-    target = FrechetCellFilter(atoms) if args.variable_cell else atoms
+def ase_optimizer(atoms, args, cell_filter=FrechetCellFilter):
+    target = cell_filter(atoms) if args.variable_cell else atoms
     return OPTIMIZERS[args.optimizer](target, logfile=None)
 
 
@@ -175,7 +175,11 @@ def ase_group(group, cells, args):
                 results = nve_step(cells, results, evaluate, DT)
                 save()
         return out
-    optimizers = {k: ase_optimizer(c, args) for k, c in group.cells.items()}
+    from symmetrix.ase_batch import _cell_filter
+
+    optimizers = {
+        k: ase_optimizer(c, args, _cell_filter) for k, c in group.cells.items()
+    }
     out = {}
     for step in range(args.steps + 1):
         active = []

@@ -823,6 +823,36 @@ def test_relax_batch_matches_independent_ase(
             )
 
 
+def test_batch_cell_gradient_matches_ase_for_shear_and_rotation():
+    from ase.calculators.singlepoint import SinglePointCalculator
+    from ase.filters import FrechetCellFilter
+    from symmetrix.ase_batch import _cell_filter
+
+    rng = np.random.default_rng(17)
+    atoms = _water_structures(1)[0]
+    atoms.set_cell([[4, 0.3, 0.4], [0, 5, 0.2], [0, 0, 6]])
+    reference = FrechetCellFilter(atoms.copy())
+    fast = _cell_filter(atoms)
+    for _ in range(3):
+        coordinates = reference.get_positions()
+        coordinates += rng.normal(0, 0.04, coordinates.shape)
+        results = dict(
+            forces=rng.normal(size=(len(atoms), 3)), stress=rng.normal(size=6)
+        )
+        for target in (reference, fast):
+            target.set_positions(coordinates)
+            target.atoms.calc = SinglePointCalculator(target.atoms, **results)
+        np.testing.assert_allclose(
+            fast.get_positions(), reference.get_positions(), atol=1e-12
+        )
+        np.testing.assert_allclose(
+            fast.get_forces(), reference.get_forces(), atol=1e-12
+        )
+        np.testing.assert_allclose(
+            fast.get_forces(), reference.get_forces(), atol=1e-12
+        )
+
+
 def test_relax_batch_handles_zero_steps_and_singleton_tail(monkeypatch):
     from symmetrix import ase_batch
 

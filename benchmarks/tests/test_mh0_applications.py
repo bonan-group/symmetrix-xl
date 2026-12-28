@@ -105,9 +105,12 @@ def test_ase_relaxation_matches_serial(driver, optimizer, variable_cell):
     actual = driver.ase_group(group, cells, args)
     assert group.calls[0] == [0, 1, 2]
     assert group.calls[1] == ([1, 2] if variable_cell else [2])
+    # ASE recovers the deformation by logm after each step. Retaining the
+    # optimizer coordinates avoids that round trip and changes its roundoff.
+    atol = 1e-10 if variable_cell else 1e-12
     for k in reference:
         for name, value in reference[k][0].items():
-            np.testing.assert_allclose(actual[k][0][name], value, atol=1e-12, rtol=0)
+            np.testing.assert_allclose(actual[k][0][name], value, atol=atol, rtol=0)
     if variable_cell:
         assert not np.allclose(actual[1][0]["cell"], original_cell)
         assert actual[0][0]["max_gradient"] == 0
