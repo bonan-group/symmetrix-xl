@@ -11,7 +11,8 @@ All notable changes to Symmetrix-XL are documented in this file.
   shared calls.
 - Skipped a backbone reverse pass whose result `MACE_Polar` energy and force
   evaluations discarded.
-- Added corrections such as D3 to joined batch results.
+- Added dispersion corrections to joined batch results. Eligible D3 batches
+  share one native evaluation with separate cells, forces and stress per system.
 - Added `MacePolarTrainer` for energy and force fine-tuning of the
   MACE-POLAR-1 local-electron-energy MLP.
 - Added Metal execution of the MACE-POLAR-1 backbone tensor products.
