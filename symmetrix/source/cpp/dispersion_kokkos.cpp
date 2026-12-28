@@ -115,6 +115,10 @@ template<class View>
 py::array_t<typename View::non_const_value_type> export_2d3(
     const View& view, const std::size_t count)
 {
+    // A smaller active range of a retained LayoutLeft workspace has gaps
+    // between columns. CUDA cannot copy that subview directly to the host.
+    if (!view.span_is_contiguous())
+        return export_packed_fixed_2d<3>(view,count,"Dispersion vector export");
     using Value = typename View::non_const_value_type;
     auto host = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(),view);
     py::array_t<Value> result(
@@ -130,6 +134,8 @@ template<class View>
 py::array_t<typename View::non_const_value_type> export_2d6(
     const View& view, const std::size_t count)
 {
+    if (!view.span_is_contiguous())
+        return export_packed_fixed_2d<6>(view,count,"Dispersion virial export");
     using Value = typename View::non_const_value_type;
     auto host = Kokkos::create_mirror_view_and_copy(Kokkos::HostSpace(),view);
     py::array_t<Value> result(
