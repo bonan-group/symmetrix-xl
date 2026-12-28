@@ -135,6 +135,33 @@ def test_scheduler_identity_and_result_order(driver):
         group.evaluate([cells[0]] * 2, driver.PROPERTIES)
 
 
+def test_scaling_counts_completed_atom_steps(driver, monkeypatch):
+    import mh0_batch_scaling as scaling
+
+    frames = [driver.structure(i, False) for i in range(3)]
+    output = []
+    for i, frame in enumerate(frames):
+        result = frame.copy()
+        result.info.update(input_index=i, steps=5)
+        result.calc = SimpleNamespace(
+            results={
+                "energy": 0.0,
+                "forces": np.zeros((len(frame), 3)),
+                "stress": np.zeros(6),
+            }
+        )
+        output.append(result)
+    clock = iter([0.0, 0.002, 1.0, 1.001, 2.0, 2.003])
+    monkeypatch.setattr(scaling, "perf_counter", lambda: next(clock))
+    record = scaling.measure(frames, lambda: output, driver.PROPERTIES, 3, steps=5)
+    assert record["atom_steps"] == 35 * 5
+    assert record["us_per_atom_step"] == pytest.approx(2000 / 175)
+
+    output[0].info["steps"] = 4
+    with pytest.raises(ValueError, match="step limit"):
+        scaling.measure(frames, lambda: output, driver.PROPERTIES, 3, steps=5)
+
+
 def test_comparison_includes_intermediate_frames(driver):
     from mh0_compare import compare
 

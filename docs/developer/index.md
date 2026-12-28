@@ -11,7 +11,7 @@ workload before making support or performance claims.
 
 - **Onboarding & builds**: {doc}`contributing`, {doc}`build_and_test`, {doc}`dcu_wheels`, {doc}`release`
 - **Architecture & execution**: {doc}`architecture`, {doc}`execution_planner`, {doc}`adding_a_family`, {doc}`jit_and_artifacts`
-- **Kernels, profiling & debugging**: {doc}`kokkos_programming_guide`, {doc}`openmp_simd`, {doc}`runtime_and_profiling`, {doc}`pipeline_lockstep`, {doc}`oracle_corpus`
+- **Kernels, profiling & debugging**: {doc}`kokkos_programming_guide`, {doc}`openmp_simd`, {doc}`runtime_and_profiling`, {doc}`batch_scaling`, {doc}`pipeline_lockstep`, {doc}`oracle_corpus`
 
 ```{toctree}
 :maxdepth: 1
@@ -20,6 +20,7 @@ contributing
 build_and_test
 dcu_wheels
 runtime_and_profiling
+batch_scaling
 kokkos_programming_guide
 architecture
 execution_planner

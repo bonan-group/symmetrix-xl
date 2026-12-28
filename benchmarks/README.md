@@ -20,6 +20,8 @@ current release gates.
 
 - [`mh0_batch_md.py`](#four-way-mh0-molecular-dynamics) runs joined NVE
   trajectories and compares them with serial and other reference runs.
+- [`mh0_batch_scaling.py`](../docs/developer/batch_scaling.md) measures how
+  batch size affects joined evaluation, public single points and FIRE relaxation.
 - [`mh0_applications.py`](#independent-fire-and-nve-workflows) runs fixed- or
   variable-cell ASE relaxations and fixed-cell NVE. Use `mh0_compare.py` to compare
   saved results and `mh0_torchsim.py` for the optional TorchSim adapter.
