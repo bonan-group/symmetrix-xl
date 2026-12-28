@@ -27,7 +27,7 @@
 #include "foundation_pipeline_runtime.hpp"
 #include "pipeline_state.hpp"
 #ifdef KOKKOS_ENABLE_HIP
-#include "local_foundation_halo.hpp"
+#include "mace_local_foundation_halo.hpp"
 #endif
 
 namespace py = pybind11;
