@@ -27,6 +27,8 @@ _FRONTEND_EXPORTS = {
     "FieldContributionCalculator": (".calculator", "FieldContributionCalculator"),
     "SymmetrixEnsemble": (".ensemble", "SymmetrixEnsemble"),
     "JoinedBatchEvaluator": (".batch", "JoinedBatchEvaluator"),
+    "singlepoint_batch": (".ase_batch", "singlepoint_batch"),
+    "relax_batch": (".ase_batch", "relax_batch"),
     "JoinedBatchSource": (".batch", "Source"),
     "JOINED_BATCH_SOURCE_KEY": (".batch", "SOURCE_KEY"),
     "JitDeviceArtifactError": (".mace_jit_device_artifact", "JitDeviceArtifactError"),
@@ -133,6 +135,8 @@ __all__ = [
     "SymmetrixEnsemble",
     "available_backends",
     "load_backend",
+    "relax_batch",
     "selected_backend",
+    "singlepoint_batch",
 ]
 __all__.extend(_NATIVE_EXPORTS)

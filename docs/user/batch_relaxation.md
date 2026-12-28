@@ -1,4 +1,4 @@
-# High-Throughput Geometry Optimization with TorchSim and AtomBatch
+# Batch geometry optimization
 
 Use one Symmetrix calculator with an admitted batch route to relax large
 libraries of independent structures (for example screening, defect libraries,
@@ -9,20 +9,48 @@ downloadable drivers write the final geometry, energy, and forces for
 
 | Choose | How it runs | Ensembles & filters | How to limit the batch |
 |---|---|---|---|
-| **TorchSim** (`symmetrix.torchsim`) | In-flight FIRE advances packed device tensors; converged structures leave and pending structures refill immediately. | Fixed-cell relaxation (`energy`, `forces`). | Set `--max-active` and optionally `--max-atoms`. |
+| **ASE** (`symmetrix.relax_batch`) | Independent FIRE or LBFGS optimizers share a joined evaluation at each step. | Fixed-cell and variable-cell relaxation with `FrechetCellFilter`. | Set `batch_size` to process fixed groups sequentially. |
+| **TorchSim** (`symmetrix.torchsim`) | In-flight FIRE advances packed device tensors; converged structures leave and pending structures refill immediately. | Fixed-cell relaxation or variable-cell relaxation with the Fréchet filter. | Set `--max-active` and optionally `--max-atoms`. |
 | **AtomBatch** (`atombatch` + `JoinedBatchEvaluator`) | Scheduler groups force/stress requests from independent ASE optimizers. | Fixed-cell **and variable-cell** relaxation (any ASE optimizer and `cell_filter`, e.g. `FrechetCellFilter`). | Adjust `max_active` in `ab.Scheduler` (32 by default). |
 
 The TorchSim example uses `symmetrix.torchsim` with the selected Symmetrix
-device for unconstrained fixed-cell structures. Standard staged FP32 MH-0
+device for unconstrained structures. Standard staged FP32 MH-0
 models on CPU or CUDA can use the native DLPack tensor bridge for fully
 periodic, positive-volume cells. Other admitted batch routes use the
-host-staging bridge. The AtomBatch workflow uses the public
+host-staging bridge. Variable-cell FIRE also uses the host bridge.
+The AtomBatch workflow uses the public
 `JoinedBatchEvaluator` API through an AtomBatch `FunctionBackend`.
 For batched small-cell molecular dynamics on the same drivers, see
 {doc}`batch_md`. For single-shot or custom batch evaluation, see
 {doc}`batch_evaluation`.
 
-## Install one driver
+## Relax a collection with ASE
+
+Use the built-in function with a Symmetrix calculator and a collection of
+ASE structures. The standard installation includes the optimizer dependencies.
+
+```python
+from ase.io import read, write
+from symmetrix import Symmetrix, relax_batch
+
+calc = Symmetrix("model.json", dtype="float32", execution_pipeline="staged")
+cells = read("input.extxyz", index=":")
+relaxed = relax_batch(
+    calc, cells, optimizer="lbfgs", variable_cell=True,
+    fmax=0.05, steps=200, batch_size=32,
+)
+write("relaxed.extxyz", relaxed)
+```
+
+Use `optimizer="fire"` for the default FIRE optimizer. For molecules, omit
+`variable_cell` to keep the cell fixed. Variable-cell relaxation requires
+fully periodic three-dimensional cells. It uses the maximum row norm of the
+ASE filter gradient, which includes lattice degrees of freedom, for stopping.
+Each result has a cached energy and forces, plus stress for variable-cell runs.
+Read `converged`, `steps`, `max_force`, and `max_gradient` from `atoms.info`.
+The input structures and their attached calculators stay intact.
+
+## Install an optional driver
 
 Start with Python 3.12 and a working Symmetrix installation from
 {doc}`installation`. The following versions were used for the CPU example.
@@ -175,6 +203,22 @@ positions. Frame indices are local to each input file. The attached ASE
 single-point results describe the saved geometry. Attach a calculator again
 after moving atoms. These fixed-cell runs request energy and forces only.
 
+## Relax cells with TorchSim
+
+For fully periodic, positive-volume cells, add `--variable-cell` to
+`torchsim_relax.py`, or pass `variable_cell=True` to `TorchSimModel`.
+
+```python
+with TorchSimModel("model.json", cells, variable_cell=True) as model:
+    relaxed = relax(model, cells, fmax=0.05, steps=200, max_active=32)
+```
+
+TorchSim advances the lattice and positions with its Fréchet cell filter.
+The host bridge passes the current cells to Symmetrix and returns stress
+with energy and forces. Each output includes the final cell and stress.
+The `max_gradient` field includes atomic and lattice degrees of freedom
+for convergence. The `max_force` field reports the physical atomic forces.
+
 ## How the adapters work
 
 ### Native tensor bridge
@@ -198,7 +242,7 @@ The underlying model still executes on the selected Symmetrix backend. With
 CUDA-enabled PyTorch, TorchSim FIRE state remains on CUDA while positions and
 energy/force results move through host ASE/NumPy arrays at each evaluation.
 The host adapter uses trajectory-specific source tokens to reuse neighbor
-caches when systems leave or enter the batch. The fixed-cell geometry must
+caches when systems leave or enter the batch. The geometry must
 satisfy the selected batch route's admission, including its PBC rules.
 
 The in-flight host bridge, AtomBatch and the original CPU TorchSim example

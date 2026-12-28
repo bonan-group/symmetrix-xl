@@ -5,6 +5,7 @@ Choose the interface according to what changes from one evaluation to the next.
 | Task | Interface |
 |---|---|
 | Score a collection once | `calc.evaluate_batch` |
+| Return detached ASE structures with cached properties | `symmetrix.singlepoint_batch` |
 | Advance independent trajectories with a shared calculator | `JoinedBatchEvaluator` |
 | Update a fixed set of periodic systems and get detached ASE snapshots | `SimulationBatch` |
 | Run batched small-cell NVE, NVT, or NPT MD | {doc}`batch_md` |
@@ -41,6 +42,30 @@ For one structure, attach `calc` to the ASE object and use
 `atoms.get_forces()`. The {doc}`/reference/python_api` lists batch properties
 and restrictions for each model family, including field and dipole outputs.
 
+For a benchmark that expects ASE structures, use `singlepoint_batch`. It
+accepts one structure, a list or an iterator, and handles a final group of
+one. Each output has its own `SinglePointCalculator`, so reading an energy,
+force or stress uses the saved result.
+
+```python
+from symmetrix import singlepoint_batch
+
+scored = singlepoint_batch(calc, cells, properties=properties, batch_size=32)
+print(scored[0].get_potential_energy())
+```
+
+## Neighbor construction
+
+For staged two-layer MACE with direct execution and a positive neighbor skin,
+the default CUDA and HIP path builds one joined graph with Kokkos. Each
+structure has its own cell, periodic axes and spatial bins. The device keeps
+the neighbor indices and image shifts. ASE supplies positions and cells from
+the host, and the native scheduler reads the receiver counts.
+
+Inspect `calc.neighbor_graph_backend` after a call. Set
+`SYMMETRIX_NEIGHBOR_BACKEND=host` to use the host builder. CPU uses that
+builder by default. Other model routes retain their own backend rules.
+
 ## Reuse neighbors across steps
 
 Continue with the calculator and cells above. Give each trajectory a distinct
@@ -63,8 +88,9 @@ print(after[0]["energy"] - before[0]["energy"])
 ```
 
 Keep the order stable when possible. The evaluator checks geometry and
-rebuilds topology as needed. Without tokens a changed geometry needs a new
-exact-cutoff list. Keep `joined_neighbor_skin` at least as large as
+rebuilds topology as needed. On the Kokkos path a change in membership or
+an exhausted skin rebuilds the joined graph. Without tokens a changed geometry
+needs a new list. Keep `joined_neighbor_skin` at least as large as
 `neighbor_skin`. Before serializing a trajectory, remove the opaque token
 from a copy. For example, use `frame = cells[0].copy()` followed by
 `frame.info.pop(SOURCE_KEY, None)`.

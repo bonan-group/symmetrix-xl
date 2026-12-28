@@ -1,4 +1,4 @@
-"""Relax independent fixed cells with TorchSim FIRE and Symmetrix batching."""
+"""Relax independent structures with TorchSim FIRE and Symmetrix batching."""
 
 import argparse
 import gc
@@ -20,6 +20,11 @@ def main():
     parser.add_argument("--steps", type=int, default=200)
     parser.add_argument("--max-active", type=int, default=32)
     parser.add_argument("--max-atoms", type=int, default=None)
+    parser.add_argument(
+        "--variable-cell",
+        action="store_true",
+        help="Relax fully periodic cells with TorchSim's Frechet filter and host bridge",
+    )
     parser.add_argument("--bridge", choices=("auto", "native", "host"), default="auto")
     parser.add_argument(
         "--execution-pipeline", choices=("staged", "whole-module"), default="staged"
@@ -28,6 +33,8 @@ def main():
         "--potential-dtype", choices=("float32", "float64"), default="float32"
     )
     args = parser.parse_args()
+    if args.variable_cell and args.bridge == "native":
+        parser.error("--variable-cell requires --bridge auto or host")
     if Path(args.output).resolve() in {
         Path(args.input).resolve(),
         Path(args.model).resolve(),
@@ -43,7 +50,9 @@ def main():
         neighbor_skin=0.5,
         joined_neighbor_skin=0.5,
     )
-    with TorchSimModel(calculator, cells, bridge=args.bridge) as model:
+    with TorchSimModel(
+        calculator, cells, bridge=args.bridge, variable_cell=args.variable_cell
+    ) as model:
         print(f"TorchSim bridge {model.bridge} on {model.device}")
         relaxed = relax(
             model,

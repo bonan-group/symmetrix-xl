@@ -2571,6 +2571,32 @@ void bind_mace_kokkos(py::module_ &m, const char* class_name)
             },
             py::arg("node_types"), py::arg("positions"), py::arg("cell"),
             py::arg("inverse_cell"), py::arg("neighbor_cutoff"))
+        .def("_prepare_periodic_factorized_batch",
+            [] (MACEKokkos<Precision>& self,
+                    ContiguousIntArray node_types,
+                    ContiguousDoubleArray positions,
+                    ContiguousDoubleArray cells,
+                    ContiguousDoubleArray inverse_cells,
+                    const double neighbor_cutoff,
+                    ContiguousIntArray atom_offsets,
+                    ContiguousIntArray periodic) {
+                if (atom_offsets.size() < 2)
+                    throw std::invalid_argument("Expected batch atom offsets.");
+                const auto [generation, num_edges] =
+                    self.prepare_periodic_factorized_graph(
+                        {node_types.data(), static_cast<std::size_t>(node_types.size())},
+                        {positions.data(), static_cast<std::size_t>(positions.size())},
+                        {cells.data(), static_cast<std::size_t>(cells.size())},
+                        {inverse_cells.data(), static_cast<std::size_t>(inverse_cells.size())},
+                        neighbor_cutoff,
+                        {atom_offsets.data(), static_cast<std::size_t>(atom_offsets.size())},
+                        {periodic.data(), static_cast<std::size_t>(periodic.size())});
+                return py::make_tuple(
+                    generation, num_edges, self.execution_prepared_batch_edge_offsets_host);
+            },
+            py::arg("node_types"), py::arg("positions"), py::arg("cells"),
+            py::arg("inverse_cells"), py::arg("neighbor_cutoff"),
+            py::arg("atom_offsets"), py::arg("periodic"))
         .def("_validate_graph_cardinality",
             &MACEKokkos<Precision>::validate_graph_cardinality,
             py::arg("num_receivers"), py::arg("num_feature_nodes"),

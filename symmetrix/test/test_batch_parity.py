@@ -349,6 +349,46 @@ def _tracked_crystal():
     return atoms
 
 
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+def test_device_batch_uses_disjoint_cells_and_images(
+    staged_mace_model_path, dtype, monkeypatch
+):
+    from symmetrix import neighbor_graph
+
+    frames = _mh0_structures()
+    frames[0].cell = [[3.1, 0, 0], [0.4, 3.6, 0], [0.5, 0.2, 4.2]]
+    frames[0].positions[0] += 2 * frames[0].cell[1]
+    frames[1].pbc = [True, False, True]
+    frames[2].pbc = False
+    # The same Cartesian positions must have independent neighbor sets.
+    frames[2].positions[:] = frames[0].positions[:3]
+    frames.append(Atoms("Al", positions=[frames[0].positions[1]], cell=[12] * 3))
+    for frame in frames:
+        frame.info[SOURCE_KEY] = Source()
+
+    monkeypatch.setenv("SYMMETRIX_NEIGHBOR_BACKEND", "host")
+    host = _make_calculator(staged_mace_model_path, "staged", dtype)
+    expected = host.evaluate_batch(frames, _PROPERTIES)
+    monkeypatch.setenv("SYMMETRIX_NEIGHBOR_BACKEND", "kokkos")
+    calc = _make_calculator(staged_mace_model_path, "staged", dtype)
+    batch = JoinedBatchEvaluator(calc)
+
+    def no_host_list(*args, **kwargs):
+        pytest.fail("Device batch called a host neighbor provider")
+
+    monkeypatch.setattr(neighbor_graph, "neighbor_list", no_host_list)
+    monkeypatch.setattr(neighbor_graph, "_ase_neighbor_list", no_host_list)
+    for order in ([0, 1, 2, 3], [3, 2, 0], [2, 1]):
+        results = batch.evaluate([frames[i] for i in order], _PROPERTIES)
+        assert calc.neighbor_graph_backend == "kokkos"
+        for i, result in zip(order, results, strict=True):
+            for key, tolerance in _TOLERANCES[dtype].items():
+                np.testing.assert_allclose(
+                    result[key], expected[i][key], atol=tolerance, rtol=0
+                )
+    assert batch.joined_graph_prepare_count == 3
+
+
 @pytest.mark.parametrize("pipeline", ["whole-module", "staged"])
 @pytest.mark.parametrize("dtype", ["float32", "float64"])
 def test_joined_periodic_images_match_fresh(staged_mace_model_path, pipeline, dtype):

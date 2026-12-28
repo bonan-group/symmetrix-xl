@@ -769,7 +769,9 @@ std::pair<std::uint64_t,std::size_t> prepare_periodic_factorized_graph(
     std::span<const double> positions,
     std::span<const double> cell,
     std::span<const double> inverse_cell,
-    double neighbor_cutoff);
+    double neighbor_cutoff,
+    std::span<const int> atom_offsets = {},
+    std::span<const int> periodic = {});
 std::uint64_t prepare_factorized_graph_device(
     int num_receivers,
     int num_feature_nodes,
@@ -802,7 +804,8 @@ void prepare_factorized_segment_geometry(
     std::uint64_t graph_generation,
     std::span<const double> reference_positions,
     std::span<const int> edge_shifts,
-    std::span<const double> cells);
+    std::span<const double> cells,
+    bool device_shifts = false);
 void update_factorized_segment_cells(
     std::uint64_t graph_generation,
     std::span<const double> cells);

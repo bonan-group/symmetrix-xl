@@ -350,7 +350,7 @@ options are rejected for other families.
 
 ### Neighbor graphs and `sm_80` FP16x3 GEMM
 
-With `neighbor_skin > 0`, fully periodic `direct` Kokkos evaluations can build
+For single structures with `neighbor_skin > 0`, fully periodic `direct` Kokkos evaluations can build
 and retain the candidate neighbor graph natively on CUDA/HIP:
 
 - `SYMMETRIX_NEIGHBOR_BACKEND=automatic` (default): uses the host builder on
@@ -422,6 +422,10 @@ Admitted routes are:
   strain) on the selected execution space, runs one retained foundation cursor,
   and reduces per-structure forces, stress, and (for `MACEField`) `polarization`
   natively without downloading compact edge arrays.
+  For direct fixed-weight two-layer `MACE` with positive `neighbor_skin`,
+  the automatic CUDA and HIP path builds the candidate graph with Kokkos
+  across the batch. Cells and PBC are independent, including open axes.
+  Use `SYMMETRIX_NEIGHBOR_BACKEND=host` for per-structure host lists.
 - Staged MH-1 (`execution_pipeline="staged"`, `staged_mechanism="mh1-bundle"`)
   for `MACE_Nonlinear` in `float32` or `float64` where admitted. The native
   walk (`execution_staged={"pipeline_walk": "native"}`) requires an untiled
@@ -524,7 +528,29 @@ families without a candidate space), and per-operator tier bindings
 indicates the pre-binding state before prepared direct execution is active.
 
 
-### In-flight fixed-cell relaxation with TorchSim
+### ASE batch snapshots and relaxation
+
+`symmetrix.singlepoint_batch(calculator, structures, *, properties=("energy", "forces"), batch_size=None)`
+returns a list of ASE `Atoms` copies with a `SinglePointCalculator` on each.
+Request any combination of `energy`, `forces` and `stress`. The output order
+matches the input, with the original index in `atoms.info["input_index"]`.
+
+`symmetrix.relax_batch(calculator, structures, *, optimizer="fire", variable_cell=False, fmax=0.05, steps=200, batch_size=None)`
+uses independent ASE FIRE or LBFGS optimizers with joined model evaluations.
+The final snapshots include energy, forces and, for variable cells, stress.
+Each structure stops independently at the tolerance or step limit. The
+`steps`, `converged`, `max_force` and `max_gradient` fields in `atoms.info`
+describe the final geometry. With `variable_cell=True`, ASE's
+`FrechetCellFilter` includes the cell gradient in the stopping criterion.
+Use `steps=0` to evaluate the starting geometries.
+
+Both functions accept one `Atoms` or an iterable of structures. A positive
+`batch_size` bounds the number of structures evaluated together. Groups run
+sequentially and a single remaining structure uses the ordinary calculator.
+The default evaluates the entire collection together. See
+{doc}`/user/batch_relaxation` for an example.
+
+### In-flight relaxation with TorchSim
 
 Install the optional `torch-sim-atomistic==0.7.0` package alongside
 Symmetrix-XL. On CUDA, use a CUDA-enabled PyTorch installation with the same
@@ -533,7 +559,7 @@ visible device as the selected Symmetrix backend. Select
 `SYMMETRIX_BACKEND=cpu` before starting Python.
 
 `symmetrix.torchsim` provides an adapter for models admitted by the public
-batch-evaluation API and an in-flight scheduler for independent fixed-cell
+batch-evaluation API and an in-flight scheduler for independent
 FIRE relaxations. Supply nonempty, unconstrained structures and either a model
 JSON (staged FP32 defaults) or a configured `Symmetrix` calculator. The
 configured calculator retains its family, route, precision, head, field and
@@ -551,6 +577,16 @@ with TorchSimModel("model.json", cells, skin=0.5) as model:
     )
 write("relaxed.extxyz", relaxed)
 ```
+
+For variable-cell FIRE, construct `TorchSimModel("model.json", cells,
+variable_cell=True)` and call `relax` as above. This selects the host bridge
+and TorchSim's Fréchet cell filter. Use fully periodic cells with positive
+volume. The model returns stress tensors of shape `(n_systems, 3, 3)` in
+eV/Å³. Each snapshot contains the final cell, ASE Voigt stress, and
+`atoms.info["max_gradient"]`, the largest row norm across the transformed
+atomic forces and the three cell-force rows. This value controls convergence
+while `max_force` reports the largest physical atomic force. For a custom
+stress-capable TorchSim model, use `relax(model, cells, variable_cell=True)`.
 
 The scheduler initializes an active batch, completes trajectories whose
 maximum atomic force is below `fmax` (eV/Å) or whose individual `steps` limit
@@ -600,10 +636,9 @@ neighbor-list rebuilds follow the evolving positions, with synchronized
 scalar status and edge-count reductions. The optimizer supplies current
 coordinates on the device after a repack. On the host bridge, trajectory
 source tokens permit reuse of per-system graphs even as batch membership
-changes. Singleton requests use the ordinary calculator. The adapter
-provides energy and forces for fixed-cell FIRE. The native evaluator also
-computes stress internally. Stress-dependent optimization and variable cell
-filters require a TorchSim model that returns stress.
+changes. Singleton requests use the ordinary calculator. Variable-cell
+evaluations also transfer the current lattice and stress through the host
+bridge. An explicit `bridge="native"` requires fixed cells.
 
 The underlying `symmetrix.simulation.SimulationBatch` also exposes a
 synchronous tensor interface for custom fixed-cell drivers:

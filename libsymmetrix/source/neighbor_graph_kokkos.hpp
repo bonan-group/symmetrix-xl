@@ -38,7 +38,10 @@ KokkosNeighborGraph build_periodic_neighbor_graph_kokkos(
     bool retain_shifts = true,
     // Invoked after exact counting so production can fill grow-only storage.
     const KokkosNeighborGraphOutputFactory& output_factory = {},
-    ReceiverDomain domain = {});
+    ReceiverDomain domain = {},
+    // A batch has one cell and three periodicity flags per atom interval.
+    std::span<const int> atom_offsets = {},
+    std::span<const int> periodic = {});
 
 } // namespace symmetrix::execution
 

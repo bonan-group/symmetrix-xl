@@ -53,9 +53,13 @@ from .mace_alchemical import (
 )
 from .neighbor_graph import (
     HostNeighborGraph,
+    NeighborTopologyReference,
+    STAGED_AUTOMATIC_KOKKOS_NEIGHBOR_MIN_ATOMS,
     edge_vectors,
     fixed_cell_reuse_limit,
     host_neighbor_list,
+    neighbor_topology_reuse,
+    use_device_neighbor_graph,
     receiver_major_neighbor_arrays,
     validate_graph_cardinality,
 )
@@ -687,6 +691,19 @@ class _AlchemicalSegments:
             self.weight_identity = identity
 
 
+@dataclass
+class _DeviceTopology:
+    """Only geometry references live on the host. Edge arrays belong to the evaluator."""
+
+    positions: np.ndarray
+    cells: np.ndarray
+    pbcs: np.ndarray
+    cutoff: float
+    skin: float
+    references: list[NeighborTopologyReference]
+    fixed_limit: float | None = None
+
+
 class _JoinedGraph:
     """One retained joined graph, cached index metadata, and optional cursor."""
 
@@ -713,6 +730,7 @@ class _JoinedGraph:
         "cells_buf",
         "tuned_key",
         "alchemical",
+        "device_topology",
     )
 
     def __init__(
@@ -735,6 +753,7 @@ class _JoinedGraph:
         sources=None,
     ):
         self.alchemical: _AlchemicalSegments | None = None
+        self.device_topology = None
         self.arm = arm
         self.generation = int(generation)
         self.identities = tuple(identities)
@@ -954,6 +973,8 @@ class _JoinedBatch:
                 type_lookup=self._type_lookup,
             )
             return self._evaluate_alchemical(structures, properties, arm)
+        if arm == "staged" and self._use_device_graph(structures):
+            return self._evaluate_device_staged(structures, properties)
         if arm in ("staged", "staged-field", "mh1"):
             return self._evaluate_staged(structures, properties, arm=arm)
         if arm == "whole-module-field":
@@ -1703,6 +1724,181 @@ class _JoinedBatch:
         calc._mh1_l0_store = carrier.l0_store
         return cursor, carrier
 
+    def _use_device_graph(self, structures):
+        calculator = self.calculator
+        evaluator = calculator.evaluator
+        eligible = (
+            callable(getattr(evaluator, "_prepare_periodic_factorized_batch", None))
+            and not getattr(calculator, "_model_single_layer_readout", False)
+            and evaluator.streamed_edges_mode == "direct"
+            and evaluator.factorized_execution_profile == "direct_fixed_weight"
+            and calculator.neighbor_skin > 0
+        )
+        return use_device_neighbor_graph(
+            _neighbor_backend_request(),
+            eligible,
+            sum(map(len, structures)),
+            native._kokkos_default_execution_space() if eligible else None,
+            minimum_atoms=STAGED_AUTOMATIC_KOKKOS_NEIGHBOR_MIN_ATOMS,
+        )
+
+    def _reuse_device_graph(self, graph, structures, positions, cells, pbcs, skin):
+        """Align atom images with the retained shifts, independently per cell."""
+        topology = graph.device_topology
+        if (
+            topology.skin != skin
+            or topology.cutoff != self.calculator.cutoff
+            or not np.array_equal(pbcs, topology.pbcs)
+        ):
+            return False
+        if np.array_equal(cells, topology.cells):
+            if np.array_equal(positions, topology.positions):
+                return True
+            if all(atoms.info.get(SOURCE_KEY) is not None for atoms in structures):
+                if topology.fixed_limit is None:
+                    limits = (
+                        fixed_cell_reuse_limit(
+                            reference, cutoff=topology.cutoff, skin=skin
+                        )
+                        for reference in topology.references
+                    )
+                    topology.fixed_limit = min(
+                        limit.maximum_displacement if limit is not None else 0.0
+                        for limit in limits
+                    )
+                if np.abs(positions - topology.positions).max() < topology.fixed_limit:
+                    return True
+        for i, (atoms, reference) in enumerate(zip(structures, topology.references)):
+            start, stop = graph.atom_offsets[i : i + 2]
+            current = positions[start:stop]
+            if atoms.info.get(SOURCE_KEY) is None:
+                if not np.array_equal(
+                    current, reference.reference_positions
+                ) or not np.array_equal(cells[i], reference.cell):
+                    return False
+                continue
+            decision = neighbor_topology_reuse(
+                reference=reference,
+                atomic_numbers=atoms.numbers,
+                positions=current,
+                cell=cells[i],
+                pbc=atoms.pbc,
+                cutoff=self.calculator.cutoff,
+                skin=skin,
+            )
+            if not decision.reusable:
+                return False
+            if decision.cell_changed:
+                current[:] = decision.geometry_reference_positions
+            else:
+                current[:] = reference.reference_positions + decision.displacements
+        return True
+
+    def _evaluate_device_staged(self, structures, properties):
+        calculator = self.calculator
+        evaluator = calculator.evaluator
+        counts = tuple(map(len, structures))
+        offsets = np.cumsum([0, *counts], dtype=np.int64)
+        num_nodes = int(offsets[-1])
+        numbers = np.concatenate([atoms.numbers for atoms in structures])
+        positions = np.concatenate([atoms.positions for atoms in structures])
+        cells = self._pack_cells(structures, None).reshape(-1, 3, 3)
+        pbcs = np.asarray([atoms.pbc for atoms in structures], dtype=bool)
+        identities = tuple(id(atoms.info.get(SOURCE_KEY)) for atoms in structures)
+        skin = (
+            calculator.joined_neighbor_skin
+            if any(atoms.info.get(SOURCE_KEY) is not None for atoms in structures)
+            else 0.0
+        )
+        retained = self._joined_graph
+        reuse = (
+            retained is not None
+            and retained.device_topology is not None
+            and retained.generation == evaluator.factorized_graph_generation
+            and retained.identities == identities
+            and retained.atom_counts == counts
+            and np.array_equal(retained.atomic_numbers, numbers)
+            and self._reuse_device_graph(
+                retained, structures, positions, cells, pbcs, skin
+            )
+        )
+        if reuse:
+            graph = retained
+            key = (num_nodes, graph.edge_count, tuple(properties))
+            if graph.tuned_key != key:
+                calculator._resolve_size_regime(num_nodes, graph.edge_count)
+                reuse = not self._tune(num_nodes, graph.edge_count, properties)
+        if reuse:
+            if not np.array_equal(graph.cells, cells.ravel()):
+                evaluator._update_factorized_segment_cells(graph.generation, cells)
+                graph.cells[:] = cells.ravel()
+                graph.volumes = None
+            evaluator._prepare_prepared_factorized_positions(positions)
+            graph.cursor.reset()
+            calculator.neighbor_cache_reuse_count += len(structures)
+        else:
+            self._joined_graph = None
+            # A failed reuse check may have aligned only a prefix of the group.
+            if retained is not None:
+                positions = np.concatenate([atoms.positions for atoms in structures])
+            inverse = np.linalg.inv(cells)
+            node_types = self._node_types(numbers).astype(np.int32)
+            generation, num_edges, edge_offsets = (
+                evaluator._prepare_periodic_factorized_batch(
+                    node_types,
+                    positions,
+                    cells,
+                    inverse,
+                    calculator.cutoff + skin,
+                    offsets,
+                    pbcs,
+                )
+            )
+            calculator.neighbor_cache_build_count += len(structures)
+            calculator._resolve_size_regime(num_nodes, num_edges)
+            self._tune(num_nodes, num_edges, properties)
+            evaluator._prepare_prepared_factorized_positions(positions)
+            graph = _JoinedGraph(
+                arm="staged",
+                generation=generation,
+                identities=identities,
+                atom_counts=counts,
+                atom_offsets=offsets,
+                edge_count=num_edges,
+                edge_offsets=edge_offsets,
+                atomic_numbers=numbers,
+                cells=cells.ravel(),
+                cursor=native._make_foundation_pipeline_cursor(
+                    evaluator,
+                    np.empty(0),
+                    np.empty(0),
+                    None,
+                ),
+                node_types=node_types,
+            )
+            references = []
+            for i in range(len(structures)):
+                coords = positions[offsets[i] : offsets[i + 1]]
+                references.append(
+                    NeighborTopologyReference(
+                        atomic_numbers=numbers[offsets[i] : offsets[i + 1]],
+                        pbc=pbcs[i],
+                        topology_cell=cells[i],
+                        topology_reference_positions=coords,
+                        topology_fractional_positions=coords @ inverse[i],
+                        cell=cells[i],
+                        reference_positions=coords,
+                    )
+                )
+            graph.device_topology = _DeviceTopology(
+                positions, cells, pbcs, calculator.cutoff, skin, references
+            )
+            self._joined_graph = graph
+            self.joined_graph_prepare_count += 1
+        graph.tuned_key = (num_nodes, graph.edge_count, tuple(properties))
+        calculator.neighbor_graph_backend = "kokkos"
+        return self._run_staged(graph, structures, properties)
+
     def _evaluate_staged(self, structures, properties, *, arm):
         """Join every structure into one staged evaluation.
 
@@ -1717,8 +1913,6 @@ class _JoinedBatch:
         field_coupled = arm == "staged-field"
         calculator = self.calculator
         evaluator = calculator.evaluator
-        compute_stress = "stress" in properties
-        compute_polarization = "polarization" in properties
         topologies = [self._topology(atoms) for atoms in structures]
         identities = tuple(topology.identity for topology in topologies)
         atom_counts_tuple = tuple(len(atoms) for atoms in structures)
@@ -1888,6 +2082,19 @@ class _JoinedBatch:
             self._joined_graph = graph
             self.joined_graph_prepare_count += 1
 
+        calculator.neighbor_graph_backend = "host"
+        return self._run_staged(graph, structures, properties)
+
+    def _run_staged(self, graph, structures, properties):
+        calculator = self.calculator
+        evaluator = calculator.evaluator
+        cursor, carrier = graph.cursor, graph.carrier
+        atom_offsets = graph.atom_offsets
+        num_nodes = int(atom_offsets[-1])
+        mh1 = graph.arm == "mh1"
+        field_coupled = graph.arm == "staged-field"
+        compute_stress = "stress" in properties
+        compute_polarization = "polarization" in properties
         volumes = None
         if compute_stress:
             if graph.volumes is None:

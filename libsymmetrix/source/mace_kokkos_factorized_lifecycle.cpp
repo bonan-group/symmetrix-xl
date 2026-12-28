@@ -1958,8 +1958,15 @@ MACEKokkos<Precision>::prepare_periodic_factorized_graph(
     const std::span<const double> positions,
     const std::span<const double> cell,
     const std::span<const double> inverse_cell,
-    const double neighbor_cutoff)
+    const double neighbor_cutoff,
+    const std::span<const int> atom_offsets,
+    const std::span<const int> periodic)
 {
+    const bool segmented = !atom_offsets.empty();
+    if (segmented && (!direct_foundation_pipeline_enabled || single_layer_readout
+            || factorized_execution_profile_name() != "direct_fixed_weight"))
+        throw std::invalid_argument(
+            "Device batch graphs require staged two-layer direct MACE.");
     const auto start = std::chrono::steady_clock::now();
     if (factorized_distributed_phase != FactorizedDistributedPhase::idle)
         throw std::logic_error(
@@ -2009,6 +2016,18 @@ MACEKokkos<Precision>::prepare_periodic_factorized_graph(
                 || foundation_pipeline_tiled_plan_active;
             reserve_prepared_geometry_state_capacity(
                 node_types.size(), counted_graph.num_edges, shift_geometry);
+            if (segmented) {
+                const auto size = 3*counted_graph.num_edges;
+                if (execution_prepared_batch_edge_shifts.extent(0) != size) {
+                    execution_prepared_batch_edge_shifts = Kokkos::View<int*>(
+                        Kokkos::view_alloc("MACE prepared batch edge shifts",
+                            Kokkos::WithoutInitializing), size);
+                    factorized_geometry_state_allocation_count += 1;
+                }
+                counted_graph.shifts = Kokkos::View<int*[3],Kokkos::LayoutRight>(
+                    execution_prepared_batch_edge_shifts.data(), counted_graph.num_edges);
+                counted_graph.fractional_xyz = {};
+            }
             if (counted_graph.num_edges == 0) {
                 execution_prepared_neigh_indices = {};
                 execution_prepared_edge_shifts = {};
@@ -2021,6 +2040,10 @@ MACEKokkos<Precision>::prepare_periodic_factorized_graph(
                 execution_prepared_neigh_indices_storage,
                 Kokkos::make_pair(std::size_t(0), counted_graph.num_edges));
             counted_graph.sources = execution_prepared_neigh_indices;
+            if (segmented) {
+                execution_prepared_edge_shifts = {};
+                return;
+            }
             if (shift_geometry) {
                 const std::size_t shift_capacity = std::size_t(3)*std::max(
                     counted_graph.num_edges,
@@ -2054,7 +2077,7 @@ MACEKokkos<Precision>::prepare_periodic_factorized_graph(
                     execution_prepared_reference_xyz.data(),
                     counted_graph.num_edges);
             }
-        });
+        }, {}, atom_offsets, periodic);
     validate_graph_cardinality(num_nodes, num_nodes, graph.num_edges);
     const int num_edges = static_cast<int>(graph.num_edges);
     const auto host_num_neigh = Kokkos::create_mirror_view_and_copy(
@@ -2198,10 +2221,10 @@ MACEKokkos<Precision>::prepare_periodic_factorized_graph(
     Kokkos::deep_copy(
         factorized_execution_space, execution_prepared_num_neigh,
         graph.num_neigh);
-#if defined(KOKKOS_ENABLE_HIP)
-    // HIP has no prepared R1 pair table. Keep the periodic edges on device
-    // and assign each receiver's entire R0 segment to one work item.
+    // Construct both pair tables from the resident CSR. One work item
+    // owns all the offsets and members for a receiver.
     if (!fixed_workspace_tiled && !staged_tiled) {
+        const auto r1_pairs = execution_prepared_r1_pair_types;
         const auto offsets = execution_prepared_neighbor_offsets;
         const auto members = execution_prepared_neighbor_edges;
         const auto pairs = execution_prepared_r0_edge_types;
@@ -2225,6 +2248,11 @@ MACEKokkos<Precision>::prepare_periodic_factorized_graph(
                     offsets(base+type) = 0;
                 for (int edge=begin; edge<end; ++edge) {
                     const int type = active_map(nodes(sources(edge)));
+                    if (prepared_r1_admitted) {
+                        const int lower = Kokkos::min(type, receiver_type);
+                        const int upper = Kokkos::max(type, receiver_type);
+                        r1_pairs(edge) = lower*(2*ntypes-lower-1)/2 + upper;
+                    }
                     ++offsets(base+type);
                     pairs(edge) = symmetrix::standard_r0::ordered_pair_id(
                         receiver_type, type, ntypes);
@@ -2243,85 +2271,6 @@ MACEKokkos<Precision>::prepare_periodic_factorized_graph(
                 }
             });
     }
-#else
-    const auto host_sources = Kokkos::create_mirror_view_and_copy(
-        Kokkos::HostSpace(), graph.sources);
-    const auto host_type_to_active = Kokkos::create_mirror_view_and_copy(
-        Kokkos::HostSpace(), type_to_active);
-    if (prepared_r1_admitted) {
-        std::vector<int> r1_pair_types(num_edges);
-        for (int receiver=0; receiver<num_nodes; ++receiver) {
-            const int begin = receiver_offsets[receiver];
-            const int end = begin+prepared_num_neigh[receiver];
-            const int receiver_type = host_type_to_active(
-                prepared_node_types[receiver]);
-            for (int edge=begin; edge<end; ++edge) {
-                const int neighbor_type = host_type_to_active(
-                    prepared_node_types[host_sources(edge)]);
-                const int lower = std::min(receiver_type, neighbor_type);
-                const int upper = std::max(receiver_type, neighbor_type);
-                r1_pair_types[edge] = lower
-                    * (2*num_active_types-lower-1)/2 + upper;
-            }
-        }
-        auto r1_pair_types_host = Kokkos::View<const int*,Kokkos::HostSpace,
-            Kokkos::MemoryUnmanaged>(
-                r1_pair_types.data(), r1_pair_types.size());
-        Kokkos::deep_copy(
-            factorized_execution_space, execution_prepared_r1_pair_types,
-            r1_pair_types_host);
-    }
-    if (!fixed_workspace_tiled && !staged_tiled) {
-        std::vector<int> segment_offsets(
-            static_cast<std::size_t>(num_nodes)
-                *(static_cast<std::size_t>(num_active_types)+1), 0);
-        std::vector<int> segment_edges(num_edges);
-        std::vector<int> r0_edge_types(num_edges);
-        for (int receiver=0; receiver<num_nodes; ++receiver) {
-            const int begin = receiver_offsets[receiver];
-            const int end = begin+prepared_num_neigh[receiver];
-            const int receiver_type = host_type_to_active(
-                prepared_node_types[receiver]);
-            const std::size_t base = static_cast<std::size_t>(receiver)
-                *(static_cast<std::size_t>(num_active_types)+1);
-            for (int edge=begin; edge<end; ++edge) {
-                const int neighbor_type = host_type_to_active(
-                    prepared_node_types[host_sources(edge)]);
-                segment_offsets[base+neighbor_type+1] += 1;
-                r0_edge_types[edge] = symmetrix::standard_r0::ordered_pair_id(
-                    receiver_type, neighbor_type, num_active_types);
-            }
-            for (int type=0; type<num_active_types; ++type)
-                segment_offsets[base+type+1] += segment_offsets[base+type];
-            std::vector<int> cursor(num_active_types);
-            for (int type=0; type<num_active_types; ++type) {
-                segment_offsets[base+type] += begin;
-                cursor[type] = segment_offsets[base+type];
-            }
-            segment_offsets[base+num_active_types] += begin;
-            for (int edge=begin; edge<end; ++edge) {
-                const int neighbor_type = host_type_to_active(
-                    prepared_node_types[host_sources(edge)]);
-                segment_edges[cursor[neighbor_type]++] = edge;
-            }
-        }
-        auto offsets_host = Kokkos::View<const int*,Kokkos::HostSpace,
-            Kokkos::MemoryUnmanaged>(segment_offsets.data(), segment_offsets.size());
-        auto edges_host = Kokkos::View<const int*,Kokkos::HostSpace,
-            Kokkos::MemoryUnmanaged>(segment_edges.data(), segment_edges.size());
-        auto r0_types_host = Kokkos::View<const int*,Kokkos::HostSpace,
-            Kokkos::MemoryUnmanaged>(r0_edge_types.data(), r0_edge_types.size());
-        Kokkos::deep_copy(
-            factorized_execution_space, execution_prepared_neighbor_offsets,
-            offsets_host);
-        Kokkos::deep_copy(
-            factorized_execution_space, execution_prepared_neighbor_edges,
-            edges_host);
-        Kokkos::deep_copy(
-            factorized_execution_space, execution_prepared_r0_edge_types,
-            r0_types_host);
-    }
-#endif
     if (!fixed_workspace_tiled) {
         Kokkos::deep_copy(
             factorized_execution_space, streamed_first_neigh,
@@ -2434,61 +2383,63 @@ MACEKokkos<Precision>::prepare_periodic_factorized_graph(
     reserve_execution_geometry_workspace(num_edges);
     reserve_prepared_geometry_state_capacity(
         node_types.size(), graph.num_edges, shift_geometry);
-    const auto reference_positions = execution_prepared_reference_positions;
-    if (shift_geometry) {
-        const auto positions_host = Kokkos::View<
-            const double*,Kokkos::HostSpace,Kokkos::MemoryUnmanaged>(
-                positions.data(), positions.size());
-        Kokkos::deep_copy(
-            factorized_execution_space, reference_positions, positions_host);
-    } else {
-        const auto graph_fractional_positions = graph.fractional_positions;
-        Kokkos::parallel_for(
-            "MACEKokkos::copy_periodic_fractional_reference_positions",
-            Kokkos::RangePolicy<decltype(factorized_execution_space)>(
-                factorized_execution_space, std::size_t(0),
-                std::size_t(3)*static_cast<std::size_t>(num_nodes)),
-            KOKKOS_LAMBDA (const std::size_t flat) {
-                reference_positions(flat) = graph_fractional_positions(
-                    flat/3, flat%3);
-            });
-    }
-    if (execution_prepared_cell.extent(0) != 9) {
-        execution_prepared_cell = Kokkos::View<double*>(
-            Kokkos::view_alloc(
-                "Execution prepared cell", Kokkos::WithoutInitializing), 9);
-        execution_prepared_cell_host = Kokkos::View<double*,Kokkos::HostSpace>(
-            Kokkos::view_alloc(
-                "Execution prepared cell host", Kokkos::WithoutInitializing), 9);
-        factorized_geometry_state_allocation_count += 2;
-    }
-    if (execution_prepared_inverse_cell.extent(0) != 9) {
-        execution_prepared_inverse_cell = Kokkos::View<double*>(
-            Kokkos::view_alloc(
-                "Execution prepared inverse cell", Kokkos::WithoutInitializing), 9);
-        execution_prepared_inverse_cell_host =
-            Kokkos::View<double*,Kokkos::HostSpace>(
+    if (!segmented) {
+        const auto reference_positions = execution_prepared_reference_positions;
+        if (shift_geometry) {
+            const auto positions_host = Kokkos::View<
+                const double*,Kokkos::HostSpace,Kokkos::MemoryUnmanaged>(
+                    positions.data(), positions.size());
+            Kokkos::deep_copy(
+                factorized_execution_space, reference_positions, positions_host);
+        } else {
+            const auto graph_fractional_positions = graph.fractional_positions;
+            Kokkos::parallel_for(
+                "MACEKokkos::copy_periodic_fractional_reference_positions",
+                Kokkos::RangePolicy<decltype(factorized_execution_space)>(
+                    factorized_execution_space, std::size_t(0),
+                    std::size_t(3)*static_cast<std::size_t>(num_nodes)),
+                KOKKOS_LAMBDA (const std::size_t flat) {
+                    reference_positions(flat) = graph_fractional_positions(
+                        flat/3, flat%3);
+                });
+        }
+        if (execution_prepared_cell.extent(0) != 9) {
+            execution_prepared_cell = Kokkos::View<double*>(
                 Kokkos::view_alloc(
-                    "Execution prepared inverse cell host",
-                    Kokkos::WithoutInitializing), 9);
-        factorized_geometry_state_allocation_count += 2;
+                    "Execution prepared cell", Kokkos::WithoutInitializing), 9);
+            execution_prepared_cell_host = Kokkos::View<double*,Kokkos::HostSpace>(
+                Kokkos::view_alloc(
+                    "Execution prepared cell host", Kokkos::WithoutInitializing), 9);
+            factorized_geometry_state_allocation_count += 2;
+        }
+        if (execution_prepared_inverse_cell.extent(0) != 9) {
+            execution_prepared_inverse_cell = Kokkos::View<double*>(
+                Kokkos::view_alloc(
+                    "Execution prepared inverse cell", Kokkos::WithoutInitializing), 9);
+            execution_prepared_inverse_cell_host =
+                Kokkos::View<double*,Kokkos::HostSpace>(
+                    Kokkos::view_alloc(
+                        "Execution prepared inverse cell host",
+                        Kokkos::WithoutInitializing), 9);
+            factorized_geometry_state_allocation_count += 2;
+        }
+        std::copy(cell.begin(), cell.end(), execution_prepared_cell_host.data());
+        std::copy(
+            inverse_cell.begin(), inverse_cell.end(),
+            execution_prepared_inverse_cell_host.data());
+        Kokkos::deep_copy(
+            factorized_execution_space, execution_prepared_cell,
+            execution_prepared_cell_host);
+        Kokkos::deep_copy(
+            factorized_execution_space, execution_prepared_inverse_cell,
+            execution_prepared_inverse_cell_host);
+        if (execution_prepared_pbc.extent(0) != 3) {
+            execution_prepared_pbc = Kokkos::View<int*>(
+                "Execution prepared pbc", 3);
+            factorized_geometry_state_allocation_count += 1;
+        }
+        Kokkos::deep_copy(factorized_execution_space, execution_prepared_pbc, 1);
     }
-    std::copy(cell.begin(), cell.end(), execution_prepared_cell_host.data());
-    std::copy(
-        inverse_cell.begin(), inverse_cell.end(),
-        execution_prepared_inverse_cell_host.data());
-    Kokkos::deep_copy(
-        factorized_execution_space, execution_prepared_cell,
-        execution_prepared_cell_host);
-    Kokkos::deep_copy(
-        factorized_execution_space, execution_prepared_inverse_cell,
-        execution_prepared_inverse_cell_host);
-    if (execution_prepared_pbc.extent(0) != 3) {
-        execution_prepared_pbc = Kokkos::View<int*>(
-            "Execution prepared pbc", 3);
-        factorized_geometry_state_allocation_count += 1;
-    }
-    Kokkos::deep_copy(factorized_execution_space, execution_prepared_pbc, 1);
     if (execution_prepared_geometry_invalid.extent(0) != 1) {
         execution_prepared_geometry_invalid = Kokkos::View<int*>(
             "Execution prepared geometry invalid", 1);
@@ -2540,6 +2491,18 @@ MACEKokkos<Precision>::prepare_periodic_factorized_graph(
     factorized_prepared_geometry_uses_shifts = shift_geometry;
     factorized_prepared_geometry_segmented = false;
     factorized_prepared_graph_count += 1;
+    if (segmented) {
+        std::vector<std::int64_t> edge_offsets;
+        edge_offsets.reserve(atom_offsets.size());
+        for (const int offset : atom_offsets)
+            edge_offsets.push_back(offset == num_nodes ? num_edges : execution_receiver_offsets_host[offset]);
+        prepare_factorized_batch(factorized_prepared_graph_generation, edge_offsets);
+        prepare_factorized_segment_geometry(
+            factorized_prepared_graph_generation, positions, {}, cell, true);
+        factorized_last_graph_prepare_ms = std::chrono::duration<double,std::milli>(
+            std::chrono::steady_clock::now()-start).count();
+        return {factorized_prepared_graph_generation, graph.num_edges};
+    }
     factorized_fractional_geometry_preparation_count += 1;
     factorized_fractional_geometry_initialization_bytes +=
         sizeof(double)*(3*node_types.size()+18)
@@ -3093,7 +3056,8 @@ void MACEKokkos<Precision>::prepare_factorized_segment_geometry(
     const std::uint64_t graph_generation,
     const std::span<const double> reference_positions,
     const std::span<const int> edge_shifts,
-    const std::span<const double> cells)
+    const std::span<const double> cells,
+    const bool device_shifts)
 {
     if (graph_generation == 0
         || graph_generation != factorized_prepared_graph_generation
@@ -3110,7 +3074,8 @@ void MACEKokkos<Precision>::prepare_factorized_segment_geometry(
             "Segment geometry requires prepared batch edge offsets.");
     const std::size_t graph_count = batch_offset_count-1;
     if (reference_positions.size() != 3*num_nodes
-        || edge_shifts.size() != 3*num_edges
+        || (device_shifts ? execution_prepared_batch_edge_shifts.extent(0)
+                          : edge_shifts.size()) != 3*num_edges
         || cells.size() != 9*graph_count)
         throw std::invalid_argument(
             "Segment geometry extents are inconsistent.");
@@ -3141,20 +3106,22 @@ void MACEKokkos<Precision>::prepare_factorized_segment_geometry(
         factorized_execution_space,
         execution_prepared_reference_positions,
         positions_host);
-    if (execution_prepared_batch_edge_shifts.extent(0) != edge_shifts.size()) {
-        execution_prepared_batch_edge_shifts = Kokkos::View<int*>(
-            Kokkos::view_alloc(
-                "MACE prepared batch edge shifts", Kokkos::WithoutInitializing),
-            edge_shifts.size());
-        factorized_geometry_state_allocation_count += 1;
+    if (!device_shifts) {
+        if (execution_prepared_batch_edge_shifts.extent(0) != edge_shifts.size()) {
+            execution_prepared_batch_edge_shifts = Kokkos::View<int*>(
+                Kokkos::view_alloc(
+                    "MACE prepared batch edge shifts", Kokkos::WithoutInitializing),
+                edge_shifts.size());
+            factorized_geometry_state_allocation_count += 1;
+        }
+        const auto shifts_host = Kokkos::View<
+            const int*,Kokkos::HostSpace,Kokkos::MemoryUnmanaged>(
+                edge_shifts.data(), edge_shifts.size());
+        Kokkos::deep_copy(
+            factorized_execution_space,
+            execution_prepared_batch_edge_shifts,
+            shifts_host);
     }
-    const auto shifts_host = Kokkos::View<
-        const int*,Kokkos::HostSpace,Kokkos::MemoryUnmanaged>(
-            edge_shifts.data(), edge_shifts.size());
-    Kokkos::deep_copy(
-        factorized_execution_space,
-        execution_prepared_batch_edge_shifts,
-        shifts_host);
     if (execution_prepared_batch_cells.extent(0) != cells.size()) {
         execution_prepared_batch_cells = Kokkos::View<double*>(
             Kokkos::view_alloc(
