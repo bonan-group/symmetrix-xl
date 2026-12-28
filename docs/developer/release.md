@@ -1,16 +1,16 @@
 # Release runbook
 
 This is the operational procedure for cutting a `symmetrix-xl` release. The
-base CPU wheels must be published before the backend add-ons.
+machinery lives in three dispatch workflows (published in order: base CPU
+wheels first, then CPU backend add-ons, then CUDA add-ons):
 
 | Workflow | Artifacts | Publication index |
 | --- | --- | --- |
 | `release-cpu-wheels.yaml` | `symmetrix-xl` sdist + manylinux `x86-64-v3` wheels (CPython 3.10–3.14; OpenBLAS + `full` operators + MH0 AOT stage package via `MH0_AOT_MODEL`) | PyPI + TestPyPI |
 | `release-backend-wheels.yaml` | `symmetrix-xl-cpu-avx512` add-on wheel (`r0` default; optional stage-package inputs) | PyPI |
 | `release-cuda-wheels.yaml` | `symmetrix-xl-cuda<MAJOR>-<TARGET>` add-on wheels (`full` + MH0 stage package on `cuda13-sm120`; `r0` on other targets) | PyPI + TestPyPI |
-| `release-dcu-wheels.yaml` | `symmetrix-xl-dtk<MAJOR>-<TARGET>` Hygon DCU add-on wheels (host DTK runtime excluded and major-validated at import time; `r0` prebuilt operators) | PyPI + TestPyPI |
 
-Each workflow starts with the same `release-metadata` gate
+All three open with the same `release-metadata` gate
 (`.github/actions/release-metadata`): version agreement across
 `symmetrix/pyproject.toml`, `symmetrix/source/symmetrix/__init__.py`,
 `symmetrix/CMakeLists.txt` and `docs/conf.py`, plus a dated CHANGELOG heading.
@@ -37,16 +37,6 @@ and dispatch **from the matching tag** (`v<version>`).
   `self-hosted,linux,x64,cuda` (`cuda-qualification.yaml`) and
   `self-hosted,linux,x64,hip,gfx1151` (`hip-qualification.yaml`).
 
-### Optional DCU wheels
-
-Pull request CI runs without DTK. Manually dispatch `release-dcu-wheels.yaml`
-on a manylinux-compatible runner labeled `self-hosted,linux,x64,hip,dtk`
-with the requested DTK version installed at `DTK_ROOT` (default `/opt/dtk`).
-The workflow builds and audits one wheel per dispatch. For runtime parity,
-run `symmetrix/test/test_distributed_ase.py` with `SYMMETRIX_TEST_DCU_COUNT`
-set to the number of allocated devices on an RCCL host. For offline cluster
-builds see {doc}`dcu_wheels`.
-
 ## Cutting a release
 
 1. **Close the changelog.** Replace `## X.Y.Z - Unreleased` with
@@ -62,11 +52,38 @@ builds see {doc}`dcu_wheels`.
 5. **TestPyPI rehearsal** (CPU and CUDA workflows): dispatch each workflow
    **on the tag ref** with `publish_testpypi=true`. Inspect the uploaded
    wheels from the TestPyPI project page.
-6. **Publish**: dispatch the standard workflows on the tag ref with
+6. **Publish**: dispatch the three workflows on the tag ref with
    `publish_pypi=true` (`release-cpu-wheels.yaml` first, then
    `release-backend-wheels.yaml`, then `release-cuda-wheels.yaml`). Publication
    jobs use Trusted Publishing (OIDC); no tokens are stored in the repository.
 7. **Open the next section**: add `## X.Y.Z+1 - Unreleased` to the changelog.
+
+### Optional DCU wheels for GitHub Releases
+
+PR CI runs without DTK. Build and audit the wheels from the release tag on
+a DTK host using {doc}`dcu_wheels`. For RCCL parity, run
+`symmetrix/test/test_distributed_ase.py` with `SYMMETRIX_TEST_DCU_COUNT`
+set to the number of allocated devices.
+
+Once the matching GitHub Release exists, attach the Sugon frontend, three
+DCU add-ons and their checksums manually. From the tagged checkout on a
+connected host, use the same `STAGE` directory as the build guide.
+
+```bash
+set -eo pipefail
+tag=$(git describe --tags --exact-match HEAD)
+test "$(git rev-parse HEAD)" = "$(cat "$STAGE/COMMIT")"
+python tools/check_release_metadata.py --require-tag --ref-type tag --ref-name "$tag"
+cd "$STAGE/wheels"
+sha256sum -c SHA256SUMS
+suffix="${tag#v}-cp312-cp312-linux_x86_64.whl"
+wheels=(symmetrix_xl-"$suffix" symmetrix_xl_dtk26_gfx{906,928,936}-"$suffix")
+sha256sum "${wheels[@]}" > SHA256SUMS-dtk26-cp312
+gh release upload "$tag" --repo bonan-group/symmetrix-xl "${wheels[@]}" SHA256SUMS-dtk26-cp312
+```
+
+List the Python, glibc, compiler, OpenBLAS and DTK requirements in the
+release notes. The offline dependency wheels stay in the local kit.
 
 ### Self-hosted qualification runners
 

@@ -174,8 +174,10 @@ python tools/symmetrix_build.py install \
 ### Option 2: Install cluster wheels
 
 Follow {doc}`/developer/dcu_wheels` to produce a matching frontend and DCU
-add-ons. If your administrator already provides the complete wheel directory,
-install the frontend and the add-on for your DCU in a fresh environment.
+add-ons. If the matching GitHub Release includes Sugon wheels, download
+the frontend, the add-on for your DCU and the DTK checksum file. Verify the
+downloaded files with `sha256sum -c --ignore-missing SHA256SUMS-dtk26-cp312`.
+The example below uses a complete wheel directory including dependencies.
 
 ```bash
 module load compiler/gcc/12.2.0 compiler/dtk/26.04
