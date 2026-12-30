@@ -2,10 +2,44 @@
 
 All notable changes to Symmetrix-XL are documented in this file.
 
-## Unreleased
+## 0.3.1 - 2026-12-30
+
+### Installation and compatibility
+
+- The Python package now requires NumPy 2.x. Upgrade NumPy 1.x environments
+  and install GPU add-ons matching the frontend version.
+- Added [Hygon DCU support](docs/user/dcu.md) for Z100/Z200 (`gfx906`),
+  K100 AI (`gfx928`) and BW (`gfx936`). The installation guide covers source
+  builds and offline DTK wheels for cluster environments.
+- On compatible Hygon C86 hosts, the host JIT uses `-march=x86-64-v3` and
+  `-mtune=znver1` when the compiler rejects `-march=native`.
+
+### Large systems and multiple GPUs
+
+- Added [spatial-tile streaming](docs/user/execution.md#spatial-tile-streaming-tile-v4)
+  with `tile_mode="tile-v4"`. The staged evaluator builds local neighbor
+  shells and reuses a bounded workspace across tiles. CUDA and HIP can
+  build these shells on the device and reuse them between evaluations.
+- Added the experimental [DistributedSymmetrix calculator](docs/user/ase_md.md#one-ase-trajectory-on-multiple-gpus-on-the-same-host)
+  for one FP32, two-interaction standard MACE trajectory across HIP devices
+  on a single host. Workers exchange features and adjoints over RCCL.
+- Added direct FP32 feature and adjoint exchange for staged LAMMPS on HIP,
+  with RCCL transport and communication overlap. Standard Kokkos HIP
+  LAMMPS builds can use this path.
 
 - Added staged LAMMPS execution for Polar S, M, and L, single-rank Polar
   node tiling, distributed Polar PME, and multi-GPU MH-1 halo exchange.
+- Extended the staged MH-1 walk to one, two or three interactions. Added
+  HIP Polar PME and [automatic PME selection for periodic MACELES](docs/mace_les.md#periodic-electrostatics-and-automatic-pme-switchover).
+
+### Batches and training
+
+- Added ordered ASE batch evaluation and relaxation, including fixed-cell
+  and variable-cell [TorchSim FIRE](docs/user/batch_relaxation.md). Converged
+  structures leave the active batch as new structures enter.
+- Extended staged alchemical evaluation for two-layer standard MACE to
+  joined batches and tiled single structures. Added energy, force and stress
+  fine-tuning. See the [training example](docs/user/execution.md#fine-tune-a-staged-potential-on-dft-cells).
 - Added `polar_shared_batches=True`, which evaluates the direct-reciprocal and
   real-space electrostatics of compatible `MACE_Polar` batch structures in
   shared calls.
@@ -15,10 +49,25 @@ All notable changes to Symmetrix-XL are documented in this file.
   share one native evaluation with separate cells, forces and stress per system.
 - Added `MacePolarTrainer` for energy and force fine-tuning of the
   MACE-POLAR-1 local-electron-energy MLP.
-- Added Metal execution of the MACE-POLAR-1 backbone tensor products.
 - Added [joined MH-0 examples](benchmarks/README.md#four-way-mh0-molecular-dynamics)
   for molecular dynamics and fixed-cell FIRE relaxation.
 
+### Execution and accuracy
+
+- Restored packaged FP32 whole-module CPU throughput for standard MACE by
+  selecting the R1 kernel for the available CPU instruction set.
+- Added Metal execution of the MACE-POLAR-1 backbone tensor products.
+- HIP now defaults to rocBLAS for MH-1 FP32 matrix products. On `gfx1151`,
+  the custom batched kernel retains its tile-count threshold. Use
+  `SYMMETRIX_MH1_GEMM_TILE_THRESHOLD` to override the device policy.
+- DCU execution can pack R1 spline coefficients into eight bytes when the
+  full table exceeds the target L1 cache. This changes numerical results.
+  Set `SYMMETRIX_R1_PACKED_BP8=0` for full FP32 coefficients. The
+  [DCU guide](docs/user/dcu.md#bp8-throughput-and-force-accuracy-on-z200)
+  reports force differences and phonon comparisons on Z200.
+- Refresh FP32 reference coordinates after geometry changes and clear
+  neighbor image shifts on nonperiodic axes. Fixed CUDA 13.0 builds of `tile-v4`
+  with GCC 13 and limited spatial-search workers to the job's CPU affinity.
 - Added opt-in R0 and R1 stage autotuning for two-layer staged CUDA FP32 MH0
   models, with architecture-specific cached decisions, model-width R1
   specialization, and schedule diagnostics.

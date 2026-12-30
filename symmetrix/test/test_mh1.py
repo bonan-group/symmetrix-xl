@@ -32,23 +32,16 @@ MH1_HEADS = ("omat_pbe",)
 
 MH1_GENERATED_FLOAT32_ATOL = 1e-3
 
-# The exported float64 evaluator and upstream MACE intentionally use different
-# contraction implementations.  On the universal checkpoint that difference
-# reaches 6.7e-5 in forces for a periodic two-atom cell, while the independently
-# checked Symmetrix direct/reference paths remain within their backend-specific
-# bound below.
+# The default 256-point radial splines approximate the upstream MLP even in
+# FP64. On the released checkpoint the largest force error is 6.7e-5 on H2.
+# Keep tighter bounds for energy and stress, including on the bulk Si cells.
 MH1_UPSTREAM_ATOL = 2e-4
-
-#: Agreement bound for a comparison against the ``mlp_reference`` edge executor.
-#:
-#: The pair-spline and ``mlp_reference`` executors interpolate the same
-#: certified radial table along different paths, so their difference is an
-#: algorithmic spline-interpolation difference and not a property of the
-#: execution space: the five-species universal cluster below deviates by
-#: 3.2186e-06 in forces, measured identically on the host and on CUDA.  The
-#: backend-dependent direct/reference bound therefore does not apply to these
-#: comparisons; the host bound covers both backends.
-MH1_SPLINE_REFERENCE_ATOL = 2e-4
+MH1_UPSTREAM_FP64_ATOL = {
+    "energy": 1e-6,
+    "energies": 1e-6,
+    "forces": 1e-4,
+    "stress": 1e-6,
+}
 MH1_SHARED_SPLINE_FLOAT32_ATOL = 2e-4
 
 
@@ -69,20 +62,6 @@ def _mh1_streamed_edge_block_size():
     if native_symmetrix._kokkos_default_execution_space() == "Cuda":
         return 16384
     return 1024
-
-
-def _mh1_cross_backend_atol():
-    """Full-evaluator direct/reference float64 agreement bound.
-
-    The Kokkos MH-1 fast path evaluates compiled products through its own
-    packed pipeline, so host backends agree with the single-thread generic
-    reference only at the fast-path product precision instead of float64
-    rounding (the deviation is amplified to ~1e-4 in forces on the repulsive
-    wall); the CUDA backend keeps the tighter historical bound.
-    """
-    if native_symmetrix._kokkos_default_execution_space() == "Cuda":
-        return 2e-11
-    return 2e-4
 
 
 def _mh1_sparse_multiblock_graph(block_size, num_nodes, source_shift=0):
@@ -2332,6 +2311,15 @@ def test_mh1_pair_spline_direct_matches_upstream(generalized_mh1_artifact, dtype
 
     evaluator.set_mh1_edge_executor("mlp_reference")
     assert evaluator.mh1_edge_executor == "mlp_reference"
+    calculator.calculate(atoms.copy(), properties=properties)
+    for name in properties:
+        np.testing.assert_allclose(
+            calculator.results[name],
+            upstream.results[name],
+            rtol=0.0,
+            atol=1e-8 if dtype == "float64" else tolerance,
+            err_msg=f"mlp_reference {name}",
+        )
 
 
 def test_mh1_device_spline_direct_matches_generated(generalized_mh1_artifact):
@@ -3291,7 +3279,11 @@ def test_mh1_kokkos_repeated_calculations(mh1_si_artifact, dtype):
         head="matpes_r2scan",
     )
     kokkos = Symmetrix(model_path, dtype=dtype)
-    tolerance = _mh1_cross_backend_atol() if dtype == "float64" else 2e-5
+    tolerances = (
+        MH1_UPSTREAM_FP64_ATOL
+        if dtype == "float64"
+        else dict.fromkeys(("energy", "forces", "stress"), 2e-5)
+    )
     atoms = Atoms(
         "Si2",
         positions=[[0.0, 0.0, 0.0], [2.2, 0.1, 0.0]],
@@ -3302,22 +3294,29 @@ def test_mh1_kokkos_repeated_calculations(mh1_si_artifact, dtype):
     for displacement in (0.0, 0.04, -0.03):
         moved = atoms.copy()
         moved.positions[1] += [displacement, -0.5 * displacement, 0.25 * displacement]
-        upstream.calculate(moved, properties=["energy", "forces", "stress"])
+        # MACE 0.3.17 masks nonperiodic stress. Use the unmasked virial
+        # with the ASE volume, independent of MACE's padded neighbor cell.
+        batch = upstream._atoms_to_batch(moved)
+        reference = upstream.models[0](batch.to_dict(), compute_virials=True)
+        upstream_stress = full_3x3_to_voigt_6_stress(
+            -reference["virials"][0].detach().numpy() / moved.get_volume()
+        )
         kokkos.calculate(moved, properties=["energy", "forces", "stress"])
         assert kokkos.results["energy"] == pytest.approx(
-            upstream.results["energy"], abs=tolerance
+            reference["energy"].item(), rel=0.0, abs=tolerances["energy"]
         )
-        assert np.allclose(
-            kokkos.results["forces"], upstream.results["forces"], atol=tolerance
+        np.testing.assert_allclose(
+            kokkos.results["forces"],
+            reference["forces"].detach().numpy(),
+            rtol=0.0,
+            atol=tolerances["forces"],
         )
-        # MACE expands the nonperiodic axes of its neighbor cell and uses
-        # that volume for stress. Compare both virials in the ASE cell.
-        upstream_cell = upstream._atoms_to_batch(moved)["cell"].reshape(3, 3)
-        upstream_volume = torch.linalg.det(upstream_cell).abs().item()
-        upstream_stress = upstream.results["stress"] * (
-            upstream_volume / moved.get_volume()
+        np.testing.assert_allclose(
+            kokkos.results["stress"],
+            upstream_stress,
+            rtol=0.0,
+            atol=tolerances["stress"],
         )
-        assert np.allclose(kokkos.results["stress"], upstream_stress, atol=tolerance)
         if first_energy is None:
             first_energy = kokkos.results["energy"]
         elif displacement != 0.0:
@@ -3341,8 +3340,9 @@ def test_mh1_kokkos_reuses_workspaces_across_graph_sizes(mh1_si_artifact, dtype)
         upstream.calculate(atoms, properties=["energy", "energies", "forces", "stress"])
         kokkos.calculate(atoms, properties=["energy", "energies", "forces", "stress"])
         for property_name in ("energy", "energies", "forces", "stress"):
-            tolerance = _mh1_cross_backend_atol()
-            if dtype == "float32":
+            if dtype == "float64":
+                tolerance = MH1_UPSTREAM_FP64_ATOL[property_name]
+            else:
                 tolerance = 2e-4 * len(atoms) if property_name == "energy" else 2e-4
             assert np.allclose(
                 kokkos.results[property_name],
@@ -3355,7 +3355,10 @@ def test_mh1_kokkos_reuses_workspaces_across_graph_sizes(mh1_si_artifact, dtype)
 def test_mh1_kokkos_handles_changes_in_supported_species(mh1_h_si_artifact, dtype):
     _, model_path = mh1_h_si_artifact
     kokkos = Symmetrix(model_path, dtype=dtype)
-    kokkos_tolerance = _mh1_cross_backend_atol() if dtype == "float64" else 2e-4
+    force_tolerance = (
+        MH1_UPSTREAM_FP64_ATOL["forces"] if dtype == "float64" else MH1_UPSTREAM_ATOL
+    )
+    stress_tolerance = MH1_UPSTREAM_FP64_ATOL["stress"] if dtype == "float64" else 2e-4
     upstream = MACECalculator(
         model_paths=str(_mh1_model_path()),
         device="cpu",
@@ -3383,12 +3386,12 @@ def test_mh1_kokkos_handles_changes_in_supported_species(mh1_h_si_artifact, dtyp
         assert np.allclose(
             kokkos.results["forces"],
             upstream.results["forces"],
-            atol=kokkos_tolerance,
+            atol=force_tolerance,
         )
         assert np.allclose(
             kokkos.results["stress"],
             upstream.results["stress"],
-            atol=kokkos_tolerance,
+            atol=stress_tolerance,
         )
 
 
@@ -4834,27 +4837,35 @@ def test_mh1_cuda_fused_reverse_matches_control(mh1_si_artifact):
         streamed_edges="direct",
     )
     results = {}
-    fallback_workspace_bytes = None
+    evaluator = calculator.evaluator
+    assert (
+        evaluator.execution_mh1_execution_backend == "pair_spline_v1_staged_device_v5"
+    )
+    workspace_bytes = None
     for fused_gate, direct_tensor in (
         (False, False),
         (True, False),
         (False, True),
         (True, True),
     ):
-        calculator.evaluator.set_fused_gate_normalization_reverse(fused_gate)
-        calculator.evaluator.set_direct_node_tensor_reverse(direct_tensor)
-        assert calculator.evaluator.uses_fused_gate_normalization_reverse is fused_gate
-        assert calculator.evaluator.uses_direct_node_tensor_reverse is direct_tensor
-        if direct_tensor and fallback_workspace_bytes is not None:
-            assert calculator.evaluator.edge_workspace_bytes < fallback_workspace_bytes
+        evaluator.set_fused_gate_normalization_reverse(fused_gate)
+        evaluator.set_direct_node_tensor_reverse(direct_tensor)
+        assert evaluator.uses_fused_gate_normalization_reverse is fused_gate
+        assert evaluator.uses_direct_node_tensor_reverse is direct_tensor
+        reverse_launches = evaluator.execution_mh1_generated_source_reverse_launch_count
         calculator.calculate(atoms.copy(), properties=properties)
+        assert (
+            evaluator.execution_mh1_generated_source_reverse_launch_count
+            == reverse_launches + 2
+        )
+        # The generated spline reverse bypasses the chunked tensor switch.
+        # Both settings reuse the same edge workspace after the first call.
+        if workspace_bytes is None:
+            workspace_bytes = evaluator.edge_workspace_bytes
+        assert evaluator.edge_workspace_bytes == workspace_bytes
         results[(fused_gate, direct_tensor)] = {
             name: np.array(calculator.results[name], copy=True) for name in properties
         }
-        if not direct_tensor and fallback_workspace_bytes is None:
-            fallback_workspace_bytes = calculator.evaluator.edge_workspace_bytes
-        elif direct_tensor:
-            assert calculator.evaluator.edge_workspace_bytes < fallback_workspace_bytes
     control = results[(False, False)]
     for configuration, actual in results.items():
         for name in properties:
