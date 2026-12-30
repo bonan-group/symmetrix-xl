@@ -10826,6 +10826,12 @@ void MaceBackboneKokkosT<Precision>::compute_node_energies_forces(int num_featur
     const bool shared_host_pair_spline_node_adapter=
         shared_host_product_program&&use_pair_spline
         &&!generated_spline_r_program;
+    // Generated node programs use ir-mul. The chunked UVU kernels use
+    // mul-ir, including the FP64 MLP reference path on host and device.
+    const bool chunked_mlp=generated_node_program&&!use_pair_spline
+        &&!generated_graphwide_program;
+    const bool chunked_node_adapter=generated_device_spline_node_adapter||chunked_mlp;
+    const bool adapt_node_layout=chunked_node_adapter||shared_host_pair_spline_node_adapter;
     execution_mh1_retain_graph_embedding.assign(interactions.size(),0);
     execution_mh1_graph_embedding_scratch_slot.assign(interactions.size(),-1);
     execution_mh1_scratch_minimum=0;
@@ -11129,8 +11135,7 @@ void MaceBackboneKokkosT<Precision>::compute_node_energies_forces(int num_featur
         if(generated_node_program) {
             ensure_view(state.execution_input_ir_mul,
                 state.execution_input_ir_mul_storage,num_nodes,up_width);
-            if(generated_device_spline_node_adapter
-                ||shared_host_pair_spline_node_adapter)
+            if(adapt_node_layout)
                 ensure_view(state.up,state.up_storage,num_nodes,up_width);
             else state.up=state.execution_input_ir_mul;
             const auto& runtime=execution_mh1_node_runtime.at(layer);
@@ -11146,8 +11151,7 @@ void MaceBackboneKokkosT<Precision>::compute_node_energies_forces(int num_featur
                 layer==0?nullptr:reinterpret_cast<const float*>(features.data()),
                 nullptr,nullptr,
                 reinterpret_cast<float*>(
-                    (generated_device_spline_node_adapter
-                        ||shared_host_pair_spline_node_adapter)
+                    adapt_node_layout
                         ?state.execution_input_ir_mul.data():state.up.data()),
                 nullptr,nullptr,
                 reinterpret_cast<float*>(runtime.arena.data()),nullptr};
@@ -11211,14 +11215,13 @@ void MaceBackboneKokkosT<Precision>::compute_node_energies_forces(int num_featur
                     }
                 }
             }
-            if(generated_device_spline_node_adapter
-                ||shared_host_pair_spline_node_adapter) {
+            if(adapt_node_layout) {
                 const auto input_mul_to_ir=
                     interaction.convolution.execution_input_1_mul_to_ir();
                 auto input_ir_mul=state.execution_input_ir_mul;
                 auto input_mul_ir=state.up;
                 Kokkos::parallel_for(
-                    "Execution MH-1 spline device input ir-mul to mul-ir",
+                    "Execution MH-1 chunked input ir-mul to mul-ir",
                     Kokkos::MDRangePolicy<Kokkos::Rank<2>>(
                         {0,0},{num_nodes,up_width}),
                     KOKKOS_LAMBDA(int node,int mul_ir) {
@@ -11240,8 +11243,7 @@ void MaceBackboneKokkosT<Precision>::compute_node_energies_forces(int num_featur
         if(generated_node_program) {
             ensure_view(state.execution_output_ir_mul,
                 state.execution_output_ir_mul_storage,num_nodes,message_width);
-            if(generated_device_spline_node_adapter
-                ||shared_host_pair_spline_node_adapter)
+            if(adapt_node_layout)
                 ensure_view(
                     state.messages,state.messages_storage,num_nodes,message_width);
             else {
@@ -12043,35 +12045,21 @@ void MaceBackboneKokkosT<Precision>::compute_node_energies_forces(int num_featur
         }
         }
 
-        if(shared_host_pair_spline_node_adapter) {
-            ensure_view(state.execution_output_ir_mul,
-                state.execution_output_ir_mul_storage,num_nodes,message_width);
+        if(shared_host_pair_spline_node_adapter||chunked_mlp) {
             const auto output_mul_to_ir=
                 interaction.convolution.execution_output_mul_to_ir();
             auto output_mul_ir=state.messages;
             auto output_ir_mul=state.execution_output_ir_mul;
             Kokkos::parallel_for(
-                "Execution MH-1 pair spline output mul-ir to shared ir-mul",
+                "Execution MH-1 output mul-ir to shared ir-mul",
                 Kokkos::MDRangePolicy<Kokkos::Rank<2>>(
                     {0,0},{num_nodes,message_width}),
                 KOKKOS_LAMBDA(int node,int mul_ir) {
                     output_ir_mul(node,output_mul_to_ir(mul_ir))=
                         output_mul_ir(node,mul_ir);
                 });
-            state.messages=state.execution_output_ir_mul;
-        } else if(generated_device_spline_node_adapter&&!use_pair_spline) {
-            const auto output_mul_to_ir=
-                interaction.convolution.execution_output_mul_to_ir();
-            auto output_mul_ir=state.messages;
-            auto output_ir_mul=state.execution_output_ir_mul;
-            Kokkos::parallel_for(
-                "Execution MH-1 spline device output mul-ir to ir-mul",
-                Kokkos::MDRangePolicy<Kokkos::Rank<2>>(
-                    {0,0},{num_nodes,message_width}),
-                KOKKOS_LAMBDA(int node,int mul_ir) {
-                    output_ir_mul(node,output_mul_to_ir(mul_ir))=
-                        output_mul_ir(node,mul_ir);
-                });
+            if(shared_host_pair_spline_node_adapter)
+                state.messages=state.execution_output_ir_mul;
         }
         ScopedKokkosProfileRegion profile(
             stage_description.node_forward(stage).data());
@@ -12114,11 +12102,9 @@ void MaceBackboneKokkosT<Precision>::compute_node_energies_forces(int num_featur
                     state.agnostic_elements_storage,num_nodes);
                 ordered_kokkos_deep_copy(state.agnostic_elements,0);
             }
-            const auto node_up=(generated_device_spline_node_adapter
-                    ||shared_host_pair_spline_node_adapter)
+            const auto node_up=adapt_node_layout
                 ?state.execution_input_ir_mul:state.up;
-            const auto node_messages=(generated_device_spline_node_adapter
-                    ||shared_host_pair_spline_node_adapter)
+            const auto node_messages=adapt_node_layout
                 ?state.execution_output_ir_mul:state.messages;
             Precision* retained_output=nullptr;
             if(retain_layer_features) {
@@ -12589,7 +12575,7 @@ void MaceBackboneKokkosT<Precision>::compute_node_energies_forces(int num_featur
                 interaction.convolution.output_dimension());
         }
         for(auto& state:states) {
-            if(!generated_device_spline_node_adapter) {
+            if(!chunked_node_adapter) {
                 state.message_adj={};
                 state.message_adj_storage={};
                 state.up_adj={};
@@ -12619,8 +12605,7 @@ void MaceBackboneKokkosT<Precision>::compute_node_energies_forces(int num_featur
         state.execution_input_adjoint_ir_mul_storage={};
     }
     if(generated_graphwide_program||generated_spline_r_program
-        ||generated_device_spline_node_adapter
-        ||shared_host_pair_spline_node_adapter) {
+        ||adapt_node_layout) {
         reserve(execution_mh1_input_adjoint_scratch_storage,
             static_cast<std::size_t>(num_nodes)*maximum_up_width);
     } else execution_mh1_input_adjoint_scratch_storage={};
@@ -12670,7 +12655,7 @@ void MaceBackboneKokkosT<Precision>::compute_node_energies_forces(int num_featur
                     execution_mh1_message_adjoint_scratch_storage.data(),
                     num_nodes,message_width);
             Kokkos::View<Precision**,Kokkos::LayoutRight> node_up_adj;
-            if(generated_device_spline_node_adapter) {
+            if(chunked_node_adapter) {
                 ensure_view(
                     state.message_adj,state.message_adj_storage,
                     num_nodes,message_width);
@@ -12706,11 +12691,9 @@ void MaceBackboneKokkosT<Precision>::compute_node_energies_forces(int num_featur
             auto previous_adjoint=layer==0
                 ?Kokkos::View<Precision**,Kokkos::LayoutRight>()
                 :states[layer-1].layer_adjoint;
-            const auto node_up=(generated_device_spline_node_adapter
-                    ||shared_host_pair_spline_node_adapter)
+            const auto node_up=adapt_node_layout
                 ?state.execution_input_ir_mul:state.up;
-            const auto node_messages=(generated_device_spline_node_adapter
-                    ||shared_host_pair_spline_node_adapter)
+            const auto node_messages=adapt_node_layout
                 ?state.execution_output_ir_mul:state.messages;
             // Product seeds are accumulated above in the owning Kokkos view.
             // Keep the generated-kernel ABI field null so a wide final layer
@@ -13020,7 +13003,7 @@ void MaceBackboneKokkosT<Precision>::compute_node_energies_forces(int num_featur
                     }
                 }
             }
-            if(generated_device_spline_node_adapter) {
+            if(chunked_node_adapter) {
                 const auto input_mul_to_ir=
                     interaction.convolution.execution_input_1_mul_to_ir();
                 const auto output_mul_to_ir=
@@ -13030,7 +13013,7 @@ void MaceBackboneKokkosT<Precision>::compute_node_energies_forces(int num_featur
                 auto output_ir_mul_adjoint=node_message_adj;
                 auto output_mul_ir_adjoint=state.message_adj;
                 Kokkos::parallel_for(
-                    "Execution MH-1 spline device node adjoints ir-mul to mul-ir",
+                    "Execution MH-1 chunked node adjoints ir-mul to mul-ir",
                     Kokkos::MDRangePolicy<Kokkos::Rank<2>>(
                         {0,0},{num_nodes,std::max(up_width,message_width)}),
                     KOKKOS_LAMBDA(int node,int column) {
@@ -14266,14 +14249,14 @@ void MaceBackboneKokkosT<Precision>::compute_node_energies_forces(int num_featur
             if(layer>0) {
                 const auto& runtime=execution_mh1_node_runtime.at(layer);
                 auto previous=states[layer-1].layer_adjoint;
-                if(generated_device_spline_node_adapter) {
+                if(chunked_node_adapter) {
                     const auto input_mul_to_ir=
                         interaction.convolution.execution_input_1_mul_to_ir();
                     auto input_mul_ir_adjoint=state.up_adj;
                     auto input_ir_mul_adjoint=
                         state.execution_input_adjoint_ir_mul;
                     Kokkos::parallel_for(
-                        "Execution MH-1 spline device input adjoint mul-ir to ir-mul",
+                        "Execution MH-1 chunked input adjoint mul-ir to ir-mul",
                         Kokkos::MDRangePolicy<Kokkos::Rank<2>>(
                             {0,0},{num_nodes,up_width}),
                         KOKKOS_LAMBDA(int node,int mul_ir) {
@@ -14297,11 +14280,9 @@ void MaceBackboneKokkosT<Precision>::compute_node_energies_forces(int num_featur
                                 input_mul_ir_adjoint(node,mul_ir);
                         });
                 }
-                const auto node_up=(generated_device_spline_node_adapter
-                        ||shared_host_pair_spline_node_adapter)
+                const auto node_up=adapt_node_layout
                     ?state.execution_input_ir_mul:state.up;
-                const auto node_up_adjoint=(generated_device_spline_node_adapter
-                        ||shared_host_pair_spline_node_adapter)
+                const auto node_up_adjoint=adapt_node_layout
                     ?state.execution_input_adjoint_ir_mul:state.up_adj;
                 const SymmetrixJitMH1HostNodeReverseArgsV4 host_args{
                     sizeof(SymmetrixJitMH1HostNodeReverseArgsV4),
