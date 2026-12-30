@@ -245,7 +245,11 @@ def _nvcc():
 
 
 def _hipcc():
-    candidate = os.environ.get("HIPCXX") or shutil.which("hipcc")
+    candidate = (
+        os.environ.get("SYMMETRIX_JIT_HIPCC")
+        or os.environ.get("HIPCXX")
+        or shutil.which("hipcc")
+    )
     if candidate and Path(candidate).is_file():
         resolved = Path(candidate).resolve()
         roots = [resolved.parent.parent, Path("/opt/rocm")]
@@ -1008,14 +1012,10 @@ def test_cuda_schedule_variants_fail_closed(codegen, kwargs, error):
     (("float32", 1, 4), ("float64", 2, 8)),
 )
 def test_generated_hip_plugin_compiles_and_exports_descriptor(
-    codegen, tmp_path, precision, scalar_kind, scalar_size
+    codegen, tmp_path, precision, scalar_kind, scalar_size, hip_compile_target
 ):
     contract = json.loads(FIXTURE_CONTRACT.read_text())
-    target = {
-        "raw_agent_target": "gfx1151",
-        "target_features": "",
-        "native_subgroup_width": 32,
-    }
+    target = hip_compile_target
     metadata = codegen.factorized_hip_plugin_metadata(
         contract, target, precision=precision
     )
@@ -1028,11 +1028,13 @@ def test_generated_hip_plugin_compiles_and_exports_descriptor(
     subprocess.run(
         [
             _hipcc(),
+            "-x",
+            "hip",
             "-std=c++20",
             "-O2",
             "-shared",
             "-fPIC",
-            "--offload-arch=gfx1151",
+            f"--offload-arch={target['compiler_offload_target']}",
             str(source_path),
             "-o",
             str(artifact_path),
@@ -1057,9 +1059,9 @@ def test_generated_hip_plugin_compiles_and_exports_descriptor(
     assert (plugin.scalar_kind, plugin.scalar_size) == (scalar_kind, scalar_size)
     assert plugin.abi_tag.decode() == metadata["abi"]
     assert plugin.artifact_id.decode() == metadata["artifact_id"]
-    assert plugin.target_architecture.decode() == "gfx1151"
-    assert plugin.target_features.decode() == ""
-    assert plugin.native_subgroup_width == 32
+    assert plugin.target_architecture.decode() == target["architecture"]
+    assert plugin.target_features.decode() == metadata["target_features"]
+    assert plugin.native_subgroup_width == target["native_subgroup_width"]
     assert plugin.persistent_blocks_per_compute_unit == 8
 
 
@@ -1074,7 +1076,8 @@ def test_cuda_module_codegen_is_device_only_with_stable_symbols(codegen):
     )
     assert "#include" not in source
     assert "Self-contained NVRTC packet ABI" in source
-    assert "#if defined(__INT64_TYPE__)" in source
+    assert "#if defined(__HIPCC_RTC__)" in source
+    assert "#elif defined(__INT64_TYPE__)" in source
     assert "using int64_t = __INT64_TYPE__;" in source
     assert "#else\nusing int64_t = long long;\n#endif" in source
     assert "symmetrix_factorized_forward_v2" in source

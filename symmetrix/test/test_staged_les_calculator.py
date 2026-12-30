@@ -239,6 +239,7 @@ def test_staged_les_defaults_to_full_retention(les_path):
         calculator.evaluator = None
 
 
+@pytest.mark.usefixtures("unpacked_r1")
 def test_staged_les_matches_whole_module_when_les_is_not_negligible(
     scaled_les_path,
 ):

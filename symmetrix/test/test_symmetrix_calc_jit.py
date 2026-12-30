@@ -1238,7 +1238,7 @@ def test_host_r1_fallback_uses_one_native_policy_for_identity_and_manifest(
         requested="automatic",
         selected="native",
         effective_target=runtime_target,
-        flags=("-ffast-math", "-march=native"),
+        flags=real_jit.resolve_host_jit_policy(("c++",), target="native").flags,
         diagnostics=("host JIT policy: native",),
     )
 

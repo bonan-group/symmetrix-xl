@@ -29,6 +29,26 @@ except ImportError:  # pragma: no cover - exercised by the ASE fallback
 PROJECT_METADATA = Path(__file__).parents[1] / "pyproject.toml"
 
 
+@pytest.mark.parametrize("periodic_x", [False, True])
+def test_nonperiodic_images_outside_cell_have_no_shift(periodic_x):
+    atoms = Atoms(
+        "HH",
+        positions=[[0.1, 0, 31], [1.9, 0, 32]],
+        cell=[2, 11, 10],
+        pbc=[periodic_x, False, False],
+    )
+    graph = neighbor_graph_module.build_host_neighbor_graph(atoms, 2.1)
+    assert graph.num_edges > 0
+    assert not graph.shifts[:, 1:].any()
+    assert bool(graph.shifts[:, 0].any()) == periodic_x
+    xyz = (
+        atoms.positions[graph.sources]
+        - atoms.positions[graph.receivers]
+        + graph.shifts @ atoms.cell
+    )
+    assert np.all(np.linalg.norm(xyz, axis=1) < 2.1)
+
+
 def _periodic_atoms():
     """A periodic mixed-species cluster with edges inside and across the cell."""
 

@@ -215,16 +215,17 @@ by name. MH1 runs FP32 and FP64 with unfactored R0. A factored R0 request
 records the HIP refusal in the cursor report and uses the unfactored
 staged entry.
 
-The HIP executor's kind-2/3 GEMM dispatch follows upstream Symmetrix v0.3.x:
-at or below a tile-count threshold one call's descriptors run as one custom
-batched kernel launch per <= 32 descriptors; above it they run as
-per-descriptor rocBLAS calls. The threshold is measured on gfx1151 and frozen
-per executor at construction. `SYMMETRIX_MH1_GEMM_TILE_THRESHOLD` (a nonnegative integer
-tile count) forces an arm for measurement and forced-arm correctness runs:
-`0` selects the rocBLAS arm, a huge value the batched kernel; an invalid
-value refuses by name. There is no other selector: concurrent batched
-launches require the wave's disjoint per-level slab regions, and a launch
-failure throws rather than degrading to the library.
+The HIP executor defaults to per-descriptor rocBLAS calls for MH-1 kind-2/3
+GEMMs. On `gfx1151` it uses the custom batched kernel at or below a threshold
+of 1,024 tiles per compute unit when all output widths are multiples of 64,
+or 2,048 tiles per compute unit otherwise. Above that threshold it uses rocBLAS.
+
+`SYMMETRIX_MH1_GEMM_TILE_THRESHOLD` overrides the default on any HIP device.
+The executor reads the absolute tile count at construction. Set it to `0` to
+force rocBLAS or to a value at least as large as the largest call's tile count
+to force the custom kernel. The batched kernel launches up to 32 descriptors
+at a time and requires disjoint output regions. Invalid overrides and launch
+failures raise errors.
 
 Set `SYMMETRIX_JIT_CACHE` to a private mode-0700 task cache, then run the HIP
 required manifest sequentially and the real lockstep driver:

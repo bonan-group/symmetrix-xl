@@ -56,7 +56,7 @@ NKTV2P = 1.6021765e6
 
 def _is_device_backend() -> bool:
     return os.environ.get("SYMMETRIX_BACKEND", "cpu").startswith(
-        ("cuda", "hip", "rocm")
+        ("cuda", "hip", "rocm", "dtk")
     )
 
 

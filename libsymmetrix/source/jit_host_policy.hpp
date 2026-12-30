@@ -127,9 +127,9 @@ std::string host_policy_portability(const nlohmann::json& identity);
 
 // Compiler-free candidate order. `target`/`flags` override the ambient
 // environment when engaged (nullopt reads the pinned environment variables).
-// Host automatic policy returns native then portable (the portable candidate
-// is skipped when the host lacks the baseline). Explicit native, portable,
-// target:<isa>, and explicit flags return exactly one candidate. Throws
+// Automatic lookup tries native candidates before the portable baseline.
+// Hygon family 24 also admits a Zen-tuned native candidate when v3 is
+// verified. Explicit portable, ISA and flag requests have one candidate. Throws
 // JitError for unverifiable spellings and unsupported explicit targets.
 std::vector<HostPolicyCandidate> host_policy_candidates(
     const std::optional<std::string>& target = std::nullopt,

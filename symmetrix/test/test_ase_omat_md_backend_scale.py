@@ -112,26 +112,44 @@ def test_worker_requires_one_evaluation_per_step_after_initialization(benchmark)
         benchmark.validate_evaluation_count(22, 20)
 
 
+def _factorized_identity(backend, calculator):
+    return {
+        "backend": backend,
+        "factorized": {
+            "jit": {"status": "cached"},
+            "evaluator": {
+                "factorized_ready": True,
+                "factorized_jit_ready": True,
+                "standard_r0_module_fallback_reason": "",
+                "standard_m0_module_fallback_reason": "",
+                "factorized_jit_artifact_id": "jit-r1",
+                "standard_r0_module_id": "r0",
+                "standard_m0_module_id": "m0",
+            },
+        },
+    }
+
+
 def test_worker_runs_exactly_twenty_npt_steps(benchmark, tmp_path):
     state_path = tmp_path / "state.npz"
     heartbeat = tmp_path / "heartbeat.json"
     benchmark.save_state(state_path, benchmark.build_initial_state(1, seed=17))
 
     def calculator_factory(backend, **kwargs):
-        assert backend == "kokkos_all"
+        assert backend == "factorized"
         return ZeroForceCalculator()
 
     def telemetry(backend, calculator):
         return {"probe": len(getattr(calculator, "results", {}))}
 
     record = benchmark.run_md_worker(
-        backend="kokkos_all",
+        backend="factorized",
         state_path=state_path,
         checkpoint=tmp_path / "unused-checkpoint",
         compact_model=tmp_path / "unused-compact",
         calculator_factory=calculator_factory,
         telemetry_fn=telemetry,
-        identity_fn=lambda backend, calculator: {"backend": backend, "fake": True},
+        identity_fn=_factorized_identity,
         heartbeat_path=heartbeat,
     )
 
@@ -171,21 +189,7 @@ def test_worker_runs_exactly_twenty_nve_steps(benchmark, tmp_path):
         ensemble="nve",
         calculator_factory=lambda backend, **kwargs: ZeroForceCalculator(),
         telemetry_fn=lambda backend, calculator: {},
-        identity_fn=lambda backend, calculator: {
-            "backend": backend,
-            "factorized": {
-                "jit": {"status": "cached"},
-                "evaluator": {
-                    "factorized_ready": True,
-                    "factorized_jit_ready": True,
-                    "standard_r0_module_fallback_reason": "",
-                    "standard_m0_module_fallback_reason": "",
-                    "factorized_jit_artifact_id": "jit-r1",
-                    "standard_r0_module_id": "r0",
-                    "standard_m0_module_id": "m0",
-                },
-            },
-        },
+        identity_fn=_factorized_identity,
     )
 
     assert record["status"] == "success"
@@ -389,7 +393,7 @@ def test_initial_parity_uses_per_atom_and_force_tolerances(benchmark):
 def test_reports_preserve_raw_attempts_and_speedups(benchmark, tmp_path):
     attempt_dir = tmp_path / "attempts"
     attempt_dir.mkdir()
-    for backend, median in zip(benchmark.BACKENDS, (2.0, 1.0, 4.0)):
+    for backend, median in zip(benchmark.BACKENDS, (1.0, 4.0), strict=True):
         benchmark.atomic_json(
             attempt_dir / f"{backend}.json",
             {
@@ -407,13 +411,12 @@ def test_reports_preserve_raw_attempts_and_speedups(benchmark, tmp_path):
         boundaries={},
         parity={"passed": True},
     )
-    assert len(report["attempts"]) == 3
-    assert report["speed_comparison"][0]["speedup"]["factorized_vs_all"] == 2.0
+    assert len(report["attempts"]) == 2
     assert report["speed_comparison"][0]["speedup"]["factorized_vs_torch_cueq"] == 4.0
     benchmark.publish_reports(tmp_path, report)
     assert (tmp_path / "omat0_medium_ase_md_backend_scale.json").is_file()
     assert (
-        "Factorized/all"
+        "Factorized/cuEq"
         in (tmp_path / "omat0_medium_ase_md_backend_scale.md").read_text()
     )
 
@@ -458,7 +461,7 @@ def test_cli_rejects_wrong_step_count(benchmark, capsys):
             [
                 "worker",
                 "--backend",
-                "kokkos_all",
+                "factorized",
                 "--state",
                 "state.npz",
                 "--output",
@@ -495,7 +498,7 @@ def test_worker_cli_does_not_apply_campaign_repeat_validation(
         [
             "worker",
             "--backend",
-            "kokkos_all",
+            "factorized",
             "--state",
             str(tmp_path / "missing-state.npz"),
             "--checkpoint",

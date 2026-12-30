@@ -501,21 +501,25 @@ def test_threshold_selects_the_arm():
     )
 
 
-def test_ambient_threshold_uses_the_default_formula(monkeypatch):
+@pytest.mark.parametrize(("width", "tiles_per_cu"), [(64, 1024), (32, 2048)])
+def test_ambient_threshold_uses_device_policy(monkeypatch, width, tiles_per_cu):
     symmetrix = _require_hip()
     monkeypatch.delenv("SYMMETRIX_MH1_GEMM_TILE_THRESHOLD", raising=False)
     rng = np.random.default_rng(20261208)
     nodes = 4
-    descriptor = _descriptor(rows_per_node=1, k=16, n=64, c_width=64)
+    descriptor = _descriptor(rows_per_node=1, k=16, n=width, c_width=width)
     a, b, c = _probe_case(rng, [descriptor[0]], nodes)
     result = symmetrix._mh1_batched_gemm_probe(
         descriptor.tobytes(), 2, "probe_phase", a, c, b, nodes
     )
-    # n = 64 keeps the aligned multiplier; the probe executor froze the
-    # default formula (40 * multiprocessor count), well above one tile.
-    assert result["dispatch"]["threshold"] > result["dispatch"]["tiles"]
-    assert result["dispatch"]["kernel_arm"] is True
-    assert result["dispatch"]["all_n64"] is True
+    device = symmetrix._execution_device_execution_environment()
+    use_batched = device["architecture"] == "gfx1151"
+    threshold = tiles_per_cu * device["multiprocessor_count"] if use_batched else 0
+    assert result["dispatch"]["threshold"] == threshold
+    assert result["dispatch"]["kernel_arm"] is use_batched
+    assert result["dispatch"]["all_n64"] is (width == 64)
+    if not use_batched:
+        np.testing.assert_array_equal(result["kernel"], result["blas"])
 
 
 def test_probe_refuses_without_hip():

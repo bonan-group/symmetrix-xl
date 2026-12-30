@@ -23,6 +23,13 @@ def benchmark_driver():
     return module
 
 
+def test_default_cpu_respects_job_affinity(benchmark_driver, monkeypatch):
+    monkeypatch.setattr(
+        benchmark_driver.os, "sched_getaffinity", lambda pid: {22, 19}, raising=False
+    )
+    assert benchmark_driver._first_physical_cpu() == 19
+
+
 class _Calculator:
     def __init__(
         self,

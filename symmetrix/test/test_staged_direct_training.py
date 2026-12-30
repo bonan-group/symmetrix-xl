@@ -11,6 +11,20 @@ from symmetrix import DirectMACEEnergyTrainer, Symmetrix
 
 
 @pytest.fixture(scope="module")
+def training_dtype():
+    from symmetrix import _backend_build_info
+
+    # Staged MH0 serves FP64 on CPU/CUDA and FP32 on all three backends.
+    return "float32" if _backend_build_info()["backend"] == "hip" else "float64"
+
+
+@pytest.mark.hip
+def test_hip_training_refuses_unserved_fp64(model_path):
+    with pytest.raises(ValueError, match="FP64 staged route"):
+        DirectMACEEnergyTrainer(model_path, dtype="float64")
+
+
+@pytest.fixture(scope="module")
 def model_path(tmp_path_factory):
     from foundation_stage_test_utils import _pipeline_capture_model
 
@@ -80,7 +94,9 @@ def _losses(trainer, cells, targets):
         pytest.param("float64", True, marks=pytest.mark.extended),
     ],
 )
-def test_loss_derivatives(model_path, cells, dtype, exhaustive):
+def test_loss_derivatives(model_path, cells, dtype, exhaustive, training_dtype):
+    if dtype == "float64" and training_dtype == "float32":
+        pytest.skip("FP64 staged derivatives require CPU or CUDA")
     trainer = DirectMACEEnergyTrainer(model_path, dtype=dtype)
     targets = _targets(trainer, cells)
     weights = np.array([0.7, 0.3, 2.0])
@@ -141,9 +157,11 @@ def test_loss_derivatives(model_path, cells, dtype, exhaustive):
 
 
 @pytest.mark.parametrize("optimizer", ["sgd", "adam", "adamw"])
-def test_resume_and_reporting(tmp_path, model_path, cells, optimizer):
+def test_resume_and_reporting(tmp_path, model_path, cells, optimizer, training_dtype):
     def make():
-        return DirectMACEEnergyTrainer(model_path, trainable="readout-only")
+        return DirectMACEEnergyTrainer(
+            model_path, trainable="readout-only", dtype=training_dtype
+        )
 
     trainer = make()
     names = trainer.parameter_names
@@ -177,8 +195,8 @@ def test_resume_and_reporting(tmp_path, model_path, cells, optimizer):
         np.testing.assert_array_equal(p, resumed.get_parameters()[name])
 
 
-def test_refusals(model_path, cells):
-    t = DirectMACEEnergyTrainer(model_path)
+def test_refusals(model_path, cells, training_dtype):
+    t = DirectMACEEnergyTrainer(model_path, dtype=training_dtype)
     e, f, s = _targets(t, cells)
     with pytest.raises(ValueError, match="neighbor_skin"):
         t.step_force_batch(cells, f, displacement=0.2)
@@ -218,7 +236,9 @@ def _round_trip(trainer, cells, tmp_path):
                 )
 
 
-def test_joint_update_and_export(model_path, cells, tmp_path):
+def test_joint_update_and_export(model_path, cells, tmp_path, training_dtype):
+    if training_dtype == "float32":
+        pytest.skip("The FP64 export round trip requires staged FP64 on CPU or CUDA")
     t = DirectMACEEnergyTrainer(model_path)
     e, f, s = _targets(t, cells)
     before = t.get_parameters()

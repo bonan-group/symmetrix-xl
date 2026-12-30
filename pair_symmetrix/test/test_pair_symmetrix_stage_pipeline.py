@@ -28,7 +28,9 @@ SYMMETRIX_TEST_DIRECTORY = TEST_DIRECTORY.parents[1] / "symmetrix" / "test"
 
 def _kokkos_cmdargs(gpus="1"):
     args = ["-k", "on", "t", "1"]
-    if os.environ.get("SYMMETRIX_BACKEND", "").startswith(("cuda", "hip", "rocm")):
+    if os.environ.get("SYMMETRIX_BACKEND", "").startswith(
+        ("cuda", "hip", "rocm", "dtk")
+    ):
         # A Kokkos GPU launch defaults to a full neighbor list with Newton
         # disabled; the staged pair contract requires `newton pair on`
         # (README), and the qualified CUDA launch overrides the package
@@ -167,6 +169,23 @@ def _route_counters(log):
         "geometry_only_updates",
     )
     return dict(zip(names, map(int, matches[-1])))
+
+
+def _assert_fp32_net_force(forces):
+    # The amplified fixture has opposing forces of order 4e4 eV/A. Different
+    # decompositions round them differently. Allow one FP32 epsilon of the
+    # force magnitude on each axis, summing the dumped values in FP64.
+    components = np.asarray(list(forces.values()), dtype=np.float64)
+    limit = 1e-6 + np.finfo(np.float32).eps * np.abs(components).sum(axis=0)
+    np.testing.assert_array_less(np.abs(components.sum(axis=0)), limit)
+
+
+def test_net_force_check_rejects_imbalance_on_a_small_axis():
+    forces = {1: (4e4, 1.0, 0), 2: (-4e4 + 0.003, -1.0, 0)}
+    _assert_fp32_net_force(forces)
+    forces[2] = (-4e4, -1.001, 0)
+    with pytest.raises(AssertionError):
+        _assert_fp32_net_force(forces)
 
 
 def _dump_forces(path):
@@ -663,7 +682,7 @@ def _same_route_energy(reference):
     cross-route parity tolerance the suite uses everywhere else.
     """
 
-    if os.environ.get("SYMMETRIX_BACKEND", "cpu").startswith(("hip", "rocm")):
+    if os.environ.get("SYMMETRIX_BACKEND", "cpu").startswith(("hip", "rocm", "dtk")):
         return pytest.approx(reference, rel=1e-6, abs=1e-6)
     return pytest.approx(reference, rel=1e-9, abs=1e-12)
 
@@ -672,7 +691,7 @@ def _backend_staged_target():
     """The staged target this backend's pair style derives."""
 
     backend = os.environ.get("SYMMETRIX_BACKEND", "cpu")
-    if backend.startswith(("hip", "rocm")):
+    if backend.startswith(("hip", "rocm", "dtk")):
         _, _, arch = backend.partition("-")
         if arch.startswith("gfx"):
             return arch
@@ -698,7 +717,7 @@ def _skip_when_the_whole_module_reference_is_unavailable():
     evaluator are not evaluable on a HIP build.
     """
 
-    if os.environ.get("SYMMETRIX_BACKEND", "cpu").startswith(("hip", "rocm")):
+    if os.environ.get("SYMMETRIX_BACKEND", "cpu").startswith(("hip", "rocm", "dtk")):
         pytest.skip(
             "the whole-module MH1 reference route aborts on HIP (documented "
             "deferred defect); staged-vs-whole-module parity is not "
@@ -769,7 +788,7 @@ def test_mh1_staged_hip_admission_names_the_gfx_target(mh1_staged):
     """
 
     backend = os.environ.get("SYMMETRIX_BACKEND", "")
-    if not backend.startswith(("hip", "rocm")):
+    if not backend.startswith(("hip", "rocm", "dtk")):
         pytest.skip("the gfx admission line is specific to HIP builds")
     directory = mh1_staged["directory"]
     body = _input(
@@ -1059,7 +1078,7 @@ def _mh0_fragment(directory, model, cache):
     environment = dict(os.environ)
     environment.pop("CUDA_VISIBLE_DEVICES", None)
     environment["SYMMETRIX_JIT_CACHE"] = str(cache)
-    if backend.startswith(("cuda", "hip", "rocm")):
+    if backend.startswith(("cuda", "hip", "rocm", "dtk")):
         module = "symmetrix.cli.prepare_jit_device_artifact"
         selector = ["--backend", "cuda" if backend.startswith("cuda") else "hip"]
     else:
@@ -1406,7 +1425,7 @@ def test_mh0_staged_type_change_without_a_neighbor_rebuild_rebuilds_the_graph(
     ``pre no post no`` skips, so that deck is the host backend's scan case.
     """
     accelerator = os.environ.get("SYMMETRIX_BACKEND", "cpu").startswith(
-        ("cuda", "hip", "rocm")
+        ("cuda", "hip", "rocm", "dtk")
     )
     if accelerator and run_command.startswith("run 1 pre"):
         pytest.skip(
@@ -1673,7 +1692,9 @@ def test_mh0_staged_requires_the_fp32_evaluator(tmp_path):
 @pytest.fixture(scope="module")
 def single_layer_staged(tmp_path_factory):
     directory = tmp_path_factory.mktemp("single-layer-staged")
-    if os.environ.get("SYMMETRIX_BACKEND", "cpu").startswith(("cuda", "hip", "rocm")):
+    if os.environ.get("SYMMETRIX_BACKEND", "cpu").startswith(
+        ("cuda", "hip", "rocm", "dtk")
+    ):
         pytest.skip(
             "the device fragment preparation requires an Execution R1 "
             "contract, and a single-layer model has none; the single-layer "
@@ -1912,7 +1933,7 @@ def test_single_layer_staged_two_ranks_match_single_rank_and_whole_module(
         "execution_stage_pipeline staged stage_compile_on_miss yes"
     )
     whole = "execution_stage_pipeline whole-module profile speed"
-    thermo = "thermo 1\n" "thermo_style custom step pe fmax pxx pyy pzz pyz pxz pxy\n"
+    thermo = "thermo 1\nthermo_style custom step pe fmax pxx pyy pzz pyz pxz pxy\n"
     steps = 4
     dynamics = (
         "velocity all create 300.0 4928459 dist gaussian mom yes rot yes\n"
@@ -2066,7 +2087,7 @@ def test_two_layer_staged_two_ranks_match_single_rank_and_whole_module(
         f"{live_two_layer_staged['fragment']} "
         "execution_stage_pipeline whole-module profile speed"
     )
-    thermo = "thermo 1\n" "thermo_style custom step pe fmax pxx pyy pzz pyz pxz pxy\n"
+    thermo = "thermo 1\nthermo_style custom step pe fmax pxx pyy pzz pyz pxz pxy\n"
     steps = 4
     # The fixture's scaled forces are far too large for a 1 fs NVE step; the
     # tiny timestep keeps the trajectory bounded without changing what the
@@ -2077,7 +2098,8 @@ def test_two_layer_staged_two_ranks_match_single_rank_and_whole_module(
         "fix integrate all nve\n"
         f"run {steps}\n"
     )
-    dump = "write_dump all custom {name}.dump id fx fy fz modify sort id\n"
+    # Net force cancels large components. Preserve all digits before summing.
+    dump = "write_dump all custom {name}.dump id fx fy fz modify sort id format float %.17g\n"
 
     def run(name, options, ranks, tail):
         prefix = "float32 " + options
@@ -2091,6 +2113,7 @@ def test_two_layer_staged_two_ranks_match_single_rank_and_whole_module(
             name,
             body + thermo + tail,
             cache=live_two_layer_staged["cache"],
+            gpus=os.environ.get("SYMMETRIX_LAMMPS_KOKKOS_GPUS", "1"),
             launcher=[launcher, "-n", str(ranks)],
         )
         assert code == 0, log[-4000:]
@@ -2163,14 +2186,8 @@ def test_two_layer_staged_two_ranks_match_single_rank_and_whole_module(
         np.testing.assert_allclose(
             forces_c[atom], force, rtol=2e-4, atol=1e-6, err_msg=str(atom)
         )
-    # The FP32 forces of this periodic supercell do not sum to zero to 1e-6 on
-    # any route, so the two-rank net force is held to the one-rank staged net.
-    np.testing.assert_allclose(
-        np.sum(list(forces_b.values()), axis=0),
-        np.sum(list(forces_a.values()), axis=0),
-        rtol=2e-4,
-        atol=1e-6,
-    )
+    for route in (forces_a, forces_b, forces_c):
+        _assert_fp32_net_force(route)
     rows_d = _thermo_rows(log_d, columns=9)
     rows_e = _thermo_rows(log_e, columns=9)
     assert len(rows_d) == len(rows_e) == steps + 1
@@ -2226,17 +2243,16 @@ def test_two_layer_staged_two_ranks_survive_reneighbor(
     # under test -- a new feature count and graph token while the H1 slabs stay
     # live -- is the same one a skin-driven rebuild takes.
     setup = (
-        "timestep 0.000001\n"
-        "neighbor 0.01 bin\n"
-        "neigh_modify delay 0 every 1 check no\n"
+        "timestep 0.000001\nneighbor 0.01 bin\nneigh_modify delay 0 every 1 check no\n"
     )
-    thermo = "thermo 1\n" "thermo_style custom step pe fmax pxx pyy pzz pyz pxz pxy\n"
+    thermo = "thermo 1\nthermo_style custom step pe fmax pxx pyy pzz pyz pxz pxy\n"
     dynamics = (
         "velocity all create 300.0 4928459 dist gaussian mom yes rot yes\n"
         "fix integrate all nve\n"
         f"run {steps}\n"
     )
-    dump = "write_dump all custom {name}.dump id fx fy fz modify sort id\n"
+    # Net force cancels large components. Preserve all digits before summing.
+    dump = "write_dump all custom {name}.dump id fx fy fz modify sort id format float %.17g\n"
 
     def run(name, options):
         body = _pair_line_mpi(
@@ -2247,6 +2263,7 @@ def test_two_layer_staged_two_ranks_survive_reneighbor(
             name,
             body + setup + thermo + dynamics + dump.format(name=name),
             cache=live_two_layer_staged["cache"],
+            gpus=os.environ.get("SYMMETRIX_LAMMPS_KOKKOS_GPUS", "1"),
             launcher=[launcher, "-n", str(_grid_ranks(grid))],
         )
         assert code == 0, log[-4000:]

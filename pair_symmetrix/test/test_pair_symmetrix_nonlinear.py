@@ -25,7 +25,9 @@ except ImportError:  # the subprocess tests still run without the module
 
 def _kokkos_cmdargs():
     args = ["-k", "on"]
-    if os.environ.get("SYMMETRIX_BACKEND", "").startswith(("cuda", "hip", "rocm")):
+    if os.environ.get("SYMMETRIX_BACKEND", "").startswith(
+        ("cuda", "hip", "rocm", "dtk")
+    ):
         args += ["g", "1"]
     return args + ["-sf", "kk"]
 

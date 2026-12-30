@@ -2139,6 +2139,7 @@ mh0::StageSetResolution retarget_mh1_stage_set(
     mh0::StageSetResolution retargeted = resolution;
     retargeted.precision = policy.precision;
     retargeted.profile = policy.profile;
+    retargeted.sequence_version = policy.sequence_version;
 
     retargeted.body_reuse_count = 0;
     for (mh0::ResolvedStage& stage : retargeted.stages) {
@@ -2174,7 +2175,7 @@ mh0::StageSetResolution retarget_mh1_stage_set(
         symbols.abi_version = depth == 2 ? kAbiVersion : 4LL;
         symbols.entry_points = stage.entry_points;
         symbols.topology = stage.topology;
-        symbols.sequence_version = resolution.sequence_version;
+        symbols.sequence_version = retargeted.sequence_version;
         symbols.compile_identity = compile;
         symbols.scalar_kind = policy.precision == "float64" ? 2u : 1u;
         symbols.scalar_size = policy.precision == "float64"

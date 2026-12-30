@@ -534,34 +534,33 @@ print           "MIGRATED mode={mode} pe=$(pe:%.16g) pxx=$(pxx:%.16g) pyy=$(pyy:
     return result
 
 
-def _run_timing_case(tmp_path, executable, model, pair_backend, ranks, domain_mode):
+def _run_timing_case(
+    tmp_path, executable, model, pair_backend, ranks, domain_mode, prepare_direct_r1
+):
     label = f"timing-{pair_backend}-{ranks}-{domain_mode}"
     data_path = tmp_path / f"{label}.data"
     input_path = tmp_path / f"in.{label}"
     log_path = tmp_path / f"{label}.log"
     data_path.write_text(_physical_aln_fixture(False))
 
+    kokkos_arguments = ["-k", "on", "t", "1"]
+    gpus = os.environ.get("SYMMETRIX_LAMMPS_KOKKOS_GPUS")
     if pair_backend == "kokkos":
-        atom_style = "atomic/kk"
-        package_command = "package kokkos neigh half newton on"
+        if gpus:
+            kokkos_arguments.extend(("g", gpus))
         pair_style = "symmetrix/mace/kk"
-        pair_options = " streamed_edges direct"
-        kokkos_arguments = ["-k", "on", "t", "1"]
-        kokkos_gpus = os.environ.get("SYMMETRIX_LAMMPS_KOKKOS_GPUS")
-        if kokkos_gpus:
-            kokkos_arguments.extend(("g", kokkos_gpus))
-        kokkos_arguments.extend(("-sf", "kk"))
     elif pair_backend == "cpu":
-        # The serial pair style is retired, so the CPU path is the Kokkos host
-        # execution space.  The pair style's `auto` default resolves to the
-        # prepared direct route.
-        atom_style = "atomic/kk"
-        package_command = "package kokkos neigh half newton on"
+        # The host pair requires host-resident Kokkos views throughout.
+        if gpus:
+            executable = _required_path(
+                "SYMMETRIX_LAMMPS_HOST_BINARY", "a host-built Kokkos LAMMPS executable"
+            )
         pair_style = "symmetrix/mace/kk/host"
-        pair_options = ""
-        kokkos_arguments = ["-k", "on", "t", "1", "-sf", "kk"]
     else:
         raise ValueError(f"Unsupported pair backend: {pair_backend}")
+    kokkos_arguments.extend(("-sf", "kk"))
+    artifact = prepare_direct_r1(model, "float64", host=pair_backend == "cpu")
+    pair_options = f" streamed_edges direct profile speed {artifact}"
 
     timing_thermo = " ".join(
         (
@@ -582,10 +581,10 @@ def _run_timing_case(tmp_path, executable, model, pair_backend, ranks, domain_mo
     input_path.write_text(
         f"""
 units           metal
-atom_style      {atom_style}
+atom_style      atomic/kk
 atom_modify     map yes sort 1 0.0
 boundary        p p p
-{package_command}
+package         kokkos neigh half newton on
 newton          on
 processors      {_PROCESSOR_GRIDS[ranks]}
 read_data       {data_path}
@@ -1001,13 +1000,16 @@ def test_timing_compute_reference_counts_pair_timing_opt_in():
     assert pair_source.count("execution_timing_enabled = 0.0;") == 1
 
 
-def test_symmetrix_timing_survives_partial_uncompute_and_pair_replacement(tmp_path):
+def test_symmetrix_timing_survives_partial_uncompute_and_pair_replacement(
+    tmp_path, prepare_direct_r1
+):
     executable = _required_path(
         "SYMMETRIX_LAMMPS_EXECUTABLE", "an MPI-enabled LAMMPS executable"
     )
     model = _required_path(
         "SYMMETRIX_LAMMPS_COMPACT_MODEL", "a compact standard-MACE model"
     )
+    artifact = prepare_direct_r1(model, "float64")
     data_path = tmp_path / "timing-uncompute.data"
     input_path = tmp_path / "in.timing-uncompute"
     log_path = tmp_path / "timing-uncompute.log"
@@ -1020,7 +1022,7 @@ atom_modify     map yes sort 1 0.0
 boundary        p p p
 package         kokkos neigh half newton on
 read_data       {data_path}
-pair_style      symmetrix/mace/kk no_domain_decomposition
+pair_style      symmetrix/mace/kk no_domain_decomposition profile speed {artifact}
 pair_coeff      * * {model} Al N
 compute         timing_a all symmetrix/timing
 compute         timing_b all symmetrix/timing
@@ -1030,7 +1032,7 @@ thermo_modify   colname auto line one
 run             1 post no
 uncompute       timing_a
 run             1 pre no post no
-pair_style      symmetrix/mace/kk no_domain_decomposition
+pair_style      symmetrix/mace/kk no_domain_decomposition profile speed {artifact}
 pair_coeff      * * {model} Al N
 run             1 post no
 """
@@ -1043,6 +1045,9 @@ run             1 post no
             "OPENBLAS_NUM_THREADS": "1",
         }
     )
+    kokkos = ["-k", "on", "t", "1"]
+    if gpus := os.environ.get("SYMMETRIX_LAMMPS_KOKKOS_GPUS"):
+        kokkos.extend(("g", gpus))
     subprocess.run(
         [
             executable,
@@ -1050,10 +1055,7 @@ run             1 post no
             "none",
             "-log",
             log_path,
-            "-k",
-            "on",
-            "t",
-            "1",
+            *kokkos,
             "-sf",
             "kk",
             "-in",
@@ -1069,7 +1071,9 @@ run             1 post no
 
 
 @pytest.mark.parametrize("pair_backend", ["cpu", "kokkos"])
-def test_symmetrix_timing_reports_reduced_mpi_communication(tmp_path, pair_backend):
+def test_symmetrix_timing_reports_reduced_mpi_communication(
+    tmp_path, pair_backend, prepare_direct_r1
+):
     executable = _required_path(
         "SYMMETRIX_LAMMPS_EXECUTABLE",
         "a Kokkos and MPI-enabled LAMMPS executable",
@@ -1084,6 +1088,7 @@ def test_symmetrix_timing_reports_reduced_mpi_communication(tmp_path, pair_backe
         pair_backend,
         ranks=2,
         domain_mode="mpi_message_passing",
+        prepare_direct_r1=prepare_direct_r1,
     )
 
     _assert_timing_common(record, ranks=2)
@@ -1104,7 +1109,9 @@ def test_symmetrix_timing_reports_reduced_mpi_communication(tmp_path, pair_backe
     ("ranks", "domain_mode"),
     (pytest.param(1, "no_domain_decomposition", id="single-rank"),),
 )
-def test_symmetrix_timing_zero_communication_controls(tmp_path, ranks, domain_mode):
+def test_symmetrix_timing_zero_communication_controls(
+    tmp_path, ranks, domain_mode, prepare_direct_r1
+):
     executable = _required_path(
         "SYMMETRIX_LAMMPS_EXECUTABLE", "an MPI-enabled LAMMPS executable"
     )
@@ -1118,6 +1125,7 @@ def test_symmetrix_timing_zero_communication_controls(tmp_path, ranks, domain_mo
         "cpu",
         ranks=ranks,
         domain_mode=domain_mode,
+        prepare_direct_r1=prepare_direct_r1,
     )
 
     _assert_timing_common(record, ranks=ranks)
@@ -1937,16 +1945,13 @@ def residual_first_model(tmp_path_factory):
 @pytest.mark.parametrize("precision", ("float64", "float32"))
 @pytest.mark.parametrize("family", ("mace", "macefield"))
 def test_manual_schedules_match_whole_model_for_residual_first_models(
-    tmp_path, residual_first_model, family, precision, ranks
+    tmp_path, residual_first_model, family, precision, ranks, prepare_direct_r1
 ):
     executable = _required_path(
         "SYMMETRIX_LAMMPS_EXECUTABLE", "a Kokkos and MPI-enabled LAMMPS executable"
     )
     model = residual_first_model(family)
-    prepare_jit_host_artifact = _import_or_skip("symmetrix").prepare_jit_host_artifact
-    artifact = prepare_jit_host_artifact(
-        model, precision=precision, cache_root=model.parent / "jit"
-    ).artifact_path
+    key, artifact = prepare_direct_r1(model, precision).split(maxsplit=1)
     field = (0.01, 0.02, -0.03) if family == "macefield" else None
     domain_mode = "no_domain_decomposition" if ranks == 1 else "mpi_message_passing"
     manual = _run_lammps_case(
@@ -1958,7 +1963,7 @@ def test_manual_schedules_match_whole_model_for_residual_first_models(
         precision,
         ranks=ranks,
         domain_mode=domain_mode,
-        jit_host_artifact=artifact,
+        **{key: artifact},
     )
     whole_model = _run_lammps_case(
         tmp_path,
@@ -1969,7 +1974,7 @@ def test_manual_schedules_match_whole_model_for_residual_first_models(
         precision,
         ranks=1,
         domain_mode="no_domain_decomposition",
-        jit_host_artifact=artifact,
+        **{key: artifact},
     )
 
     rtol = 2.0e-4 if precision == "float32" else 1.0e-11
@@ -2014,13 +2019,20 @@ def _run_empty_rank_case(
         f"{11.0 + 2.0 * i} {11.0 + 2.0 * j} {z_origin + 2.0 * k} units box"
         for i, j, k in itertools.product(range(2), repeat=3)
     )
+    # Incremental create_atoms can fault in LAMMPS AtomKokkos::map_set_device
+    # on HIP before the pair style is initialized.
+    map_option = (
+        " atom/map host"
+        if os.environ.get("SYMMETRIX_BACKEND", "").startswith(("dtk", "hip", "rocm"))
+        else ""
+    )
     input_path.write_text(
         f"""
 units           metal
 atom_style      atomic/kk
 atom_modify     map yes sort 0 0
 boundary        p p p
-package         kokkos neigh half newton on
+package         kokkos neigh half newton on{map_option}
 newton          on
 processors      {_PROCESSOR_GRIDS[ranks]}
 region          box block 0 24 0 24 0 60
@@ -2093,8 +2105,7 @@ def test_direct_mpi_rank_without_atoms_matches_single_rank(
     executable = _required_path(
         "SYMMETRIX_LAMMPS_EXECUTABLE", "a Kokkos and MPI-enabled LAMMPS executable"
     )
-    model, artifact = direct_compact_model((13, 7))
-    artifact_option = f"jit_host_artifact {artifact}"
+    model, artifact_option = direct_compact_model((13, 7))
     distributed_atoms, distributed = _run_empty_rank_case(
         tmp_path, executable, model, artifact_option, ranks=2
     )

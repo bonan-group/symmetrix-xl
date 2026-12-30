@@ -9,7 +9,8 @@ per-atom energies, forces and stress, and the joined path must not leak state
 between structures or across calls.
 
 The base matrix uses absolute tolerances of ``1e-5`` for float32 and ``1e-12``
-for float64. The FP32 Polar fixture also accounts for each field's scale.
+for float64. The Polar and staged HIP MACELES comparisons also account for
+roundoff in large fields.
 """
 
 from __future__ import annotations
@@ -23,7 +24,7 @@ import pytest
 from ase import Atoms
 from ase.calculators.calculator import all_changes
 
-from symmetrix import JoinedBatchEvaluator, Symmetrix
+from symmetrix import JoinedBatchEvaluator, Symmetrix, _backend_build_info
 from symmetrix.batch import SOURCE_KEY, Source
 
 _FAMILY_MODEL_FIXTURES = {
@@ -794,6 +795,28 @@ def test_maceles_batch_matches_single_structure(
     )
     tol = 1e-5 if dtype == "float32" else 1e-12
 
+    def check(result, expected, key):
+        # Joined rocBLAS calls have different row counts from single calls.
+        # Only the staged FP32 forces and atomic energies need a scale term.
+        atol = tol
+        if (
+            dtype == "float32"
+            and pipeline == "staged"
+            and key in ("forces", "energies")
+            and _backend_build_info()["backend"] == "hip"
+        ):
+            atol = max(
+                atol, 16 * np.finfo(np.float32).eps * np.max(np.abs(expected[key]))
+            )
+        np.testing.assert_allclose(
+            result[key],
+            expected[key],
+            rtol=0.0,
+            atol=atol,
+            equal_nan=False,
+            err_msg=key,
+        )
+
     def make_calc():
         return Symmetrix(
             str(staged_maceles_model_path),
@@ -808,9 +831,7 @@ def test_maceles_batch_matches_single_structure(
     for result, atoms in zip(batch_results, structures, strict=True):
         expected = _single_reference(ref_calc, atoms, props)
         for key in keys:
-            np.testing.assert_allclose(
-                result[key], expected[key], rtol=0.0, atol=tol, err_msg=key
-            )
+            check(result, expected, key)
 
     # JoinedBatchEvaluator reuse + mixed periodic/nonperiodic batch
     tracked = [a.copy() for a in structures]
@@ -824,9 +845,7 @@ def test_maceles_batch_matches_single_structure(
     for result, atoms in zip(reused, tracked, strict=True):
         expected = _single_reference(make_calc(), atoms, props)
         for key in keys:
-            np.testing.assert_allclose(
-                result[key], expected[key], rtol=0.0, atol=tol, err_msg=key
-            )
+            check(result, expected, key)
 
     mixed = _water_structures()
     mixed[1].pbc = False
@@ -835,9 +854,7 @@ def test_maceles_batch_matches_single_structure(
     for result, atoms in zip(mixed_results, mixed, strict=True):
         expected = _single_reference(make_calc(), atoms, mixed_props)
         for key in ("energy", "energies", "forces", "les_energy", "latent_charges"):
-            np.testing.assert_allclose(
-                result[key], expected[key], rtol=0.0, atol=tol, err_msg=key
-            )
+            check(result, expected, key)
 
     # Mixed-axis PBC refuses explicitly by name
     bad = _water_structures()
@@ -896,19 +913,29 @@ def _assert_polar_field(actual, expected, dtype, key):
     # Polar response amplifies single-ulp feature changes at forces above
     # 1,000. Use the staged Polar energy budget per field, keeping the
     # absolute floor for small fields.
-    atol = 1e-11
+    backend = _backend_build_info()["backend"]
+    hip_force = key == "forces" and backend == "hip"
+    atol, rtol = 1e-11, 0.0
     if dtype == "float32":
-        atol = max(5e-5, 1024 * np.finfo(np.float32).eps * np.max(np.abs(expected)))
+        # The mixed periodic/isolated HIP force difference reaches 1.7e-4
+        # of the field scale even for the whole-module control.
+        budget = 2e-4 if hip_force else 1024 * np.finfo(np.float32).eps
+        atol = max(5e-5, budget * np.max(np.abs(expected)))
+    elif key == "forces" and backend in ("cpu", "hip"):
+        # Keep the absolute floor at small components. At 1161 eV/A the
+        # FP64 joined and single reductions differ by up to 2.8e-14 relative.
+        rtol = (128 if hip_force else 32) * np.finfo(np.float64).eps
     np.testing.assert_allclose(
-        actual, expected, rtol=0.0, atol=atol, equal_nan=False, err_msg=key
+        actual, expected, rtol=rtol, atol=atol, equal_nan=False, err_msg=key
     )
 
 
-def test_polar_force_scale_only_relaxes_float32():
+def test_polar_force_roundoff_keeps_small_fp64_components_strict():
     expected = np.array([1161.0, 0.0, 0.0])
     _assert_polar_field(expected + [1e-3, 0, 0], expected, "float32", "forces")
-    with pytest.raises(AssertionError):
-        _assert_polar_field(expected + [2e-11, 0, 0], expected, "float64", "forces")
+    for delta in ([0, 2e-11, 0], [5e-11, 0, 0]):
+        with pytest.raises(AssertionError):
+            _assert_polar_field(expected + delta, expected, "float64", "forces")
 
 
 @pytest.mark.parametrize("dtype", ("float32", "float64"))

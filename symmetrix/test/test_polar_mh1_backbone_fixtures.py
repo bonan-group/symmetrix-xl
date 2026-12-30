@@ -1068,14 +1068,11 @@ def test_native_mh1_admission_reports_connectivity_and_routing_invariant(
     )
 
 
-def test_native_mh1_admission_preserves_one_layer_hidden_rule():
-    """Catch layer zero becoming scalar-hidden merely because it is also final."""
+def test_native_mh1_admission_accepts_one_layer_scalar_final():
+    """A single interaction is also the final scalar readout layer."""
 
     topology = _build_one_layer_topology()
     from symmetrix import symmetrix as native
 
     descriptor = native._analyze_mh1_family_architecture(json.dumps(topology))
-    assert not descriptor["compatible"]
-    assert descriptor["rejection_reason"] == (
-        "MH-1 layer 0 hidden representation is inconsistent."
-    )
+    assert descriptor["compatible"], descriptor["rejection_reason"]

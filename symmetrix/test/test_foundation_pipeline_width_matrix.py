@@ -382,12 +382,42 @@ def _assert_grid_point_matches_whole_module(directory, point, model):
             calculator.evaluator = None
 
 
+@pytest.mark.usefixtures("unpacked_r1")
 def test_width_grid_two_layer_matches_whole_module(tmp_path):
     """The default-profile width-grid points on the two-layer model."""
 
     for point in DEFAULT_WIDTH_POINTS:
         two_layer, _ = _grid_models(*point)
         _assert_grid_point_matches_whole_module(tmp_path, point, two_layer)
+
+
+@pytest.mark.hip
+@pytest.mark.parametrize(("basis", "hidden"), WIDTH_GRID)
+def test_bp8_two_layer_matches_whole_module(tmp_path, monkeypatch, basis, hidden):
+    """Check lossy R1 separately from the unpacked stage parity contract."""
+    from test_execution_pipeline_switch import _calculator, _molecule, _write_model
+
+    monkeypatch.setenv("SYMMETRIX_R1_PACKED_BP8", "1")
+    model, _ = _grid_models(basis, hidden)
+    path = _write_model(tmp_path, "bp8", model)
+    atoms = _molecule()
+    whole = _calculator(path)
+    packed = _calculator(path, execution_pipeline="staged")
+    try:
+        for calc in (whole, packed):
+            calc.calculate(atoms, properties=["energy", "energies", "forces", "stress"])
+        for name in ("energy", "energies", "forces", "stress"):
+            expected = np.asarray(whole.results[name], dtype=float)
+            # Quantizing the radial coefficients perturbs even components
+            # that cancel. Bound max force error by 0.02% of the largest
+            # component in this structure. Other fields keep pointwise parity.
+            scale = np.max(np.abs(expected)) if name == "forces" else np.abs(expected)
+            error = np.abs(np.asarray(packed.results[name], dtype=float) - expected)
+            np.testing.assert_array_less(
+                error, _ENERGY_ATOL + _ENERGY_RTOL * scale, err_msg=name
+            )
+    finally:
+        whole.evaluator = packed.evaluator = None
 
 
 def test_width_grid_single_layer_matches_whole_module(tmp_path):
@@ -400,6 +430,7 @@ def test_width_grid_single_layer_matches_whole_module(tmp_path):
 
 @pytest.mark.extended
 @pytest.mark.parametrize(("basis", "hidden"), WIDTH_GRID)
+@pytest.mark.usefixtures("unpacked_r1")
 def test_extended_width_grid_two_layer_matches_whole_module(tmp_path, basis, hidden):
     two_layer, _ = _grid_models(basis, hidden)
     _assert_grid_point_matches_whole_module(tmp_path, (basis, hidden), two_layer)

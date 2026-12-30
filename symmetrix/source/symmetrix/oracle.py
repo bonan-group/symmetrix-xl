@@ -94,9 +94,10 @@ def default_corpus_root() -> Path:
     source_candidate = Path(__file__).resolve().parents[2] / "test" / "data" / "oracle"
     if source_candidate.is_dir():
         return source_candidate
-    checkout_candidate = Path.cwd() / "symmetrix" / "test" / "data" / "oracle"
-    if checkout_candidate.is_dir():
-        return checkout_candidate
+    for root in (Path.cwd() / "symmetrix", Path.cwd()):
+        checkout_candidate = root / "test" / "data" / "oracle"
+        if checkout_candidate.is_dir():
+            return checkout_candidate
     return source_candidate
 
 
@@ -500,9 +501,10 @@ def default_math_oracle_root() -> Path:
     )
     if source_candidate.is_dir():
         return source_candidate
-    checkout_candidate = Path.cwd() / "symmetrix" / "test" / "data" / "math_oracle"
-    if checkout_candidate.is_dir():
-        return checkout_candidate
+    for root in (Path.cwd() / "symmetrix", Path.cwd()):
+        checkout_candidate = root / "test" / "data" / "math_oracle"
+        if checkout_candidate.is_dir():
+            return checkout_candidate
     return source_candidate
 
 
@@ -704,8 +706,7 @@ def _validate_math_regeneration(name: str, directory: Path, manifest: dict) -> N
         raise
     except (OSError, json.JSONDecodeError, KeyError) as error:
         raise OracleValidationError(
-            f"math oracle case {name} has no valid active regeneration record: "
-            f"{error}"
+            f"math oracle case {name} has no valid active regeneration record: {error}"
         ) from error
     for key in ("model_sha256", "dtype", "atoms", "directed_edges", "values_sha256"):
         if record.get(key) != manifest[key]:

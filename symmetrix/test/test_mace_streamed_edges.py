@@ -2736,7 +2736,12 @@ def test_generated_m1_reduces_a1_scale_adjoint_in_fixed_order(
             name: np.array(calc.results[name], copy=True)
             for name in ("energy", "forces", "stress")
         }
-        results["node_forces"] = np.array(calc.evaluator.node_forces, copy=True)
+        # Capacity planning can leave unused rows after the active edges.
+        # Compare every directed force written by this evaluation.
+        count = calc.evaluator.execution_active_edge_count
+        directed = np.asarray(calc.evaluator.node_forces).reshape(-1, 3)
+        assert 0 < count <= len(directed)
+        results["node_forces"] = directed[:count].copy()
         return results
 
     reuse = calculator("capacity")

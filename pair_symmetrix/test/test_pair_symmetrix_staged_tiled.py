@@ -60,6 +60,14 @@ _TILED_PLAN_LINE = re.compile(
 
 _STEPS = 5
 
+# The legacy use_tiled_execution switch requires CUDA. The HIP tile-v4
+# route has separate single- and multi-rank coverage in test_pair_symmetrix_tile_v4.
+_HIP_BUILD = os.environ.get("SYMMETRIX_BACKEND", "").startswith(("hip", "rocm", "dtk"))
+_requires_cuda_tiling = pytest.mark.skipif(
+    _HIP_BUILD, reason="legacy staged use_tiled_execution requires CUDA"
+)
+
+
 _NVE_TRAILING = (
     "velocity all create 300.0 4928459 dist gaussian mom yes rot yes\n"
     "fix integrate all nve\n"
@@ -197,7 +205,9 @@ def single_layer_tiled(tmp_path_factory):
     directory = tmp_path_factory.mktemp("single-layer-tiled")
     model = _single_layer_fixture(directory)
     cache = _private(directory / "jit-cache")
-    if os.environ.get("SYMMETRIX_BACKEND", "cpu").startswith(("cuda", "hip")):
+    if os.environ.get("SYMMETRIX_BACKEND", "cpu").startswith(
+        ("cuda", "hip", "rocm", "dtk")
+    ):
         fragment = _device_operator_fragment(model, cache)
     else:
         fragment = _mh0_fragment(directory, model, cache)
@@ -241,6 +251,7 @@ def two_layer_staged(request):
     ),
     ids=("single-layer", "two-layer"),
 )
+@_requires_cuda_tiling
 def test_single_rank_tiled_matches_untiled_staged(fixture, data, request):
     """The one-rank tiled walk reproduces the untiled staged run step by step."""
 
@@ -292,6 +303,7 @@ def test_single_rank_tiled_matches_untiled_staged(fixture, data, request):
         )
 
 
+@_requires_cuda_tiling
 def test_staged_tiled_log_names_the_plan_and_workspace(single_layer_tiled):
     """The plan line reports the tiled plan and its published workspace."""
 
@@ -350,6 +362,23 @@ def _host_lmp_executable():
     if not path.is_file():
         pytest.fail(f"the host-built lmp binary is missing at {path}")
     return str(path)
+
+
+@pytest.mark.skipif(not _HIP_BUILD, reason="requires a HIP LAMMPS build")
+def test_hip_refuses_legacy_staged_tiling_by_name(two_layer_staged):
+    staged = two_layer_staged
+    body = _pair_line(
+        staged["directory"],
+        "mh0.data",
+        staged["model"],
+        _staged_options(staged["fragment"], tiled=True),
+    )
+    code, log = _run_lmp(
+        staged["directory"], "hip-tiled", body + "run 0\n", cache=staged["cache"]
+    )
+    assert code != 0, log[-4000:]
+    assert "use_tiled_execution" in log
+    assert "requires a CUDA build" in log
 
 
 def test_staged_tiled_refuses_a_host_built_lmp_by_name(two_layer_staged, monkeypatch):
@@ -485,6 +514,7 @@ def staged_macefield_tiled(tmp_path_factory):
     }
 
 
+@_requires_cuda_tiling
 def test_staged_tiled_refuses_an_unservable_model_by_name(staged_macefield_tiled):
     """A model the walk does not serve fails at the first evaluation by name."""
 
@@ -505,12 +535,12 @@ def test_staged_tiled_refuses_an_unservable_model_by_name(staged_macefield_tiled
     )
     assert code != 0, log[-4000:]
     assert (
-        "the staged tiled walk serves one- and two-layer field-free standard "
-        "MACE only"
+        "the staged tiled walk serves one- and two-layer field-free standard MACE only"
     ) in log
     assert _thermo_rows(log, columns=2) == []
 
 
+@_requires_cuda_tiling
 def test_single_rank_staged_tiled_tracks_a_changing_box(two_layer_staged):
     """The tiled walk matches the untiled staged route while the box changes."""
 
@@ -582,7 +612,7 @@ def test_single_rank_staged_tiled_tracks_a_changing_box(two_layer_staged):
 
 _FORCE_TOLERANCE = {"rtol": 1e-4, "atol": 1e-5}
 _THERMO_TOLERANCE = {"rtol": 2e-3, "atol": 1e-2}
-_MPI_THERMO = "thermo 1\n" "thermo_style custom step pe fmax pxx pyy pzz pyz pxz pxy\n"
+_MPI_THERMO = "thermo 1\nthermo_style custom step pe fmax pxx pyy pzz pyz pxz pxy\n"
 
 
 def _mpi_launcher():
@@ -680,6 +710,7 @@ def _assert_forces_match(directory, one_rank_name, two_rank_name, expected_atoms
         )
 
 
+@_requires_cuda_tiling
 def test_single_layer_staged_tiled_two_ranks_match_one_rank(single_layer_tiled):
     """Two tiled ranks reproduce the one-rank tiled single-layer walk.
 
@@ -743,6 +774,7 @@ def test_single_layer_staged_tiled_two_ranks_match_one_rank(single_layer_tiled):
     )
 
 
+@_requires_cuda_tiling
 def test_two_layer_staged_tiled_two_ranks_match_one_rank(two_layer_staged):
     """Two tiled ranks reproduce the one-rank tiled two-layer walk.
 
@@ -801,6 +833,7 @@ def test_two_layer_staged_tiled_two_ranks_match_one_rank(two_layer_staged):
     )
 
 
+@_requires_cuda_tiling
 def test_two_layer_staged_tiled_two_ranks_survive_reneighbor(two_layer_staged):
     """Re-neighboring between steps keeps the tiled protocol consistent.
 
@@ -819,9 +852,7 @@ def test_two_layer_staged_tiled_two_ranks_survive_reneighbor(two_layer_staged):
     # check no` forces the rebuild that changes the graph token; the rebuild
     # path under test is the one a skin-driven rebuild takes.
     setup = (
-        "timestep 0.000001\n"
-        "neighbor 0.01 bin\n"
-        "neigh_modify delay 0 every 1 check no\n"
+        "timestep 0.000001\nneighbor 0.01 bin\nneigh_modify delay 0 every 1 check no\n"
     )
     dynamics = (
         "velocity all create 300.0 4928459 dist gaussian mom yes rot yes\n"
@@ -873,6 +904,7 @@ def test_two_layer_staged_tiled_two_ranks_survive_reneighbor(two_layer_staged):
     )
 
 
+@_requires_cuda_tiling
 def test_two_layer_staged_tiled_two_ranks_survive_an_empty_rank(two_layer_staged):
     """A rank that owns no atom has no row and still joins every exchange.
 

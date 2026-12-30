@@ -957,7 +957,7 @@ def energy(mode, executor, keep=None, clamp=False):
         xyz.reshape(-1, 3)[keep].reshape(-1), dtype=np.float64
     )
     edge_distances = np.ascontiguousarray(distances[keep], dtype=np.float64)
-    counts = np.bincount(edge_sources, minlength=num_nodes).astype(np.int32)
+    counts = np.bincount(i_list[keep], minlength=num_nodes).astype(np.int32)
     if clamp:
         edge_distances = np.minimum(edge_distances, cutoff)
     route_evaluator = evaluator
@@ -996,7 +996,7 @@ def fallback_evaluate(keep, measure_inactive=False):
     edge_distances = np.ascontiguousarray(
         np.minimum(distances[keep], cutoff), dtype=np.float64
     )
-    counts = np.bincount(edge_sources, minlength=num_nodes).astype(np.int32)
+    counts = np.bincount(edge_receivers, minlength=num_nodes).astype(np.int32)
     fallback.compute_node_energies_forces(
         num_nodes, node_types, counts, edge_sources, edge_neigh_types,
         edge_xyz, edge_distances,
@@ -1208,7 +1208,7 @@ atoms.calc = calculator
 atoms.get_potential_energy()
 evaluator = calculator.evaluator
 cutoff = float(calculator.cutoff)
-num_nodes, node_types, num_neigh, sources, neigh_types, xyz, distances, _ = (
+num_nodes, node_types, num_neigh, sources, neigh_types, xyz, distances, i_list = (
     calculator._mace_inputs(atoms)
 )
 sources = np.ascontiguousarray(np.asarray(sources, dtype=np.int32))
@@ -1226,7 +1226,7 @@ def energy(mode, executor, keep=None):
         xyz.reshape(-1, 3)[keep].reshape(-1), dtype=np.float64
     )
     edge_distances = np.ascontiguousarray(distances[keep], dtype=np.float64)
-    counts = np.bincount(edge_sources, minlength=num_nodes).astype(np.int32)
+    counts = np.bincount(i_list[keep], minlength=num_nodes).astype(np.int32)
     # The prepared schedule clamps every candidate at or beyond the cutoff to
     # exactly the cutoff - the inactive-edge geometry the device owners gate.
     edge_distances = np.minimum(edge_distances, cutoff)

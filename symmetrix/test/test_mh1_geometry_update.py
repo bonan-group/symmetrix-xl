@@ -5,13 +5,13 @@ from __future__ import annotations
 import numpy as np
 import pytest
 from ase import Atoms
-from symmetrix import symmetrix as native
 from symmetrix.pipeline import NeighborGraphStaleError, Pipeline
+from symmetrix.pipeline_artifacts import _loaded_pipeline_target
 from test_pipeline import _atoms
 
 
 def _pipeline(path, cache_root, **kwargs):
-    target = "sm_120" if native._kokkos_default_execution_space() == "Cuda" else "host"
+    target = _loaded_pipeline_target()
     return Pipeline(
         path, target=target, precision="float32", cache_root=cache_root, **kwargs
     )

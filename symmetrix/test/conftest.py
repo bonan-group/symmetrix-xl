@@ -229,6 +229,13 @@ def pytest_sessionstart(session):
         )
 
 
+@pytest.fixture
+def unpacked_r1(monkeypatch):
+    """Compare the same R1 coefficients across staged and whole-module paths."""
+    if _native_capabilities().get("backend") == "hip":
+        monkeypatch.setenv("SYMMETRIX_R1_PACKED_BP8", "0")
+
+
 @pytest.fixture(scope="session")
 def accelerator_capabilities():
     """Normalized host/CUDA/HIP capability record for test selection."""
@@ -237,6 +244,21 @@ def accelerator_capabilities():
     if not symmetrix._kokkos_is_initialized():
         symmetrix._init_kokkos()
     return _native_capabilities()
+
+
+@pytest.fixture(scope="session")
+def hip_compile_target(request):
+    """Use the loaded HIP target, retaining a standalone compiler-only fixture."""
+    if _native_capabilities().get("backend") == "hip":
+        return request.getfixturevalue("accelerator_capabilities")
+    return {
+        "architecture": "gfx1151",
+        "raw_agent_target": "gfx1151",
+        "target_features": "",
+        "compiler_offload_target": "gfx1151",
+        "native_subgroup_width": 32,
+        "compute_unit_count": 40,
+    }
 
 
 def pytest_collection_modifyitems(config, items):

@@ -133,8 +133,8 @@
           "interaction_count": 1,
           "recursion_step_count": 2,
           "structure_fingerprint": "sha256:2da94de6be439cefd494bd7775ed9e83dc914c46f37b045b75296028b07321df",
-          "semantic_fingerprint": "sha256:3085d0e56f9c3df3da750bc0a0379a800dd443d20b828a44821f72dbf6418cd4",
-          "generation_fingerprint": "sha256:6016529895b1abbacf51bfbcc493dc66d1b082637ff599a241dd130404b8e652"
+          "semantic_fingerprint": "sha256:99af2ea707f8802cae6153bbffa1c57aa2055909d3f9b4de3360fc39097ad754",
+          "generation_fingerprint": "sha256:f28451973a8b48a1611c0e8f8dd9e9d7b56663cf8df25c4f4db00abdcec8eb15"
         },
         "mh1_uvu": {
           "status": "embedded",
@@ -288,8 +288,8 @@
           "interaction_count": 2,
           "recursion_step_count": 2,
           "structure_fingerprint": "sha256:3d702edc5be9b0c37c1b5b7dc04d2c822a1138bc14fad990d0ec70c742968c48",
-          "semantic_fingerprint": "sha256:da0dc9ef90129f5cea32ad5d26fc6e2d8376cc768a840d97b152e27090a3315e",
-          "generation_fingerprint": "sha256:33ba71ea360316d03d107ce3d0c6dfa95977c62f40fd6a56521b8528e3038176"
+          "semantic_fingerprint": "sha256:46b4acc3dc44d59c5914c4a3146cafe7822ee874ba054fa51028b504526a6f4c",
+          "generation_fingerprint": "sha256:48c9baae655c9eb9ef4cc01ec769642b5276c5c677d75dea858c60e1c27ec11b"
         },
         "mh1_uvu": {
           "status": "embedded",
@@ -457,8 +457,8 @@
           "interaction_count": 3,
           "recursion_step_count": 2,
           "structure_fingerprint": "sha256:82e935125d13eaf402366bc2d8dd2250167ffa8bfedebfaae35d3ac41f17f29a",
-          "semantic_fingerprint": "sha256:e9f2e3f748a2d88d4604fac2cba8a8af55756b37c111a8a39292c3e3b0f4d6aa",
-          "generation_fingerprint": "sha256:dc6d8d761abd4152d3de03a3fd5167110bf7752d9437024a28ce36719c1e4936"
+          "semantic_fingerprint": "sha256:318a6b231ffefe0a445654004561a89c5dfcc3a4161acbac35ff04c545476ec4",
+          "generation_fingerprint": "sha256:38301055a0183a726e9eac39940dd0417e087ade2baaf88ccbb1f90e905f674d"
         },
         "mh1_uvu": {
           "status": "embedded",

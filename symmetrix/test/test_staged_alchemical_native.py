@@ -881,6 +881,7 @@ def test_staged_stress_with_weights_matches_finite_difference(
     )
 
 
+@pytest.mark.usefixtures("unpacked_r1")
 def test_staged_weighted_observables_match_whole_module(
     staged_model_path, tmp_path, staged_calculators
 ):

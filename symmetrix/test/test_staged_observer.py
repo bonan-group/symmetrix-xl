@@ -227,6 +227,7 @@ _PARITY_FIELDS = {
 }
 
 
+@pytest.mark.usefixtures("unpacked_r1")
 def test_staged_observer_matches_whole_module(two_layer_path):
     """One multiset the two observers publish in two element orders.
 
@@ -365,6 +366,7 @@ def test_observer_capacity_profile_matches_the_default_evaluation(two_layer_path
     ],
     ids=["direct-speed", "factorized-speed"],
 )
+@pytest.mark.usefixtures("unpacked_r1")
 def test_staged_observer_matches_whole_module_in_documented_order(
     two_layer_path, mode, options
 ):

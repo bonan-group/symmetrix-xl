@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 from contextlib import contextmanager
+from unittest.mock import patch
 
 import numpy as np
 import pytest
@@ -149,6 +150,14 @@ def _coordinates(evaluator, atoms):
     )
 
 
+def _evaluate_cursor_reference(calculator, atoms):
+    # Cursor inputs are host Cartesian vectors and radii. Use that same
+    # geometry for the retained full evaluation so fractional reconstruction
+    # and device rounding cannot change inputs to bitwise checkpoint checks.
+    with patch.object(calculator, "_can_use_native_geometry", return_value=False):
+        calculator.calculate(atoms, properties=["energy", "forces", "stress"])
+
+
 def _prepare_graph(evaluator, atoms):
     graph = build_host_neighbor_graph(atoms, evaluator.r_cut)
     species = {int(z): index for index, z in enumerate(evaluator.atomic_numbers)}
@@ -277,7 +286,7 @@ def two_layer_pair(tmp_path_factory):
     pair[1].evaluator._set_mh0_state_policy("full-retention-v1")
     atoms = _water_atoms()
     try:
-        pair[0].get_potential_energy(atoms)
+        _evaluate_cursor_reference(pair[0], atoms)
         _prepare_graph(pair[1].evaluator, atoms)
         yield pair, atoms, model_path
     finally:
@@ -296,7 +305,7 @@ def single_layer_pair(tmp_path_factory):
     pair[1].evaluator._set_mh0_state_policy("full-retention-v1")
     atoms = _water_atoms()
     try:
-        pair[0].get_potential_energy(atoms)
+        _evaluate_cursor_reference(pair[0], atoms)
         _prepare_graph(pair[1].evaluator, atoms)
         yield pair, atoms
     finally:
@@ -416,7 +425,7 @@ def shape_capture_pairs(tmp_path_factory):
         for calculator in pair:
             calculator.evaluator._set_mh0_state_policy("full-retention-v1")
         atoms = _water_atoms()
-        pair[0].get_potential_energy(atoms)
+        _evaluate_cursor_reference(pair[0], atoms)
         _prepare_graph(pair[1].evaluator, atoms)
         built[case_id] = (pair, atoms)
     yield built
@@ -612,7 +621,7 @@ def test_evaluator_keeps_its_own_topology_when_another_shape_is_admitted(
         calculator.evaluator._set_mh0_state_policy("full-retention-v1")
     atoms = _water_atoms()
     try:
-        pair[0].get_potential_energy(atoms)
+        _evaluate_cursor_reference(pair[0], atoms)
         _prepare_graph(pair[1].evaluator, atoms)
         reference = _retained(_cursor(pair[0].evaluator, atoms))
         _stepped_cursor(pair[1].evaluator, atoms).run_all()

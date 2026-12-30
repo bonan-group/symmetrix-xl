@@ -42,7 +42,7 @@ inline constexpr int mh1_batched_gemm_columns = 32;
 inline constexpr int mh1_batched_gemm_threads =
     mh1_batched_gemm_rows * mh1_batched_gemm_columns / 16;
 
-// Sub-threshold dispatch constants, in tiles per device multiprocessor.
+// gfx1151 dispatch constants, in tiles per device multiprocessor.
 // gfx1151 sweep (2026-12-02, MH-1 ladder STO40-5000 and C64-1728, 72
 // records): the batched kernel arm is fastest at every point, including
 // per-call tile counts up to 25,034 (STO-5000's largest wave), so the
@@ -253,8 +253,8 @@ inline std::optional<long long> mh1_batched_gemm_threshold_override(
     return value;
 }
 
-// The default threshold: upstream's n64-aware tile-count rule scaled by
-// the device's multiprocessor count.
+// The gfx1151 threshold scales with the device's multiprocessor count.
+// Other HIP targets pass zero to select rocBLAS for every nonempty wave.
 inline long long mh1_batched_gemm_default_threshold(
     const std::span<const Mh1CublasDescriptor> descriptors,
     const long long multiprocessor_count)

@@ -227,20 +227,22 @@ def boundary_artifacts(oracle_state, tmp_path_factory):
     _, data = _make_generalized_mh1(QUALIFIED_SHAPE)
     root = tmp_path_factory.mktemp("mh1-boundary-cache")
     root.chmod(0o700)
-    previous = os.environ.get("SYMMETRIX_JIT_HOST_FP_MODE")
-    os.environ["SYMMETRIX_JIT_HOST_FP_MODE"] = "fast"
-    try:
+    from symmetrix import jit
+
+    with pytest.MonkeyPatch.context() as env:
+        env.setenv("SYMMETRIX_JIT_HOST_FP_MODE", "fast")
+        # The oracle stores each spline value before summing it. GCC 12 on
+        # Hygon can fold the polynomial into the receiver sum under fast math.
+        # Keep that rounding boundary in these two host reference artifacts.
+        if jit._hygon_native_flags() and "SYMMETRIX_JIT_HOST_FLAGS" not in os.environ:
+            flags = jit.resolve_host_jit_policy(jit._compiler_argv(None)).flags
+            env.setenv("SYMMETRIX_JIT_HOST_FLAGS", " ".join((*flags, "-fno-inline")))
         records = {
             f"r{layer}_forward": prepare_mh1_pipeline_stage_artifact(
                 data, f"r{layer}_forward", target="host", cache_root=str(root)
             )
             for layer in (0, 1)
         }
-    finally:
-        if previous is None:
-            os.environ.pop("SYMMETRIX_JIT_HOST_FP_MODE", None)
-        else:
-            os.environ["SYMMETRIX_JIT_HOST_FP_MODE"] = previous
     layouts = {
         layer: interaction_layouts(_radial_render_payload(data, layer)["interaction"])
         for layer in (0, 1)

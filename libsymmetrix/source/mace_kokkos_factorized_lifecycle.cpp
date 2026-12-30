@@ -2825,6 +2825,10 @@ void MACEKokkos<Precision>::reserve_prepared_geometry_state_capacity(
     const std::size_t num_edges,
     const bool shift_geometry)
 {
+    // Rebinding reference geometry can preserve both the neighbor graph
+    // token and the edge count (for example, after a cell deformation).
+    // The HIP wave64 edge producer must recast the new coordinates.
+    foundation_pipeline_reference_xyz_f32_generation = 0;
     const std::size_t node_capacity = std::max(
         num_nodes,
         static_cast<std::size_t>(std::max(0, execution_planned_feature_nodes)));
@@ -3034,6 +3038,8 @@ void MACEKokkos<Precision>::update_factorized_reference_geometry(
         throw std::invalid_argument(
             "Reference geometry update contains a non-finite value.");
 
+    // This in-place update bypasses reserve_prepared_geometry_state_capacity.
+    foundation_pipeline_reference_xyz_f32_generation = 0;
     const auto positions_host = Kokkos::View<
         const double*,Kokkos::HostSpace,Kokkos::MemoryUnmanaged>(
             reference_positions.data(), reference_positions.size());

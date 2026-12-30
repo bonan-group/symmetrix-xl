@@ -305,5 +305,91 @@ Relevant environment variables for DCU execution:
 | `SYMMETRIX_BACKEND` | `dtk26-gfx906`, `dtk26-gfx928`, `dtk26-gfx936`, `cpu` | Force an explicit backend before Python startup. |
 | `SYMMETRIX_DTK_VERSION` | `26` or `26.04` | Override host DTK major-version detection when metadata files are absent. |
 | `SYMMETRIX_JIT_CACHE` | mode-`0700` directory path | Override the per-user hipRTC stage artifact cache directory. |
-| `SYMMETRIX_R1_PACKED_BP8` | `auto` (default), `0`, `1` | Control 8-byte bit-packed `r1_coefficients`. `auto` enables `bp8` when `r1_paths * channels * 16` exceeds the target L1 data cache size (`16 KB` on `gfx928`, `32 KB` on `gfx936`). |
+| `SYMMETRIX_R1_PACKED_BP8` | `auto` (default), `0`, `1` | Control 8-byte bit-packed `r1_coefficients`. `auto` enables `bp8` when `r1_paths * channels * 16` exceeds the target L1 data cache size (`16 KB` on `gfx906` and `gfx928`, `32 KB` on `gfx936`). |
 | `SYMMETRIX_HIPRTC_RELAX_SPILLS` | `1` (default), `0` | Automatically relax `__launch_bounds__(T, B)` to `__launch_bounds__(T)` when a hipRTC-compiled kernel exhibits VGPR or private-segment spilling and relaxing reduces spills. |
+
+## Validate against uncompressed R1 coefficients
+
+Keep `SYMMETRIX_R1_PACKED_BP8=auto` for throughput-oriented MD. For
+precision-sensitive finite differences, including phonon force constants,
+set `SYMMETRIX_R1_PACKED_BP8=0` before preparing the staged bundle. This
+keeps the spline coefficients in full FP32. To compare against the
+whole-module evaluator, start a fresh process with these settings.
+
+```bash
+export SYMMETRIX_R1_PACKED_BP8=0
+export ROCBLAS_DEFAULT_ATOMICS_MODE=0
+python -m pytest -n 0 symmetrix/test/test_foundation_pipeline_width_matrix.py \
+  symmetrix/test/test_staged_observer.py
+```
+
+The second setting disables atomic reductions in rocBLAS for repeatability checks.
+The width matrix also runs a separate HIP check that explicitly enables BP8.
+Its force error limit is `5e-4 eV/Å + 2e-4 * max(abs(F_reference))` per
+structure. This accounts for cancellation in small components. The unpacked
+check applies the same relative tolerance to each component individually.
+Both checks use the original pointwise tolerances for energy and stress.
+Unset both variables before benchmarking the default configuration.
+
+### BP8 throughput and force accuracy on Z200
+
+On a single Z200 (`gfx906`, DTK 26.04), the staged ASE calculator evaluated
+40,000 SrTiO₃ atoms with MACE-OMAT-0 medium in FP32. The table reports the
+median of 20 energy, force and stress evaluations after five warmups at fixed
+coordinates. Both runs disabled rocBLAS atomic reductions to isolate packing.
+
+For this model, one element-pair and spline-interval block has 10 paths and
+128 channels. Unpacked coefficients take 20,480 bytes, more than the Z200's
+16 KiB L1 data cache per compute unit. BP8 reduces the block to 10,432 bytes
+including scales and alignment. With packing enabled, measured throughput
+rose by 26% for the crystal and 29% for the rattled structure.
+
+BP8 rounds the four FP32 coefficients of each cubic spline to signed integers
+of 21, 21, 13 and 9 bits, respectively. Each group of channels shares a scale
+for each coefficient. These rounding differences can exceed tight tolerances
+when comparing forces or derivatives.
+
+| Structure | Packed R1 (µs/atom) | Full FP32 R1 (µs/atom) | Absolute energy change (µeV/atom) | RMS force change (eV/Å) | Max force change (eV/Å) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Crystal | 3.30 | 4.16 | 0.846 | 3.28 × 10⁻⁷ | 1.89 × 10⁻⁶ |
+| Rattled | 3.37 | 4.35 | 0.023 | 7.28 × 10⁻⁶ | 4.09 × 10⁻⁵ |
+
+Force differences are computed over all 120,000 Cartesian components.
+These measurements compare packed and unpacked FP32 on the same device.
+They only describe the two structures tested.
+
+A separate stress test used all 25 synthetic two-layer models from
+`test_foundation_pipeline_width_matrix.py`. With rocBLAS atomics disabled,
+17 of 25 packed runs and all 25 unpacked runs met the whole-module force
+tolerance (`rtol=2e-4`, `atol=5e-4`). The largest component change between
+packed and unpacked FP32 was 0.0979 eV/Å for the 256/128 model, where the
+largest reference force component was 3,533 eV/Å. Check the effect on
+representative structures before relying on a particular accuracy threshold.
+
+### BP8 and phonon accuracy on Z200
+
+For MACE-OMAT-0 medium on Z200 (`gfx906`, DTK 26.04), `auto` selects BP8.
+We tested five cubic crystals from the Matbench Discovery PhononDB benchmark
+at 300 K using 0.03 Å displacements and a 19 × 19 × 19 q-point mesh.
+Each method relaxed its own cell. The table gives lattice thermal conductivity
+in W/(m·K). The last column compares BP8 with unpacked Z200 FP32.
+
+| Crystal | PhononDB PBE | PyTorch MACE FP64 | Z200 FP32 | Z200 BP8 | BP8 change |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| PbTe | 0.98410 | 0.94336 | 0.94339 | 0.94433 | +0.099% |
+| MgO | 47.93114 | 51.73362 | 51.73179 | 51.69929 | −0.063% |
+| NaCl | 7.21352 | 6.73473 | 6.73934 | 6.74557 | +0.092% |
+| SiC | 367.87294 | 392.55548 | 392.38248 | 392.06733 | −0.080% |
+| GaAs | 32.14481 | 33.49504 | 33.46492 | 33.46082 | −0.012% |
+
+Mean κ-SRME, the mode-resolved error against the PBE reference, was
+0.15773 for PyTorch MACE FP64, 0.15710 for unpacked Z200 FP32 and 0.15697
+for BP8. None of the five crystals developed imaginary modes under the
+benchmark check.
+
+To isolate packing from relaxation, we also evaluated the same 892 displaced
+supercells on one Z200. BP8 changed individual force components by up to
+2.51 × 10⁻⁵ eV/Å, compared with 1.09 × 10⁻⁶ eV/Å between two unpacked runs.
+The largest phonon frequency shift was 0.90 GHz and the largest conductivity
+change was 0.117% (NaCl). These five crystals do not establish an error
+bound for other materials, models or smaller displacements.

@@ -504,6 +504,8 @@ def test_single_layer_refusals_happen_before_native_resolution_or_output(
 
 def test_standalone_single_layer_refusal_precedes_output_and_cache_roots(tmp_path):
     import json
+    from pathlib import Path
+    from symmetrix import foundation_pipeline_artifact
 
     from test_cpp_stage_prepare import _stage_prepare_executable
 
@@ -522,6 +524,12 @@ def test_standalone_single_layer_refusal_precedes_output_and_cache_roots(tmp_pat
         [
             str(executable),
             str(model_path),
+            "--abi-header",
+            str(
+                Path(foundation_pipeline_artifact.__file__).with_name(
+                    "foundation_pipeline_abi.h"
+                )
+            ),
             "--pipeline",
             "mh0",
             "--target",

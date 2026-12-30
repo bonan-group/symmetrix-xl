@@ -597,13 +597,19 @@ def host_neighbor_list(atoms, cutoff, request="ijS"):
     if not _fast_path_admits(atoms):
         return _ase_neighbor_list(request, atoms, float(cutoff))
     try:
-        return neighbor_list(request, atoms, float(cutoff))
+        result = neighbor_list(request, atoms, float(cutoff))
     except np.linalg.LinAlgError:
         logging.warning(
             "Symmetrix falling back to ase.neighborlist.neighbor_list: the "
             "matscipy fast path rejected a singular cell"
         )
         return _ase_neighbor_list(request, atoms, float(cutoff))
+    if "S" in request and not np.all(atoms.pbc):
+        # matscipy can return bin offsets as image shifts for atoms outside
+        # nonperiodic cell faces. Only periodic axes can translate an edge.
+        shifts = result if request == "S" else result[request.index("S")]
+        shifts[:, ~np.asarray(atoms.pbc, dtype=bool)] = 0
+    return result
 
 
 def build_host_neighbor_graph(atoms, cutoff):

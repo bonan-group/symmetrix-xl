@@ -530,6 +530,19 @@ def test_evaluate_batch_does_not_mutate_inputs(foundation_model_path, pipeline):
         assert SOURCE_KEY not in atoms.info
 
 
+def _assert_batch_forces(actual, expected, *, atol):
+    from symmetrix import _backend_build_info
+
+    # The compressed water fixture reaches 2,000 eV/A. HIP neighbor ordering
+    # can change a few FP32 bits between the joined and single reductions.
+    rtol = (
+        16 * np.finfo(np.float32).eps
+        if _backend_build_info()["backend"] == "hip"
+        else 1e-7
+    )
+    np.testing.assert_allclose(actual, expected, atol=atol, rtol=rtol, equal_nan=False)
+
+
 @pytest.mark.parametrize("pipeline", ["whole-module", "staged"])
 def test_evaluate_batch_leaves_no_state_that_changes_later_single_calculate(
     foundation_model_path, pipeline
@@ -554,7 +567,7 @@ def test_evaluate_batch_leaves_no_state_that_changes_later_single_calculate(
     fresh = _reference_results(fresh_calculator, atoms, properties)
 
     assert after["energy"] == pytest.approx(fresh["energy"], abs=1e-5)
-    np.testing.assert_allclose(after["forces"], fresh["forces"], atol=1e-5)
+    _assert_batch_forces(after["forces"], fresh["forces"], atol=1e-5)
     np.testing.assert_allclose(after["energies"], fresh["energies"], atol=1e-5)
 
 
@@ -656,7 +669,7 @@ def test_staged_joined_rebuilds_topology_after_skin_violation(foundation_model_p
     for result, atoms in zip(second, structures):
         expected = _reference_results(reference_calc, atoms, properties)
         assert result["energy"] == pytest.approx(float(expected["energy"]), abs=1e-4)
-        np.testing.assert_allclose(result["forces"], expected["forces"], atol=1e-4)
+        _assert_batch_forces(result["forces"], expected["forces"], atol=1e-4)
 
 
 def test_staged_joined_tracks_cell_strain_without_rebuilding_graph(
@@ -680,7 +693,7 @@ def test_staged_joined_tracks_cell_strain_without_rebuilding_graph(
     for result, atoms in zip(strained, structures):
         expected = _reference_results(reference_calc, atoms, properties)
         assert result["energy"] == pytest.approx(float(expected["energy"]), abs=1e-4)
-        np.testing.assert_allclose(result["forces"], expected["forces"], atol=1e-4)
+        _assert_batch_forces(result["forces"], expected["forces"], atol=1e-4)
         np.testing.assert_allclose(result["stress"], expected["stress"], atol=1e-5)
 
 
@@ -901,8 +914,13 @@ def test_relax_batch_matches_independent_ase(
     from ase.filters import FrechetCellFilter
     from ase.optimize import FIRE, LBFGS
 
+    from symmetrix import _backend_build_info
+
+    # The independent ASE comparison needs FP64 throughout the trajectory.
+    # HIP serves FP64 MH0 through the whole module.
+    pipeline = "whole-module" if _backend_build_info()["backend"] == "hip" else "staged"
     calc = Symmetrix(
-        str(foundation_model_path), dtype="float64", execution_pipeline="staged"
+        str(foundation_model_path), dtype="float64", execution_pipeline=pipeline
     )
     frames = _water_structures(3, seed=52)
     initial = [a.copy() for a in frames]

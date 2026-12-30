@@ -115,7 +115,9 @@ def _resolve_polar_model(variant: str, tmp_path_factory) -> Path:
     if configured:
         path = Path(configured)
         if path.is_file():
-            return path
+            from model_downloads import polar_model_export
+
+            return polar_model_export(path, tmp_path_factory)
         pytest.skip(f"{env_key}={configured!r} does not exist")
     root = tmp_path_factory.mktemp(f"polar-tile-v4-{variant}")
     path = root / f"polar_{variant}.json"
@@ -193,6 +195,16 @@ def _parity_tolerances(dtype: str) -> dict[str, float]:
     if dtype == "float64":
         return {"energy": 1e-10, "forces": 1e-10, "stress": 1e-10, "dipole": 1e-10}
     return {"energy": 5e-4, "forces": 5e-4, "stress": 5e-4, "dipole": 5e-4}
+
+
+def _polar_backbone_tolerance(variant, dtype, key, tile_tol):
+    # The released checkpoints exercise distinct whole-module and staged
+    # backbone reductions. On CPU the largest scaled S/M differences are
+    # 9.9e-9 (force), 4.4e-10 (stress), and 4.9e-8 (dipole). Keep the
+    # tighter same-backbone check for every tile and for the compact models.
+    if dtype == "float64" and os.environ.get(f"SYMMETRIX_POLAR_MODEL_{variant}"):
+        return {"forces": 2e-8, "stress": 1e-9, "dipole": 1e-7}.get(key, tile_tol)
+    return tile_tol
 
 
 def _assert_close(actual, expected, *, tol: float, label: str) -> None:
@@ -714,7 +726,9 @@ def test_polar_tile_v4_selective_property_combinations(tmp_path_factory):
 
 
 @pytest.mark.parametrize("dtype", ["float64", "float32"])
-def test_polar_pme_parity_untiled_and_tile_v4_across_depths(polar_model, dtype):
+def test_polar_pme_parity_untiled_and_tile_v4_across_depths(
+    polar_model, dtype, tmp_path
+):
     """Polar S/M/L PME matches direct_reciprocal and tile-v4 matches untiled PME."""
     native = symmetrix.load_backend()
     if not native._kokkos_is_initialized():
@@ -733,8 +747,19 @@ def test_polar_pme_parity_untiled_and_tile_v4_across_depths(polar_model, dtype):
         electric_field=[0.06, -0.02, 0.03],
     )
 
+    # A 64^3 mesh resolves modes beyond the released model's default
+    # direct cutoff. Converge the reference without changing the PME model:
+    # doubling the cutoff reduces the S force discrepancy from 2e-4 to 4e-11.
+    reference = json.loads(model_path.read_text())
+    cutoff = 2 * reference["polar"]["kspace_cutoff"]
+    reference["polar"]["kspace_cutoff"] = cutoff
+    reference["execution_contracts"]["POLAR_BACKBONE"]["field"]["kspace_cutoff"] = (
+        cutoff
+    )
+    direct_path = tmp_path / "direct.json"
+    direct_path.write_text(json.dumps(reference, separators=(",", ":")))
     direct = symmetrix.Symmetrix(
-        str(model_path), polar_electrostatics="direct_reciprocal", **common
+        str(direct_path), polar_electrostatics="direct_reciprocal", **common
     )
     direct.calculate(atoms, properties=props)
 
@@ -986,7 +1011,7 @@ def test_polar_tile_v4_chunked_delta_and_pme_memory_reduction(
         _assert_close(
             untiled.results[key],
             whole.results[key],
-            tol=tols[key],
+            tol=_polar_backbone_tolerance(variant, dtype, key, tols[key]),
             label=f"polar-{variant} {dtype} untiled staged vs whole-module PME {key}",
         )
         _assert_close(
@@ -1079,7 +1104,7 @@ def test_polar_untiled_chunks_delta_chain_past_2048_cap(tmp_path_factory, dtype)
         _assert_close(
             untiled.results[key],
             whole.results[key],
-            tol=large_n_tol,
+            tol=_polar_backbone_tolerance("S", dtype, key, large_n_tol),
             label=f"polar-S N=2268 {dtype} untiled vs whole {key}",
         )
         _assert_close(

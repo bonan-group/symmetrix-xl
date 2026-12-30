@@ -39,7 +39,7 @@ except ImportError as exc:  # pragma: no cover - depends on mace-torch
 
 pytestmark = pytest.mark.skipif(
     torch is None,
-    reason=("torch/mace-torch/e3nn are unavailable: " f"{_TORCH_IMPORT_ERROR}"),
+    reason=(f"torch/mace-torch/e3nn are unavailable: {_TORCH_IMPORT_ERROR}"),
 )
 
 # Matrix tolerances and policies, reused verbatim.
@@ -258,6 +258,7 @@ def test_extracted_staged_reverse_checkpoints(
         TWO_LAYER_REVERSE_CHECKPOINTS,
         _assert_compare,
         _cursor,
+        _evaluate_cursor_reference,
         _final_retained,
         _prepare_graph,
         _stepped_cursor,
@@ -275,7 +276,7 @@ def test_extracted_staged_reverse_checkpoints(
         stepped = _calculator(model_path)
         for calculator in (full, stepped):
             calculator.evaluator._set_mh0_state_policy(policy)
-        full.get_potential_energy(atoms)
+        _evaluate_cursor_reference(full, atoms)
         _prepare_graph(stepped.evaluator, atoms)
         full.get_forces(atoms)
         full.get_stress(atoms)
