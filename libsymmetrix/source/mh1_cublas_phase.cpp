@@ -230,11 +230,10 @@ struct Mh1CublasPhaseExecutor::Impl {
     rocblas_handle hip_handle = nullptr;
     hipStream_t hip_stream = nullptr;
     int hip_device = -1;
-    // The upstream sub-threshold dispatch policy, frozen per executor:
-    // the environment override is read once at construction, the default
-    // formula scales with the first bound device's multiprocessor count.
+    // The override is frozen at construction. Only gfx1151 uses the
+    // measured batched-kernel crossover by default.
     std::optional<long long> threshold_override;
-    long long multiprocessor_count = -1;
+    int batched_kernel_cu_count = 0;
     int threshold_device = -1;
     Mh1BatchedGemmDispatch last_dispatch {};
 #endif
@@ -296,28 +295,25 @@ struct Mh1CublasPhaseExecutor::Impl {
         hip_stream = requested_stream;
     }
 
-    // The effective threshold of one call: the frozen environment override,
-    // or the upstream default formula on the multiprocessor count of the
-    // first device that needed it (cached per device; the stream/device
-    // change refusal above keeps the cache single-valued).
     long long effective_threshold(
         const std::span<const Mh1CublasDescriptor> descriptors,
         const int requested_device, const std::string_view phase)
     {
         if (threshold_override.has_value())
             return *threshold_override;
-        if (threshold_device != requested_device
-            || multiprocessor_count < 0) {
-            int count = 0;
+        if (threshold_device != requested_device) {
+            hipDeviceProp_t properties{};
             DeviceBackendTraits<Kokkos::HIP>::check_status(
-                static_cast<std::int32_t>(hipDeviceGetAttribute(&count,
-                    hipDeviceAttributeMultiprocessorCount, requested_device)),
-                "Querying the MH1 HIP multiprocessor count");
-            multiprocessor_count = count;
+                static_cast<std::int32_t>(
+                    hipGetDeviceProperties(&properties, requested_device)),
+                "Querying the MH1 HIP device properties");
+            const auto target = normalize_hip_agent_target(properties.gcnArchName);
+            batched_kernel_cu_count = target.base_isa == "gfx1151"
+                ? properties.multiProcessorCount : 0;
             threshold_device = requested_device;
         }
         return mh1_batched_gemm_default_threshold(
-            descriptors, multiprocessor_count);
+            descriptors, batched_kernel_cu_count);
     }
 
     // The upstream sub-threshold dispatch of one executor call: record the
