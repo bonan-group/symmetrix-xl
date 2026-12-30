@@ -790,7 +790,9 @@ print "POLAR_FERMI_RESULT ${{result_e}} ${{result_fx1}} ${{result_fy1}} ${{resul
 
 
 def _kokkos_launch_args():
-    device = os.environ.get("SYMMETRIX_BACKEND", "").startswith(("cuda", "hip", "rocm"))
+    device = os.environ.get("SYMMETRIX_BACKEND", "").startswith(
+        ("cuda", "hip", "rocm", "dtk")
+    )
     return ["-k", "on", "g" if device else "t", "1"]
 
 

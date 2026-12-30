@@ -124,11 +124,13 @@ def _lmp_executable() -> str | None:
 
 
 def _is_hip_backend() -> bool:
-    return os.environ.get("SYMMETRIX_BACKEND", "").startswith(("hip", "rocm"))
+    return os.environ.get("SYMMETRIX_BACKEND", "").startswith(("hip", "rocm", "dtk"))
 
 
 def _is_device_backend() -> bool:
-    return os.environ.get("SYMMETRIX_BACKEND", "").startswith(("cuda", "hip", "rocm"))
+    return os.environ.get("SYMMETRIX_BACKEND", "").startswith(
+        ("cuda", "hip", "rocm", "dtk")
+    )
 
 
 def _private_dir(path: Path) -> Path:
@@ -929,7 +931,7 @@ def test_polar_lammps_staged_variable_depth(tmp_path, size, depth, dtype):
         )
         assert rc == 0, out[-3000:]
         if pipeline == "staged":
-            assert f"{8*depth+1} stages" in out
+            assert f"{8 * depth + 1} stages" in out
             assert "backbone fallbacks 0" in out
         dipole = next(
             line for line in out.splitlines() if line.startswith("MACE Polar dipole ")

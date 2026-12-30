@@ -1394,6 +1394,7 @@ def test_staged_alchemical_weight_update_preserves_the_graph(
         _release(mixed.calc, fresh.calc)
 
 
+@pytest.mark.usefixtures("unpacked_r1")
 def test_staged_alchemical_weights_follow_active_edges_under_a_skin(
     alchemical_staged_model_path,
 ):
@@ -2326,7 +2327,7 @@ def test_alchemical_family_refusal_precedes_native_loading(tmp_path, mode, famil
 @pytest.mark.parametrize(
     "model,match",
     [
-        ({"model_type": "MACE_Nonlinear"}, "MACE_Nonlinear"),
+        ({"model_type": "MACE_Nonlinear", "interactions": [{}, {}]}, "MACE_Nonlinear"),
         ({"num_interactions": 1, "single_layer_readout": True}, "single_layer"),
         ({"num_interactions": 2, "has_field_coupling": True}, "AlchemicalGraph"),
         ({"num_interactions": 2}, "AlchemicalGraph"),

@@ -1062,6 +1062,42 @@ def test_host_jit_rejected_native_target_selects_x86_64_v3(jit, monkeypatch):
     assert any("x86-64-v3" in item for item in policy.diagnostics)
 
 
+@pytest.mark.parametrize("target", ["automatic", "native"])
+def test_hygon_c86_native_probe_retries_with_verified_zen_tuning(
+    jit, monkeypatch, target
+):
+    identity = _x86_64_v3_identity(jit)
+    identity["cpuinfo"].update({"vendor_id": "HygonGenuine", "cpu family": "24"})
+    monkeypatch.setattr(jit, "detect_cpu_identity", lambda: identity)
+    monkeypatch.delenv(jit.HOST_FLAGS_ENVIRONMENT_VARIABLE, raising=False)
+    monkeypatch.setenv(jit.HOST_FP_MODE_ENVIRONMENT_VARIABLE, "ieee")
+    probes = []
+
+    def probe(command, flags):
+        probes.append(tuple(flags))
+        return "-march=native" not in flags, "unsupported target"
+
+    monkeypatch.setattr(jit, "_probe_host_compiler_flags", probe)
+    policy = jit.resolve_host_jit_policy(("c++",), target=target)
+    assert policy.selected == "native"
+    assert policy.flags == (
+        "-fno-fast-math",
+        "-ffp-contract=off",
+        "-march=x86-64-v3",
+        "-mtune=znver1",
+    )
+    assert policy.effective_target.startswith("host-isa-x86-64-v3-flags-sha256-")
+    assert (
+        jit.active_host_target_for(policy.effective_target) == policy.effective_target
+    )
+    assert probes == [(*policy.flags[:2], "-march=native"), policy.flags]
+    probes.clear()
+    identity["cpuinfo"]["flags"] = []
+    with pytest.raises(jit.JitError):
+        jit.resolve_host_jit_policy(("c++",), target=target)
+    assert probes == [(*policy.flags[:2], "-march=native")]
+
+
 def test_host_jit_portable_policy_requires_x86_64_v3(jit, monkeypatch):
     probes = []
     monkeypatch.setattr(jit, "detect_cpu_identity", lambda: _x86_64_v3_identity(jit))

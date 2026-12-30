@@ -343,7 +343,7 @@ read_data       {data_path}
 mass            1 1.008
 mass            2 15.999
 mass            3 39.95
-pair_style      hybrid/overlay/kk symmetrix/mace/kk mpi_message_passing streamed_edges direct profile speed jit_host_artifact {artifact} zero 6.0
+pair_style      hybrid/overlay/kk symmetrix/mace/kk mpi_message_passing streamed_edges direct profile speed {artifact} zero 6.0
 pair_coeff      * * symmetrix/mace/kk {model} H O H
 pair_coeff      * * zero 6.0
 pair_coeff      * 3 none

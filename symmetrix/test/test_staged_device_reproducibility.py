@@ -191,21 +191,11 @@ def test_staged_r0_reverse_deterministic_directed_forces_are_bitwise_across_walk
     variant selected reproduce the checkpoint's directed_forces bitwise."""
 
     monkeypatch.delenv("SYMMETRIX_NEIGHBOR_BACKEND", raising=False)
-    # Select the variant through the existing per-stage variant argument:
-    # patch the concrete variant table the staged route resolves its
-    # bundle from, the same seam the conftest's deterministic reverse pin
-    # uses for r1_reverse.
-    import symmetrix.foundation_pipeline_stages as stage_tables
-
-    monkeypatch.setattr(
-        stage_tables,
-        "DEFAULT_STAGE_VARIANTS",
-        {**DEFAULT_STAGE_VARIANTS, "r0_reverse": "deterministic"},
-    )
-    monkeypatch.setattr(
-        stage_tables,
-        "HOST_STAGE_VARIANTS",
-        {**HOST_STAGE_VARIANTS, "r0_reverse": "deterministic"},
+    # R0 consumes the H1 adjoint and directed forces produced by R1.
+    # Its inputs must be reproducible before testing the R0 reduction.
+    _select_stage_variants(
+        monkeypatch,
+        {"r0_reverse": "deterministic", "r1_reverse": "deterministic"},
     )
     calculator = _calculator(_model_paths["strong"], "strong")
     atoms = _water_atoms()
@@ -214,6 +204,7 @@ def test_staged_r0_reverse_deterministic_directed_forces_are_bitwise_across_walk
         session = calculator._mh0_staged_session
         # The request reached the loaded bundle, not a default one.
         assert calculator.staged_stage_variants["r0_reverse"] == "deterministic"
+        assert calculator.staged_stage_variants["r1_reverse"] == "deterministic"
         assert session.graph_backend == "host"
         assert calculator.neighbor_graph_backend == "host"
         alchemical = AlchemicalGraph(

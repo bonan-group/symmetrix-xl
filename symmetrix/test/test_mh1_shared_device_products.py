@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ctypes
 import math
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -923,18 +924,12 @@ def test_hip_device_module_uses_the_same_split_boundary():
 
 
 @pytest.mark.parametrize("precision", ["float32", "float64"])
-def test_hip_device_module_compiles_with_hipcc(tmp_path, precision):
-    hipcc = shutil.which("hipcc")
+def test_hip_device_module_compiles_with_hipcc(tmp_path, precision, hip_compile_target):
+    hipcc = os.environ.get("SYMMETRIX_JIT_HIPCC") or shutil.which("hipcc")
     if hipcc is None:
         pytest.skip("hipcc is unavailable for the MH-1 split-phase source check")
     contract = _contract()
-    target = {
-        "architecture": "gfx1151",
-        "target_features": ["sramecc-", "xnack-"],
-        "compiler_offload_target": "gfx1151",
-        "native_subgroup_width": 32,
-        "compute_unit_count": 40,
-    }
+    target = hip_compile_target
     source_path = tmp_path / f"mh1_split_phase_{precision}.hip"
     source = mh1_codegen.render_execution_mh1_hip_module_v4(
         contract, target, precision=precision
@@ -954,7 +949,7 @@ def test_hip_device_module_compiles_with_hipcc(tmp_path, precision):
             "-x",
             "hip",
             "-std=c++20",
-            "--offload-arch=gfx1151",
+            f"--offload-arch={target['compiler_offload_target']}",
             "-fsyntax-only",
             str(source_path),
         ],

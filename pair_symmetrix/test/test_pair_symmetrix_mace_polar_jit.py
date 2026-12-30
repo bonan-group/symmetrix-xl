@@ -83,10 +83,18 @@ def _run(
     pressure = " ".join(f"$(c_pv[{index}]:%.17g)" for index in range(1, 7))
     settings = format_lammps_arguments(arguments)
     coefficients = format_lammps_arguments(["*", "*", model, *elements])
+    # HIP device map construction can fault during repeated create_atoms.
+    map_option = (
+        "package kokkos atom/map host"
+        if device
+        and os.environ.get("SYMMETRIX_BACKEND", "").startswith(("dtk", "hip", "rocm"))
+        else ""
+    )
     deck = directory / "in.polar"
     deck.write_text(
         f"""
 units metal
+{map_option}
 atom_style atomic/kk
 atom_modify map yes
 boundary p p p

@@ -604,6 +604,7 @@ def test_staged_distributed_walk_refuses_gradients_enabled_mid_walk(
 
 
 @pytest.mark.parametrize("layer", ["single_layer", "two_layer"])
+@pytest.mark.usefixtures("unpacked_r1")
 def test_staged_gradients_match_whole_module(layer, request):
     path = request.getfixturevalue(f"{layer}_path")
     atoms = _water_atoms()

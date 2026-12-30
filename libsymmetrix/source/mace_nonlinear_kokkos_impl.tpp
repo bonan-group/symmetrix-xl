@@ -3199,7 +3199,13 @@ void MaceBackboneKokkosT<Precision>::launch_mh1_pipeline_stage_for_testing(
         throw std::invalid_argument(
             "MH1 pipeline stage modules require the FP32 evaluator.");
     else {
-#if !defined(KOKKOS_ENABLE_HIP)
+        // Use the same HIP stream as the pipeline walk. Its rocBLAS
+        // phases bind to that stream on the first launch.
+#if defined(KOKKOS_ENABLE_HIP)
+        void* stream=execution_mh1_device_stream(Kokkos::DefaultExecutionSpace());
+#else
+        void* stream=nullptr;
+#endif
         const auto& module=mh1_pipeline_module_for_testing(stage);
         const bool layer_zero=
             stage=="r0_forward"||stage=="h0_forward"
@@ -3230,11 +3236,11 @@ void MaceBackboneKokkosT<Precision>::launch_mh1_pipeline_stage_for_testing(
                 SymmetrixMh1RadialEdgeArgsV1 edge{};
                 from_bytes(source,primary_args,"radial source");
                 from_bytes(edge,secondary_args,"radial edge");
-                module.launch_mh1_stage(source,edge);
+                module.launch_mh1_stage(source,edge,stream);
             } else {
                 SymmetrixMh1RadialForwardArgsV1 args{};
                 from_bytes(args,primary_args,"radial forward");
-                module.launch_mh1_stage(args);
+                module.launch_mh1_stage(args,stream);
             }
             break;
         }
@@ -3242,11 +3248,11 @@ void MaceBackboneKokkosT<Precision>::launch_mh1_pipeline_stage_for_testing(
             if(reverse) {
                 SymmetrixMh1MessageReverseArgsV1 args{};
                 from_bytes(args,primary_args,"message reverse");
-                module.launch_mh1_stage(args);
+                module.launch_mh1_stage(args,stream);
             } else {
                 SymmetrixMh1MessageForwardArgsV1 args{};
                 from_bytes(args,primary_args,"message forward");
-                module.launch_mh1_stage(args);
+                module.launch_mh1_stage(args,stream);
             }
             break;
         }
@@ -3254,11 +3260,11 @@ void MaceBackboneKokkosT<Precision>::launch_mh1_pipeline_stage_for_testing(
             if(reverse) {
                 SymmetrixMh1ConditioningReverseArgsV1 args{};
                 from_bytes(args,primary_args,"conditioning reverse");
-                module.launch_mh1_stage(args);
+                module.launch_mh1_stage(args,stream);
             } else {
                 SymmetrixMh1ConditioningForwardArgsV1 args{};
                 from_bytes(args,primary_args,"conditioning forward");
-                module.launch_mh1_stage(args);
+                module.launch_mh1_stage(args,stream);
             }
             break;
         }
@@ -3266,18 +3272,18 @@ void MaceBackboneKokkosT<Precision>::launch_mh1_pipeline_stage_for_testing(
             if(reverse) {
                 SymmetrixMh1NodeProgramReverseArgsV1 args{};
                 from_bytes(args,primary_args,"node program reverse");
-                module.launch_mh1_stage(args);
+                module.launch_mh1_stage(args,stream);
             } else {
                 SymmetrixMh1NodeProgramForwardArgsV1 args{};
                 from_bytes(args,primary_args,"node program forward");
-                module.launch_mh1_stage(args);
+                module.launch_mh1_stage(args,stream);
             }
             break;
         }
         case SYMMETRIX_MH1_STAGE_KIND_READOUT_V1: {
             SymmetrixMh1ReadoutArgsV1 args{};
             from_bytes(args,primary_args,"readout");
-            module.launch_mh1_stage(args);
+            module.launch_mh1_stage(args,stream);
             break;
         }
         default:
@@ -3285,15 +3291,6 @@ void MaceBackboneKokkosT<Precision>::launch_mh1_pipeline_stage_for_testing(
                 "MH1 stage test launch kind is unsupported: "
                 +std::to_string(kind));
         }
-#else
-        (void)stage;
-        (void)symbol;
-        (void)primary_args;
-        (void)secondary_args;
-        throw std::runtime_error(
-            "MH1 stage test launch requires a host or CUDA operator-module "
-            "build; a HIP build has no MH1 staged arm.");
-#endif
     }
 }
 

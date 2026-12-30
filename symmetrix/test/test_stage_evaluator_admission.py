@@ -56,14 +56,14 @@ def test_bundle_loading_does_not_change_whole_module_default(tmp_path):
 
 
 @pytest.mark.skipif(mace_import_error is not None, reason="mace-torch is required")
-def test_mh1_variable_layer_and_polar_bundle_requests_refuse_by_name(tmp_path):
+def test_one_layer_mh1_rejects_malformed_bundle(tmp_path):
     if not symmetrix._kokkos_is_initialized():
         symmetrix._init_kokkos()
     _, data = _make_generalized_mh1((8, 4, 8, 2, [7, 9]), num_interactions=1)
     path = tmp_path / "variable.json"
     path.write_text(json.dumps(data, separators=(",", ":")))
     evaluator = symmetrix.MACENonlinearKokkos(str(path))
-    with pytest.raises(ValueError, match="two|layer"):
+    with pytest.raises(ValueError, match="mh1 pipeline bundle must be an object"):
         evaluator._load_mh1_pipeline_bundle([], {}, {})
 
 

@@ -100,17 +100,9 @@ def _smt_sibling(cpu):
 
 
 def _first_physical_cpu():
-    """The lowest logical CPU whose sibling set is its own physical core."""
+    """Pick the lowest logical CPU allowed by the job's affinity mask."""
 
-    for cpu in range(os.cpu_count() or 1):
-        path = pathlib.Path(
-            f"/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list"
-        )
-        if not path.exists():
-            return 0
-        if "," in path.read_text().strip() or "-" in path.read_text().strip():
-            return cpu
-    return 0
+    return min(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else 0
 
 
 def _configure_runtime_before_imports():

@@ -1355,38 +1355,40 @@ ORACLE_SHA256 = {
     # receiver-owned radial reverse adds `receiver_offsets` to the inlined ABI
     # header, so every cell moved by that header text only.
     # The tiled radial and node-program packets extend the same inlined header.
+    # The variable-depth V2 packet extends it again. Substituting the pre-V2
+    # header in these renders reproduced all eight previous digests.
     (
         "c0_forward",
         "host",
-    ): "0b599df526fa4e56c3a0c468276c33bb0abf1a11d30fb3d768bdf375f228922e",
+    ): "3144ba64127e8cffa449d71290b2c3e623007174dfe78291ac88ca003924cf2d",
     (
         "c0_reverse",
         "host",
-    ): "f61979ee301c073763c5f78bb5e14f416274ffc78fd49f0c953574b09783dbe8",
+    ): "35385afebf9bd1d0ee40e3c4db1b77e6960f124709cba8e4ce5bd43d3bc8776f",
     (
         "c1_forward",
         "host",
-    ): "176c42f268a5d1c3f31b7ebee4d835982d58dee700e46406c8ad25aee04af428",
+    ): "cb04ed72fadea9d8a5036fee69e217d99130979702aeeaf33f087805d3208855",
     (
         "c1_reverse",
         "host",
-    ): "20e31698f32c8c67dde9741a4b886ee21c141e95607490ad8259e4abf92a6e08",
+    ): "95b90c69d5ab188399212835635698f86345c582876678c7f9a2d245691e354f",
     (
         "c0_forward",
         "sm_120",
-    ): "8c57fdc43b704844308d684f1c8a088d92d4d4aaf44657491eb61c53f710f3c1",
+    ): "bff83c3cda77665a7e674f9689c982b861def9584048ca51b273405b6aeedf3d",
     (
         "c0_reverse",
         "sm_120",
-    ): "c26270c39a1e536a2b619c55f06876a9ba238a62a5247fca66d53185c5943aaf",
+    ): "7935bbc722b9a2c67834034d5c56ee33a4ea75c1cd711ed02a693bfb91858611",
     (
         "c1_forward",
         "sm_120",
-    ): "034f9eec92f7e622fc55ba8926bcc98d556d6c0910f5d20e7d1b3e557c62b43e",
+    ): "a3f0db21766a58b60b60c14c0ee92c4944194d6f7a233e654c7febe2251edfb0",
     (
         "c1_reverse",
         "sm_120",
-    ): "4f8f9e9d379da3ce8549fc9112ad7ea369a3fc11ce604b5c444034a300a46654",
+    ): "4e4f15a3f53860a0eb73c201c74e23b820ebbb5ba010104813ab87920180727f",
 }
 
 

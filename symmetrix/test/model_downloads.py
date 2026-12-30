@@ -86,3 +86,24 @@ def macefield_model_path():
         env_var="SYMMETRIX_MACEFIELD_MODEL",
         sha256=MACEFIELD_MODEL_SHA256,
     )
+
+
+def polar_model_export(path, tmp_path_factory):
+    import json
+
+    import pytest
+
+    name = path.stem
+    if path.suffix != ".json":
+        torch = pytest.importorskip("torch")
+        pytest.importorskip("mace")
+        pytest.importorskip("graph_longrange")
+        from symmetrix.extract_mace_polar import extract_mace_polar_data
+
+        # A cached JSON can predate the native product tree export. Derive
+        # the current tree from the checkpoint once for both precisions.
+        model = torch.load(path, map_location="cpu", weights_only=False)
+        data = extract_mace_polar_data(model.to(torch.float64))
+        path = tmp_path_factory.mktemp(name) / f"{name}.json"
+        path.write_text(json.dumps(data, separators=(",", ":")))
+    return path

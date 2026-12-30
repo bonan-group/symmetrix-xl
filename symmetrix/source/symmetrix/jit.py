@@ -584,11 +584,10 @@ def host_policy_candidates(
 ) -> tuple[HostJitPolicy, ...]:
     """Compiler-free CPU source candidates, in lookup order.
 
-    Host ``automatic`` policy returns native then portable (the portable
-    candidate is skipped when the host lacks the x86-64-v3 baseline). Explicit
-    native, portable, ``target:<isa>``, and explicit flags return exactly one
-    candidate. No compiler executable/version probe happens here; probes occur
-    only after requested/package/user-cache misses.
+    Host ``automatic`` policy tries native candidates before portable when
+    x86-64-v3 is available. Hygon family 24 also admits a Zen-tuned native
+    candidate. Explicit portable, ISA and flags requests have one candidate.
+    Compiler probes run only after requested, package and user-cache misses.
     """
 
     from . import symmetrix as native
@@ -1019,6 +1018,19 @@ def _require_x86_64_v3_host() -> None:
     _require_x86_64_host("x86-64-v3")
 
 
+def _hygon_native_flags() -> tuple[str, ...]:
+    # Some GCC versions infer i386 for Hygon. A full znver1 ISA also
+    # enables instructions (e.g. AES) absent on some C86 processors.
+    cpu = detect_cpu_identity().get("cpuinfo", {})
+    if cpu.get("vendor_id") != "HygonGenuine" or cpu.get("cpu family") != "24":
+        return ()
+    try:
+        _require_x86_64_v3_host()
+    except JitError:
+        return ()
+    return (*_X86_64_V3_ARCH_FLAGS, "-mtune=znver1")
+
+
 def _host_fp_flags() -> tuple[str, tuple[str, ...]]:
     mode = os.environ.get(HOST_FP_MODE_ENVIRONMENT_VARIABLE, "fast").lower()
     if mode == "fast":
@@ -1054,8 +1066,8 @@ def resolve_host_jit_policy(
 ) -> HostJitPolicy:
     """Resolve host JIT flags without invoking a shell.
 
-    ``automatic`` probes the optimized native target, then the CPU-verified
-    x86-64-v3 portable target when the native probe is rejected.
+    ``automatic`` probes the native target, including a Zen-tuned fallback on
+    Hygon family 24, before the CPU-verified x86-64-v3 portable target.
     """
 
     requested = (
@@ -1110,6 +1122,11 @@ def resolve_host_jit_policy(
         accepted, probe_diagnostic = _probe_host_compiler_flags(
             compiler_command, selected_flags
         )
+        if not accepted and (tuned_flags := _hygon_native_flags()):
+            tuned = (*fp_flags, *tuned_flags)
+            accepted, _ = _probe_host_compiler_flags(compiler_command, tuned)
+            if accepted:
+                selected_flags = tuned
         if not accepted:
             if requested == "native":
                 detail = f": {probe_diagnostic}" if probe_diagnostic else ""
@@ -1148,6 +1165,10 @@ def resolve_host_jit_policy(
         f"host JIT policy: {requested} -> {selected}",
         f"host JIT floating-point mode: {fp_mode}",
     ]
+    if selected == "native" and selected_flags[-1] == "-mtune=znver1":
+        diagnostics.append(
+            "host JIT -march=native probe failed, using Hygon C86 tuning"
+        )
     if requested == "automatic" and selected == "portable":
         message = (
             "host JIT -march=native probe was rejected; using portable x86-64-v3 target"

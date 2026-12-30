@@ -262,14 +262,14 @@ def _angular_matrix_model(channels, l_max, L_max, **overrides):
 
 
 def test_standard_gate_admits_the_full_qualified_angular_matrix():
-    """Every C in (32, 64, 96, 128) x edge l_max 0..3 x hidden L_max 0..1
+    """Every C in (32, 64, 96, 128, 160, 192, 224, 256) x edge l_max 0..3 x hidden L_max 0..1
     two-layer cell passes ``validate_foundation_pipeline_model``."""
 
     from symmetrix.foundation_pipeline_artifact import (
         validate_foundation_pipeline_model,
     )
 
-    for channels in (32, 64, 96, 128):
+    for channels in (32, 64, 96, 128, 160, 192, 224, 256):
         for l_max in (0, 1, 2, 3):
             for l_max_hidden in (0, 1):
                 model = _angular_matrix_model(channels, l_max, l_max_hidden)
@@ -335,11 +335,11 @@ def test_single_layer_gate_admits_the_qualified_angular_cells():
     (
         (72, 3, 1, "multiple of 32"),
         (100, 3, 1, "multiple of 32"),
-        (160, 3, 1, "no greater than\n128"),
+        (288, 3, 1, "no greater than 256"),
         (128, 4, 1, "edge l_max in (0, 1, 2, 3)"),
         (128, 3, 3, "hidden L_max in (0, 1, 2)"),
     ),
-    ids=("c72", "c100", "c160", "edge4", "hidden3"),
+    ids=("c72", "c100", "c288", "edge4", "hidden3"),
 )
 def test_standard_gate_rejects_out_of_matrix_cells_by_name(
     channels, l_max, l_max_hidden, message

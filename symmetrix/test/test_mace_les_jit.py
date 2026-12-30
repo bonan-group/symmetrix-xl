@@ -650,7 +650,7 @@ def test_les_base_artifact_loaders_continue_to_ordinary_validation(
 @pytest.mark.parametrize(
     ("loader", "arguments"),
     [
-        ("_load_metal_r1_module", ({"tag": "invalid"},)),
+        ("_load_metal_r1_module", ("invalid", 4, 16, 1, 1)),
         ("_load_metal_r0_module", ()),
         ("_load_metal_m0_module", ("invalid", 4, 16, 1, 1)),
         ("_load_metal_m1_module", ("invalid", 4, 16, 1, 1)),

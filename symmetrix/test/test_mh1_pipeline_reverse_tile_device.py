@@ -198,6 +198,59 @@ def test_device_tiled_r_reverse_runs_and_the_fold_advances(device_reverse_case):
     assert report["radial_tile_launches"] == 2 * workspace.tile_count
 
 
+def _artifact_buffers(record):
+    """The evaluator launches the kernel. Only buffer I/O needs a device API."""
+    from symmetrix.mh1_pipeline_device import Mh1DeviceWalk
+
+    if _backend() == "cuda":
+        return Mh1DeviceWalk({"h0_reverse": record}, precision="float32")
+
+    class HipBuffers:
+        # Reuse the same packet layout and address casts as the CUDA test.
+        _assign = staticmethod(Mh1DeviceWalk._assign)
+        _struct_buffer = staticmethod(Mh1DeviceWalk._struct_buffer)
+        _node_program_reverse_args = Mh1DeviceWalk._node_program_reverse_args
+
+        def __init__(self):
+            self.runtime = ctypes.CDLL("libamdhip64.so")
+            self.allocations = []
+
+        def _call(self, name, *args):
+            status = getattr(self.runtime, name)(*args)
+            if status:
+                raise RuntimeError(f"{name} failed with HIP status {status}")
+
+        def _alloc(self, array):
+            host = np.ascontiguousarray(array)
+            pointer = ctypes.c_void_p()
+            size = ctypes.c_size_t(host.nbytes)
+            self._call("hipMalloc", ctypes.byref(pointer), size)
+            self.allocations.append(pointer)
+            self._call(
+                "hipMemcpyHtoD", pointer, ctypes.c_void_p(host.ctypes.data), size
+            )
+            return pointer.value
+
+        def _copy_out(self, pointer, host):
+            assert host.flags.c_contiguous
+            self._call(
+                "hipMemcpyDtoH",
+                ctypes.c_void_p(host.ctypes.data),
+                ctypes.c_void_p(pointer),
+                ctypes.c_size_t(host.nbytes),
+            )
+            return host
+
+        def _sync(self):
+            self._call("hipDeviceSynchronize")
+
+        def close(self):
+            while self.allocations:
+                self._call("hipFree", self.allocations.pop())
+
+    return HipBuffers()
+
+
 def _artifact_args(
     walker,
     base,
@@ -279,7 +332,7 @@ def _artifact_args(
     ids=["full-retention-v1"],
 )
 def test_device_tiled_h0_reverse_artifact_matches_untiled(
-    device_reverse_case, policy, resident
+    device_reverse_case, policy, resident, monkeypatch
 ):
     """The layer-0 h reverse artifact's tile family, through the loader.
 
@@ -292,7 +345,6 @@ def test_device_tiled_h0_reverse_artifact_matches_untiled(
     replayed seam on the device under all three policies.
     """
 
-    from symmetrix.mh1_pipeline_device import Mh1DeviceWalk
     from test_mh1_node_program_stage_parity import (
         _node_layers_of,
         _reference_forward,
@@ -302,6 +354,18 @@ def test_device_tiled_h0_reverse_artifact_matches_untiled(
 
     holder = device_reverse_case
     evaluator = holder["evaluator"]
+    if _backend() == "hip":
+        # Tiled MH1 runs rocBLAS. Match its arithmetic in the untiled
+        # reference so this comparison isolates addressing and gathering.
+        from test_mh1_pipeline_forward import _bundle_evaluator
+
+        monkeypatch.setenv("SYMMETRIX_MH1_GEMM_TILE_THRESHOLD", "0")
+        evaluator = _bundle_evaluator(
+            holder,
+            {},
+            evaluator_class=_native().MACENonlinearKokkosFloat,
+            model_path=holder["model_path"],
+        )
     data = holder["data"]
     num_nodes = 63
     tile_rows = 32
@@ -327,7 +391,7 @@ def test_device_tiled_h0_reverse_artifact_matches_untiled(
     }
     band = _band()
     record = holder["records"]["h0_reverse"]
-    walker = Mh1DeviceWalk({"h0_reverse": record}, precision="float32")
+    walker = _artifact_buffers(record)
     try:
 
         def zeros(count):
@@ -395,26 +459,27 @@ def test_device_tiled_h0_reverse_artifact_matches_untiled(
                 bytes(walker._struct_buffer(args)),
             )
         walker._sync()
-        np.testing.assert_allclose(
-            walker._copy_out(
-                full["message_adjoint"],
-                np.empty(num_nodes * widths["message"], dtype=np.float32),
-            ),
-            untiled["message_adjoint"],
-            rtol=0,
-            atol=band,
-            err_msg=f"{policy} message adjoint",
-        )
-        np.testing.assert_allclose(
-            walker._copy_out(
-                full["density_adjoint"],
-                np.empty(num_nodes, dtype=np.float32),
-            ),
-            untiled["density_adjoint"],
-            rtol=0,
-            atol=band,
-            err_msg=f"{policy} density adjoint",
-        )
+        for name in ("message_adjoint", "density_adjoint"):
+            expected = untiled[name]
+            actual = walker._copy_out(full[name], np.empty_like(expected))
+            # rocBLAS changes reduction order for 63 vs 32/31 rows. The
+            # adjoints reach 1e13, so check both local cancellation and
+            # the relative error of the whole assembled vector.
+            hip = _backend() == "hip"
+            eps = np.finfo(np.float32).eps
+            np.testing.assert_allclose(
+                actual,
+                expected,
+                rtol=64 * eps if hip else 0,
+                atol=band,
+                equal_nan=False,
+                err_msg=f"{policy} {name}",
+            )
+            if hip:
+                reference = expected.astype(np.float64)
+                assert np.linalg.norm(actual - reference) <= eps * np.linalg.norm(
+                    reference
+                ), name
         # hoisted_arrays is the copy-out template set; keep it live.
         assert hoisted_arrays
     finally:

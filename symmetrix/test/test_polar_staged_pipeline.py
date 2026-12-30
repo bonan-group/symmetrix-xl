@@ -998,18 +998,9 @@ def released_polar_backbone(request, tmp_path_factory):
         path = path.with_suffix(".json")
     if not path.is_file():
         pytest.skip(f"set SYMMETRIX_POLAR_MODEL_{variant} to a checkpoint or export")
-    if path.suffix != ".json":
-        torch = pytest.importorskip("torch")
-        pytest.importorskip("mace")
-        pytest.importorskip("graph_longrange")
-        from symmetrix.extract_mace_polar import extract_mace_polar_data
+    from model_downloads import polar_model_export
 
-        # A cached JSON can predate the native product tree export. Derive
-        # the current tree from the checkpoint once for both precisions.
-        model = torch.load(path, map_location="cpu", weights_only=False)
-        data = extract_mace_polar_data(model.to(torch.float64))
-        path = tmp_path_factory.mktemp(name) / f"{name}.json"
-        path.write_text(json.dumps(data, separators=(",", ":")))
+    path = polar_model_export(path, tmp_path_factory)
     return path, "SML".index(variant) + 1
 
 

@@ -845,6 +845,25 @@ void require_x86_64_host(const std::string& isa)
             + missing);
 }
 
+// Mirror jit._hygon_native_flags. GCC may infer i386 for Hygon, while
+// -march=znver1 would enable instructions the C86 need not support.
+std::vector<std::string> hygon_native_flags()
+{
+    const auto identity = detect_cpu_identity();
+    if (!identity.contains("cpuinfo"))
+        return {};
+    const auto& cpu = identity.at("cpuinfo");
+    if (cpu.value("vendor_id", "") != "HygonGenuine"
+        || cpu.value("cpu family", "") != "24")
+        return {};
+    try {
+        require_x86_64_host("x86-64-v3");
+    } catch (const JitError&) {
+        return {};
+    }
+    return {"-march=x86-64-v3", "-mtune=znver1"};
+}
+
 // Python: jit._probe_host_compiler_flags. The probe compiles the same trivial
 // translation unit with the sanitized host environment the real compile uses.
 std::pair<bool, std::string> probe_host_compiler_flags(
@@ -939,8 +958,19 @@ HostJitPolicy resolve_host_jit_policy(
     } else if (requested == "automatic" || requested == "native") {
         selected_flags = fp_flags;
         selected_flags.push_back("-march=native");
-        const auto [accepted, diagnostic] = probe_host_compiler_flags(
+        auto [accepted, diagnostic] = probe_host_compiler_flags(
             compiler_command, selected_flags, probe_timeout);
+        if (!accepted) {
+            const auto arch = hygon_native_flags();
+            if (!arch.empty()) {
+                auto tuned = fp_flags;
+                tuned.insert(tuned.end(), arch.begin(), arch.end());
+                accepted = probe_host_compiler_flags(
+                    compiler_command, tuned, probe_timeout).first;
+                if (accepted)
+                    selected_flags = std::move(tuned);
+            }
+        }
         if (!accepted) {
             if (requested == "native")
                 throw JitError(
@@ -989,6 +1019,9 @@ HostJitPolicy resolve_host_jit_policy(
     policy.diagnostics = {
         "host JIT policy: " + requested + " -> " + policy.selected,
         "host JIT floating-point mode: " + fp_mode};
+    if (policy.selected == "native" && selected_flags.back() == "-mtune=znver1")
+        policy.diagnostics.push_back(
+            "host JIT -march=native probe failed, using Hygon C86 tuning");
     if (requested == "automatic" && policy.selected == "portable") {
         std::string message =
             "host JIT -march=native probe was rejected; using portable "
@@ -1084,29 +1117,22 @@ std::vector<HostPolicyCandidate> host_policy_candidates(
         candidates.push_back(portable_candidate(requested, fp_flags));
         return candidates;
     }
-    if (requested == "native") {
-        HostPolicyCandidate candidate;
-        candidate.requested = requested;
-        candidate.selected = "native";
-        candidate.flags = fp_flags;
-        candidate.flags.push_back("-march=native");
-        candidate.effective_target =
-            host_jit_effective_target(candidate.flags);
-        candidate.portability = "nonportable";
-        candidates.push_back(std::move(candidate));
-        return candidates;
-    }
-    if (requested == "automatic") {
-        HostPolicyCandidate native;
-        native.requested = requested;
-        native.selected = "native";
-        native.flags = fp_flags;
-        native.flags.push_back("-march=native");
-        native.effective_target =
-            host_jit_effective_target(native.flags);
-        native.portability = "nonportable";
-        candidates.push_back(std::move(native));
-        if (host_supports_portable_baseline())
+    if (requested == "native" || requested == "automatic") {
+        auto add_native = [&](const std::vector<std::string>& arch) {
+            HostPolicyCandidate candidate;
+            candidate.requested = requested;
+            candidate.selected = "native";
+            candidate.flags = fp_flags;
+            candidate.flags.insert(candidate.flags.end(), arch.begin(), arch.end());
+            candidate.effective_target = host_jit_effective_target(candidate.flags);
+            candidate.portability = "nonportable";
+            candidates.push_back(std::move(candidate));
+        };
+        add_native({"-march=native"});
+        const auto tuned = hygon_native_flags();
+        if (!tuned.empty())
+            add_native(tuned);
+        if (requested == "automatic" && host_supports_portable_baseline())
             candidates.push_back(portable_candidate(requested, fp_flags));
         return candidates;
     }

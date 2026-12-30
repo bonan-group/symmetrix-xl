@@ -970,6 +970,7 @@ def test_staged_two_layer_reverse_checkpoints(shape_model, policy):
         TWO_LAYER_REVERSE_CHECKPOINTS,
         _assert_compare,
         _cursor,
+        _evaluate_cursor_reference,
         _final_retained,
         _prepare_graph,
         _stepped_cursor,
@@ -986,7 +987,7 @@ def test_staged_two_layer_reverse_checkpoints(shape_model, policy):
         stepped = _calculator(shape_model)
         for calculator in (full, stepped):
             calculator.evaluator._set_mh0_state_policy(policy)
-        full.get_potential_energy(atoms)
+        _evaluate_cursor_reference(full, atoms)
         _prepare_graph(stepped.evaluator, atoms)
         full.get_forces(atoms)
         full.get_stress(atoms)
@@ -1032,6 +1033,7 @@ def test_staged_single_layer_reverse_checkpoints(shape_model, policy):
         SINGLE_LAYER_REVERSE_CHECKPOINTS,
         _assert_compare,
         _cursor,
+        _evaluate_cursor_reference,
         _final_retained,
         _prepare_graph,
         _stepped_cursor,
@@ -1048,7 +1050,7 @@ def test_staged_single_layer_reverse_checkpoints(shape_model, policy):
         stepped = _calculator(shape_model)
         for calculator in (full, stepped):
             calculator.evaluator._set_mh0_state_policy(policy)
-        full.get_potential_energy(atoms)
+        _evaluate_cursor_reference(full, atoms)
         _prepare_graph(stepped.evaluator, atoms)
         full.get_forces(atoms)
         full.get_stress(atoms)

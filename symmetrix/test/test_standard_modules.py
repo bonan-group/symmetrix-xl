@@ -833,6 +833,9 @@ int main() {
             cxx,
             "-std=c++20",
             "-fopenmp",
+            # Match the shared backend. Without PIC, dladdr(&cblas_dgemm)
+            # can identify the executable's PLT stub on non-PIE toolchains.
+            "-fPIC",
             str(probe),
             f"-I{NATIVE}",
             "-Wl,--no-as-needed",

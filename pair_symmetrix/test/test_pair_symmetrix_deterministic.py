@@ -186,7 +186,9 @@ def default_two_layer(tmp_path_factory):
 def deterministic_single_layer(tmp_path_factory):
     """A cold one-rank staged run with the switch on the single-layer model."""
 
-    if os.environ.get("SYMMETRIX_BACKEND", "cpu").startswith(("cuda", "hip", "rocm")):
+    if os.environ.get("SYMMETRIX_BACKEND", "cpu").startswith(
+        ("cuda", "hip", "rocm", "dtk")
+    ):
         pytest.skip(
             "the device fragment preparation requires an Execution R1 "
             "contract, and a single-layer model has none; the single-layer "

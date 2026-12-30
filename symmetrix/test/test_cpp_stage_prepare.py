@@ -40,15 +40,16 @@ def _compiler_command():
     return list(jit._compiler_argv(None))
 
 
-def test_host_policy_identity_is_schema_2_with_effective_target():
+@pytest.mark.parametrize("target", ["automatic", "native"])
+def test_host_policy_identity_is_schema_2_with_effective_target(target):
     identity = symmetrix._host_prepare_identity(
         BUILD,
         cxx_flags=None,
-        host_target="native",
+        host_target=target,
     )
     policy = identity["build"]["host_jit_policy"]
     assert policy["schema"] == "symmetrix.jit.host-policy/2"
-    assert policy["requested"] == "native"
+    assert policy["requested"] == target
     assert policy["selected"] in ("native", "portable")
     # The target canonicalization names the effective ISA, not the request.
     assert policy["effective_target"].startswith(("host-native-sha256-", "host-isa-"))
@@ -56,7 +57,7 @@ def test_host_policy_identity_is_schema_2_with_effective_target():
         tuple(policy["flags"])
     )
     # The same decision through the Python resolver produces one identity.
-    python_policy = jit.resolve_host_jit_policy(_compiler_command(), target="native")
+    python_policy = jit.resolve_host_jit_policy(_compiler_command(), target=target)
     assert dict(python_policy.identity) == policy
     assert tuple(identity["flags"]) == python_policy.flags
     assert tuple(identity["diagnostics"]) == python_policy.diagnostics
@@ -282,7 +283,7 @@ def test_nvrtc_discovery_failure_is_a_prepare_fallback(tmp_path, monkeypatch, ca
     )
     assert result.status == "fallback"
     assert result.diagnostics == (
-        "JitError: this Symmetrix extension does not provide the NVRTC " "compiler API",
+        "JitError: this Symmetrix extension does not provide the NVRTC compiler API",
     )
     assert result.reason == (
         "this Symmetrix extension does not provide the NVRTC compiler API"

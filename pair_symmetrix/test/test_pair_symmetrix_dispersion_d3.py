@@ -51,7 +51,7 @@ def executable() -> str:
 @dataclass(frozen=True)
 class _DirectModel:
     path: Path
-    artifacts: dict[str, Path]
+    artifacts: dict[str, str]
 
     def pair_style(self, style: str) -> str:
         command, name, *settings = style.split(maxsplit=2)
@@ -64,25 +64,25 @@ class _DirectModel:
             [
                 command,
                 name,
-                "profile speed jit_host_artifact",
-                str(self.artifacts[precision]),
+                "profile speed",
+                self.artifacts[precision],
                 *settings,
             ]
         )
 
 
 @pytest.fixture(scope="module")
-def model(executable, direct_compact_model, prepare_host_r1) -> _DirectModel:
+def model(executable, direct_compact_model, prepare_direct_r1) -> _DirectModel:
     path, artifact = direct_compact_model((1, 8))
     return _DirectModel(
         path,
-        {"float64": artifact, "float32": prepare_host_r1(path, "float32")},
+        {"float64": artifact, "float32": prepare_direct_r1(path, "float32")},
     )
 
 
 @pytest.fixture(scope="module")
 def native():
-    backend = symmetrix.load_backend("cpu")
+    backend = symmetrix.load_backend()
     if not backend._kokkos_is_initialized():
         backend._init_kokkos()
     return backend
@@ -162,6 +162,7 @@ def _setup(
     return "\n".join(
         [
             "units metal",
+            "package kokkos neigh half newton on",
             "atom_style atomic/kk",
             "atom_modify map yes",
             f"boundary {boundary}",
@@ -192,6 +193,9 @@ def _execute(
     launcher = (
         [executable] if processes == 1 else [mpiexec, "-n", str(processes), executable]
     )
+    kokkos = ["-k", "on", "t", "1"]
+    if gpus := os.environ.get("SYMMETRIX_LAMMPS_KOKKOS_GPUS"):
+        kokkos.extend(("g", gpus))
     log_path = input_path.with_suffix(".log")
     completed = subprocess.run(
         [
@@ -200,10 +204,7 @@ def _execute(
             "none",
             "-log",
             str(log_path),
-            "-k",
-            "on",
-            "t",
-            "1",
+            *kokkos,
             "-in",
             str(input_path),
         ],

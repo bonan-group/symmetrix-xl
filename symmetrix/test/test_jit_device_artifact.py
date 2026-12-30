@@ -1406,7 +1406,8 @@ def test_native_gfx_mh1_stage_prepare_compiles_with_hiprtc(
     if mace_import_error is not None:
         pytest.skip(f"mace-torch is not available: {mace_import_error}")
     _, model = _make_generalized_mh1((8, 4, 8, 2, [7, 9]))
-    policy = _mh1_policy(model, target="gfx1151")
+    target = accelerator_capabilities["architecture"]
+    policy = _mh1_policy(model, target=target)
     policy.pop("compute_capability", None)
     policy.pop("nvrtc_options", None)
     policy["runtime_target"] = dict(accelerator_capabilities)
@@ -1441,9 +1442,10 @@ def test_native_gfx_mh1_stage_prepare_compiles_with_hiprtc(
     entry = Path(record["entry_path"])
     manifest = json.loads((entry / "manifest.json").read_text())
     assert manifest["source_name"] == "module.hip"
-    assert manifest["provenance"]["target"] == "gfx1151"
+    assert manifest["provenance"]["target"] == target
     assert manifest["compiler_command"][0].startswith("hipRTC-")
-    assert "--gpu-architecture=gfx1151" in manifest["compiler_options"]
+    offload = accelerator_capabilities["compiler_offload_target"]
+    assert f"--gpu-architecture={offload}" in manifest["compiler_options"]
     artifact = Path(record["path"])
     assert artifact.suffix == ".hsaco"
     assert struct.unpack_from("<H", artifact.read_bytes(), 18)[0] == 224

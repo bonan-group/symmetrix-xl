@@ -17,6 +17,12 @@ All four wheels can coexist. The default `r0` catalog includes six precompiled
 operators per target. Model-specific kernels can still compile on first use.
 These wheels provide the Python and ASE interfaces. Build LAMMPS separately.
 
+Use NumPy 2.x for building and running the wheels. On Hygon C86 family 24,
+GCC 12.2 can resolve `-march=native` to 32-bit `i386`. When that probe fails
+and the CPU supports x86-64-v3, the host JIT tries
+`-march=x86-64-v3 -mtune=znver1`. This preserves the verified instruction
+set while tuning for Zen. Explicit compiler flags remain unchanged.
+
 ## Stage the inputs
 
 Start on a connected machine in a clean recursive checkout at the revision you
@@ -42,7 +48,7 @@ platform=(--only-binary=:all: --python-version 3.12 --implementation cp --abi cp
           --platform manylinux2014_x86_64 --platform manylinux_2_17_x86_64)
 python3.12 -m pip download "${platform[@]}" -d "$STAGE/build-deps" \
     scikit-build-core pybind11 'cmake>=3.27' ninja wheel patchelf
-python3.12 -m pip download "${platform[@]}" -d "$STAGE/wheels" numpy scipy ase
+python3.12 -m pip download "${platform[@]}" -d "$STAGE/wheels" "numpy>=2,<3" scipy ase
 ```
 
 Also stage the `gpu-lite` source tree at `$STAGE/gpu-lite`. Use the commit
@@ -104,7 +110,7 @@ tar -xzf src.tgz -C "$tmp/src"
 cd "$tmp/src"
 "${PYTHON_BIN:-python3.12}" -m venv "$tmp/env"
 source "$tmp/env/bin/activate"
-python -m pip install scikit-build-core pybind11 cmake ninja numpy
+python -m pip install scikit-build-core pybind11 cmake ninja "numpy>=2,<3"
 export PATH="$(python -c 'import cmake; print(cmake.CMAKE_BIN_DIR)'):$PATH"
 
 case "$target" in
@@ -220,3 +226,8 @@ Change the explicit selector to match the allocated DCU. Check for the expected
 ISA, HIP execution space, a successful device sentinel and a matching operator
 catalog. Run this check and a representative model on each physical target.
 A successful cross-build verifies packaging only.
+
+For repeatability checks on DTK 26.04, set `ROCBLAS_DEFAULT_ATOMICS_MODE=0`
+before starting Python or LAMMPS. This disables rocBLAS algorithms that use
+atomic reductions. On Z200 it made repeated FP32 MACEField evaluations agree
+bit for bit. It can change performance, so record it with benchmark results.

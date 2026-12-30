@@ -331,7 +331,8 @@ def test_released_scalar_polar_direct_matches_frozen_oracle(
         pbc=record["pbc"],
     )
     calculator.calculate(atoms, properties=["energy", "forces", "stress", "dipole"])
-    assert calculator.jit_status in ("built", "cached")
+    assert calculator.evaluator.uses_mh1_fast_path
+    assert calculator.jit_status == "not_applicable"
     assert calculator.evaluator.factorized_fallback_evaluation_count == 0
     tolerance = FAMILY_TOLERANCE[dtype]
     assert abs(calculator.results["energy"] - record["energy"]) <= (

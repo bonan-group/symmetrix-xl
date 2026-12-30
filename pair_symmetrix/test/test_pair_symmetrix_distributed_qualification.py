@@ -228,7 +228,9 @@ def single_layer_qualification(tmp_path_factory):
     The cold run warms the stage cache on the base cell, so no rank of any
     parametrised case ever compiles concurrently.
     """
-    if os.environ.get("SYMMETRIX_BACKEND", "cpu").startswith(("cuda", "hip", "rocm")):
+    if os.environ.get("SYMMETRIX_BACKEND", "cpu").startswith(
+        ("cuda", "hip", "rocm", "dtk")
+    ):
         pytest.skip(
             "the device fragment preparation requires an Execution R1 "
             "contract, and a single-layer model has none; the single-layer "
@@ -669,8 +671,7 @@ def _host_lmp_executable(device_executable):
             if record is not None and record.get("backend") == "cpu":
                 return str(Path(override))
         pytest.fail(
-            f"SYMMETRIX_LAMMPS_HOST_BINARY={override} does not name the "
-            "host-built lmp"
+            f"SYMMETRIX_LAMMPS_HOST_BINARY={override} does not name the host-built lmp"
         )
     # The task root is the third parent of the lmp: the CUDA prefix holds
     # <root>/lammps-install-cuda/bin/lmp, and lammps-install sits beside it.
@@ -827,7 +828,4 @@ def test_two_layer_staged_two_ranks_on_one_gpu_match_the_host_two_ranks(
         f"final-forces-vs-host abs={final_deviation[0]:.3e} "
         f"rel={final_deviation[1]:.3e}"
     )
-    print(
-        f"QUALTIME two-layer device grid={grid} ranks=2 "
-        f"{_timing_record(device_log)}"
-    )
+    print(f"QUALTIME two-layer device grid={grid} ranks=2 {_timing_record(device_log)}")

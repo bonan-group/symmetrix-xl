@@ -319,6 +319,7 @@ NATIVE_UNPREFIXED = frozenset(
 PYTHON_UNPREFIXED = frozenset(
     {
         "__init__.py",
+        "ase_batch.py",
         "backend_loader.py",
         "batch.py",
         "calculator.py",

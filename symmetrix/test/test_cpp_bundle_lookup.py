@@ -39,10 +39,11 @@ def _candidate_policy(model, registry, candidate):
     return policy
 
 
-def _resolution_and_policy():
+def _resolution_and_policy(candidate=None):
     model = _compact_model()
     registry = load_foundation_stage_registry(None)
-    candidate = jit.host_policy_candidates()[0]
+    if candidate is None:
+        candidate = jit.host_policy_candidates()[0]
     policy = _candidate_policy(model, registry, candidate)
     resolution = symmetrix._resolve_mh0_stage_set(model, policy)
     return model, registry, policy, resolution
@@ -110,17 +111,27 @@ def test_host_policy_candidates_are_compiler_free_and_ordered(monkeypatch):
     assert candidates[0].selected == "native"
     assert candidates[0].requested == "automatic"
     if len(candidates) > 1:
-        assert candidates[1].selected == "portable"
-        assert candidates[1].portability == "portable"
+        assert candidates[-1].selected == "portable"
+        assert candidates[-1].portability == "portable"
+        assert all(c.selected == "native" for c in candidates[:-1])
     assert all(
         candidate.portability in ("portable", "nonportable") for candidate in candidates
     )
 
 
-def test_explicit_policies_have_exactly_one_candidate_no_fallback():
+def test_explicit_policies_only_admit_requested_candidates():
     native = jit.host_policy_candidates(target="native")
-    assert [candidate.selected for candidate in native] == ["native"]
-    assert native[0].portability == "nonportable"
+    assert native[0].flags[-1] == "-march=native"
+    assert all(
+        c.selected == "native" and c.portability == "nonportable" for c in native
+    )
+    tuned = jit._hygon_native_flags()
+    assert len(native) == (2 if tuned else 1)
+    if tuned:
+        assert native[1].flags[-2:] == tuned
+        assert native[1].effective_target == jit._host_jit_effective_target(
+            native[1].flags
+        )
 
     portable = jit.host_policy_candidates(target="portable")
     assert [candidate.selected for candidate in portable] == ["portable"]
@@ -196,12 +207,15 @@ def test_stage_lookup_cold_compiles_then_serves_the_user_cache(tmp_path, monkeyp
 
 
 def test_installed_package_loads_without_source_or_compiler(tmp_path):
-    _model, _registry, policy, resolution = _resolution_and_policy()
+    # This setup actually compiles the package. The first lookup candidate
+    # can be unsupported by the installed host compiler.
+    candidate = jit.resolve_host_jit_policy(jit._compiler_argv(None))
+    _model, _registry, policy, resolution = _resolution_and_policy(candidate)
     cache = tmp_path / "cache"
     built = symmetrix._resolve_stage_set(
         resolution, _lookup_options(policy, cache, compile_on_miss=True)
     )
-    assert built["status"] == "ready"
+    assert built["status"] == "ready", built.get("diagnostics")
     package = _install_entries(built, tmp_path / "package", keep_source=False)
 
     # The package arm never probes the compiler: a nonexistent compiler is
@@ -367,7 +381,7 @@ def test_automatic_lookup_tries_native_then_portable(tmp_path, monkeypatch):
     )
     model = _compact_model()
     registry = load_foundation_stage_registry(None)
-    native_candidate, portable_candidate = jit.host_policy_candidates()[:2]
+    native_candidate, *_, portable_candidate = jit.host_policy_candidates()
     native_policy = _candidate_policy(model, registry, native_candidate)
     portable_policy = _candidate_policy(model, registry, portable_candidate)
     native_resolution = symmetrix._resolve_mh0_stage_set(model, native_policy)
@@ -422,7 +436,7 @@ def test_explicit_native_never_falls_back_to_portable(tmp_path, monkeypatch):
     )
     model = _compact_model()
     registry = load_foundation_stage_registry(None)
-    native_candidate, portable_candidate = jit.host_policy_candidates()[:2]
+    native_candidate, *_, portable_candidate = jit.host_policy_candidates()
     native_policy = _candidate_policy(model, registry, native_candidate)
     portable_policy = _candidate_policy(model, registry, portable_candidate)
     native_resolution = symmetrix._resolve_mh0_stage_set(model, native_policy)
