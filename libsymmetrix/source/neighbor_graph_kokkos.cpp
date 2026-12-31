@@ -116,7 +116,10 @@ KokkosNeighborGraph build_periodic_neighbor_graph_kokkos(
             if (!(bins < limit))
                 throw std::length_error("Kokkos neighbor graph bin extent exceeds 32-bit indexing.");
             grid.bins[axis] = std::max(1, static_cast<int>(bins));
-            const double reach = std::ceil(cutoff*norm*grid.bins[axis])+1.0;
+            // Bins d apart have a minimum fractional separation of
+            // (d-1)/bins. Guard the inclusive cutoff and the inverse-cell
+            // consistency tolerance before rounding up to whole bins.
+            const double reach = std::ceil(cutoff*norm*grid.bins[axis]+1.0e-8);
             if (!(reach < limit/2) || grid.bins[axis] > limit/count)
                 throw std::length_error("Kokkos neighbor graph grid exceeds 32-bit indexing.");
             grid.reach[axis] = static_cast<int>(reach);
@@ -344,9 +347,15 @@ KokkosNeighborGraph build_periodic_neighbor_graph_kokkos(
     // the scalar builder's receiver and periodic-image order.
     int lanes = 1;
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
-    if (num_nodes < 8192)
+    // Preserve the batch policy. For single cells the tighter stencil
+    // favors fewer lanes as the number of receivers grows. Bound the two
+    // 64-bit scan arrays to about 8 MiB with the split enabled.
+    if (num_nodes < (segmented ? 8192 : 1024))
         lanes = 32;
+    else if (!segmented && num_nodes < 32768)
+        lanes = 16;
 #endif
+    graph.stencil_lanes = lanes;
     const int work_items = num_nodes*lanes;
     auto edge_offsets = Kokkos::View<long long*>(
         Kokkos::view_alloc(Kokkos::WithoutInitializing,

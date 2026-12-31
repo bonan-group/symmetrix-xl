@@ -234,7 +234,48 @@ def test_periodic_graph_preserves_image_order_across_stencil_stripes(
     np.testing.assert_array_equal(graph["num_neigh"], np.diff(offsets))
     np.testing.assert_array_equal(graph["sources"], sources)
     np.testing.assert_array_equal(graph["shifts"], shifts)
-    np.testing.assert_allclose(graph["fractional_xyz"], vectors, atol=1e-15)
+    np.testing.assert_allclose(graph["fractional_xyz"], vectors, atol=1e-15, rtol=0)
+
+
+@pytest.mark.parametrize(
+    ("count", "lanes"),
+    [(1023, 32), (1024, 16), (8191, 16), (8192, 16), (32767, 16), (32768, 1)],
+)
+def test_periodic_graph_lane_selection(accelerator_capabilities, count, lanes):
+    import numpy as np
+    import symmetrix
+
+    # A sparse lattice isolates the launch policy from edge allocation.
+    side = int(np.ceil(count ** (1 / 3)))
+    positions = np.indices((side,) * 3).reshape(3, -1).T[:count].astype(float)
+    cell = np.eye(3) * side
+    graph = symmetrix._kokkos_periodic_neighbor_graph(
+        positions, cell, np.linalg.inv(cell), 0.75
+    )
+    backend = accelerator_capabilities["backend"]
+    assert graph["stencil_lanes"] == (lanes if backend in {"cuda", "hip"} else 1)
+    np.testing.assert_array_equal(graph["receiver_offsets"], np.zeros(count + 1))
+    assert graph["sources"].size == 0
+
+
+@pytest.mark.parametrize("gap", [-(2.0**-35), 0.0, 2.0**-35])
+def test_periodic_graph_retains_skewed_self_images_at_cutoff(
+    accelerator_capabilities, gap
+):
+    import numpy as np
+    import symmetrix
+
+    # The short lattice vector spans two images along the first axis.
+    cell = np.array([[2.0, 0.0, 0.0], [4.0, 1.0, 0.0], [0.0, 0.0, 5.0]])
+    graph = symmetrix._kokkos_periodic_neighbor_graph(
+        np.zeros((1, 3)), cell, np.linalg.inv(cell), 1.0 + gap
+    )
+    if gap < 0.0:
+        assert graph["sources"].size == 0
+    else:
+        np.testing.assert_array_equal(graph["receiver_offsets"], [0, 2])
+        np.testing.assert_array_equal(graph["sources"], [0, 0])
+        np.testing.assert_array_equal(graph["shifts"], [[2, -1, 0], [-2, 1, 0]])
 
 
 @pytest.mark.parametrize("across_boundary", [False, True])

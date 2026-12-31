@@ -17,6 +17,7 @@ struct ReceiverDomain {
 struct KokkosNeighborGraph {
     Kokkos::View<int*> owners;
     int num_nodes = 0;
+    int stencil_lanes = 1;
     std::size_t num_edges = 0;
     Kokkos::View<int*> num_neigh;
     Kokkos::View<int*> receiver_offsets;

@@ -844,7 +844,7 @@ def _small_cell_frames(count):
 
 @pytest.mark.parametrize("count", (40, 500))
 def test_staged_automatic_small_cell_band_matches_whole_module(
-    count, two_layer_path, monkeypatch
+    count, two_layer_path, monkeypatch, unpacked_r1
 ):
     """Automatic takes the device graph below the whole-module 512-atom band."""
 

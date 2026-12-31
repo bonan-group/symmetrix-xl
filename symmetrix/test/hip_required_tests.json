@@ -6,6 +6,16 @@
     "hip_sentinel"
   ],
   "required_nodes": [
+    "test/test_device_environment.py::test_periodic_graph_preserves_image_order_across_stencil_stripes",
+    "test/test_device_environment.py::test_periodic_graph_lane_selection[1023-32]",
+    "test/test_device_environment.py::test_periodic_graph_lane_selection[1024-16]",
+    "test/test_device_environment.py::test_periodic_graph_lane_selection[8191-16]",
+    "test/test_device_environment.py::test_periodic_graph_lane_selection[8192-16]",
+    "test/test_device_environment.py::test_periodic_graph_lane_selection[32767-16]",
+    "test/test_device_environment.py::test_periodic_graph_lane_selection[32768-1]",
+    "test/test_device_environment.py::test_periodic_graph_retains_skewed_self_images_at_cutoff[-2.9103830456733704e-11]",
+    "test/test_device_environment.py::test_periodic_graph_retains_skewed_self_images_at_cutoff[0.0]",
+    "test/test_device_environment.py::test_periodic_graph_retains_skewed_self_images_at_cutoff[2.9103830456733704e-11]",
     "test/test_dispersion_device.py::test_hip_dispersion_device_graph_reuse[d2]",
     "test/test_dispersion_device.py::test_hip_dispersion_device_graph_reuse[d3]",
     "test/test_dispersion_device.py::test_hip_dispersion_precision_parity[d2]",
@@ -1293,6 +1303,7 @@
     "test/test_polar_staged_pipeline.py::test_loader_refuses_a_stage_declaring_the_sibling_layer_width",
     "test/test_polar_staged_pipeline.py::test_the_seam_resolves_the_stage_set_the_family_mounts",
     "test/test_staged_device_reproducibility.py::test_staged_deterministic_multi_block_stress_is_bitwise_across_evaluations",
-    "test/test_staged_device_reproducibility.py::test_staged_multi_block_ordered_stress_matches_the_default_path"
+    "test/test_staged_device_reproducibility.py::test_staged_multi_block_ordered_stress_matches_the_default_path",
+    "test/test_staged_device_neighbor_graph.py::test_staged_automatic_small_cell_band_matches_whole_module[40]"
   ]
 }
