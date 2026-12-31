@@ -197,6 +197,46 @@ def test_kokkos_periodic_neighbor_graph_preserves_small_graph_ordering(
     )
 
 
+def test_periodic_graph_preserves_image_order_across_stencil_stripes(
+    accelerator_capabilities,
+):
+    import numpy as np
+    import symmetrix
+
+    # One bin per axis makes the scalar traversal z, y, x, then source index.
+    # The stencil spans more than 32 rows and includes periodic self-images.
+    cell = np.eye(3) * 2.5
+    fractional = np.array(
+        [[0.125, 0.25, 0.375], [1.5, -0.25, 0.125], [0.75, 0.5, 0.625]]
+    )
+    cutoff = 5.6
+    graph = symmetrix._kokkos_periodic_neighbor_graph(
+        fractional @ cell, cell, np.linalg.inv(cell), cutoff
+    )
+    wraps = np.floor(fractional).astype(int)
+    wrapped = fractional - wraps
+    expected = []
+    offsets = [0]
+    for receiver, origin in enumerate(wrapped):
+        for z, y, x in np.ndindex(7, 7, 7):
+            image = np.array([x, y, z]) - 3
+            for source, position in enumerate(wrapped):
+                if source == receiver and not image.any():
+                    continue
+                delta = position - origin + image
+                if np.linalg.norm(delta @ cell) <= cutoff:
+                    shift = image + wraps[receiver] - wraps[source]
+                    expected.append((source, shift, delta))
+        offsets.append(len(expected))
+
+    sources, shifts, vectors = zip(*expected)
+    np.testing.assert_array_equal(graph["receiver_offsets"], offsets)
+    np.testing.assert_array_equal(graph["num_neigh"], np.diff(offsets))
+    np.testing.assert_array_equal(graph["sources"], sources)
+    np.testing.assert_array_equal(graph["shifts"], shifts)
+    np.testing.assert_allclose(graph["fractional_xyz"], vectors, atol=1e-15)
+
+
 @pytest.mark.parametrize("across_boundary", [False, True])
 @pytest.mark.parametrize("gap", [-(2.0**-35), 0.0, 2.0**-35])
 def test_periodic_graph_resolves_sub_float_cutoff_gaps(
