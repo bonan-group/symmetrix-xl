@@ -339,12 +339,12 @@ KokkosNeighborGraph build_periodic_neighbor_graph_kokkos(
         filter.outer = static_cast<float>((1.0+guard)*(1.0+guard));
     }
 #endif
-    // Small batches otherwise launch just a few blocks. Split each receiver's
+    // Small systems otherwise launch just a few blocks. Split each receiver's
     // z/y stencil into consecutive stripes so the prefix scan also preserves
     // the scalar builder's receiver and periodic-image order.
     int lanes = 1;
 #if defined(KOKKOS_ENABLE_CUDA) || defined(KOKKOS_ENABLE_HIP)
-    if (segmented && num_nodes < 8192)
+    if (num_nodes < 8192)
         lanes = 32;
 #endif
     const int work_items = num_nodes*lanes;
