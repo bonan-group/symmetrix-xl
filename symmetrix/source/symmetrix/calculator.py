@@ -13,9 +13,11 @@ import operator
 import os
 import sys
 import threading
+import time
 import warnings
 import weakref
 from dataclasses import dataclass
+from numbers import Real
 from pathlib import Path
 from typing import Any
 
@@ -1180,6 +1182,68 @@ def _factorized_device_installed_plan(
     )
 
 
+@dataclass
+class _CalculationTiming:
+    """Wall-clock intervals for one calculator, stored in integer nanoseconds."""
+
+    idle_warning_threshold_ms: float | None
+    calls: int = 0
+    gaps: int = 0
+    gaps_over_threshold: int = 0
+    total_calculation_ns: int = 0
+    total_idle_ns: int = 0
+    max_idle_ns: int = 0
+    last_calculation_ns: int = 0
+    last_idle_ns: int | None = None
+    previous_end_ns: int | None = None
+
+    def record(self, start_ns: int, end_ns: int) -> None:
+        self.calls += 1
+        self.last_calculation_ns = end_ns - start_ns
+        self.total_calculation_ns += self.last_calculation_ns
+        previous_end = self.previous_end_ns
+        self.previous_end_ns = end_ns
+        self.last_idle_ns = None
+        if previous_end is None:
+            return
+        self.gaps += 1
+        self.last_idle_ns = start_ns - previous_end
+        self.total_idle_ns += self.last_idle_ns
+        self.max_idle_ns = max(self.max_idle_ns, self.last_idle_ns)
+        threshold = self.idle_warning_threshold_ms
+        if threshold is not None and self.last_idle_ns > threshold * 1e6:
+            self.gaps_over_threshold += 1
+            if self.gaps_over_threshold == 1:
+                _LOGGER.warning(
+                    "Symmetrix spent %.3f ms between calculate() calls %d and %d "
+                    "(threshold %.3f ms). Check ASE integration, observers and "
+                    "I/O. Further gaps are counted in calculation_timing_report().",
+                    self.last_idle_ns / 1e6,
+                    self.calls - 1,
+                    self.calls,
+                    threshold,
+                )
+
+    def report(self) -> dict[str, int | float | None]:
+        measured_ns = self.total_calculation_ns + self.total_idle_ns
+        return {
+            "calls": self.calls,
+            "gaps": self.gaps,
+            "gaps_over_threshold": self.gaps_over_threshold,
+            "idle_warning_threshold_ms": self.idle_warning_threshold_ms,
+            "total_calculation_ms": self.total_calculation_ns / 1e6,
+            "total_idle_ms": self.total_idle_ns / 1e6,
+            "last_calculation_ms": self.last_calculation_ns / 1e6
+            if self.calls
+            else None,
+            "last_idle_ms": self.last_idle_ns / 1e6
+            if self.last_idle_ns is not None
+            else None,
+            "max_idle_ms": self.max_idle_ns / 1e6 if self.gaps else None,
+            "idle_fraction": self.total_idle_ns / measured_ns if measured_ns else 0.0,
+        }
+
+
 class Symmetrix(Calculator):
     """ASE calculator for equivariant graph neural-network potentials.
 
@@ -1509,6 +1573,7 @@ class Symmetrix(Calculator):
     _minimum_image_displacements = staticmethod(minimum_image_displacements)
 
     implemented_properties = list(_FIELD_ADDITIVE_PROPERTIES)
+    _calculation_timing: _CalculationTiming | None = None
     #: Compatibility tombstone for callers checking that the retired Python
     #: scientific-program branch is not configured in production.
     _polar_ops = None
@@ -2965,6 +3030,39 @@ class Symmetrix(Calculator):
                 f"{list(_EXECUTION_PIPELINE_CHOICES)}; got {policy!r}."
             )
         return policy
+
+    def start_calculation_timing(
+        self, *, idle_warning_threshold_ms: float | None = None
+    ):
+        """Start a fresh timing window for successful calls to calculate().
+
+        A positive threshold logs the first longer gap in the window. With
+        no threshold, the calculator records timings silently. The intervals
+        measure host wall time without synchronizing the accelerator.
+        """
+        if idle_warning_threshold_ms is not None:
+            if (
+                isinstance(idle_warning_threshold_ms, bool)
+                or not isinstance(idle_warning_threshold_ms, Real)
+                or not math.isfinite(idle_warning_threshold_ms)
+                or idle_warning_threshold_ms <= 0
+            ):
+                raise ValueError(
+                    "idle_warning_threshold_ms must be a positive finite number or None"
+                )
+            idle_warning_threshold_ms = float(idle_warning_threshold_ms)
+        self._calculation_timing = _CalculationTiming(idle_warning_threshold_ms)
+
+    def calculation_timing_report(self) -> dict[str, int | float | None] | None:
+        """Return a snapshot of the active timing window, or None when disabled."""
+        timing = self._calculation_timing
+        return timing.report() if timing is not None else None
+
+    def stop_calculation_timing(self) -> dict[str, int | float | None] | None:
+        """Stop recording and return the final snapshot."""
+        report = self.calculation_timing_report()
+        self._calculation_timing = None
+        return report
 
     def radial_table_cache_report(self) -> dict[str, Any]:
         """Return pair and assembled radial-table cache statistics."""
@@ -6897,6 +6995,8 @@ class Symmetrix(Calculator):
         drop that, as every test and teardown already does.
         """
 
+        if self._calculation_timing is not None:
+            self._calculation_timing.previous_end_ns = None
         self._retire_mh1_session()
         self._retire_mh0_session()
 
@@ -9356,6 +9456,20 @@ class Symmetrix(Calculator):
     ):
         """Evaluate ``atoms``; the results are published to ``results``."""
 
+        timing = self._calculation_timing
+        if timing is None:
+            return self._calculate(atoms, properties, system_changes)
+
+        start_ns = time.perf_counter_ns()
+        try:
+            self._calculate(atoms, properties, system_changes)
+        except BaseException:
+            # An unsuccessful evaluation breaks the interval between calls.
+            timing.previous_end_ns = None
+            raise
+        timing.record(start_ns, time.perf_counter_ns())
+
+    def _calculate(self, atoms, properties, system_changes):
         # Stateful requests can change after construction. Name the conflict
         # before the native execution profile reports a secondary R0 refusal.
         if self.alchemical is not None and (

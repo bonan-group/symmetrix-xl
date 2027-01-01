@@ -5,6 +5,7 @@ import builtins
 import json
 import os
 import sys
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -1740,6 +1741,89 @@ def test_calc_caching(monkeypatch, generated_standard_mace_zbl_model):
 
     atoms.get_forces()
     assert calculate_calls == 2
+
+
+@pytest.mark.parametrize("pipeline", ["whole-module", "staged"])
+def test_calculation_timing_tracks_only_real_evaluations(
+    tmp_path, monkeypatch, caplog, pipeline
+):
+    from foundation_stage_test_utils import _pipeline_capture_model
+
+    model = tmp_path / "model.json"
+    model.write_text(json.dumps(_pipeline_capture_model()))
+    atoms = Atoms("O", cell=[2] * 3, pbc=True).repeat(2)
+    calc = Symmetrix(model, execution_pipeline=pipeline)
+    atoms.calc = calc
+    reference = atoms.get_forces()
+    assert calc.calculation_timing_report() is None
+    # Nanoseconds for four successful calls. The first gap equals the
+    # threshold and the next two exceed it.
+    times = iter([0, 100000, 300000, 500000, 800000, 900000, 1400000, 1600000])
+    monkeypatch.setattr(
+        calculator_module, "time", SimpleNamespace(perf_counter_ns=lambda: next(times))
+    )
+    calc.start_calculation_timing(idle_warning_threshold_ms=0.2)
+    assert calc.calculation_timing_report()["calls"] == 0
+    atoms.get_forces()
+    assert calc.calculation_timing_report()["calls"] == 0
+    for _ in range(4):
+        atoms.positions[0, 0] += 0.01
+        assert np.isfinite(atoms.get_forces()).all()
+        assert np.isfinite(atoms.get_stress()).all()
+    report = calc.stop_calculation_timing()
+    assert report["calls"] == 4
+    assert report["gaps"] == 3
+    assert report["gaps_over_threshold"] == 2
+    assert report["total_idle_ms"] == pytest.approx(1.0)
+    assert report["total_calculation_ms"] == pytest.approx(0.6)
+    assert report["last_calculation_ms"] == pytest.approx(0.2)
+    assert report["last_idle_ms"] == report["max_idle_ms"] == pytest.approx(0.5)
+    assert report["idle_fraction"] == pytest.approx(0.625)
+    messages = [r.message for r in caplog.records if "between calculate()" in r.message]
+    assert len(messages) == 1
+    assert "0.300 ms" in messages[0] and "calls 2 and 3" in messages[0]
+    assert calc.calculation_timing_report() is None
+    atoms.positions[0, 0] = 0.0
+    np.testing.assert_allclose(atoms.get_forces(), reference, atol=1e-5)
+    calc.close()
+
+
+def test_calculation_timing_breaks_failed_intervals_and_resets(monkeypatch, caplog):
+    def fail(*_):
+        raise RuntimeError("evaluation failed")
+
+    calc = Symmetrix.__new__(Symmetrix)
+    times = iter([0, 1, 10, 20, 30, 40, 50, 60, 70])
+    monkeypatch.setattr(
+        calculator_module, "time", SimpleNamespace(perf_counter_ns=lambda: next(times))
+    )
+    monkeypatch.setattr(calc, "_calculate", lambda *_: None)
+    calc.start_calculation_timing()
+    calc.calculate()
+    first = calc.calculation_timing_report()
+    assert first["last_idle_ms"] is None
+    with monkeypatch.context() as patch:
+        patch.setattr(calc, "_calculate", fail)
+        with pytest.raises(RuntimeError, match="evaluation failed"):
+            calc.calculate()
+    calc.calculate()
+    calc.calculate()
+    report = calc.calculation_timing_report()
+    assert first["calls"] == 1 and report["calls"] == 3
+    assert report["gaps"] == 1 and report["total_idle_ms"] == pytest.approx(1e-5)
+    assert report["gaps_over_threshold"] == 0
+    assert not any("between calculate()" in r.message for r in caplog.records)
+    calc.start_calculation_timing()
+    calc.calculate()
+    assert calc.stop_calculation_timing()["gaps"] == 0
+
+
+@pytest.mark.parametrize("threshold", [True, 0, -1, float("inf"), float("nan"), "2"])
+def test_calculation_timing_rejects_invalid_threshold(threshold):
+    calc = Symmetrix.__new__(Symmetrix)
+    with pytest.raises(ValueError, match="idle_warning_threshold_ms"):
+        calc.start_calculation_timing(idle_warning_threshold_ms=threshold)
+    assert calc.calculation_timing_report() is None
 
 
 def _fake_base_correction_calculator(configuration):
