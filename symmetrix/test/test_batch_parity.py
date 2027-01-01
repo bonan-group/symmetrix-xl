@@ -1244,3 +1244,42 @@ def test_polar_pme_batch_independent_grids(polar_batch_model_path, dtype, pipeli
     for row, frame in zip(rows, [frames[5], frames[0]], strict=True):
         expected = _single_reference(reference, frame, ("energy",))
         _assert_polar_field(row["energy"], expected["energy"], dtype, "energy")
+
+
+def _check_polar_batch_wrap_in_field(polar_batch_model_path, pipeline, dtype):
+    """Only the backbone follows the retained neighbor images across a wrap."""
+
+    def calculator():
+        return Symmetrix(
+            str(polar_batch_model_path),
+            dtype=dtype,
+            execution_pipeline=pipeline,
+            polar_electrostatics="direct_reciprocal",
+            electric_field=[0.05, -0.03, 0.08],
+        )
+
+    atoms = Atoms(
+        "HSi", positions=[[0.2, 0.3, 1.0], [1.6, 0.8, 1.5]], cell=[5, 5, 8], pbc=True
+    )
+    frames = [atoms.copy(), atoms]
+    for frame in frames:
+        frame.info[SOURCE_KEY] = Source()
+    atoms.positions[0] += 2 * atoms.cell[0]
+    properties = ("energy", "forces", "stress", "dipole")
+    batch = JoinedBatchEvaluator(calculator())
+    batch.evaluate(frames, properties)
+    atoms.positions[0] += [0.03, -0.02, 0.01]
+    atoms.wrap()
+    actual = batch.evaluate(frames, properties)[1]
+    fresh = calculator()
+    fresh.calculate(atoms, properties)
+    for key in properties:
+        _assert_polar_field(actual[key], fresh.results[key], dtype, key)
+
+
+def test_polar_batch_wrap_in_field(polar_batch_model_path):
+    _check_polar_batch_wrap_in_field(polar_batch_model_path, "whole-module", "float64")
+
+
+def test_staged_polar_batch_wrap_in_field(polar_batch_model_path):
+    _check_polar_batch_wrap_in_field(polar_batch_model_path, "staged", "float32")

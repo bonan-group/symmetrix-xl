@@ -391,3 +391,35 @@ def test_staged_les_refuses_pinned_reuse(scaled_les_path):
         )
     finally:
         calculator.evaluator = None
+
+
+def test_cartesian_motion_in_a_thin_cell(monkeypatch, scaled_les_path):
+    monkeypatch.setenv("SYMMETRIX_NEIGHBOR_BACKEND", "host")
+
+    def calculator():
+        return Symmetrix(
+            str(scaled_les_path),
+            dtype="float64",
+            neighbor_skin=1.5,
+            les_electrostatics="explicit_sum",
+        )
+
+    cached = calculator()
+    fresh = calculator()
+    properties = ("energy", "forces", "stress")
+    length = (cached.cutoff + 1.5 - 0.02) / 3
+    atoms = Atoms(
+        "HO", positions=[[0, 1, 1], [0.05, 1.5, 1]], cell=[length, 15, 15], pbc=True
+    )
+    cached.calculate(atoms, properties)
+    length *= 0.999
+    atoms.set_cell([length, 15, 15], scale_atoms=True)
+    atoms.positions[0, 0] = 0.34 * length
+    cached.calculate(atoms, properties)
+    atoms.positions[:, 0] = [-0.34 * length, 0.05 * 0.999 - 0.34 * length]
+    cached.calculate(atoms, properties)
+    fresh.calculate(atoms, properties)
+    for key in properties:
+        np.testing.assert_allclose(
+            cached.results[key], fresh.results[key], atol=1e-11, rtol=1e-11, err_msg=key
+        )

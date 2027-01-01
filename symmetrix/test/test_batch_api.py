@@ -1037,3 +1037,252 @@ def test_ase_neighbor_list_warns_on_evaluator_construction(
     calculator = Symmetrix(str(foundation_model_path), dtype="float32")
     with pytest.warns(UserWarning, match="matscipy"):
         JoinedBatchEvaluator(calculator)
+
+
+def test_held_cell_spends_strain_allowance_once(foundation_model_path, monkeypatch):
+    """A held strain permits small moves but does not reset the list origin."""
+    from symmetrix import neighbor_graph
+
+    measured = []
+    original = neighbor_graph.minimum_image_displacements
+
+    def measure(*args, **kwargs):
+        measured.append(kwargs.get("inverse_cell"))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(neighbor_graph, "minimum_image_displacements", measure)
+    properties = ("energy", "forces")
+    for pipeline, joined, backend in (
+        ("whole-module", False, "host"),
+        ("staged", False, "host"),
+        ("staged", True, "host"),
+        ("staged", True, "kokkos"),
+    ):
+        monkeypatch.setenv("SYMMETRIX_NEIGHBOR_BACKEND", backend)
+        calc = Symmetrix(
+            str(foundation_model_path),
+            dtype="float32",
+            execution_pipeline=pipeline,
+            neighbor_skin=1.0,
+            joined_neighbor_skin=1.0,
+        )
+        r = calc.cutoff
+        # The H-O image starts just outside the list. Holding the contracted
+        # cell and restoring the build positions brings that pair to 1 Å.
+        scale = (r + 0.24) / (r + 1.0)
+        distance = r + 1.01
+        length = (distance - 1.0) / (1.0 - scale)
+        atoms = Atoms(
+            "HOH",
+            positions=[[1, 1, 1], [1 + length - distance, 1, 1], [1, 3, 1]],
+            cell=[length, 20, 20],
+            pbc=True,
+        )
+        initial = atoms.positions.copy()
+        frames = _with_sources([atoms, atoms.copy()]) if joined else [atoms]
+        batch = JoinedBatchEvaluator(calc) if joined else None
+
+        def step():
+            if batch is not None:
+                return batch.evaluate(frames, properties)
+            calc.calculate(atoms, properties)
+            return [calc.results]
+
+        step()
+        assert calc.neighbor_graph_backend == backend
+        builds = calc.neighbor_cache_build_count
+        step()  # Populate the fixed-cell limits before either member strains.
+        for frame in frames:
+            frame.set_cell(frame.cell * scale, scale_atoms=True)
+        origin = atoms.positions.copy()
+        atoms.positions[:2, 0] += [-0.03, 0.03]
+        measured.clear()
+        step()
+        if joined and backend == "kokkos":
+            held_inverse = measured[0]
+        measured.clear()
+        reuses = calc.neighbor_cache_reuse_count
+        rng = np.random.default_rng(42)
+        for _ in range(6):
+            atoms.positions += rng.uniform(-0.003, 0.003, atoms.positions.shape)
+            step()
+        assert not measured
+        host_member_checks = calc.neighbor_cache_reuse_count - reuses
+
+        # The remaining radial allowance is 0.12 Å, even after a wrap.
+        atoms.positions[:] = origin
+        atoms.positions[0] += atoms.cell[0]
+        atoms.positions[:2, 0] += [-0.10, 0.10]
+        step()
+        assert measured
+        if joined and backend == "kokkos":
+            # Even a member outside the fast bound keeps the cell inverse.
+            assert measured[0] is held_inverse
+        assert calc.neighbor_cache_build_count == builds
+        if joined:
+            # Zero motion from the build positions is a large move from the
+            # affine origin. The excluded pair is now inside the cutoff.
+            frames[1].positions[:] = initial
+        else:
+            atoms.positions[:2, 0] += [-0.04, 0.04]
+        actual = step()
+
+        monkeypatch.setenv("SYMMETRIX_NEIGHBOR_BACKEND", "host")
+        fresh = Symmetrix(
+            str(foundation_model_path),
+            dtype="float32",
+            execution_pipeline=pipeline,
+            neighbor_skin=0.0,
+        )
+        for frame, row in zip(frames, actual, strict=True):
+            expected = _reference_results(fresh, frame, properties)
+            _assert_batch_forces(row["forces"], expected["forces"], atol=1e-5)
+        if joined and backend == "host":
+            # The per-member shortcut bypasses the calculator's general check.
+            assert host_member_checks == 0
+        if joined or pipeline == "whole-module":
+            assert calc.neighbor_cache_build_count > builds
+        fresh.close()
+        calc.close()
+
+
+def test_staged_batch_aligns_wrapped_members_together(
+    foundation_model_path, monkeypatch
+):
+    """A wrap keeps its member's shifts. Only a larger residual needs the full check."""
+    from symmetrix import batch as batch_module
+
+    monkeypatch.setenv("SYMMETRIX_NEIGHBOR_BACKEND", "kokkos")
+    calc = Symmetrix(
+        str(foundation_model_path),
+        dtype="float32",
+        execution_pipeline="staged",
+        joined_neighbor_skin=1.0,
+    )
+    frames = _with_sources(
+        [
+            Atoms("HO", positions=[[0, 0, 0], [1.1, 0, 0]], cell=[9, 10, 11], pbc=True),
+            Atoms(cell=[8] * 3, pbc=True),
+            Atoms(
+                "HOH",
+                positions=[[0, 0, 0], [1.2, 0, 0], [1.2, 1.1, 0]],
+                cell=[[10, 0, 0], [2, 8, 0], [1, 0, 9]],
+                pbc=True,
+            ),
+        ]
+    )
+    batch = JoinedBatchEvaluator(calc)
+    properties = ("energy", "forces", "stress")
+    batch.evaluate(frames, properties)
+    assert calc.neighbor_graph_backend == "kokkos"
+    checked = []
+    check = batch_module.neighbor_topology_reuse
+
+    def record(**kwargs):
+        checked.append(len(kwargs["positions"]))
+        return check(**kwargs)
+
+    monkeypatch.setattr(batch_module, "neighbor_topology_reuse", record)
+    frames[0].positions[1] += frames[0].cell[0]
+    frames[2].positions[0] -= 2 * frames[2].cell[1]
+    fresh = Symmetrix(
+        str(foundation_model_path),
+        dtype="float32",
+        execution_pipeline="staged",
+        neighbor_skin=0.0,
+    )
+    for move in (0.0, 0.35):
+        # The empty member must not inherit the next member's first displacement.
+        frames[2].positions[0, 0] -= move
+        results = batch.evaluate(frames, properties)
+        assert batch.joined_graph_prepare_count == 1
+        with monkeypatch.context() as patch:
+            patch.setenv("SYMMETRIX_NEIGHBOR_BACKEND", "host")
+            for atoms, row in zip(frames, results, strict=True):
+                if not len(atoms):
+                    assert row["forces"].shape == (0, 3)
+                    continue
+                expected = _reference_results(fresh, atoms, properties)
+                for key in properties:
+                    np.testing.assert_allclose(
+                        row[key], expected[key], atol=1e-5, rtol=1e-5
+                    )
+    assert checked == [3]
+    fresh.close()
+    calc.close()
+
+
+def test_staged_batch_reuses_empty_members(foundation_model_path, monkeypatch):
+    """Empty members own no rows, including at either end of a joined list."""
+    monkeypatch.setenv("SYMMETRIX_NEIGHBOR_BACKEND", "kokkos")
+    calc = Symmetrix(
+        str(foundation_model_path), dtype="float32", execution_pipeline="staged"
+    )
+    batch = JoinedBatchEvaluator(calc)
+    empty = Atoms(cell=[8] * 3, pbc=True)
+    pair = Atoms("HO", positions=[[0, 0, 0], [1.2, 0, 0]], cell=[8] * 3, pbc=True)
+    frames = _with_sources([empty, pair, empty.copy(), pair.copy(), empty.copy()])
+    properties = ("energy", "forces")
+    expected = batch.evaluate(frames, properties)
+    assert calc.neighbor_graph_backend == "kokkos"
+    pair.positions[0] += pair.cell[0]
+    actual = batch.evaluate(frames, properties)
+    assert batch.joined_graph_prepare_count == 1
+    for atoms, row, ref in zip(frames, actual, expected, strict=True):
+        assert row["forces"].shape == (len(atoms), 3)
+        if not len(atoms):
+            assert row["energy"] == 0.0
+        assert row["energy"] == pytest.approx(ref["energy"], abs=1e-5)
+        _assert_batch_forces(row["forces"], ref["forces"], atol=1e-5)
+    calc.close()
+
+
+def test_staged_batch_checks_changed_cells_and_open_axes(
+    foundation_model_path, monkeypatch
+):
+    """A member cannot borrow the previous cell or an image on an open axis."""
+    monkeypatch.setenv("SYMMETRIX_NEIGHBOR_BACKEND", "kokkos")
+    calc = Symmetrix(
+        str(foundation_model_path),
+        dtype="float32",
+        execution_pipeline="staged",
+        joined_neighbor_skin=1.0,
+    )
+    batch = JoinedBatchEvaluator(calc)
+    distance = calc.cutoff + 1.01
+    bulk = Atoms(
+        "HO", positions=[[0, 0, 0], [12 - distance, 0, 0]], cell=[12] * 3, pbc=True
+    )
+    slab = Atoms(
+        "HO",
+        positions=[[0, 0, 0], [1.1, 0, 0]],
+        cell=[9, 9, 0],
+        pbc=[True, True, False],
+    )
+    frames = _with_sources([bulk, slab])
+    properties = ("energy", "forces")
+    batch.evaluate(frames, properties)
+    assert calc.neighbor_graph_backend == "kokkos"
+    fresh = Symmetrix(
+        str(foundation_model_path),
+        dtype="float32",
+        execution_pipeline="staged",
+        neighbor_skin=0.0,
+    )
+
+    def check_forces():
+        rows = batch.evaluate(frames, properties)
+        with monkeypatch.context() as patch:
+            patch.setenv("SYMMETRIX_NEIGHBOR_BACKEND", "host")
+            for frame, row in zip(frames, rows, strict=True):
+                expected = _reference_results(fresh, frame, properties)
+                _assert_batch_forces(row["forces"], expected["forces"], atol=1e-5)
+
+    # With unchanged Cartesian positions the excluded image enters at 1 Å.
+    bulk.set_cell([13 - distance, 12, 12], scale_atoms=False)
+    check_forces()
+    # A completed cell has a unit z vector, but z is not periodic.
+    slab.positions[0, 2] += 2.0
+    check_forces()
+    fresh.close()
+    calc.close()

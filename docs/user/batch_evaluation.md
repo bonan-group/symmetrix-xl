@@ -87,6 +87,11 @@ after = batch.evaluate(cells, properties)
 print(after[0]["energy"] - before[0]["energy"])
 ```
 
+Atomic motion and lattice deformation spend the same skin. Holding a
+strained lattice fixed does not reset the skin. Reusing a neighbor list
+aligns each atom to the periodic image selected by the coverage check,
+without changing the input coordinates. Only a new list resets the reference.
+
 Keep the order stable when possible. The evaluator checks geometry and
 rebuilds topology as needed. On the Kokkos path a change in membership or
 an exhausted skin rebuilds the joined graph. Without tokens a changed geometry

@@ -1991,3 +1991,27 @@ def test_pipeline_staged_refuses_its_unconsumed_keys(mh1_path, cache_root):
         )
     assert "pipeline_walk" in str(several.value)
     assert "scratch_budget_bytes" not in str(several.value)
+
+
+def test_session_rejects_exhausted_skin_after_strain(mh1_path, cache_root):
+    from symmetrix.pipeline import NeighborGraphStaleError
+
+    atoms = Atoms(
+        "SiH2",
+        positions=[[0, 0, 0], [4.51, 0, 0], [-0.37, 1.43, 0]],
+        cell=[12] * 3,
+        pbc=True,
+    )
+    pipeline = Pipeline(
+        mh1_path,
+        target=_loaded_pipeline_target(),
+        precision="float32",
+        cache_root=cache_root,
+        neighbor_skin=0.5,
+    )
+    with pipeline.prepare(atoms) as session:
+        atoms.set_cell(atoms.cell * 0.90, scale_atoms=True)
+        session.update_geometry(atoms.positions, atoms.cell.array)
+        atoms.positions[:2, 0] += [0.13, -0.13]
+        with pytest.raises(NeighborGraphStaleError):
+            session.update_geometry(atoms.positions)

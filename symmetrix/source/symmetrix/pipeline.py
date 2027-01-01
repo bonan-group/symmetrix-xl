@@ -1163,6 +1163,7 @@ class PipelineSession(_SessionLifecycle):
         self._prepared_positions = np.array(
             graph.atoms.positions, dtype=np.float64, copy=True
         )
+        self._aligned_positions = self._prepared_positions
         self._prepared_cell = np.array(
             np.asarray(graph.atoms.cell, dtype=np.float64).reshape((3, 3)), copy=True
         )
@@ -1183,6 +1184,7 @@ class PipelineSession(_SessionLifecycle):
             if not graph.positions_geometry and alchemical is None
             else None
         )
+        self._host_reuse_limit = None
         self._host_topology: NeighborTopologyReference | None = (
             _topology_reference(
                 graph.atoms,
@@ -1356,15 +1358,9 @@ class PipelineSession(_SessionLifecycle):
                 new_reuse_reference_positions = np.ascontiguousarray(
                     decision.geometry_reference_positions, dtype=np.float64
                 )
-            current_positions = np.array(positions, order="C", copy=True)
-            if pbc.any():
-                images = np.rint(
-                    (current_positions - new_reuse_reference_positions)
-                    @ current_inverse_cell
-                )
-                images[:, ~pbc] = 0
-                if images.any():
-                    current_positions -= images @ current_cell
+            current_positions = np.ascontiguousarray(
+                decision.geometry_reference_positions
+            )
             if volume is None:
                 current_volume = (
                     float(abs(np.linalg.det(current_cell))) if cell is not None else 0.0
@@ -1539,7 +1535,8 @@ class PipelineSession(_SessionLifecycle):
                 # Its predecessor consumed the positions generation, even
                 # when the graph and coordinates have not changed.
                 evaluator._prepare_prepared_factorized_positions(
-                    np.ascontiguousarray(self._prepared_positions).reshape(-1)
+                    np.ascontiguousarray(self._aligned_positions).reshape(-1),
+                    images_aligned=True,
                 )
             self._final_result = None
             self._failure = None
@@ -1615,8 +1612,8 @@ class PipelineSession(_SessionLifecycle):
         cell: np.ndarray,
         pbc: np.ndarray,
         numbers: np.ndarray,
-    ) -> Any:
-        """Return the host candidate topology this evaluation prepares.
+    ) -> tuple[Any, np.ndarray]:
+        """Return the host topology and positions in its selected images.
 
         The host branch keeps its candidate topology while the geometry stays
         inside the neighbor skin (or when only the electric field changed on
@@ -1636,7 +1633,7 @@ class PipelineSession(_SessionLifecycle):
             and np.array_equal(numbers, self._prepared_numbers)
             and np.array_equal(pbc, self._prepared_pbc)
         ):
-            return self._host_graph
+            return self._host_graph, self._aligned_positions
         reference = self._host_topology
         if reference is not None and skin > 0.0:
             reuse = neighbor_topology_reuse(
@@ -1648,13 +1645,16 @@ class PipelineSession(_SessionLifecycle):
                 cutoff=cutoff,
                 skin=skin,
                 bound_only=True,
+                limit=self._host_reuse_limit,
             )
             if reuse.reusable:
-                return self._host_graph
+                self._host_reuse_limit = reuse.cell_limit
+                return self._host_graph, reuse.geometry_reference_positions
         graph = neighbor_graph.build_host_neighbor_graph(atoms, cutoff + skin)
         self._host_graph = graph
+        self._host_reuse_limit = None
         self._host_topology = _topology_reference(atoms, positions, cell, pbc)
-        return graph
+        return graph, positions
 
     def _set_device_topology(self, graph: artifacts.CursorGraph) -> None:
         atoms = graph.atoms
@@ -1684,18 +1684,20 @@ class PipelineSession(_SessionLifecycle):
         cell: np.ndarray,
         pbc: np.ndarray,
         numbers: np.ndarray,
-    ) -> artifacts.CursorGraph:
-        """Build the native periodic graph, or refresh positions in place."""
+    ) -> tuple[artifacts.CursorGraph, np.ndarray]:
+        """Return the native graph and positions in its retained images."""
 
         reference = self._device_topology
-        reuse_generation = None
         evaluator = self._handle.evaluator
         if (
             reference is not None
             and self._graph.positions_geometry
             and self._device_generation == self._graph.generation
             and self._device_generation == evaluator.factorized_graph_generation
-            and neighbor_graph.fixed_cell_reuse_holds(
+        ):
+            # Both checks preserve the generation's topology and species table.
+            # Reading evaluator.atomic_numbers again would synchronize the GPU.
+            if neighbor_graph.fixed_cell_reuse_holds(
                 self._device_reuse_limit,
                 reference=reference,
                 atomic_numbers=numbers,
@@ -1704,26 +1706,30 @@ class PipelineSession(_SessionLifecycle):
                 pbc=pbc,
                 cutoff=float(evaluator.r_cut),
                 skin=self._graph.neighbor_skin,
-            )
-        ):
-            # The generation binds the device topology and species table.
-            # Reading evaluator.atomic_numbers again would synchronize the GPU.
-            evaluator._prepare_prepared_factorized_positions(
-                np.ascontiguousarray(positions).reshape(-1)
-            )
-            return replace(self._graph, atoms=atoms)
-        if reference is not None:
-            reuse = neighbor_topology_reuse(
-                reference=reference,
-                atomic_numbers=numbers,
-                positions=positions,
-                cell=cell,
-                pbc=pbc,
-                cutoff=float(self._handle.evaluator.r_cut),
-                skin=self._graph.neighbor_skin,
-            )
-            if reuse.reusable and not reuse.cell_changed:
-                reuse_generation = self._device_generation
+            ):
+                aligned = positions
+            else:
+                reuse = neighbor_topology_reuse(
+                    reference=reference,
+                    atomic_numbers=numbers,
+                    positions=positions,
+                    cell=cell,
+                    pbc=pbc,
+                    cutoff=float(evaluator.r_cut),
+                    skin=self._graph.neighbor_skin,
+                    limit=self._device_reuse_limit,
+                )
+                aligned = (
+                    reuse.geometry_reference_positions
+                    if reuse.reusable and not reuse.cell_changed
+                    else None
+                )
+            if aligned is not None:
+                evaluator._prepare_prepared_factorized_positions(
+                    np.ascontiguousarray(aligned).reshape(-1), images_aligned=True
+                )
+                return replace(self._graph, atoms=atoms), aligned
+
         graph = artifacts.prepare_graph(
             self._handle,
             self._pipeline._model_data,
@@ -1731,15 +1737,11 @@ class PipelineSession(_SessionLifecycle):
             atoms,
             neighbor_skin=self._graph.neighbor_skin,
             neighbor_backend="kokkos",
-            reuse_generation=reuse_generation,
         )
-        if graph.generation != reuse_generation:
-            self._device_generation = (
-                int(graph.generation) if graph.generation is not None else 0
-            )
-            self._graph_edges = graph.candidate_edges
-            self._set_device_topology(graph)
-        return graph
+        self._device_generation = int(graph.generation)
+        self._graph_edges = graph.candidate_edges
+        self._set_device_topology(graph)
+        return graph, positions
 
     def _bind_alchemical_weights(
         self, graph: artifacts.CursorGraph, alchemical: artifacts.AlchemicalGraph
@@ -1783,6 +1785,7 @@ class PipelineSession(_SessionLifecycle):
             numbers, self._prepared_numbers
         ) and np.array_equal(pbc, self._prepared_pbc)
         if alchemical is not None:
+            aligned = positions
             self._graph_backend = "host"
             graph = artifacts.prepare_graph(
                 self._handle,
@@ -1811,10 +1814,12 @@ class PipelineSession(_SessionLifecycle):
                 self._alchemical_weight_identity = None
             if backend == "device":
                 self._graph_backend = "device"
-                graph = self._prepare_device_graph(atoms, positions, cell, pbc, numbers)
+                graph, aligned = self._prepare_device_graph(
+                    atoms, positions, cell, pbc, numbers
+                )
             else:
                 self._graph_backend = "host"
-                host_graph = self._host_candidate_graph(
+                host_graph, aligned = self._host_candidate_graph(
                     atoms, positions, cell, pbc, numbers
                 )
                 graph = artifacts.prepare_graph(
@@ -1824,6 +1829,7 @@ class PipelineSession(_SessionLifecycle):
                     atoms,
                     neighbor_skin=self._graph.neighbor_skin,
                     host_neighbor_graph=host_graph,
+                    aligned_positions=aligned,
                 )
                 self._graph_edges = graph.candidate_edges
         if getattr(self._handle.evaluator, "use_tiled_execution", False):
@@ -1860,6 +1866,9 @@ class PipelineSession(_SessionLifecycle):
                 self._cursor_reuse_key = key
         self._graph = graph
         self._prepared_positions = np.array(positions, dtype=np.float64, copy=True)
+        self._aligned_positions = (
+            self._prepared_positions if aligned is positions else aligned
+        )
         self._prepared_cell = np.array(cell, dtype=np.float64, copy=True)
         self._prepared_numbers = np.array(numbers, dtype=int, copy=True)
         self._prepared_pbc = np.array(pbc, dtype=bool, copy=True)

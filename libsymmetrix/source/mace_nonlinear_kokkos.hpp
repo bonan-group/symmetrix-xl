@@ -494,20 +494,20 @@ public:
     void compute_prepared_positions_with_consumer(
         std::uint64_t graph_generation,
         std::span<const double> positions,
-        const std::function<bool()>& after_forward);
+        const std::function<bool()>& after_forward, bool images_aligned = false);
     void compute_prepared_factorized_positions(
         std::uint64_t graph_generation,
-        std::span<const double> positions);
+        std::span<const double> positions, bool images_aligned = false);
     // Evaluations end after the node energies and skip the reverse pass
     // (forces, stress, and retained adjoints are not produced). Models with
     // ZBL repulsion still run the full evaluation.
     void compute_prepared_factorized_positions_forward(
         std::uint64_t graph_generation,
-        std::span<const double> positions)
+        std::span<const double> positions, bool images_aligned = false)
     {
         forward_only_evaluation_=true;
         try {
-            compute_prepared_factorized_positions(graph_generation,positions);
+            compute_prepared_factorized_positions(graph_generation,positions,images_aligned);
         } catch(...) {
             forward_only_evaluation_=false;
             throw;

@@ -2,6 +2,13 @@
 
 All notable changes to Symmetrix-XL are documented in this file.
 
+## Unreleased
+
+### Fixes
+
+- Fixed missing periodic neighbors when atoms wrap or move at a fixed
+  strain. Reuse checks and geometry updates now use the same atom images.
+
 ## 0.3.1 - 2026-12-30
 
 ### Installation and compatibility

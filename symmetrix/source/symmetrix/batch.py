@@ -42,7 +42,6 @@ from .calculator import (
     _mace_stress_volume,
     _matscipy_neighbor_list,
     _neighbor_backend_request,
-    _neighbor_topology_reference,
 )
 from .mace_alchemical import (
     AlchemicalConfig,
@@ -56,8 +55,11 @@ from .neighbor_graph import (
     NeighborTopologyReference,
     STAGED_AUTOMATIC_KOKKOS_NEIGHBOR_MIN_ATOMS,
     edge_vectors,
-    fixed_cell_reuse_limit,
+    FixedCellReuseLimit,
+    fixed_cell_reuse_holds,
+    _component_bounds,
     host_neighbor_list,
+    minimum_image_displacements,
     neighbor_topology_reuse,
     use_device_neighbor_graph,
     receiver_major_neighbor_arrays,
@@ -601,18 +603,6 @@ def _admit_structures(
                 )
 
 
-def _segment_positions(positions, cache):
-    """Express each atom in the image used by the cached edge shifts."""
-
-    if not cache.pbc.any() or np.array_equal(positions, cache.reference_positions):
-        return positions
-    # Reuse measures motion modulo the lattice. Apply the same image change
-    # per atom, never per edge: a pair may contribute several distinct images.
-    images = np.rint((positions - cache.reference_positions) @ cache.inverse_cell)
-    images[:, ~cache.pbc] = 0
-    return positions - images @ cache.cell
-
-
 @dataclass(frozen=True)
 class _Topology:
     """One structure's receiver-major candidate edges and aligned positions."""
@@ -695,13 +685,79 @@ class _AlchemicalSegments:
 class _DeviceTopology:
     """Only geometry references live on the host. Edge arrays belong to the evaluator."""
 
-    positions: np.ndarray
     cells: np.ndarray
     pbcs: np.ndarray
     cutoff: float
     skin: float
     references: list[NeighborTopologyReference]
-    fixed_limit: float | None = None
+    build_inverse: np.ndarray
+    atom_members: np.ndarray
+    held: list[FixedCellReuseLimit | None]
+    packed: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
+
+    def _pack_limits(self, structures):
+        """Pack affine origins, inverses and bounds only when a cell repeats."""
+        origins = np.concatenate(
+            [
+                ref.topology_reference_positions if limit is None else limit.origin
+                for ref, limit in zip(self.references, self.held, strict=True)
+            ]
+        )
+        inverse = self.build_inverse.copy()
+        contraction = np.ones(len(self.held))
+        for i, limit in enumerate(self.held):
+            if limit is not None:
+                inverse[i] = limit.inverse_cell
+                contraction[i] = limit.contraction
+        bounds = _component_bounds(
+            self.cells, inverse, self.cutoff, self.skin, contraction
+        )
+        tracked = np.array([a.info.get(SOURCE_KEY) is not None for a in structures])
+        bounds[~(tracked & self.pbcs.all(axis=1))] = 0.0
+        return origins, inverse, bounds
+
+    def align(self, positions, cells, offsets, structures):
+        """Align complete members in place and return those needing a full check."""
+        fixed = np.array_equal(cells, self.cells)
+        if not fixed:
+            same = (cells == self.cells).all(axis=(1, 2))
+            if not same.any():
+                return range(len(same))
+        if self.packed is None:
+            self.packed = self._pack_limits(structures)
+        origins, inverse, bounds = self.packed
+        if fixed and (
+            np.array_equal(positions, origins)
+            or np.abs(positions - origins).max() < bounds.min()
+        ):
+            return ()
+
+        # Each atom is a row vector with its own member's cell. Only
+        # tracked, fully periodic members have a positive bound.
+        aligned = np.empty_like(positions)
+        motion = minimum_image_displacements(
+            positions[:, None, :],
+            origins[:, None, :],
+            self.cells[self.atom_members],
+            pbc=True,
+            aligned_out=aligned[:, None, :],
+            inverse_cell=inverse[self.atom_members],
+        )
+        # Repeated offsets are empty members, not starts of reduction slices.
+        nonempty = offsets[1:] > offsets[:-1]
+        starts = 3 * offsets[:-1][nonempty]
+        passed = ~nonempty
+        passed[nonempty] = (
+            np.maximum.reduceat(np.abs(motion).ravel(), starts) < bounds[nonempty]
+        )
+        if not fixed:
+            passed &= same
+        if passed.all():
+            positions[:] = aligned
+            return ()
+        mask = passed[self.atom_members]
+        positions[mask] = aligned[mask]
+        return np.flatnonzero(~passed)
 
 
 class _JoinedGraph:
@@ -789,7 +845,6 @@ class _JoinedBatch:
         self.neighbor_cache_size = int(neighbor_cache_size)
         # Exact-cutoff candidate topologies of structures without a source.
         self._neighbor_cache: OrderedDict[bytes, _Topology] = OrderedDict()
-        self._fixed_cell_limits: dict[int, tuple[int, Any]] = {}
         self._joined_graph: _JoinedGraph | None = None
         self.joined_graph_prepare_count = 0
         numbers = [int(value) for value in calculator.evaluator.atomic_numbers]
@@ -832,56 +887,29 @@ class _JoinedBatch:
         key = ("source", source_id)
         trajectory_caches = getattr(calculator, "_trajectory_neighbor_caches", None)
         cache = trajectory_caches.get(key) if trajectory_caches is not None else None
-        if cache is not None and cache.device_graph_generation == 0:
-            cached_limit = self._fixed_cell_limits.get(source_id)
-            if cached_limit is not None and cached_limit[0] == cache.generation:
-                limit = cached_limit[1]
-            else:
-                topology_skin = float(
-                    getattr(
-                        calculator, "joined_neighbor_skin", calculator.neighbor_skin
-                    )
-                )
-                limit = fixed_cell_reuse_limit(
-                    _neighbor_topology_reference(cache),
-                    cutoff=calculator.cutoff,
-                    skin=topology_skin,
-                )
-                if len(self._fixed_cell_limits) >= max(
-                    256, 4 * self.neighbor_cache_size
-                ):
-                    self._fixed_cell_limits.clear()
-                self._fixed_cell_limits[source_id] = (cache.generation, limit)
-            if limit is not None:
-                topology_skin = float(
-                    getattr(
-                        calculator, "joined_neighbor_skin", calculator.neighbor_skin
-                    )
-                )
-                positions = atoms.positions
-                if (
-                    float(calculator.cutoff) == limit.cutoff
-                    and topology_skin == limit.skin
-                    and positions.shape == limit.reference_positions.shape
-                    and np.array_equal(atoms.cell.array, limit.cell)
-                    and np.array_equal(cache.cell, limit.cell)
-                    and np.array_equal(atoms.pbc, cache.pbc)
-                    and np.array_equal(atoms.numbers, cache.atomic_numbers)
-                ):
-                    diff = positions - limit.reference_positions
-                    bound = limit.maximum_displacement
-                    if len(positions) == 0 or (
-                        diff.max() < bound and -diff.min() < bound
-                    ):
-                        # Within the fixed-cell image and skin bounds, the
-                        # cached shifts need zero per-atom image wrapping.
-                        return _Topology(
-                            receivers=cache.receivers,
-                            sources=cache.sources,
-                            shifts=cache.shifts,
-                            positions=positions,
-                            identity=("cache", int(cache.generation)),
-                        )
+        if (
+            cache is not None
+            and cache.device_graph_generation == 0
+            and fixed_cell_reuse_holds(
+                cache.fixed_cell_reuse,
+                reference=cache,
+                atomic_numbers=atoms.numbers,
+                positions=atoms.positions,
+                cell=atoms.cell.array,
+                pbc=atoms.pbc,
+                cutoff=calculator.cutoff,
+                skin=getattr(
+                    calculator, "joined_neighbor_skin", calculator.neighbor_skin
+                ),
+            )
+        ):
+            return _Topology(
+                receivers=cache.receivers,
+                sources=cache.sources,
+                shifts=cache.shifts,
+                positions=atoms.positions,
+                identity=("cache", int(cache.generation)),
+            )
         calculator._cached_neighbor_geometry(
             atoms,
             native_geometry=True,
@@ -910,7 +938,7 @@ class _JoinedBatch:
                 if isinstance(shifts, np.ndarray) and shifts.dtype == np.int32
                 else np.asarray(shifts, dtype=np.int32)
             ),
-            positions=_segment_positions(atoms.positions, cache),
+            positions=cache.aligned_positions,
             identity=("cache", int(cache.generation)),
         )
 
@@ -1127,11 +1155,6 @@ class _JoinedBatch:
                     "group for every structure; the joined segment-group path was "
                     "not taken."
                 )
-            # Snapshot before the next frame can update the same source cache.
-            segment = segments[-1]
-            segment.positions = _segment_positions(
-                segment.positions, calculator._neighbor_cache
-            )
         atom_counts = np.array(
             [len(segment.positions) for segment in segments], dtype=np.int64
         )
@@ -1620,7 +1643,7 @@ class _JoinedBatch:
         include_stress = "stress" in requested
         include_dipole = "dipole" in requested
 
-        graph, positions, cells, _changed = self._prepare_segment_graph(
+        graph, backbone_positions, cells, _changed = self._prepare_segment_graph(
             structures,
             properties,
             arm="polar",
@@ -1643,7 +1666,11 @@ class _JoinedBatch:
         native_result = evaluator._evaluate_polar_prepared_batch(
             graph_generation=graph.generation,
             node_types=graph.node_types,
-            positions=positions,
+            # Dipoles and the applied potential depend on the physical image.
+            positions=np.concatenate(
+                [a.positions for a in structures], dtype=np.float64
+            ),
+            backbone_positions=backbone_positions,
             atom_offsets=graph.atom_offsets,
             cells=cells,
             graph_pbcs=pbcs,
@@ -1751,24 +1778,9 @@ class _JoinedBatch:
             or not np.array_equal(pbcs, topology.pbcs)
         ):
             return False
-        if np.array_equal(cells, topology.cells):
-            if np.array_equal(positions, topology.positions):
-                return True
-            if all(atoms.info.get(SOURCE_KEY) is not None for atoms in structures):
-                if topology.fixed_limit is None:
-                    limits = (
-                        fixed_cell_reuse_limit(
-                            reference, cutoff=topology.cutoff, skin=skin
-                        )
-                        for reference in topology.references
-                    )
-                    topology.fixed_limit = min(
-                        limit.maximum_displacement if limit is not None else 0.0
-                        for limit in limits
-                    )
-                if np.abs(positions - topology.positions).max() < topology.fixed_limit:
-                    return True
-        for i, (atoms, reference) in enumerate(zip(structures, topology.references)):
+        for i in topology.align(positions, cells, graph.atom_offsets, structures):
+            atoms = structures[i]
+            reference = topology.references[i]
             start, stop = graph.atom_offsets[i : i + 2]
             current = positions[start:stop]
             if atoms.info.get(SOURCE_KEY) is None:
@@ -1785,13 +1797,18 @@ class _JoinedBatch:
                 pbc=atoms.pbc,
                 cutoff=self.calculator.cutoff,
                 skin=skin,
+                bound_only=True,
+                limit=topology.held[i],
             )
             if not decision.reusable:
                 return False
-            if decision.cell_changed:
+            if decision.cell_limit is not topology.held[i]:
+                topology.held[i] = decision.cell_limit
+                topology.packed = None
+            if current is not decision.geometry_reference_positions:
                 current[:] = decision.geometry_reference_positions
-            else:
-                current[:] = reference.reference_positions + decision.displacements
+        # The freshly packed cells replace the working frame, never the build snapshots.
+        topology.cells = cells
         return True
 
     def _evaluate_device_staged(self, structures, properties):
@@ -1838,7 +1855,7 @@ class _JoinedBatch:
             calculator.neighbor_cache_reuse_count += len(structures)
         else:
             self._joined_graph = None
-            # A failed reuse check may have aligned only a prefix of the group.
+            # A failed reuse check may have aligned a subset of the group.
             if retained is not None:
                 positions = np.concatenate([atoms.positions for atoms in structures])
             inverse = np.linalg.inv(cells)
@@ -1891,7 +1908,14 @@ class _JoinedBatch:
                     )
                 )
             graph.device_topology = _DeviceTopology(
-                positions, cells, pbcs, calculator.cutoff, skin, references
+                cells=cells,
+                build_inverse=inverse,
+                atom_members=np.repeat(np.arange(len(counts)), counts),
+                pbcs=pbcs,
+                cutoff=calculator.cutoff,
+                skin=skin,
+                references=references,
+                held=[None] * len(structures),
             )
             self._joined_graph = graph
             self.joined_graph_prepare_count += 1

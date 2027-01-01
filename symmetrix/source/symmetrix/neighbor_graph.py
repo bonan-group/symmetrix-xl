@@ -20,6 +20,7 @@ import logging
 import math
 import os
 from dataclasses import dataclass
+from functools import cached_property
 
 import numpy as np
 
@@ -102,17 +103,15 @@ class NeighborTopologyReference:
 class NeighborReuseDecision:
     """Outcome and geometry updates from a topology-reuse check.
 
-    ``maximum_displacement`` is the largest displacement the check measured:
-    the minimum-image non-affine displacement from the topology reference on
-    a fully periodic cell, and the minimum-image displacement from the
-    topology reference positions otherwise.  It is ``None`` when nothing was
-    measured: the check rejected the geometry before measuring, or a
+    ``maximum_displacement`` bounds the largest displacement from the list
+    build in the selected images, after affine deformation of the cell.
+    It is ``None`` when the check rejected the geometry before measuring or a
     :class:`FixedCellReuseLimit` certified the reuse without the check.
-    ``displacements`` carries the per-atom minimum-image displacement the
-    decision was made from, so a caller that needs the same array for its
-    geometry update does not repeat an O(N) solve.  It is ``None`` whenever the
-    caller must recompute or rebuild (a rejected topology, a changed cell that
-    moves the reference, or a singular cell).
+    On reuse, ``geometry_reference_positions`` contains the current positions
+    in the images selected by the coverage check. Use them with the original
+    edge shifts, without wrapping a second time. ``displacements`` is the
+    corresponding update from the previous geometry reference at a fixed cell.
+    A bound-only caller can retain cell_limit until the cell or list changes.
     """
 
     reusable: bool
@@ -121,32 +120,40 @@ class NeighborReuseDecision:
     geometry_reference_positions: np.ndarray | None
     inverse_cell: np.ndarray | None
     displacements: np.ndarray | None = None
+    cell_limit: FixedCellReuseLimit | None = None
 
 
 def minimum_image_displacements(
-    positions, reference_positions, cell, pbc
+    positions, reference_positions, cell, pbc, *, aligned_out=None, inverse_cell=None
 ) -> np.ndarray | None:
     """Return displacement vectors, wrapping axes declared periodic.
 
+    If supplied, fill ``aligned_out`` with positions in the selected images.
+    Preserve the input coordinates for zero shifts. Fully periodic batches
+    may supply (N, 1, 3) positions with (N, 3, 3) cells and inverses.
+    Pass inverse_cell only when it is the inverse of this cell.
     A periodic cell must be invertible even when only some axes are periodic.
     ``None`` reports that no well-defined minimum-image displacement exists.
     """
 
     displacements = np.asarray(positions) - np.asarray(reference_positions)
     pbc = np.asarray(pbc, dtype=bool)
-    if not np.any(pbc):
-        return displacements
-    try:
-        inverse_cell = np.linalg.inv(np.asarray(cell))
-    except np.linalg.LinAlgError:
-        return None
-    fractional = displacements @ inverse_cell
-    if pbc.all():
-        # One in-place pass; a boolean-mask assignment copies the array twice.
-        np.subtract(fractional, np.rint(fractional), out=fractional)
-    else:
-        fractional[:, pbc] -= np.rint(fractional[:, pbc])
-    return fractional @ np.asarray(cell)
+    if pbc.any():
+        if inverse_cell is None:
+            try:
+                inverse_cell = np.linalg.inv(np.asarray(cell))
+            except np.linalg.LinAlgError:
+                return None
+        images = displacements @ inverse_cell
+        np.rint(images, out=images)
+        if not pbc.all():
+            images[:, ~pbc] = 0.0
+        if images.any():
+            aligned = np.subtract(positions, images @ cell, out=aligned_out)
+            return aligned - reference_positions
+    if aligned_out is not None:
+        np.copyto(aligned_out, positions)
+    return displacements
 
 
 def _maximum_norm(vectors):
@@ -166,14 +173,14 @@ def neighbor_topology_reuse(
     cutoff,
     skin,
     bound_only: bool = False,
+    limit: FixedCellReuseLimit | None = None,
 ) -> NeighborReuseDecision:
     """Decide whether a cached neighbor topology still covers a geometry.
 
-    ``bound_only`` skips the wrapped displacement solve for callers that only
-    need the decision. Wrapping never lengthens a component, so a displacement
-    whose unwrapped maximum satisfies the half-skin rule proves reuse without
-    the solve; the reported ``maximum_displacement`` is then an upper bound
-    rather than the exact value, and ``displacements`` is left unset.
+    The list build fixes the reference image for each atom. A geometry
+    refresh never resets its displacement allowance. ``bound_only`` omits
+    incremental displacements for callers using the aligned positions.
+    A previous decision's limit is valid only for that list and cell.
     """
 
     atomic_numbers = np.asarray(atomic_numbers, dtype=int)
@@ -189,120 +196,128 @@ def neighbor_topology_reuse(
     if incompatible:
         return NeighborReuseDecision(False, cell_changed, None, None, None)
 
-    fully_periodic_fractional = bool(np.all(pbc)) and (
-        np.asarray(reference.topology_fractional_positions).shape == positions.shape
-    )
-    if fully_periodic_fractional:
-        topology_fractional = np.asarray(reference.topology_fractional_positions)
-        if not cell_changed:
-            if bound_only:
-                raw = positions - reference.reference_positions
-                bound = float(np.abs(raw).max()) * math.sqrt(3.0) if raw.size else 0.0
-                if float(cutoff) + 2.0 * bound <= float(cutoff) + float(skin):
-                    return NeighborReuseDecision(True, False, bound, None, None)
-            # The topology cell is the current cell, so the deformation is the
-            # identity map and the reuse bound is exactly the half-skin rule
-            # measured from the cached reference.  The caller's geometry update
-            # needs this array, so the decision returns it instead of letting
-            # the caller repeat the O(N) solve.
-            displacements = minimum_image_displacements(
-                positions, reference.reference_positions, cell, pbc
-            )
-            if displacements is None:
-                return NeighborReuseDecision(False, False, None, None, None)
-            maximum_displacement = _maximum_norm(displacements)
-            reusable = float(cutoff) + 2.0 * maximum_displacement <= float(
-                cutoff
-            ) + float(skin)
-            return NeighborReuseDecision(
-                reusable,
-                False,
-                maximum_displacement,
-                None,
-                None,
-                displacements if reusable else None,
-            )
+    fractional = reference.topology_fractional_positions
+    bulk = pbc.all() and fractional.shape == positions.shape
+    origin = reference.topology_reference_positions
+    contraction = 1.0
+    if bulk and limit is not None and limit.matches(reference, cell, cutoff, skin):
+        origin = limit.origin
+        contraction = limit.contraction
+        inverse = limit.inverse_cell
+    else:
+        limit = None
+        deformed = not np.array_equal(cell, reference.topology_cell)
+        if not bulk and (cell_changed or deformed):
+            return NeighborReuseDecision(False, cell_changed, None, None, None)
         try:
-            non_affine = positions - topology_fractional @ cell
-            non_affine_fractional = np.linalg.solve(cell.T, non_affine.T).T
-            deformation = np.linalg.solve(cell, reference.topology_cell)
+            inverse = np.linalg.inv(cell) if cell_changed else None
+            if deformed:
+                origin = fractional @ cell
+                deformation = np.linalg.solve(cell, reference.topology_cell)
+                contraction = float(np.linalg.norm(deformation, ord=2))
         except np.linalg.LinAlgError:
-            return NeighborReuseDecision(False, True, None, None, None)
-        non_affine_fractional[:, pbc] -= np.rint(non_affine_fractional[:, pbc])
-        non_affine = non_affine_fractional @ cell
-        maximum_non_affine_displacement = _maximum_norm(non_affine)
-        contraction = float(np.linalg.norm(deformation, ord=2))
-        topology_valid = contraction * (
-            float(cutoff) + 2.0 * maximum_non_affine_displacement
-        ) <= float(cutoff) + float(skin)
-        if not topology_valid:
-            return NeighborReuseDecision(
-                False,
-                True,
-                maximum_non_affine_displacement,
-                None,
-                None,
-            )
-        geometry_reference_positions = topology_fractional @ cell + non_affine
-        return NeighborReuseDecision(
-            True,
-            True,
-            maximum_non_affine_displacement,
-            geometry_reference_positions,
-            np.linalg.inv(cell),
-        )
+            return NeighborReuseDecision(False, cell_changed, None, None, None)
 
-    if cell_changed:
-        return NeighborReuseDecision(False, True, None, None, None)
-    displacements = minimum_image_displacements(
-        positions, reference.topology_reference_positions, cell, pbc
+    if bulk and bound_only and (not cell_changed or limit is not None):
+        component = float(np.abs(positions - origin).max(initial=0.0))
+        bound = component * math.sqrt(3.0)
+        if (limit is not None and component < limit.maximum_displacement) or (
+            origin is reference.topology_reference_positions
+            and cutoff + 2.0 * bound <= cutoff + skin
+        ):
+            return NeighborReuseDecision(
+                True,
+                cell_changed,
+                bound,
+                positions,
+                inverse if cell_changed else None,
+                cell_limit=limit,
+            )
+
+    aligned = np.empty_like(positions)
+    motion = minimum_image_displacements(
+        positions, origin, cell, pbc, aligned_out=aligned, inverse_cell=inverse
     )
-    if displacements is None:
-        return NeighborReuseDecision(False, False, None, None, None)
-    maximum_displacement = _maximum_norm(displacements)
-    reusable = skin_reuse_holds(maximum_displacement, skin)
+    if motion is None:
+        return NeighborReuseDecision(False, cell_changed, None, None, None)
+    maximum = _maximum_norm(motion)
+    if bulk:
+        covered = contraction * (float(cutoff) + 2.0 * maximum) <= float(
+            cutoff
+        ) + float(skin)
+    else:
+        covered = skin_reuse_holds(maximum, skin)
+    if not covered:
+        return NeighborReuseDecision(False, cell_changed, maximum, None, None)
+
+    if cell_changed and limit is None and bound_only:
+        limit = FixedCellReuseLimit(
+            cell.copy(),
+            reference.topology_reference_positions,
+            float(cutoff),
+            float(skin),
+            origin,
+            inverse,
+            contraction,
+        )
+    delta = None
+    if not cell_changed and not bound_only:
+        delta = (
+            motion
+            if np.array_equal(origin, reference.reference_positions)
+            else aligned - reference.reference_positions
+        )
     return NeighborReuseDecision(
-        reusable,
-        False,
-        maximum_displacement,
-        None,
-        None,
-        displacements if reusable else None,
+        True,
+        cell_changed,
+        maximum,
+        aligned,
+        inverse if cell_changed else None,
+        delta,
+        limit,
     )
 
 
 @dataclass(frozen=True)
 class FixedCellReuseLimit:
-    """A cheap sufficient condition for reusing a fully periodic topology.
+    """Component bound for zero-image motion at one cell of a retained list.
 
-    While the cell stays bit-identical to the topology cell, a geometry whose
-    largest Cartesian displacement component from the topology reference
-    positions is below ``maximum_displacement`` is one that
-    :func:`neighbor_topology_reuse` admits.  The limit is the smaller of two
-    bounds, each kept inside by a relative margin and reduced by the
-    reconstruction error of the fractional reference:
-
-    * the skin bound: a component bound ``m`` bounds every displacement norm
-      by ``sqrt(3) m``, so ``2 sqrt(3) m`` must stay within the skin the
-      general check allows at the topology cell's own contraction;
-    * the image bound: on every periodic axis ``a`` the fractional
-      displacement is at most ``m sum_b |(H^-1)_ba|``, which must stay below
-      one half.  Without it a small Cartesian move in a thin, skewed cell can
-      cross half a cell in fractional coordinates; minimum-image rounding
-      then selects another image for every stored edge of that atom, and the
-      general check correctly rejects a geometry the skin bound alone admits.
-
-    Cells whose condition number exceeds
-    :data:`FIXED_CELL_REUSE_MAXIMUM_CONDITION` receive no limit, so the
-    rounding of the general check's solve stays far inside the margin.  The
-    limit holds only for the ``cutoff`` and ``skin`` it was computed with.
+    The original position array identifies the list. The origin is the
+    affine image of the build positions, never the last accepted geometry.
     """
 
     cell: np.ndarray
     reference_positions: np.ndarray
-    maximum_displacement: float
     cutoff: float
     skin: float
+    origin: np.ndarray
+    inverse_cell: np.ndarray
+    contraction: float
+
+    @classmethod
+    def at_build(cls, cell, positions, inverse_cell, cutoff, skin):
+        """Use the list's own positions as the origin at unit contraction."""
+        return cls(
+            cell, positions, float(cutoff), float(skin), positions, inverse_cell, 1.0
+        )
+
+    @cached_property
+    def maximum_displacement(self) -> float:
+        """Compute the component bound only once the cell is held."""
+        return float(
+            _component_bounds(
+                self.cell, self.inverse_cell, self.cutoff, self.skin, self.contraction
+            )
+        )
+
+    def matches(self, reference, cell, cutoff, skin):
+        """Check list identity, geometry and radius before using this limit."""
+        return (
+            self.reference_positions is reference.topology_reference_positions
+            and float(cutoff) == self.cutoff
+            and float(skin) == self.skin
+            and np.array_equal(cell, self.cell)
+        )
 
 
 #: Relative margin by which the fixed-cell limit stays inside both bounds.
@@ -310,6 +325,20 @@ FIXED_CELL_REUSE_MARGIN = 1.0e-6
 
 #: Largest cell condition number for which a fixed-cell limit is issued.
 FIXED_CELL_REUSE_MAXIMUM_CONDITION = 1.0e6
+
+
+def _component_bounds(cell, inverse, cutoff, skin, contraction):
+    """Return the safe component limit for one cell or a stack of cells."""
+    # A component bound m gives motion <= sqrt(3) m from the affine build.
+    # Active vectors map back to lengths <= contraction * (cutoff + 2 * motion).
+    # Inverse column sums keep each fractional move below half a cell.
+    allowance = (cutoff + skin) / contraction - cutoff
+    image_bound = 0.5 / np.abs(inverse).sum(axis=-2).max(axis=-1)
+    bound = np.minimum(allowance / (2 * math.sqrt(3.0)), image_bound)
+    bound *= 1.0 - FIXED_CELL_REUSE_MARGIN
+    covered = contraction * (cutoff + 2 * math.sqrt(3.0) * bound) <= cutoff + skin
+    conditioned = np.linalg.cond(cell) <= FIXED_CELL_REUSE_MAXIMUM_CONDITION
+    return np.where(covered & conditioned & (bound > 0), bound, 0.0)
 
 
 def fixed_cell_reuse_limit(
@@ -337,42 +366,19 @@ def fixed_cell_reuse_limit(
     ):
         return None
     try:
-        # The contraction the general check computes at this cell, by the
-        # same expression.
-        contraction = float(np.linalg.norm(np.linalg.solve(cell, cell), ord=2))
         inverse_cell = np.linalg.inv(cell)
     except np.linalg.LinAlgError:
         return None
-    condition = float(np.linalg.cond(cell))
-    if not condition <= FIXED_CELL_REUSE_MAXIMUM_CONDITION:
-        return None
-    skin_bound = ((float(cutoff) + float(skin)) / contraction - float(cutoff)) / (
-        2.0 * np.sqrt(3.0)
+    limit = FixedCellReuseLimit.at_build(
+        cell.copy(), reference.topology_reference_positions, inverse_cell, cutoff, skin
     )
-    image_bound = 0.5 / float(np.abs(inverse_cell).sum(axis=0).max())
-    reconstruction = (
-        0.0
-        if len(positions) == 0
-        else float(np.abs(positions - fractional @ cell).max())
-    )
-    maximum_displacement = (
-        min(skin_bound, image_bound) * (1.0 - FIXED_CELL_REUSE_MARGIN) - reconstruction
-    )
-    if not maximum_displacement > 0.0:
-        return None
-    return FixedCellReuseLimit(
-        cell=np.array(cell, copy=True),
-        reference_positions=reference.topology_reference_positions,
-        maximum_displacement=maximum_displacement,
-        cutoff=float(cutoff),
-        skin=float(skin),
-    )
+    return limit if limit.maximum_displacement > 0.0 else None
 
 
 def fixed_cell_reuse_holds(
     limit: FixedCellReuseLimit | None,
     *,
-    reference: NeighborTopologyReference,
+    reference,
     atomic_numbers,
     positions,
     cell,
@@ -382,7 +388,8 @@ def fixed_cell_reuse_holds(
 ) -> bool:
     """Report whether ``limit`` certifies reuse of ``reference`` for a geometry.
 
-    ``True`` implies that :func:`neighbor_topology_reuse` with the same
+    The reference can be a topology snapshot or the calculator cache
+    that owns it. ``True`` implies that :func:`neighbor_topology_reuse` with the same
     ``cutoff`` and ``skin`` reuses the topology without a cell change.
     ``False`` decides nothing; the caller then runs the general check.  The
     limit applies only to the reference and the cutoff and skin it was
@@ -390,30 +397,21 @@ def fixed_cell_reuse_holds(
     its cell.
     """
 
-    if (
-        limit is None
-        or limit.reference_positions is not reference.topology_reference_positions
-        or float(cutoff) != limit.cutoff
-        or float(skin) != limit.skin
-    ):
+    if limit is None or not limit.matches(reference, cell, cutoff, skin):
         return False
     positions = np.asarray(positions, dtype=float)
-    if (
-        positions.shape != limit.reference_positions.shape
-        or not np.array_equal(np.asarray(cell, dtype=float), limit.cell)
-        or not np.array_equal(np.asarray(reference.cell, dtype=float), limit.cell)
-        or not np.array_equal(np.asarray(pbc, dtype=bool), reference.pbc)
-        or not np.array_equal(
+    if positions.shape != limit.reference_positions.shape:
+        return False
+    difference = positions - limit.origin
+    np.abs(difference, out=difference)
+    return (
+        bool(difference.max(initial=0.0) < limit.maximum_displacement)
+        and (reference.cell is limit.cell or np.array_equal(reference.cell, limit.cell))
+        and np.array_equal(np.asarray(pbc, dtype=bool), reference.pbc)
+        and np.array_equal(
             np.asarray(atomic_numbers, dtype=int), reference.atomic_numbers
         )
-    ):
-        return False
-    if np.array_equal(positions, limit.reference_positions):
-        return True
-    difference = positions - limit.reference_positions
-    bound = limit.maximum_displacement
-    # Written as two comparisons so a non-finite component never certifies.
-    return bool(difference.max() < bound and -difference.min() < bound)
+    )
 
 
 def validate_graph_cardinality(num_atoms, num_edges):

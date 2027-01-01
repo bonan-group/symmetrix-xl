@@ -10,6 +10,7 @@
 #include <span>
 #include <string>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 #include "mace_nonlinear_kokkos.hpp"
@@ -51,6 +52,8 @@ struct PreparedEvaluationRequest {
         execution::long_range::LongRangeSolverRequest::automatic;
     std::array<std::int64_t,3> pme_mesh{64,64,64};
     std::int64_t pme_spline_order=6;
+    // The electrostatic transaction retains the caller's original coordinates.
+    std::span<const double> backbone_positions;
 };
 
 struct TileV4EvaluationRequest {
@@ -152,7 +155,21 @@ struct PreparedBatchEvaluationRequest {
     // Evaluate compatible directly summed structures in shared chain calls.
     // Matrix products of another shape round differently, so this is opt-in.
     bool share_batches=false;
+    std::span<const double> backbone_positions;
 };
+
+// Only the backbone uses the images chosen for the retained list. The
+// electrostatic chain always reads the caller's physical request.positions.
+inline auto prepared_backbone_positions(const auto& request)
+{
+    const auto images=request.backbone_positions;
+    if(images.empty())
+        return std::pair{request.positions,false};
+    if(images.size()!=request.positions.size())
+        throw std::invalid_argument(
+            "Provide one backbone position per physical position.");
+    return std::pair{images,true};
+}
 
 struct PreparedBatchEvaluationResult {
     std::vector<double> energies;
@@ -925,19 +942,20 @@ MacePolarKokkosT<Precision>::evaluate_prepared_device(
         };
         {
             symmetrix::profiling::PhaseTimer backbone_timer("backbone");
+            const auto [positions,aligned]=prepared_backbone_positions(request);
             if(this->mh1_staged_walk_active()) {
                 // Keep the compact graph and factored tables live across the
                 // polar calculation so one walk consumes its own product seeds.
                 this->compute_prepared_positions_with_consumer(
-                    request.graph_generation,request.positions,evaluate_polar);
+                    request.graph_generation,positions,evaluate_polar,aligned);
             } else {
                 // The chain needs the retained features only. With forces, the
                 // backbone is evaluated again below with the chain's seed.
                 this->compute_prepared_factorized_positions_forward(
-                    request.graph_generation,request.positions);
+                    request.graph_generation,positions,aligned);
                 if(evaluate_polar())
                     this->compute_prepared_factorized_positions(
-                        request.graph_generation,request.positions);
+                        request.graph_generation,positions,aligned);
             }
         }
 
@@ -1595,6 +1613,7 @@ MacePolarKokkosT<Precision>::evaluate_prepared_batch(
             return reverse;
         };
 
+        const auto [positions,aligned]=prepared_backbone_positions(request);
         if(this->mh1_staged_walk_active()) {
             struct ResetOffsets {
                 std::span<const std::int64_t>& offsets;
@@ -1602,15 +1621,15 @@ MacePolarKokkosT<Precision>::evaluate_prepared_batch(
             } reset{this->retained_product_atom_offsets_};
             this->retained_product_atom_offsets_=request.atom_offsets;
             this->compute_prepared_positions_with_consumer(
-                request.graph_generation,request.positions,evaluate_polar_batch);
+                request.graph_generation,positions,evaluate_polar_batch,aligned);
         } else {
             // The chain needs the retained features only. With forces, the
             // backbone is evaluated again below with the chain's seed.
             this->compute_prepared_factorized_positions_forward(
-                request.graph_generation,request.positions);
+                request.graph_generation,positions,aligned);
             if(evaluate_polar_batch())
                 this->compute_prepared_factorized_positions(
-                    request.graph_generation,request.positions);
+                    request.graph_generation,positions,aligned);
         }
 
         PreparedBatchEvaluationResult result;

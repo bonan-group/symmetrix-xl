@@ -502,6 +502,7 @@ class _NeighborCache:
     deferred_distances: np.ndarray | None = None
     deferred_xyz: np.ndarray | None = None
     fixed_cell_reuse: FixedCellReuseLimit | None = None
+    aligned_positions: np.ndarray | None = None
 
 
 def _unsupported_atomic_numbers(atomic_numbers, supported):
@@ -3577,6 +3578,7 @@ class Symmetrix(Calculator):
         cache.device_geometry_generation = cache.geometry_generation
         cache.num_edges = num_edges
         cache.list_cutoff = self.cutoff + self.neighbor_skin
+        cache.aligned_positions = positions
         cache.topology_cell = np.array(cache.cell, copy=True)
         cache.topology_reference_positions = np.array(positions, copy=True)
         cache.topology_fractional_positions = np.ascontiguousarray(
@@ -6260,28 +6262,26 @@ class Symmetrix(Calculator):
                     skin=topology_skin,
                     # The native-geometry path returns before it reads the
                     # displacements, so a bound is enough to decide reuse there.
-                    bound_only=bool(native_geometry and cache.native_geometry_eligible),
+                    bound_only=native_route,
+                    limit=cache.fixed_cell_reuse,
                 )
             cell_changed = reuse.cell_changed
             geometry_reference_positions = reuse.geometry_reference_positions
             if reuse.reusable:
-                # The decision measures the displacement against the same
-                # reference this geometry update uses, so its array is the one
-                # the native edge geometry needs; only a changed cell has to be
-                # expressed from a fresh zero displacement. A bound-only or
-                # fixed-cell decision carries no array, and the native-geometry
-                # path that requested it measures on the device instead.
-                if cell_changed:
-                    displacements = np.zeros_like(positions)
-                elif native_route:
-                    # Native geometry measures each displacement on the
-                    # device from its own reference; only host edge geometry
-                    # reads host displacements.
+                # A certified small move needs no change of image.
+                cache.aligned_positions = (
+                    positions
+                    if reuse is _FIXED_CELL_REUSE
+                    else reuse.geometry_reference_positions
+                )
+                if native_route:
                     native_reuse = True
-                elif reuse.displacements is None:
-                    displacements = np.zeros_like(positions)
                 else:
-                    displacements = reuse.displacements
+                    displacements = (
+                        np.zeros_like(positions)
+                        if cell_changed
+                        else reuse.displacements
+                    )
                 self.neighbor_cache_reuse_count += 1
 
         if displacements is None and not native_reuse:
@@ -6403,6 +6403,7 @@ class Symmetrix(Calculator):
                 else:
                     topology_fractional_xyz = np.empty((0, 3), dtype=float)
             cache = _NeighborCache(
+                aligned_positions=positions,
                 atomic_numbers=np.array(atomic_numbers, copy=True),
                 pbc=np.array(pbc, copy=True),
                 topology_cell=np.array(cell, copy=True),
@@ -6434,11 +6435,13 @@ class Symmetrix(Calculator):
                 num_edges=num_edges,
                 source_key=source_key,
             )
-            if native_geometry and fractional_geometry_eligible and source_key is None:
-                cache.fixed_cell_reuse = fixed_cell_reuse_limit(
-                    _neighbor_topology_reference(cache),
-                    cutoff=self.cutoff,
-                    skin=topology_skin,
+            if native_geometry and fractional_geometry_eligible:
+                cache.fixed_cell_reuse = FixedCellReuseLimit.at_build(
+                    cache.cell,
+                    cache.topology_reference_positions,
+                    cache.inverse_cell,
+                    self.cutoff,
+                    topology_skin,
                 )
             self._neighbor_cache = cache
             self.neighbor_cache_build_count += 1
@@ -6455,7 +6458,10 @@ class Symmetrix(Calculator):
                     "Cell-aware neighbor reuse requires an invertible cell."
                 )
             native_geometry_eligible = True
-            cache.cell = np.array(cell, copy=True)
+            cache.fixed_cell_reuse = reuse.cell_limit
+            cache.cell = (
+                reuse.cell_limit.cell if reuse.cell_limit is not None else cell.copy()
+            )
             cache.reference_positions = np.array(
                 geometry_reference_positions, copy=True
             )
@@ -6489,7 +6495,9 @@ class Symmetrix(Calculator):
                 )
                 pending_segments.append(
                     _PendingExplicitSegment(
-                        positions=np.array(positions, dtype=float, copy=True),
+                        positions=np.array(
+                            cache.aligned_positions, dtype=float, copy=True
+                        ),
                         cell=np.array(cell, dtype=float, copy=True),
                         node_types=np.array(
                             cache.node_types, dtype=np.int32, copy=True
@@ -7684,7 +7692,8 @@ class Symmetrix(Calculator):
                         cache.device_geometry_generation = cache.geometry_generation
                     compute_positions(
                         graph_generation,
-                        np.ascontiguousarray(atoms.positions, dtype=float).reshape(-1),
+                        np.ascontiguousarray(cache.aligned_positions).reshape(-1),
+                        images_aligned=True,
                     )
                     return graph_generation
                 # Evaluation is geometry-only: the prepared graph belongs to one
@@ -7790,7 +7799,8 @@ class Symmetrix(Calculator):
                         self._execution_native_cell_identity = None
                 compute_positions(
                     graph_generation,
-                    np.ascontiguousarray(atoms.positions, dtype=float).reshape(-1),
+                    np.ascontiguousarray(cache.aligned_positions).reshape(-1),
+                    images_aligned=True,
                 )
                 return graph_generation
 
@@ -8048,7 +8058,8 @@ class Symmetrix(Calculator):
             self._execution_native_cell_identity = None
         compute_positions(
             graph_generation,
-            np.ascontiguousarray(atoms.positions, dtype=float).reshape(-1),
+            np.ascontiguousarray(cache.aligned_positions).reshape(-1),
+            images_aligned=True,
         )
         return True
 
@@ -8143,8 +8154,9 @@ class Symmetrix(Calculator):
                         cache.device_geometry_generation = cache.geometry_generation
                     compute_positions(
                         graph_generation,
-                        np.ascontiguousarray(atoms.positions, dtype=float).reshape(-1),
+                        np.ascontiguousarray(cache.aligned_positions).reshape(-1),
                         field,
+                        images_aligned=True,
                     )
                     self._macefield_response_graph_generation = graph_generation
                     return mace_inputs
@@ -8209,8 +8221,9 @@ class Symmetrix(Calculator):
                     self._execution_native_cell_identity = None
                 compute_positions(
                     graph_generation,
-                    np.ascontiguousarray(atoms.positions, dtype=float).reshape(-1),
+                    np.ascontiguousarray(cache.aligned_positions).reshape(-1),
                     field,
+                    images_aligned=True,
                 )
                 self._macefield_response_graph_generation = graph_generation
                 return mace_inputs

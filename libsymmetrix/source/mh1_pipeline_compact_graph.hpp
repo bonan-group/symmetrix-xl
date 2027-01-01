@@ -251,6 +251,7 @@ struct Mh1PipelineCompactGeometryT {
     const double* segment_cells = nullptr;
     const std::int64_t* segment_offsets = nullptr;
     std::int64_t segment_count = 0;
+    bool images_aligned = false;
 };
 
 // Run count -> scan -> fill for one evaluation. `validate_topology` selects

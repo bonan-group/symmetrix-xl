@@ -2867,19 +2867,21 @@ void bind_mace_kokkos(py::module_ &m, const char* class_name)
         .def("_compute_prepared_factorized_positions",
             [] (MACEKokkos<Precision>& self,
                     const std::uint64_t execution_graph_generation,
-                    ContiguousDoubleArray positions) {
+                    ContiguousDoubleArray positions, bool images_aligned) {
                 self.compute_prepared_factorized_positions(
                     execution_graph_generation,
-                    std::span<const double>(positions.data(), positions.size()));
+                    std::span<const double>(positions.data(), positions.size()), images_aligned);
             },
-            py::arg("execution_graph_generation"), py::arg("positions"))
+            py::arg("execution_graph_generation"), py::arg("positions"),
+            py::arg("images_aligned") = false)
         .def("_prepare_prepared_factorized_positions",
-            [] (MACEKokkos<Precision>& self, ContiguousDoubleArray positions) {
+            [] (MACEKokkos<Precision>& self, ContiguousDoubleArray positions, bool images_aligned) {
                 self.prepare_prepared_factorized_positions(
-                    std::span<const double>(positions.data(), positions.size()));
+                    std::span<const double>(positions.data(), positions.size()), images_aligned);
                 return self.factorized_prepared_graph_generation;
             },
-            py::arg("positions"))
+            py::arg("positions"),
+            py::arg("images_aligned") = false)
         .def("_update_prepared_factorized_positions_geometry_device",
             [] (MACEKokkos<Precision>& self,
                     const std::uint64_t execution_graph_generation,
@@ -2907,15 +2909,16 @@ void bind_mace_kokkos(py::module_ &m, const char* class_name)
             [] (MACEKokkos<Precision>& self,
                     const std::uint64_t execution_graph_generation,
                     ContiguousDoubleArray positions,
-                    ContiguousDoubleArray electric_field) {
+                    ContiguousDoubleArray electric_field, bool images_aligned) {
                 self.compute_prepared_factorized_positions_field(
                     execution_graph_generation,
                     std::span<const double>(positions.data(), positions.size()),
                     std::span<const double>(
-                        electric_field.data(), electric_field.size()));
+                        electric_field.data(), electric_field.size()), images_aligned);
             },
             py::arg("execution_graph_generation"), py::arg("positions"),
-            py::arg("electric_field"))
+            py::arg("electric_field"),
+            py::arg("images_aligned") = false)
         .def("_compute_prepared_factorized_field",
             [] (MACEKokkos<Precision>& self,
                     const std::uint64_t execution_graph_generation,

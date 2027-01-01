@@ -192,6 +192,7 @@ void launch_atom_displacements(Mh1PipelineCompactGraphT<Scalar>& graph,
     const auto cell = geometry.cell;
     const auto inverse_cell = geometry.inverse_cell;
     const auto pbc = geometry.pbc;
+    const bool aligned = geometry.images_aligned;
     auto displacements = graph.atom_displacements;
     Kokkos::parallel_for("mh1 compact atom displacements",
         Kokkos::RangePolicy<Kokkos::DefaultExecutionSpace,
@@ -203,7 +204,7 @@ void launch_atom_displacements(Mh1PipelineCompactGraphT<Scalar>& graph,
             for (int component = 0; component < 3; ++component)
                 delta[component] = positions[3 * atom + component]
                     - reference_positions[3 * atom + component];
-            if (pbc[0] == 0 && pbc[1] == 0 && pbc[2] == 0) {
+            if (aligned || (pbc[0] == 0 && pbc[1] == 0 && pbc[2] == 0)) {
                 for (int component = 0; component < 3; ++component)
                     displacements(3 * atom + component) = delta[component];
                 return;
