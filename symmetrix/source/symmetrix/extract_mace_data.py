@@ -40,6 +40,7 @@ from .mace_les_schema import (
     MACE_LES_SCHEMA_VERSION,
     validate_mace_les_parameters,
 )
+from .mp0 import warn_if_mp0
 from .prediction_heads import PREDICTION_HEADS_SCHEMA_VERSION
 
 _MACE_FIELD_MODULE = "mace.modules.extensions"
@@ -1119,6 +1120,175 @@ def _compact_grid_controls(r1_num_spline_points, spline_grid_min):
     return r1_num_spline_points, grid_min
 
 
+def _serialize_e3nn_fully_connected_net(network, name):
+    if (
+        type(network).__module__ != "e3nn.nn._fc"
+        or type(network).__name__ != "FullyConnectedNet"
+    ):
+        raise RuntimeError(
+            f"Compact radial extraction does not support {name} network "
+            f"{type(network).__module__}.{type(network).__name__}. "
+            "The compact export does not support this network shape."
+        )
+
+    layers = list(network._modules.values())
+    if len(layers) != len(network.hs) - 1:
+        raise RuntimeError(
+            f"Compact radial extraction found an invalid {name} network layout."
+        )
+
+    weights = []
+    activation_scale = None
+    for layer_index, layer in enumerate(layers):
+        if tuple(layer.weight.shape) != (layer.h_in, layer.h_out):
+            raise RuntimeError(
+                f"Compact radial extraction found invalid {name} layer dimensions."
+            )
+        if getattr(layer, "bias", None) is not None:
+            raise RuntimeError(
+                f"Compact radial extraction does not support biases in {name}. "
+                "The compact export does not support this network shape."
+            )
+        if layer.var_in != 1 or layer.var_out != 1:
+            raise RuntimeError(
+                f"Compact radial extraction only supports unit e3nn variances in {name}. "
+                "The compact export does not support this network shape."
+            )
+
+        is_final = layer_index == len(layers) - 1
+        if is_final:
+            if layer.act is not None:
+                raise RuntimeError(
+                    f"Compact radial extraction does not support an output activation in {name}."
+                )
+        else:
+            act = layer.act
+            if act is None or getattr(act, "f", None) is not torch.nn.functional.silu:
+                raise RuntimeError(
+                    f"Compact radial extraction only supports normalized SiLU in {name}. "
+                    "The compact export does not support this network shape."
+                )
+            if activation_scale is None:
+                activation_scale = float(act.cst)
+            elif not np.isclose(activation_scale, float(act.cst), rtol=0.0, atol=1e-15):
+                raise RuntimeError(
+                    f"Compact radial extraction requires one activation scale across {name}."
+                )
+
+        effective_weight = (
+            layer.weight.detach()
+            / np.sqrt(float(layer.h_in) * float(layer.var_in) / float(layer.var_out))
+        ).T
+        weights.append(effective_weight.numpy(force=True).flatten().tolist())
+
+    return {
+        "shape": [int(value) for value in network.hs],
+        "weights": weights,
+        "activation": "silu",
+        "activation_scale": 1.0 if activation_scale is None else activation_scale,
+    }
+
+
+def _serialize_compact_radial(
+    model, atomic_numbers, num_spline_points, r1_num_spline_points, spline_grid_min
+):
+    num_interactions = len(model.interactions)
+    from mace.modules.blocks import RadialEmbeddingBlock
+    from mace.modules.radial import AgnesiTransform, BesselBasis, PolynomialCutoff
+
+    radial = model.radial_embedding
+    if not isinstance(radial, RadialEmbeddingBlock):
+        raise RuntimeError(
+            "Compact radial extraction requires mace.modules.blocks.RadialEmbeddingBlock. "
+            "The compact export does not support this network shape."
+        )
+    if not isinstance(radial.bessel_fn, BesselBasis):
+        raise RuntimeError(
+            f"Compact radial extraction does not support basis {type(radial.bessel_fn).__name__}. "
+            "The compact export does not support this network shape."
+        )
+    if not isinstance(radial.cutoff_fn, PolynomialCutoff) or not getattr(
+        radial, "apply_cutoff", True
+    ):
+        raise RuntimeError(
+            "Compact radial extraction requires an applied PolynomialCutoff. "
+            "The compact export does not support this network shape."
+        )
+
+    transform = getattr(radial, "distance_transform", None)
+    if transform is None:
+        distance_transform = {"type": "none"}
+    else:
+        if not isinstance(transform, AgnesiTransform):
+            raise RuntimeError(
+                f"Compact radial extraction does not support distance transform "
+                f"{type(transform).__name__}. The compact export does not "
+                "support this network shape."
+            )
+        distance_transform = {
+            "type": "agnesi",
+            "a": float(transform.a),
+            "q": float(transform.q),
+            "p": float(transform.p),
+            "covalent_radii": [
+                float(transform.covalent_radii[atomic_number])
+                for atomic_number in atomic_numbers
+            ],
+        }
+
+    networks = {
+        "R0": _serialize_e3nn_fully_connected_net(
+            model.interactions[0].conv_tp_weights, "R0"
+        ),
+    }
+    if num_interactions == 2:
+        networks["R1"] = _serialize_e3nn_fully_connected_net(
+            model.interactions[1].conv_tp_weights, "R1"
+        )
+    if "Density" in type(model.interactions[0]).__name__:
+        networks["A0"] = _serialize_e3nn_fully_connected_net(
+            model.interactions[0].density_fn, "A0"
+        )
+        networks["A0"]["postprocess"] = "tanh-square"
+    if num_interactions == 2 and "Density" in type(model.interactions[1]).__name__:
+        networks["A1"] = _serialize_e3nn_fully_connected_net(
+            model.interactions[1].density_fn, "A1"
+        )
+        networks["A1"]["postprocess"] = "tanh-square"
+
+    if not spline_grid_min < float(radial.cutoff_fn.r_max):
+        raise ValueError(
+            "Compact radial spline_grid_min must be below the model cutoff."
+        )
+
+    compact_radial = {
+        "spline_grid_min": spline_grid_min,
+        "num_spline_points": int(num_spline_points),
+    }
+    if r1_num_spline_points is not None:
+        compact_radial["num_spline_points_by_interaction"] = {
+            "0": int(num_spline_points),
+            "1": int(r1_num_spline_points),
+        }
+    compact_radial.update(
+        {
+            "basis": {
+                "type": "bessel",
+                "weights": radial.bessel_fn.bessel_weights.numpy(force=True).tolist(),
+                "prefactor": float(radial.bessel_fn.prefactor),
+            },
+            "cutoff": {
+                "type": "polynomial",
+                "r_max": float(radial.cutoff_fn.r_max),
+                "p": int(radial.cutoff_fn.p),
+            },
+            "distance_transform": distance_transform,
+            "networks": networks,
+        }
+    )
+    return compact_radial
+
+
 def _extract_single_head_data(
     model,
     species=None,
@@ -1451,179 +1621,6 @@ def _extract_single_head_data(
             ).tolist(),
         }
 
-    def serialize_e3nn_fully_connected_net(network, name):
-        if (
-            type(network).__module__ != "e3nn.nn._fc"
-            or type(network).__name__ != "FullyConnectedNet"
-        ):
-            raise RuntimeError(
-                f"Compact radial extraction does not support {name} network "
-                f"{type(network).__module__}.{type(network).__name__}. "
-                "The compact export does not support this network shape."
-            )
-
-        layers = list(network._modules.values())
-        if len(layers) != len(network.hs) - 1:
-            raise RuntimeError(
-                f"Compact radial extraction found an invalid {name} network layout."
-            )
-
-        weights = []
-        activation_scale = None
-        for layer_index, layer in enumerate(layers):
-            if tuple(layer.weight.shape) != (layer.h_in, layer.h_out):
-                raise RuntimeError(
-                    f"Compact radial extraction found invalid {name} layer dimensions."
-                )
-            if getattr(layer, "bias", None) is not None:
-                raise RuntimeError(
-                    f"Compact radial extraction does not support biases in {name}. "
-                    "The compact export does not support this network shape."
-                )
-            if layer.var_in != 1 or layer.var_out != 1:
-                raise RuntimeError(
-                    f"Compact radial extraction only supports unit e3nn variances in {name}. "
-                    "The compact export does not support this network shape."
-                )
-
-            is_final = layer_index == len(layers) - 1
-            if is_final:
-                if layer.act is not None:
-                    raise RuntimeError(
-                        f"Compact radial extraction does not support an output activation in {name}."
-                    )
-            else:
-                act = layer.act
-                if (
-                    act is None
-                    or getattr(act, "f", None) is not torch.nn.functional.silu
-                ):
-                    raise RuntimeError(
-                        f"Compact radial extraction only supports normalized SiLU in {name}. "
-                        "The compact export does not support this network shape."
-                    )
-                if activation_scale is None:
-                    activation_scale = float(act.cst)
-                elif not np.isclose(
-                    activation_scale, float(act.cst), rtol=0.0, atol=1e-15
-                ):
-                    raise RuntimeError(
-                        f"Compact radial extraction requires one activation scale across {name}."
-                    )
-
-            effective_weight = (
-                layer.weight.detach()
-                / np.sqrt(
-                    float(layer.h_in) * float(layer.var_in) / float(layer.var_out)
-                )
-            ).T
-            weights.append(effective_weight.numpy(force=True).flatten().tolist())
-
-        return {
-            "shape": [int(value) for value in network.hs],
-            "weights": weights,
-            "activation": "silu",
-            "activation_scale": 1.0 if activation_scale is None else activation_scale,
-        }
-
-    def serialize_compact_radial(model, atomic_numbers):
-        from mace.modules.blocks import RadialEmbeddingBlock
-        from mace.modules.radial import AgnesiTransform, BesselBasis, PolynomialCutoff
-
-        radial = model.radial_embedding
-        if not isinstance(radial, RadialEmbeddingBlock):
-            raise RuntimeError(
-                "Compact radial extraction requires mace.modules.blocks.RadialEmbeddingBlock. "
-                "The compact export does not support this network shape."
-            )
-        if not isinstance(radial.bessel_fn, BesselBasis):
-            raise RuntimeError(
-                f"Compact radial extraction does not support basis {type(radial.bessel_fn).__name__}. "
-                "The compact export does not support this network shape."
-            )
-        if not isinstance(radial.cutoff_fn, PolynomialCutoff) or not getattr(
-            radial, "apply_cutoff", True
-        ):
-            raise RuntimeError(
-                "Compact radial extraction requires an applied PolynomialCutoff. "
-                "The compact export does not support this network shape."
-            )
-
-        transform = getattr(radial, "distance_transform", None)
-        if transform is None:
-            distance_transform = {"type": "none"}
-        else:
-            if not isinstance(transform, AgnesiTransform):
-                raise RuntimeError(
-                    f"Compact radial extraction does not support distance transform "
-                    f"{type(transform).__name__}. The compact export does not "
-                    "support this network shape."
-                )
-            distance_transform = {
-                "type": "agnesi",
-                "a": float(transform.a),
-                "q": float(transform.q),
-                "p": float(transform.p),
-                "covalent_radii": [
-                    float(transform.covalent_radii[atomic_number])
-                    for atomic_number in atomic_numbers
-                ],
-            }
-
-        networks = {
-            "R0": serialize_e3nn_fully_connected_net(
-                model.interactions[0].conv_tp_weights, "R0"
-            ),
-        }
-        if num_interactions == 2:
-            networks["R1"] = serialize_e3nn_fully_connected_net(
-                model.interactions[1].conv_tp_weights, "R1"
-            )
-        if "Density" in type(model.interactions[0]).__name__:
-            networks["A0"] = serialize_e3nn_fully_connected_net(
-                model.interactions[0].density_fn, "A0"
-            )
-            networks["A0"]["postprocess"] = "tanh-square"
-        if num_interactions == 2 and "Density" in type(model.interactions[1]).__name__:
-            networks["A1"] = serialize_e3nn_fully_connected_net(
-                model.interactions[1].density_fn, "A1"
-            )
-            networks["A1"]["postprocess"] = "tanh-square"
-
-        if not spline_grid_min < float(radial.cutoff_fn.r_max):
-            raise ValueError(
-                "Compact radial spline_grid_min must be below the model cutoff."
-            )
-
-        compact_radial = {
-            "spline_grid_min": spline_grid_min,
-            "num_spline_points": int(num_spline_points),
-        }
-        if r1_num_spline_points is not None:
-            compact_radial["num_spline_points_by_interaction"] = {
-                "0": int(num_spline_points),
-                "1": int(r1_num_spline_points),
-            }
-        compact_radial.update(
-            {
-                "basis": {
-                    "type": "bessel",
-                    "weights": radial.bessel_fn.bessel_weights.numpy(
-                        force=True
-                    ).tolist(),
-                    "prefactor": float(radial.bessel_fn.prefactor),
-                },
-                "cutoff": {
-                    "type": "polynomial",
-                    "r_max": float(radial.cutoff_fn.r_max),
-                    "p": int(radial.cutoff_fn.p),
-                },
-                "distance_transform": distance_transform,
-                "networks": networks,
-            }
-        )
-        return compact_radial
-
     ### ----- BASIC MODEL INFO -----
 
     num_channels = model.node_embedding.linear.irreps_out.count("0e")
@@ -1719,7 +1716,10 @@ def _extract_single_head_data(
     output["h1_affine_mode"] = h1_affine_mode
     output["h1_affine_version"] = H1_AFFINE_VERSION
     output["radial_representation"] = "compact"
-    output["compact_radial"] = serialize_compact_radial(model, atomic_numbers)
+    output["compact_radial"] = _serialize_compact_radial(
+        model, atomic_numbers, num_spline_points, r1_num_spline_points, spline_grid_min
+    )
+    warn_if_mp0(output["compact_radial"])
 
     ### --- ZBL ---
 

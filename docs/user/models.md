@@ -142,6 +142,29 @@ for FP64 MACE-OMAT-0 stress or `4096` for strict Polar oracle tolerances),
 `--r1-spline-points`, `--spline-grid-min`, `--head`, and `--export-model`. See
 {doc}`/reference/cli` for the complete flag reference.
 
+### Original MACE-MP-0 checkpoints and short contacts
+
+The original MACE-MP-0 radial networks can produce large force errors for
+short contacts at the default 256 spline points. Symmetrix warns when it
+recognizes these networks during conversion or model loading, including in
+compact JSON. MACE-MP-0b3 Medium uses an Agnesi distance transform and
+density-normalized interactions. It substantially reduced the spline errors
+in the short-contact cases tested for issue 99. Changing checkpoints changes
+the underlying potential, so validate the new checkpoint on your application.
+
+To examine an existing model, run the diagnostic on representative structures
+or a trajectory. Use the same inputs at both resolutions to check how much
+the radial deviations shrink.
+
+```bash
+symmetrix check-splines model.json initial.xyz trajectory.extxyz
+symmetrix check-splines model.json initial.xyz trajectory.extxyz --num-spline-points 1024
+```
+
+The neighbor skin controls neighbor-list reuse. Spline spacing depends on
+the radial grid and cutoff. See {doc}`/reference/cli` for the diagnostic
+and its JSON output.
+
 (metatrain-export)=
 ### Convert a Metatrain MACE checkpoint or metatomic model
 
