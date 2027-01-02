@@ -32,6 +32,7 @@ from .pipeline_targets import (
     is_cuda_stage_target,
     is_gfx_stage_target,
 )
+from .mp0 import warn_if_mp0
 from .prediction_heads import select_prediction_head
 
 # Native H1 product/field/linear-up transitions on the MACEField route have no
@@ -261,7 +262,9 @@ def load_model(
         raise ValueError(f"pipeline model {path} is not valid JSON: {error}") from None
     if not isinstance(raw, dict):
         raise TypeError("a pipeline model JSON document must contain an object")
-    return path, select_prediction_head(raw, None)
+    data = select_prediction_head(raw, None)
+    warn_if_mp0(data.get("compact_radial"))
+    return path, data
 
 
 def resolve_route(model_data: Mapping[str, Any]) -> RouteInfo:

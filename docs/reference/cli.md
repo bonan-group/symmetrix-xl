@@ -85,6 +85,39 @@ optional untimed `mace-torch` reference validation.
 | `--skip-validation` | off | Skip constructing the `mace-torch` reference validator. |
 | `--json` | off | Emit machine-readable JSON output. |
 
+## `symmetrix check-splines`
+
+```bash
+symmetrix check-splines MODEL STRUCTURE [STRUCTURE ...] \
+    [--num-spline-points N] [--r1-spline-points N] \
+    [--max-derivative-error LIMIT] [--json]
+```
+
+Check the compact MH0 radial tables on one or more ASE-readable structure files.
+The command reads every frame, including periodic images within the model cutoff.
+Use a compact JSON file or a trusted MACE checkpoint with the `mace` extra.
+A checkpoint uses 256 points by default. JSON uses its stored grid, including
+interaction-specific overrides. `--num-spline-points` overrides both grids and
+`--r1-spline-points` overrides the second interaction. Each count must be at
+least four. These options apply only to the diagnostic.
+
+For each occupied unordered species pair, the command compares cubic spline
+values and radial derivatives against the analytic network in FP64. It checks
+the projected radial weights (`R0`, `R1`) and any density terms (`A0`, `A1`).
+The `actual` results use the observed edge distances. The `probes` results
+sample 25%, 50%, and 75% of each occupied interval. The report identifies the
+worst derivative discrepancy by distance, interval, and channel. Actual
+contacts also include the source file, zero-based frame, and atom indices.
+The relative error divides the largest absolute derivative discrepancy by
+the largest absolute analytic derivative in the same sample set.
+
+The derivatives are in radial-network units per Å. A force tolerance in eV/Å
+requires a full model comparison. With `--max-derivative-error`, the command
+exits with status 1 if any observed or probed derivative error exceeds the
+supplied absolute limit. Without a limit it reports the deviations and exits
+with status 0 on success. An empty neighbor graph reports zero edges and no
+pairs. Use `--json` for a machine-readable report.
+
 ## `symmetrix prepare`
 
 ```bash

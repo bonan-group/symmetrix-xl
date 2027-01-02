@@ -2059,7 +2059,11 @@ class Symmetrix(Calculator):
             "particle_mesh_inverse_plan_reuses": 0,
             "delta_chain_workspace_bytes": 0,
         }
+        from .mp0 import warn_if_mp0
+
         identity_model_data = self._read_json_model(model_file)
+        if identity_model_data is not None:
+            warn_if_mp0(identity_model_data.get("compact_radial"))
         if identity_model_data is not None and (
             family_registry.declared_registry().detect(
                 model_type=identity_model_data.get("model_type", "MACE")
@@ -2171,6 +2175,7 @@ class Symmetrix(Calculator):
             extracted_path = extracted_dir / f"extracted-model-{cache_key}.json"
             if extracted_path.exists():
                 data = json.loads(extracted_path.read_text())
+                warn_if_mp0(data.get("compact_radial"))
             else:
                 data = extract_mace_data(model_file, **kwargs_extract)
                 temporary = extracted_path.with_suffix(".tmp")

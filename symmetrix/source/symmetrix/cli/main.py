@@ -7,6 +7,8 @@ import subprocess
 import sys
 from argparse import ArgumentParser
 
+from . import check_splines
+
 
 _BACKEND_SELECTOR = re.compile(
     r"(?:cpu(?:-[a-z0-9]+)?|cuda\d+-sm\d+|rocm\d+-gfx[0-9a-f]+|dtk\d+-gfx[0-9a-f]+)\Z"
@@ -909,6 +911,7 @@ def main(argv=None):
         "bench", help="Run the standard SrTiO3 MACE-OMAT-0 benchmark."
     )
     bench.set_defaults(_handler="bench")
+    check_splines.add_parser(commands)
     prepare = commands.add_parser(
         "prepare",
         help=(
@@ -1003,6 +1006,8 @@ def main(argv=None):
     )
     args = parser.parse_args(argv)
 
+    if args.command == "check-splines":
+        return check_splines.run(args, parser)
     if args.command == "prepare":
         if argv is not None or args.dry_run:
             return _prepare_command(args, parser)
