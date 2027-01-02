@@ -655,6 +655,7 @@ void bind_tools_kokkos(py::module_ &m)
                 host_fractional_xyz.data()+coordinate_count,
                 fractional_xyz.mutable_data());
             py::dict result;
+            result["stencil_lanes"] = graph.stencil_lanes;
             result["num_neigh"] = std::move(num_neigh);
             result["receiver_offsets"] = std::move(offsets);
             result["sources"] = std::move(sources);

@@ -528,6 +528,32 @@ families without a candidate space), and per-operator tier bindings
 indicates the pre-binding state before prepared direct execution is active.
 
 
+### Calculator timing
+
+Call `calc.start_calculation_timing(idle_warning_threshold_ms=0.5)` to start
+a fresh window for one `Symmetrix` instance. Timing is off by default.
+The optional threshold is a positive finite number of milliseconds. The
+`symmetrix.calculator` logger warns once per window, on the first gap strictly
+above the threshold. Calling `start_calculation_timing()` without a threshold
+records timings silently.
+
+`calc.calculation_timing_report()` returns a snapshot while recording.
+`calc.stop_calculation_timing()` returns the final snapshot and disables
+recording. Both return `None` when recording is off.
+
+| Field | Meaning |
+|---|---|
+| `calls`, `gaps` | Successful `calculate()` calls and measured intervals between consecutive calls. ASE cache hits do not count as calls. |
+| `total_calculation_ms`, `last_calculation_ms` | Total and most recent evaluation wall time, including corrections. |
+| `total_idle_ms`, `last_idle_ms`, `max_idle_ms` | Total, most recent and longest time between evaluations. The first call has no preceding gap. |
+| `idle_fraction` | Total gap time divided by total evaluation plus gap time, or zero before any time has accumulated. |
+| `idle_warning_threshold_ms`, `gaps_over_threshold` | Configured threshold and count of gaps above it. Silent recording reports `None` and zero. |
+
+The clock measures elapsed host time without extra device synchronization.
+The first call after `close()` or a failed evaluation starts a new interval
+within the same window. The report excludes time before the first call and
+after the last call. Missing last or maximum samples are `None`.
+
 ### ASE batch snapshots and relaxation
 
 `symmetrix.singlepoint_batch(calculator, structures, *, properties=("energy", "forces"), batch_size=None)`

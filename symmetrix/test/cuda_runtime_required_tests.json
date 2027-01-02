@@ -7,9 +7,20 @@
   "required_nodes": [
     "test/test_cuda_runtime.py::test_cuda_r1_generated_module_matches_generic",
     "test/test_mh1.py::test_mh1_generated_cuda_handles_nondivisible_second_subgroup_iteration",
+    "test/test_device_environment.py::test_periodic_graph_preserves_image_order_across_stencil_stripes",
+    "test/test_device_environment.py::test_periodic_graph_lane_selection[1023-32]",
+    "test/test_device_environment.py::test_periodic_graph_lane_selection[1024-16]",
+    "test/test_device_environment.py::test_periodic_graph_lane_selection[8191-16]",
+    "test/test_device_environment.py::test_periodic_graph_lane_selection[8192-16]",
+    "test/test_device_environment.py::test_periodic_graph_lane_selection[32767-16]",
+    "test/test_device_environment.py::test_periodic_graph_lane_selection[32768-1]",
+    "test/test_device_environment.py::test_periodic_graph_retains_skewed_self_images_at_cutoff[-2.9103830456733704e-11]",
+    "test/test_device_environment.py::test_periodic_graph_retains_skewed_self_images_at_cutoff[0.0]",
+    "test/test_device_environment.py::test_periodic_graph_retains_skewed_self_images_at_cutoff[2.9103830456733704e-11]",
     "test/test_dispersion_device.py::test_cuda_dispersion_device_graph_reuse[d2]",
     "test/test_dispersion_device.py::test_cuda_dispersion_device_graph_reuse[d3]",
     "test/test_dispersion_device.py::test_cuda_dispersion_precision_parity[d2]",
-    "test/test_dispersion_device.py::test_cuda_dispersion_precision_parity[d3]"
+    "test/test_dispersion_device.py::test_cuda_dispersion_precision_parity[d3]",
+    "test/test_staged_device_neighbor_graph.py::test_staged_automatic_small_cell_band_matches_whole_module[40]"
   ]
 }

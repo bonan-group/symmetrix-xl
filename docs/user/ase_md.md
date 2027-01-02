@@ -329,6 +329,34 @@ for the Python example, neighbor rebuilds and timeout behavior.
 
 ## Diagnostics and trajectory output
 
+### Measure time between evaluations
+
+Run several steps per `dyn.run()` call when possible. ASE's Melchionna
+integrator checks the cell and positions at the start of each call. A loop
+around `dyn.run(1)` repeats that work at every step.
+
+Start timing after warmup to see how much time passes between evaluations.
+The threshold below is an example for a small cell. Set it to a gap that
+would matter for your workload.
+
+```python
+dyn.run(20)
+calc = atoms.calc
+calc.start_calculation_timing(idle_warning_threshold_ms=0.5)
+dyn.run(200)
+timing = calc.stop_calculation_timing()
+print(timing["idle_fraction"], timing["max_idle_ms"], timing["gaps_over_threshold"])
+```
+
+The calculator logs the first gap longer than the threshold and counts every
+such gap. Omit the threshold to collect timings silently. The gap includes
+ASE integration, cached property requests, observers, I/O and any other work
+between calls. The calculator uses a host clock without synchronizing the GPU,
+so the gap alone cannot establish device utilization. See the
+{doc}`/reference/python_api` for the timing fields.
+
+### Trajectory output
+
 Write extended XYZ trajectories directly from an observer if you prefer plain
 text over ASE's binary `.traj` format, and inspect neighbor reuse after a short
 warmup to confirm that `neighbor_skin` is effective:
