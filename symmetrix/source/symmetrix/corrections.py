@@ -579,23 +579,9 @@ class _NativeGraphCorrectionRuntime:
                 skin=self.graph_requirement.skin,
             )
         if reuse is not None and reuse.reusable:
-            evaluator.update_geometry(positions, native_cell, inverse_cell)
-            if reuse.cell_changed:
-                self._topology_reference = NeighborTopologyReference(
-                    atomic_numbers=self._topology_reference.atomic_numbers,
-                    pbc=self._topology_reference.pbc,
-                    topology_cell=self._topology_reference.topology_cell,
-                    topology_reference_positions=(
-                        self._topology_reference.topology_reference_positions
-                    ),
-                    topology_fractional_positions=(
-                        self._topology_reference.topology_fractional_positions
-                    ),
-                    cell=np.array(cell, copy=True),
-                    reference_positions=np.array(
-                        reuse.geometry_reference_positions, copy=True
-                    ),
-                )
+            evaluator.update_geometry(
+                reuse.geometry_reference_positions, native_cell, inverse_cell
+            )
             self._graph_reuse_count += 1
             self._geometry_update_count += 1
             self._commit_domains(prospective)

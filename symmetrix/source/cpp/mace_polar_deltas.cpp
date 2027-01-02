@@ -1215,7 +1215,8 @@ void bind_polar_delta_surface(py::class_<Evaluator>& cls)
             const bool include_dipole,
             const std::string& polar_electrostatics,
             const std::array<std::int64_t,3>& pme_mesh,
-            const std::int64_t pme_spline_order) {
+            const std::int64_t pme_spline_order,
+            const ByteArray& backbone_positions) {
             evaluator.clear_layer_product_seed();
             if(total_charge.size()!=1||total_spin.size()!=1
                 ||cell.size()!=9||graph_pbc.size()!=3
@@ -1225,6 +1226,8 @@ void bind_polar_delta_surface(py::class_<Evaluator>& cls)
                     "system; mixed or multi-system batches are unsupported.");
             PreparedEvaluationRequest request;
             request.graph_generation=graph_generation;
+            request.backbone_positions={backbone_positions.data(),
+                static_cast<std::size_t>(backbone_positions.size())};
             request.node_types=std::span<const int>(
                 node_types.data(),node_types.size());
             request.positions=std::span<const double>(
@@ -1337,6 +1340,7 @@ void bind_polar_delta_surface(py::class_<Evaluator>& cls)
         py::arg("polar_electrostatics")="auto",
         py::arg("pme_mesh")=std::array<std::int64_t,3>{64,64,64},
         py::arg("pme_spline_order")=6,
+        py::arg("backbone_positions")=ByteArray(0),
         "Execute the complete prepared MACE Polar scientific transaction and "
         "return only public outputs plus compact execution diagnostics.");
 
@@ -1494,8 +1498,11 @@ void bind_polar_delta_surface(py::class_<Evaluator>& cls)
             const std::string& polar_electrostatics,
             const std::array<std::int64_t,3>& pme_mesh,
             const std::int64_t pme_spline_order,
-            const bool share_batches) {
+            const bool share_batches,
+            const ByteArray& backbone_positions) {
             PreparedBatchEvaluationRequest request;
+            request.backbone_positions={backbone_positions.data(),
+                static_cast<std::size_t>(backbone_positions.size())};
             request.graph_generation=graph_generation;
             request.node_types=std::span<const int>(
                 node_types.data(),node_types.size());
@@ -1551,6 +1558,7 @@ void bind_polar_delta_surface(py::class_<Evaluator>& cls)
         py::arg("pme_mesh")=std::array<std::int64_t,3>{64,64,64},
         py::arg("pme_spline_order")=6,
         py::arg("share_batches")=false,
+        py::arg("backbone_positions")=ByteArray(0),
         "Execute a joined-backbone MACE Polar batch over segmented systems.");
     // The MLP has ~10^5 parameters; NumPy arrays cross the binding with one
     // copy, where std::vector would convert element by element through a list.

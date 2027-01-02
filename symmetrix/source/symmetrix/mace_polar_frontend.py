@@ -179,7 +179,7 @@ class MacePolarFrontendAdapter:
         # to their current positions rather than mixing the two topologies.
         materialized = calculator.evaluator.streamed_edges_mode == "materialized"
         reference_positions = (
-            atoms.get_positions() if materialized else cache.reference_positions
+            cache.aligned_positions if materialized else cache.reference_positions
         )
         reference_xyz = mace_inputs[5] if materialized else cache.reference_xyz
         prepare_geometry(
@@ -210,6 +210,9 @@ class MacePolarFrontendAdapter:
             graph_generation=generation,
             node_types=np.asarray(mace_inputs[1], dtype=np.int32),
             positions=np.ascontiguousarray(atoms.get_positions(), dtype=np.float64),
+            backbone_positions=np.ascontiguousarray(
+                calculator._neighbor_cache.aligned_positions, dtype=np.float64
+            ),
             cell=np.ascontiguousarray(np.asarray(atoms.cell, dtype=np.float64)).reshape(
                 1, 3, 3
             ),

@@ -7459,16 +7459,16 @@ void MaceBackboneKokkosT<Precision>::compute_prepared_factorized(
 template<typename Precision>
 void MaceBackboneKokkosT<Precision>::compute_prepared_factorized_positions(
     const std::uint64_t graph_generation,
-    const std::span<const double> positions)
+    const std::span<const double> positions, bool images_aligned)
 {
-    compute_prepared_positions_with_consumer(graph_generation,positions,{});
+    compute_prepared_positions_with_consumer(graph_generation,positions,{},images_aligned);
 }
 
 template<typename Precision>
 void MaceBackboneKokkosT<Precision>::compute_prepared_positions_with_consumer(
     const std::uint64_t graph_generation,
     const std::span<const double> positions,
-    const std::function<bool()>& after_forward)
+    const std::function<bool()>& after_forward, bool images_aligned)
 {
     if(graph_generation==0
         ||graph_generation!=factorized_prepared_graph_generation
@@ -7699,6 +7699,7 @@ void MaceBackboneKokkosT<Precision>::compute_prepared_positions_with_consumer(
         geometry.cell=execution_prepared_cell.data();
         geometry.inverse_cell=execution_prepared_inverse_cell.data();
         geometry.pbc=execution_prepared_pbc.data();
+        geometry.images_aligned=images_aligned;
         run_positions_walk(geometry);
         ++factorized_evaluation_fences;
         factorized_completed_evaluation_graph_generation=graph_generation;
@@ -7732,7 +7733,7 @@ void MaceBackboneKokkosT<Precision>::compute_prepared_positions_with_consumer(
             for(int component=0;component<3;++component)
                 delta[component]=current_positions(3*atom+component)
                     -reference_positions(3*atom+component);
-            if(pbc_view(0)==0&&pbc_view(1)==0&&pbc_view(2)==0) {
+            if(images_aligned || (pbc_view(0)==0&&pbc_view(1)==0&&pbc_view(2)==0)) {
                 for(int component=0;component<3;++component)
                     displacements(3*atom+component)=delta[component];
                 return;

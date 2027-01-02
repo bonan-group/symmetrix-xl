@@ -228,7 +228,9 @@ class _FakeEvaluator:
         )
         return {"generation": self.generation, "num_edges": 4 * len(node_types)}
 
-    def _prepare_prepared_factorized_positions(self, positions):
+    def _prepare_prepared_factorized_positions(
+        self, positions, *, images_aligned=False
+    ):
         self.position_calls.append(positions.copy())
         return self.generation
 
@@ -1003,7 +1005,51 @@ def test_device_position_refresh_skips_species_download_only_for_current_graph(
     assert not calls
     assert len(evaluator.position_calls) == 2
     assert route.graph_edges == 16
+    # Wrapping needs the full displacement check but keeps the same graph.
+    moved = atoms.positions.copy()
+    atoms.positions[0] += atoms.cell[0]
+    route.evaluate(atoms, neighbor_backend="kokkos")
+    assert not calls
+    assert len(evaluator.graph_calls) == 1
+    assert len(evaluator.position_calls) == 3
+    np.testing.assert_allclose(evaluator.position_calls[-1].reshape(-1, 3), moved)
+    assert route.graph_edges == 16
+
     evaluator.generation += 1
     route.evaluate(atoms, neighbor_backend="kokkos")
     assert len(calls) == 1
     assert len(evaluator.graph_calls) == 2
+
+
+def test_staged_host_graph_keeps_wrapped_neighbors(two_layer_path, monkeypatch):
+    from symmetrix import Symmetrix
+
+    monkeypatch.setenv("SYMMETRIX_NEIGHBOR_BACKEND", "host")
+
+    def calculator():
+        return Symmetrix(
+            str(two_layer_path),
+            execution_pipeline="staged",
+            dtype="float32",
+            neighbor_skin=0.5,
+        )
+
+    atoms = Atoms("OH", positions=[[0.02, 2, 2], [1.2, 2, 2]], cell=[10] * 3, pbc=True)
+    cached, fresh = calculator(), calculator()
+    properties = ("energy", "forces", "stress")
+    cached.calculate(atoms, properties)
+    atoms.positions[0, 0] -= 0.05
+    atoms.wrap()
+    cached.calculate(atoms, properties)
+    fresh.calculate(atoms, properties)
+    for key in properties:
+        np.testing.assert_allclose(
+            cached.results[key], fresh.results[key], atol=1e-5, rtol=1e-6, err_msg=key
+        )
+
+
+def test_kokkos_skew_half_cell_image(monkeypatch, two_layer_path):
+    from test_neighbor_reuse import check_skew_half_cell_image
+
+    # Only the direct fixed-weight profile can retain a Kokkos graph.
+    check_skew_half_cell_image(monkeypatch, "kokkos", two_layer_path, "HO")

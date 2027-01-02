@@ -1324,8 +1324,8 @@ def prepare_graph(
     *,
     neighbor_skin: float = 0.0,
     neighbor_backend: str = "host",
-    reuse_generation: int | None = None,
     host_neighbor_graph: Any | None = None,
+    aligned_positions: np.ndarray | None = None,
     alchemical: AlchemicalGraph | None = None,
 ) -> CursorGraph:
     """Prepare one graph and the model-derived tables the cursor reads.
@@ -1337,15 +1337,16 @@ def prepare_graph(
     kernel, and an edge outside the model cutoff never enters a computation.
 
     ``neighbor_backend="kokkos"`` lets the evaluator's native periodic builder
-    own the graph: it constructs the topology, or only refreshes the positions
-    when ``reuse_generation`` is still the evaluator's prepared-graph
-    generation, and the returned graph carries no host edge arrays.
+    own the graph. The session refreshes a retained graph directly without
+    downloading the evaluator's species table.
 
     ``host_neighbor_graph`` supplies the candidate topology of a host graph the
     caller already holds, so a caller that keeps a topology inside its skin
     prepares the same graph without rebuilding the neighbor list.  The caller
     owns that decision: the edge vectors, radii, and active projection are
-    always recomputed from the current geometry here.
+    always recomputed from the current geometry here. For a retained host
+    graph, pass aligned_positions from the reuse decision so
+    each atom stays in the image used to check coverage.
 
     With ``alchemical`` the prepared graph is the expanded receiver-major
     graph the whole-module route built. It is prepared as given and never
@@ -1403,7 +1404,6 @@ def prepare_graph(
             cutoff=cutoff,
             skin=skin,
             effective_cutoff=effective_cutoff,
-            reuse_generation=reuse_generation,
             evaluator=evaluator,
         )
     neighbor_graph = (
@@ -1411,6 +1411,8 @@ def prepare_graph(
         if host_neighbor_graph is None
         else host_neighbor_graph
     )
+    if aligned_positions is not None:
+        positions = aligned_positions
     xyz = neighbor_graph.edge_vectors(positions, cell)
     sources = np.asarray(neighbor_graph.sources, dtype=np.int32)
     radius = np.asarray(np.linalg.norm(xyz, axis=1), dtype=np.float64)
@@ -1653,36 +1655,22 @@ def _prepare_device_graph(
     cutoff: float,
     skin: float,
     effective_cutoff: float,
-    reuse_generation: int | None,
     evaluator: Any,
 ) -> CursorGraph:
-    """Prepare the graph the native periodic builder owns.
-
-    The topology is rebuilt unless ``reuse_generation`` is still the
-    evaluator's prepared-graph generation.  Either way the positions state is
-    refreshed afterwards: the cursor is constructed without edge arrays and
-    takes its geometry from that state, which a fresh topology does not carry
-    yet.  The builder reports its directed-edge count only when it constructs
-    a topology, so a positions-only refresh reports no extent.
-    """
+    """Build a native graph and upload its initial positions for the cursor."""
 
     from .neighbor_graph import validate_graph_cardinality
 
     positions_flat = np.ascontiguousarray(positions, dtype=np.float64).reshape(-1)
-    num_edges = 0
-    if not (
-        reuse_generation is not None
-        and reuse_generation == getattr(evaluator, "factorized_graph_generation", None)
-    ):
-        device_graph = evaluator._prepare_periodic_factorized_graph(
-            node_types,
-            positions_flat,
-            np.ascontiguousarray(cell, dtype=np.float64).reshape(-1),
-            np.ascontiguousarray(np.linalg.inv(cell), dtype=np.float64).reshape(-1),
-            effective_cutoff,
-        )
-        num_edges = int(device_graph["num_edges"])
-        validate_graph_cardinality(len(atoms), num_edges)
+    device_graph = evaluator._prepare_periodic_factorized_graph(
+        node_types,
+        positions_flat,
+        np.ascontiguousarray(cell, dtype=np.float64).reshape(-1),
+        np.ascontiguousarray(np.linalg.inv(cell), dtype=np.float64).reshape(-1),
+        effective_cutoff,
+    )
+    num_edges = int(device_graph["num_edges"])
+    validate_graph_cardinality(len(atoms), num_edges)
     generation = int(evaluator._prepare_prepared_factorized_positions(positions_flat))
     return CursorGraph(
         atoms=atoms,

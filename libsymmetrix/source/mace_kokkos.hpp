@@ -831,13 +831,15 @@ void compute_prepared_factorized(
     std::uint64_t graph_generation,
     std::span<const double> xyz,
     std::span<const double> r);
+// When images_aligned is true, the list owner has already chosen one
+// periodic image per atom. Do not wrap these displacements a second time.
 void compute_prepared_factorized_positions(
     std::uint64_t graph_generation,
-    std::span<const double> positions);
+    std::span<const double> positions, bool images_aligned = false);
 void compute_prepared_factorized_positions_field(
     std::uint64_t graph_generation,
     std::span<const double> positions,
-    std::span<const double> electric_field);
+    std::span<const double> electric_field, bool images_aligned = false);
 void compute_prepared_factorized_field(
     std::uint64_t graph_generation,
     std::span<const double> xyz,
@@ -845,11 +847,11 @@ void compute_prepared_factorized_field(
     std::span<const double> electric_field);
 void update_prepared_factorized_positions_geometry(
     std::uint64_t graph_generation,
-    std::span<const double> positions);
+    std::span<const double> positions, bool images_aligned = false);
 // Geometry-only companion of the positions evaluation entries: refreshes the
 // displacements and publishes the positions-geometry generation for a cursor
 // without evaluating.
-void prepare_prepared_factorized_positions(std::span<const double> positions);
+void prepare_prepared_factorized_positions(std::span<const double> positions, bool images_aligned = false);
 // Device-view twins of the prepared-geometry entries for callers whose
 // positions and reference vectors already live on the execution space (the
 // LAMMPS pair style). They serve the foundation pipeline's Cartesian

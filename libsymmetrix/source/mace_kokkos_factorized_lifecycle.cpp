@@ -3614,7 +3614,7 @@ void MACEKokkos<Precision>::compute_prepared_factorized(
 template <typename Precision>
 void MACEKokkos<Precision>::update_prepared_factorized_positions_geometry(
     const std::uint64_t graph_generation,
-    const std::span<const double> positions)
+    const std::span<const double> positions, bool images_aligned)
 {
     begin_factorized_production_evaluation();
     if (!uses_prepared_execution(streamed_edges))
@@ -3806,7 +3806,7 @@ void MACEKokkos<Precision>::update_prepared_factorized_positions_geometry(
                 }
                 delta[component] = current_positions(3*atom+component)-reference;
             }
-            if (pbc(0) == 0 && pbc(1) == 0 && pbc(2) == 0) {
+            if (images_aligned || (pbc(0) == 0 && pbc(1) == 0 && pbc(2) == 0)) {
                 for (int component=0; component<3; ++component)
                     displacements(3*atom+component) = delta[component];
                 return;
@@ -4116,7 +4116,7 @@ void MACEKokkos<Precision>::validate_prepared_factorized_positions_geometry() co
 
 template <typename Precision>
 void MACEKokkos<Precision>::prepare_prepared_factorized_positions(
-    const std::span<const double> positions)
+    const std::span<const double> positions, bool images_aligned)
 {
     if (factorized_prepared_graph_generation == 0)
         throw std::invalid_argument(
@@ -4126,7 +4126,7 @@ void MACEKokkos<Precision>::prepare_prepared_factorized_positions(
     // only after the refreshed geometry has been validated.
     foundation_pipeline_positions_geometry_generation = 0;
     update_prepared_factorized_positions_geometry(
-        factorized_prepared_graph_generation, positions);
+        factorized_prepared_graph_generation, positions, images_aligned);
     if (!(direct_foundation_pipeline_enabled
             && factorized_prepared_geometry_segmented)) {
         factorized_execution_space.fence(
@@ -4140,13 +4140,14 @@ void MACEKokkos<Precision>::prepare_prepared_factorized_positions(
 template <typename Precision>
 void MACEKokkos<Precision>::compute_prepared_factorized_positions(
     const std::uint64_t graph_generation,
-    const std::span<const double> positions)
+    const std::span<const double> positions, bool images_aligned)
 {
     // Provenance must describe the call that is running: clear the previous
     // value before the refresh so a failed geometry update cannot leave it
     // set for the next evaluation.
     foundation_pipeline_positions_geometry_generation = 0;
-    update_prepared_factorized_positions_geometry(graph_generation, positions);
+    update_prepared_factorized_positions_geometry(
+        graph_generation, positions, images_aligned);
     // This evaluation's coordinates come from the retained reference and
     // wrapped-displacement state refreshed above; the producer may recompute
     // its double geometry from that state.
@@ -4187,7 +4188,7 @@ template <typename Precision>
 void MACEKokkos<Precision>::compute_prepared_factorized_positions_field(
     const std::uint64_t graph_generation,
     const std::span<const double> positions,
-    const std::span<const double> electric_field)
+    const std::span<const double> electric_field, bool images_aligned)
 {
     if (!has_field_coupling)
         throw std::invalid_argument(
@@ -4205,7 +4206,8 @@ void MACEKokkos<Precision>::compute_prepared_factorized_positions_field(
 
     // Same provenance contract as the field-free positions entry.
     foundation_pipeline_positions_geometry_generation = 0;
-    update_prepared_factorized_positions_geometry(graph_generation, positions);
+    update_prepared_factorized_positions_geometry(
+        graph_generation, positions, images_aligned);
     // Same provenance as the field-free positions entry: this evaluation's
     // coordinates come from the retained reference/displacement state, so the
     // staged producer must recompute its double geometry from that state

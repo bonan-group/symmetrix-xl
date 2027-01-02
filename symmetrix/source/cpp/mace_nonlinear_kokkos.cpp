@@ -2154,12 +2154,13 @@ py::class_<Evaluator> bind_mace_nonlinear_kokkos_evaluator(
             py::arg("distances"))
         .def("_compute_prepared_factorized_positions",
             [] (Evaluator& self,const std::uint64_t graph_generation,
-                    DoubleArray positions) {
+                    DoubleArray positions, bool images_aligned) {
                 self.compute_prepared_factorized_positions(
                     graph_generation,
-                    std::span<const double>(positions.data(),positions.size()));
+                    std::span<const double>(positions.data(),positions.size()), images_aligned);
             },
-            py::arg("graph_generation"),py::arg("positions"))
+            py::arg("graph_generation"),py::arg("positions"),
+            py::arg("images_aligned") = false)
         .def("_reduce_atom_forces",
             [] (Evaluator& self,const int num_nodes,IntArray edge_receivers,
                     IntArray edge_sources,const std::uint64_t graph_generation) {

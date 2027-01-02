@@ -887,7 +887,10 @@ def test_periodic_direct_neighbor_cache_stays_device_resident(monkeypatch):
         def _compute_prepared_factorized(self, *_args):
             raise AssertionError("device geometry must use the position entry point")
 
-        def _compute_prepared_factorized_positions(self, generation, positions):
+        def _compute_prepared_factorized_positions(
+            self, generation, positions, *, images_aligned
+        ):
+            assert images_aligned
             self.position_calls.append((generation, positions.copy()))
 
         def _update_factorized_cell(self, *_args):
@@ -1362,7 +1365,10 @@ def test_native_execution_geometry_prepares_reference_once_and_submits_positions
         def _prepare_factorized_geometry(self, token, *geometry):
             self.geometry.append((token, geometry))
 
-        def _compute_prepared_factorized_positions(self, token, positions):
+        def _compute_prepared_factorized_positions(
+            self, token, positions, *, images_aligned
+        ):
+            assert images_aligned
             self.positions.append((token, positions.copy()))
 
         def _reduce_stress(self, volume, xyz, token):
@@ -1404,9 +1410,7 @@ def test_native_execution_geometry_prepares_reference_once_and_submits_positions
     assert calculator.neighbor_cache_reuse_count == 1
     assert len(calculator.evaluator.geometry) == 1
     assert len(calculator.evaluator.positions) == 2
-    np.testing.assert_allclose(
-        calculator.evaluator.positions[-1][1], atoms.positions.reshape(-1)
-    )
+    np.testing.assert_allclose(calculator.evaluator.positions[-1][1], geometry[0])
 
 
 def test_native_macefield_geometry_submits_positions_and_field():
@@ -1426,8 +1430,9 @@ def test_native_macefield_geometry_submits_positions_and_field():
             self.geometry.append((token, geometry))
 
         def _compute_prepared_factorized_positions_field(
-            self, token, positions, electric_field
+            self, token, positions, electric_field, *, images_aligned
         ):
+            assert images_aligned
             self.positions_and_fields.append(
                 (token, positions.copy(), electric_field.copy())
             )
@@ -1469,7 +1474,7 @@ def test_native_macefield_geometry_submits_positions_and_field():
     assert len(calculator.evaluator.positions_and_fields) == 2
     token, positions, actual_field = calculator.evaluator.positions_and_fields[-1]
     assert token == 31
-    np.testing.assert_allclose(positions, atoms.positions.reshape(-1))
+    np.testing.assert_allclose(positions, calculator.evaluator.geometry[0][1][0])
     np.testing.assert_array_equal(actual_field, electric_field)
 
 
@@ -1510,7 +1515,10 @@ def test_native_execution_geometry_normalizes_wrapping_during_cell_change():
         def _prepare_factorized_geometry(self, token, *geometry):
             self.geometry.append((token, geometry))
 
-        def _compute_prepared_factorized_positions(self, token, positions):
+        def _compute_prepared_factorized_positions(
+            self, token, positions, *, images_aligned
+        ):
+            assert images_aligned
             pass
 
         def _compute_prepared_factorized(self, *args):
@@ -1566,7 +1574,10 @@ def test_fractional_execution_cell_update_defers_cartesian_materialization():
         def _update_factorized_cell(self, token, cell, inverse_cell):
             self.cell_updates.append((token, cell.copy(), inverse_cell.copy()))
 
-        def _compute_prepared_factorized_positions(self, token, positions):
+        def _compute_prepared_factorized_positions(
+            self, token, positions, *, images_aligned
+        ):
+            assert images_aligned
             self.positions.append((token, positions.copy()))
 
         def _compute_prepared_factorized(self, *args):
@@ -2073,7 +2084,10 @@ def test_ase_npt_reuses_stress_and_factorized_skin_topology():
             assert inverse_cell.shape == (9,)
             self.cell_updates += 1
 
-        def _compute_prepared_factorized_positions(self, token, positions):
+        def _compute_prepared_factorized_positions(
+            self, token, positions, *, images_aligned
+        ):
+            assert images_aligned
             assert token == 1
             self.evaluations += 1
 
