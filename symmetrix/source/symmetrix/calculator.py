@@ -1244,6 +1244,24 @@ class _CalculationTiming:
         }
 
 
+@dataclass
+class _NeighborSkinPolicy:
+    width: float
+    adaptive: bool
+    builds: int = 0
+    age: int = 0
+
+    def next_width(self):
+        if not self.adaptive:
+            return self.width
+        return symmetrix._next_neighbor_skin(self.width, self.age)
+
+    def built(self, width):
+        self.width = width
+        self.builds += 1
+        self.age = 0
+
+
 class Symmetrix(Calculator):
     """ASE calculator for equivariant graph neural-network potentials.
 
@@ -1439,7 +1457,10 @@ class Symmetrix(Calculator):
         Active edge-geometry representation for ordinary factorized inference.
         ``unit-f32-radius-f64-v1`` retains float32 unit directions and float64
         radii. It is an opt-in standard MH-0 capacity mode.
-    neighbor_skin : float, default=0.5
+    neighbor_skin : float or "auto", default="auto"
+        Automatic tuning starts at 0.5 Angstrom. Untiled staged MH0 and
+        MACELES adapt up to 1.5 at rebuilds. Other routes keep 0.5.
+        A numeric value selects a fixed width.
         Verlet-list skin in Angstrom. Candidate neighbors are built at the
         model cutoff plus this skin and reused until any atom has moved by
         half the skin. Inactive candidates are retained at the exact
@@ -1609,7 +1630,7 @@ class Symmetrix(Calculator):
         execution_mh0_state_policy=_STAGED_OPTION_UNSET,
         execution_staged=None,
         edge_geometry_policy="cartesian-f64-v1",
-        neighbor_skin=0.5,
+        neighbor_skin="auto",
         joined_neighbor_skin=None,
         polar_electrostatics=_POLAR_OPTION_UNSET,
         polar_pme_mesh=_POLAR_OPTION_UNSET,
@@ -1977,14 +1998,20 @@ class Symmetrix(Calculator):
         normalized_m1_polynomial_policy = self._normalize_m1_polynomial_policy(
             m1_polynomial_policy
         )
+        self._auto_neighbor_skin = (
+            isinstance(neighbor_skin, str) and neighbor_skin == "auto"
+        )
+        if self._auto_neighbor_skin:
+            neighbor_skin = 0.5
         if (
-            isinstance(neighbor_skin, bool)
+            isinstance(neighbor_skin, (bool, str))
             or not np.isscalar(neighbor_skin)
             or not np.isfinite(neighbor_skin)
             or neighbor_skin < 0.0
         ):
             raise ValueError("neighbor_skin must be a finite non-negative number.")
         self.neighbor_skin = float(neighbor_skin)
+        self._skin_policy = None
         self._joined_neighbor_skin_requested = joined_neighbor_skin is not None
         if joined_neighbor_skin is None:
             joined_neighbor_skin = max(self.neighbor_skin, 1.0)
@@ -5358,6 +5385,15 @@ class Symmetrix(Calculator):
         from .pipeline import Pipeline
         from .staged_bundle import load_foundation_stage_bundle
 
+        if (
+            self.execution_tile_mode == "untiled"
+            and self._native_model_type in ("MACE", "MACELES")
+            and self.alchemical is None
+        ):
+            self._skin_policy = _NeighborSkinPolicy(
+                self.neighbor_skin, self._auto_neighbor_skin
+            )
+
         if self.staged_mechanism == "foundation-in-evaluator":
             # The LES terms stay native in the evaluator; the staged bundle
             # replaces only its stage execution.
@@ -6264,6 +6300,26 @@ class Symmetrix(Calculator):
         watched.add(key)
         return key
 
+    @property
+    def neighbor_diagnostics(self):
+        """Current single-structure candidate list, without a device readback."""
+        policy = self._skin_policy
+        session = self._mh0_staged_session
+        cache = self._neighbor_cache
+        if session is not None:
+            edges = session.graph_edges
+        elif cache is not None and cache.source_key is None:
+            edges = cache.num_edges
+        else:
+            return None
+        return dict(
+            backend=self.neighbor_graph_backend,
+            adaptive=bool(policy and policy.adaptive),
+            skin=policy.width if policy else self.neighbor_skin,
+            builds=policy.builds if policy else self.neighbor_cache_build_count,
+            candidate_edges=edges,
+        )
+
     def _cached_neighbor_geometry(
         self,
         atoms,
@@ -6289,6 +6345,13 @@ class Symmetrix(Calculator):
             if source_key is not None
             else self.neighbor_skin
         )
+        policy = (
+            getattr(self, "_skin_policy", None)
+            if allow_device_neighbor_graph and native_geometry and source_key is None
+            else None
+        )
+        if policy is not None:
+            topology_skin = policy.width if policy.adaptive else self.neighbor_skin
         if source_key is None:
             cache = self._neighbor_cache
         else:
@@ -6387,7 +6450,11 @@ class Symmetrix(Calculator):
                     displacements = reuse.displacements
                 self.neighbor_cache_reuse_count += 1
 
+        if policy is not None and (displacements is not None or native_reuse):
+            policy.age += 1
         if displacements is None and not native_reuse:
+            if policy is not None and policy.adaptive and cache is not None:
+                topology_skin = policy.next_width()
             native_geometry_eligible = True
             fractional_geometry_eligible = bool(np.all(pbc))
             if np.any(pbc):
@@ -6421,11 +6488,16 @@ class Symmetrix(Calculator):
                 getattr(self, "_pipeline_neighbor_backend", None)
                 or _neighbor_backend_request()
             )
-            # The native periodic builder prepares only the direct-profile
-            # source schedule. A stateful profile (the factorized observer or
-            # execution parameter gradients) reads the stateful schedule, which
-            # only host-graph preparation builds.
-            device_profile_supported = (
+            # Residual OFF models report factorized_state for their whole-module
+            # schedule. Staged LES uses the compact foundation graph instead.
+            staged_les = (
+                getattr(self, "staged_mechanism", None) == "foundation-in-evaluator"
+                and self.execution_tile_mode == "untiled"
+                and self.evaluator.foundation_pipeline_ready
+                and not self.evaluator.factorized_observer_enabled
+                and not self.evaluator.execution_parameter_gradients_enabled
+            )
+            device_profile_supported = staged_les or (
                 getattr(
                     self.evaluator,
                     "factorized_execution_profile",
@@ -6460,6 +6532,10 @@ class Symmetrix(Calculator):
                 if getattr(self, "_polar_pipeline_active", False) and space == "Cuda"
                 else neighbor_graph.AUTOMATIC_KOKKOS_NEIGHBOR_MIN_ATOMS
             )
+            if staged_les and space == "Cuda":
+                # CUDA stripes the search by receiver. Tiny cells still
+                # spend more on kernel launches than a host list costs.
+                minimum_atoms = 128
             use_device_graph = _use_device_neighbor_graph(
                 neighbor_backend,
                 device_graph_eligible and device_profile_supported,
@@ -6544,6 +6620,9 @@ class Symmetrix(Calculator):
                     skin=topology_skin,
                 )
             self._neighbor_cache = cache
+            if policy is not None:
+                policy.built(topology_skin)
+                policy.age = 1
             self.neighbor_cache_build_count += 1
             self.neighbor_cache_geometry_update_count += 1
             displacements = np.zeros_like(positions)
@@ -6983,6 +7062,9 @@ class Symmetrix(Calculator):
             neighbor_backend=neighbor_backend,
             alchemical=alchemical,
         )
+        if self._skin_policy is not None:
+            session._skin_policy = self._skin_policy
+            self._skin_policy.built(self.neighbor_skin)
         self._mh0_staged_session = session
         self._mh0_staged_session_thread = current_thread
         return session

@@ -32,7 +32,7 @@ class SimulationBatch:
     """
 
     def __init__(
-        self, model, structures, *, ids=None, skin=0.5, _defer_evaluation=False
+        self, model, structures, *, ids=None, skin="auto", _defer_evaluation=False
     ):
         calc = Symmetrix(
             str(model),
@@ -65,7 +65,7 @@ class SimulationBatch:
 
     @classmethod
     def _from_calculator(
-        cls, calc, structures, *, ids=None, skin=0.5, _defer_evaluation=False
+        cls, calc, structures, *, ids=None, skin="auto", _defer_evaluation=False
     ):
         """Transfer an admitted calculator to exclusive native simulation use."""
         batch = cls.__new__(cls)
@@ -83,7 +83,8 @@ class SimulationBatch:
         self._owner_thread = threading.get_ident()
         self._calculator = calc
         self.cutoff = calc.cutoff
-        self.skin = skin
+        self._adaptive = isinstance(skin, str) and skin == "auto"
+        self.skin = 0.5 if self._adaptive else skin
         self._session = None
         self._pack(structures, ids, evaluate_initial=not defer_evaluation)
 
@@ -141,6 +142,7 @@ class SimulationBatch:
             dict(x=x, cell=cell, p=p, mass=mass, method=np.zeros(21 * n)),
             self.skin,
             evaluate_initial,
+            self._adaptive,
         )
         self.structures = structures
         self.ids = ids
@@ -219,6 +221,21 @@ class SimulationBatch:
         ):
             raise ValueError("Expected the original atom ordering and periodicity")
         session.geometry(*_geometry(structures))
+
+    @property
+    def neighbor_diagnostics(self):
+        """Read back per-system neighbor statistics only when requested."""
+        stats = self._require_session().neighbor_stats()
+        return [
+            dict(
+                id=system_id,
+                adaptive=self._adaptive,
+                skin=stats["skin"][i],
+                builds=int(stats["builds"][i]),
+                candidate_edges=int(stats["candidate_edges"][i]),
+            )
+            for i, system_id in enumerate(self.ids)
+        ]
 
     def results(self):
         """Return detached ASE structures with a single-point calculator."""

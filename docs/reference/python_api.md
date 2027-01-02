@@ -32,7 +32,7 @@ Symmetrix(
     low_memory=<compatibility switch>, jit=None,
     kernel_launch_policy="automatic", m1_polynomial_policy="automatic",
     edge_geometry_policy="cartesian-f64-v1",
-    neighbor_skin=0.5, joined_neighbor_skin=None,
+    neighbor_skin="auto", joined_neighbor_skin=None,
     head=None, alchemical=None,
     polar_electrostatics="auto", polar_pme_mesh=(64, 64, 64),
     polar_pme_order=6, polar_shared_batches=False,
@@ -67,7 +67,7 @@ driven by `symmetrix.family_registry` (`mace_family.py`,
 | `streamed_edges` | `"direct"` | `"direct"` (default), `"auto"`, or throughput aliases `"factorized"` / `"direct_streamed"` (which shift default `capacity` to `speed`). Retired `receiver_factorized` and `use_kokkos` are rejected. |
 | `execution_profile` | `"capacity"` | `"capacity"` (memory-aware plan selection) or `"speed"` (retained throughput plan). Legacy `low_memory=True\|False` maps to `capacity\|speed`. |
 | `use_tiled_execution` | `False` | Enables bounded tiled workspace plans where supported (whole-module CUDA/HIP MH-0, staged host/CUDA MH-0 `foundation-pipeline-v3-tiled`, and staged MH-1 node tiling). |
-| `neighbor_skin` / `joined_neighbor_skin` | `0.5` / `None` | Neighbor-list Verlet skin in Å (`joined_neighbor_skin` defaults to `>= 1.0` Å for source-keyed batches and must be `>= neighbor_skin`). |
+| `neighbor_skin` / `joined_neighbor_skin` | `"auto"` / `None` | Automatic single-structure skin starts at 0.5 Å. Numeric widths are fixed. The independent joined skin defaults to at least 1.0 Å and must cover the configured starting width. |
 | `head` | `None` | Prediction head name for multi-head models (defaults to the JSON's declared default head). |
 | `alchemical` | `None` | `dict`, `ElementMixture`, or `AlchemicalConfig` for training-free alchemical message mixing. |
 | `corrections` | `None` | Sequence of native dispersion correction objects (`D2Correction`, `D3Correction`, `FourierD3Correction`). |
@@ -350,6 +350,22 @@ options are rejected for other families.
 
 ### Neighbor graphs and `sm_80` FP16x3 GEMM
 
+The default `neighbor_skin="auto"` adjusts single-structure, untiled staged
+MH-0 MACE and MACELES calculations without alchemical weights. Other routes
+use a fixed 0.5 Å. The first list uses 0.5 Å. At replacement, a list that
+served 2–16 evaluations increases the next width by 0.5 Å up to 1.5 Å.
+For one evaluation or at least 64, the next width decreases by 0.5 Å
+down to 0.5 Å. Other lifetimes
+keep the same width. The old width governs the full displacement and cell
+deformation check. A wider list increases storage and candidate screening
+work even when the model compacts active edges. The physical cutoff stays
+fixed. Set a number to pin the width, including zero to disable reuse.
+
+After evaluation, `calc.neighbor_diagnostics` reports the current `skin` in Å,
+`adaptive`, `builds`, `candidate_edges` and `backend` for these single-structure
+routes. `calc.neighbor_skin` holds the configured starting value. Standalone
+`Pipeline` sessions and source-keyed joined caches keep their own settings.
+
 For single structures with `neighbor_skin > 0`, fully periodic `direct` Kokkos evaluations can build
 and retain the candidate neighbor graph natively on CUDA/HIP:
 
@@ -357,7 +373,9 @@ and retain the candidate neighbor graph natively on CUDA/HIP:
   CPU/Serial/OpenMP. For fully periodic cells with a positive neighbor skin,
   the CUDA/HIP threshold for whole-module direct is 512 atoms. Staged
   two-layer `MACE` uses Kokkos from one atom on CUDA and HIP. Staged Polar
-  uses the one-atom threshold on CUDA and 512 atoms on HIP.
+  uses the one-atom threshold on CUDA and 512 atoms on HIP. Untiled staged
+  MACELES uses 128 atoms on CUDA and 512 on HIP, including residual models whose
+  whole-module schedule would require the host builder.
 - `SYMMETRIX_NEIGHBOR_BACKEND=host|kokkos`: pins either builder. Explicit
   `kokkos` is refused by name when `neighbor_skin == 0`, on non-periodic cells,
   or on staged one-layer `MACE` and `MACEField` (which keep the stateful
@@ -1623,10 +1641,19 @@ For programmatic checkpoint conversion (requiring `symmetrix-xl[mace]`):
 ### `symmetrix.simulation.SimulationBatch`
 
 `symmetrix.simulation.SimulationBatch(model, structures, *, ids=None,
-skin=0.5)` wraps a native batched staged FP32 MH-0 evaluator for periodic
+skin="auto")` wraps a native batched staged FP32 MH-0 evaluator for periodic
 structures with per-system neighbor-skin rebuilds, exposing
 `update_geometry(structures)`, `results()`, and `close()` (snapshot momenta
 are stored, while MD/thermostat stepping is not currently bound to Python).
+
+Each system tunes its own skin using the same list lifetime rule as the ASE
+calculator. A numeric `skin` fixes the width for all systems. Repacking
+starts new histories. Read `batch.neighbor_diagnostics` after evaluation for
+a list of per-system dictionaries containing `id`, `skin`, `adaptive`,
+`builds` and `candidate_edges`. Reading this property synchronizes the
+execution space and transfers counters. Tuning itself runs on the device.
+For a model path, the native TorchSim bridge uses this policy by default.
+A supplied calculator keeps its configured joined width.
 
 ## Staged MH-0 fine-tuning
 

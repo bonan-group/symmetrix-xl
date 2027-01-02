@@ -25,15 +25,26 @@ struct Protocol {
     std::uint64_t seed, phase;
 };
 
+// Adjust only when replacing a list. The previous width remains the
+// displacement bound until the new candidates have actually been built.
+KOKKOS_INLINE_FUNCTION double next_skin(double skin, int age) {
+    if (age >= 2 && age <= 16)
+        return Kokkos::min(1.5, skin + 0.5);
+    if (age == 1 || age >= 64)
+        return Kokkos::max(0.5, skin - 0.5);
+    return skin;
+}
+
 class Session {
     using Cursor = foundation_pipeline::FoundationPipelineCursor<float>;
     MACEKokkos<float> &model;
     std::unique_ptr<Cursor> cursor;
     State state;
-    double skin;
+    bool adapt_skin;
     int systems, nodes;
-    Real reference, basis;
-    Int owner, dirty, builds, counts, starts;
+    int search_lanes = 1;
+    Real reference, basis, skins;
+    Int owner, dirty, builds, counts, starts, ages;
     bool evaluated = false;
     bool failed = false;
     void set_geometry(const Values &, const Values &);
@@ -42,7 +53,7 @@ class Session {
     void rebuild();
     Session(MACEKokkos<float> &, const std::vector<int> &types,
             const std::vector<std::int64_t> &offsets, const std::vector<std::int64_t> &ids,
-            const Snapshot &, double skin, bool evaluate_initial = true);
+            const Snapshot &, double skin, bool evaluate_initial = true, bool adaptive = false);
     ~Session();
     void evaluate();
     void geometry(const Values &, const Values &);
@@ -51,6 +62,7 @@ class Session {
     void evaluate_positions(const T *positions, T *energies, T *forces);
     int num_nodes() const { return nodes; }
     int num_systems() const { return systems; }
+    Snapshot neighbor_stats() const;
     Snapshot snapshot() const;
     void advance(Protocol, int steps, bool begin);
 };

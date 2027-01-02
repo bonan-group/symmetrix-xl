@@ -30,7 +30,7 @@ calc = Symmetrix(
     "mace-omat-0-medium.json",
     dtype="float32",             # use "float64" for tightest energy conservation
     execution_pipeline="staged", # highest throughput; "whole-module" is default
-    neighbor_skin=0.5,           # Verlet skin in Angstrom
+    neighbor_skin="auto",        # start at 0.5 Å
 )
 ```
 
@@ -45,15 +45,18 @@ Key settings for MD:
   mode. Switch to `dtype="float64"` if long NVE energy drift or tight stress
   convergence requires double precision (check {doc}`/reference/execution_support_matrix`
   for per-family FP64 staged coverage).
-- **`neighbor_skin`**: Default `0.5` Å. Larger values (for example `0.5`–`1.0`
-  Å) reduce rebuild frequency at the cost of extra candidate pairs; check
-  `calc.neighbor_cache_build_count` and `calc.neighbor_cache_reuse_count` to
-  tune for your timestep and temperature.
+- **`neighbor_skin`** defaults to `"auto"`. For untiled staged MH-0 MACE and
+  MACELES without alchemical weights, the calculator adjusts the width between
+  0.5 and 1.5 Å at rebuilds based on how many steps the last list survived.
+  Other routes keep 0.5 Å. Read `calc.neighbor_diagnostics` to check the
+  current width, candidate edge count and number of builds. A numeric value
+  such as `neighbor_skin=1.0` fixes the width. Larger skins use more memory.
 - **Device neighbor lists**: On CUDA and HIP, `SYMMETRIX_NEIGHBOR_BACKEND`
   defaults to `"automatic"`, which uses the native Kokkos periodic neighbor
   builder whenever `neighbor_skin > 0` and the cell is fully periodic (from 1
   atom on CUDA and HIP for staged two-layer MH-0, from 1 atom on CUDA and 512
-  atoms on HIP for staged Polar, and from 512 atoms for whole-module routes;
+  atoms on HIP for staged Polar, from 128 atoms on CUDA and 512 on HIP for
+  untiled staged MACELES, and from 512 atoms for whole-module routes;
   one-layer MH-0 and `MACEField` build on the host). Set
   `SYMMETRIX_NEIGHBOR_BACKEND=host` to force host builds, or inspect
   `calc.neighbor_graph_backend` after the first step.
@@ -370,11 +373,7 @@ def save_frame():
 dyn.attach(save_frame, interval=10)
 dyn.run(200)
 
-print(
-    "neighbor backend:", atoms.calc.neighbor_graph_backend,
-    "builds:", atoms.calc.neighbor_cache_build_count,
-    "reuses:", atoms.calc.neighbor_cache_reuse_count,
-)
+print(atoms.calc.neighbor_diagnostics)
 ```
 
 Call `atoms.calc.close()` when finished to release staged cursors and device
