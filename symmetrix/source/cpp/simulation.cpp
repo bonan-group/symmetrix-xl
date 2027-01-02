@@ -98,12 +98,15 @@ void evaluate_tensors(symmetrix::simulation::Session &session, py::capsule posit
 
 void bind_simulation(py::module_ &m) {
     using namespace symmetrix::simulation;
+    m.def("_next_neighbor_skin", &next_skin);
     py::class_<Session>(m, "_Simulation")
         .def(py::init<MACEKokkos<float> &, const std::vector<int> &,
                       const std::vector<std::int64_t> &, const std::vector<std::int64_t> &,
-                      const Snapshot &, double, bool>(),
+                      const Snapshot &, double, bool, bool>(),
              py::keep_alive<1, 2>(), py::arg("evaluator"), py::arg("types"), py::arg("offsets"),
-             py::arg("ids"), py::arg("state"), py::arg("skin"), py::arg("evaluate_initial") = true)
+             py::arg("ids"), py::arg("state"), py::arg("skin"), py::arg("evaluate_initial") = true,
+             py::arg("adaptive") = false)
+        .def("neighbor_stats", &Session::neighbor_stats)
         .def("snapshot", &Session::snapshot)
         .def("geometry", &Session::geometry)
         .def("evaluate", &Session::evaluate)

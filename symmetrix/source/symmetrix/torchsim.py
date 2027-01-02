@@ -115,7 +115,8 @@ class TorchSimModel(ModelInterface):
     optimization. This selects the host bridge and returns the full stress
     tensor for each system. The default fixed-cell mode returns energy and forces.
 
-    ``skin`` defaults to 0.5 angstrom for a model path. A configured calculator
+    For a model path, the native bridge tunes the skin from 0.5 angstrom
+    while the host bridge keeps 0.5. Numeric values are fixed. A configured calculator
     retains its neighbor skins; an explicit skin must match its joined skin.
     """
 
@@ -150,6 +151,9 @@ class TorchSimModel(ModelInterface):
         self._joined = None
         self._calculator = None
         self._closed = False
+        tune_skin = not isinstance(model, Symmetrix) and (
+            skin is None or skin == "auto"
+        )
         if isinstance(model, Symmetrix):
             calc = model
             if skin is not None and skin != calc.joined_neighbor_skin:
@@ -157,7 +161,7 @@ class TorchSimModel(ModelInterface):
                     "For a configured calculator, skin must match joined_neighbor_skin"
                 )
         else:
-            skin = 0.5 if skin is None else skin
+            skin = 0.5 if tune_skin else skin
             calc = Symmetrix(
                 str(model),
                 dtype="float32",
@@ -193,7 +197,7 @@ class TorchSimModel(ModelInterface):
                 calc,
                 self._frames[:1],
                 ids=[0],
-                skin=calc.joined_neighbor_skin,
+                skin="auto" if tune_skin else calc.joined_neighbor_skin,
                 _defer_evaluation=True,
             )
             selected = torch.device(self._simulation.tensor_device)

@@ -21,12 +21,17 @@ template <class V> Values download(V v) {
 struct Images {
     State s;
     Int owner;
-    double radius;
-    KOKKOS_FUNCTION int enumerate(int i, int *sources, int *shifts) const {
+    Real skins;
+    double cutoff;
+    int lanes;
+    KOKKOS_FUNCTION int enumerate(int i, int lane, int *sources, int *shifts) const {
         int b = owner(i);
+        double radius = cutoff + skins(b);
         Matrix h = Matrix::read(&s.cell(9 * b)), inv = h.inverse();
         int count = 0;
-        for (int j = s.offsets(b); j < s.offsets(b + 1); j++) {
+        auto first = s.offsets(b), n = s.offsets(b + 1) - first;
+        int end = static_cast<int>(first + n * (lane + 1) / lanes);
+        for (int j = static_cast<int>(first + n * lane / lanes); j < end; j++) {
             double d[3];
             for (int k = 0; k < 3; k++)
                 d[k] = s.x(3 * j + k) - s.x(3 * i + k);
@@ -70,8 +75,8 @@ struct Images {
 } // namespace
 Session::Session(MACEKokkos<float> &evaluator, const std::vector<int> &types,
                  const std::vector<std::int64_t> &offsets, const std::vector<std::int64_t> &ids,
-                 const Snapshot &input, double buffer, bool evaluate_initial)
-    : model(evaluator), skin(buffer), systems(ids.size()), nodes(types.size()) {
+                 const Snapshot &input, double skin, bool evaluate_initial, bool adaptive)
+    : model(evaluator), adapt_skin(adaptive), systems(ids.size()), nodes(types.size()) {
     if (nodes <= 0 || systems <= 0 || types.size() > 10000000 ||
         offsets.size() != ids.size() + 1 || offsets.front() != 0 || offsets.back() != nodes ||
         !(skin >= 0 && skin < 100) || !model.foundation_pipeline_ready() ||
@@ -83,6 +88,12 @@ Session::Session(MACEKokkos<float> &evaluator, const std::vector<int> &types,
         if (offsets[i] >= offsets[i + 1] || offsets[i + 1] > nodes)
             throw std::invalid_argument("Invalid atom ranges");
         std::fill(owners.begin() + offsets[i], owners.begin() + offsets[i + 1], i);
+#ifdef KOKKOS_ENABLE_CUDA
+        // A large batch of tiny systems already supplies enough parallel
+        // rows. Split the source range only for long individual rows.
+        if (nodes <= 65536 && offsets[i + 1] - offsets[i] >= 128)
+            search_lanes = 32;
+#endif
     }
     state.ids = upload(ids, systems);
     state.offsets = upload(offsets, systems + 1);
@@ -98,6 +109,9 @@ Session::Session(MACEKokkos<float> &evaluator, const std::vector<int> &types,
     basis = Real("build cells", 9 * systems);
     dirty = Int("dirty", systems);
     builds = Int("builds", systems);
+    ages = Int("list ages", systems);
+    skins = Real("list skins", systems);
+    Kokkos::deep_copy(skins, skin);
     counts = Int("counts", nodes);
     starts = Int("starts", nodes);
     // Prepare species tables and the row permutation once. The session
@@ -130,54 +144,92 @@ void Session::rebuild() {
     auto s = state;
     auto ref = reference, base = basis;
     auto flags = dirty, generation = builds;
-    double cutoff = model.r_cut, radius = cutoff + skin;
-    int changes = 0;
+    auto widths = skins;
+    auto age = ages;
+    const bool adaptive = adapt_skin;
+    double cutoff = model.r_cut;
+    using Teams = Kokkos::TeamPolicy<decltype(ex)>;
+    std::int64_t changes = 0;
     Kokkos::parallel_reduce(
-        "check simulation skin", Kokkos::RangePolicy(ex, 0, systems),
-        KOKKOS_LAMBDA(int b, int &total) {
+        "check simulation skin", Teams(ex, systems, Kokkos::AUTO),
+        KOKKOS_LAMBDA(const Teams::member_type &team, std::int64_t &total) {
+            int b = team.league_rank();
+            double radius = cutoff + widths(b);
             auto h = Matrix::read(&s.cell(9 * b));
             s.volume(b) = h.det();
             if (!(h.det() > 1e-8 && h.norm() < 1e6)) {
-                total += 100000000;
+                if (team.team_rank() == 0)
+                    total += 100000000;
                 return;
             }
             bool stale = !generation(b);
             if (!stale) {
                 Matrix f = Matrix::read(&base(9 * b)).inverse() * h;
                 double max2 = 0;
-                for (int i = s.offsets(b); i < s.offsets(b + 1); i++) {
-                    double d2 = 0;
-                    for (int j = 0; j < 3; j++) {
-                        double d = s.x(3 * i + j) - f.dot(&ref(3 * i), j);
-                        d2 += d * d;
-                    }
-                    if (!Kokkos::isfinite(d2)) {
-                        stale = true;
-                        break;
-                    }
-                    max2 = Kokkos::max(max2, d2);
-                }
+                Kokkos::parallel_reduce(
+                    Kokkos::TeamThreadRange(team, s.offsets(b), s.offsets(b + 1)),
+                    [&](int i, double &largest) {
+                        double d2 = 0;
+                        for (int j = 0; j < 3; j++) {
+                            double d = s.x(3 * i + j) - f.dot(&ref(3 * i), j);
+                            d2 += d * d;
+                        }
+                        largest = Kokkos::isfinite(d2) ? Kokkos::max(largest, d2) : 1e30;
+                    }, Kokkos::Max<double>(max2));
                 for (int j = 0; j < 3; j++)
                     f(j, j) -= 1;
                 stale = stale ||
                         !((1 - f.norm()) * radius - 2 * Kokkos::sqrt(max2) > cutoff + 1e-7);
             }
-            flags(b) = stale;
-            total += stale;
+            if (team.team_rank() == 0) {
+                flags(b) = stale;
+                total += stale;
+                if (adaptive && stale && generation(b))
+                    widths(b) = next_skin(widths(b), age(b));
+                age(b) = stale ? 1 : Kokkos::min(age(b) + 1, 64);
+            }
         },
         changes);
     if (changes > systems)
         throw std::invalid_argument("Invalid simulation cell");
     if (!changes)
         return;
-    Images images{s, owner, radius};
+    // Consecutive source ranges preserve the serial image order. Only
+    // dirty rows need offsets inside a row; clean rows copy the old list.
+    const int lanes = search_lanes;
+    Images images{s, owner, widths, cutoff, lanes};
     auto count = counts, old = starts;
     Int start("new starts", nodes);
+    Int offsets("image stripe offsets", lanes == 1 ? 0 : std::size_t(nodes) * lanes);
     Kokkos::parallel_for(
-        "count dirty images", Kokkos::RangePolicy(ex, 0, nodes), KOKKOS_LAMBDA(int i) {
-            if (flags(images.owner(i)))
-                count(i) = images.enumerate(i, nullptr, nullptr);
+        "count dirty images", Kokkos::RangePolicy(ex, 0, nodes * lanes), KOKKOS_LAMBDA(int work) {
+            int i = work / lanes;
+            if (!flags(images.owner(i)))
+                return;
+            int n = images.enumerate(i, work % lanes, nullptr, nullptr);
+            if (lanes == 1)
+                count(i) = n;
+            else
+                offsets(work) = n;
         });
+    if (lanes > 1)
+        Kokkos::parallel_for(
+            "pack image stripes", Kokkos::RangePolicy(ex, 0, nodes), KOKKOS_LAMBDA(int i) {
+                if (!flags(images.owner(i)))
+                    return;
+                int n = 0;
+                for (int lane = 0; lane < lanes; ++lane) {
+                    int work = i * lanes + lane;
+                    int extra = offsets(work);
+                    if (extra < 0 || n + extra > 1000000) {
+                        count(i) = -1;
+                        return;
+                    }
+                    offsets(work) = n;
+                    n += extra;
+                }
+                count(i) = n;
+            });
     std::int64_t size = 0;
     Kokkos::parallel_scan(
         "pack simulation rows", Kokkos::RangePolicy(ex, 0, nodes),
@@ -195,11 +247,23 @@ void Session::rebuild() {
          translations = model.execution_prepared_batch_edge_shifts;
     auto species = model.execution_prepared_node_types;
     Kokkos::parallel_for(
-        "fill simulation graph", Kokkos::RangePolicy(ex, 0, nodes), KOKKOS_LAMBDA(int i) {
+        "fill simulation graph", Kokkos::RangePolicy(ex, 0, nodes * lanes), KOKKOS_LAMBDA(int work) {
+            int i = work / lanes, lane = work % lanes;
             bool changed = flags(images.owner(i));
-            if (changed && count(i))
-                images.enumerate(i, sources.data() + start(i), shifts.data() + 3 * start(i));
-            for (int j = 0; j < count(i); j++) {
+            int begin = 0, end = count(i);
+            if (lanes > 1 && changed) {
+                begin = offsets(work);
+                if (lane + 1 < lanes)
+                    end = offsets(work + 1);
+            } else if (!changed) {
+                begin = count(i) * lane / lanes;
+                end = count(i) * (lane + 1) / lanes;
+            }
+            if (changed && end > begin) {
+                int edge = start(i) + begin;
+                images.enumerate(i, lane, sources.data() + edge, shifts.data() + 3 * edge);
+            }
+            for (int j = begin; j < end; j++) {
                 int edge = start(i) + j;
                 if (!changed) {
                     sources(edge) = prev(old(i) + j);
@@ -220,9 +284,14 @@ void Session::rebuild() {
                 return;
             for (int k = 0; k < 9; k++)
                 base(9 * b + k) = s.cell(9 * b + k);
-            for (int i = 3 * s.offsets(b); i < 3 * s.offsets(b + 1); i++)
-                ref(i) = s.x(i);
             generation(b)++;
+        });
+    auto system = owner;
+    Kokkos::parallel_for(
+        "publish build positions", Kokkos::RangePolicy(ex, 0, nodes), KOKKOS_LAMBDA(int i) {
+            if (flags(system(i)))
+                for (int k = 0; k < 3; ++k)
+                    ref(3 * i + k) = s.x(3 * i + k);
         });
     cursor.reset();
     starts = start;
@@ -338,6 +407,18 @@ void Session::evaluate_positions(const T *positions, T *energies, T *forces) {
 
 template void Session::evaluate_positions<float>(const float *, float *, float *);
 template void Session::evaluate_positions<double>(const double *, double *, double *);
+
+Snapshot Session::neighbor_stats() const {
+    if (!evaluated)
+        throw std::logic_error("No successful simulation evaluation");
+    model.factorized_execution_space.fence();
+    auto edges = download(model.execution_prepared_batch_edge_offsets);
+    for (int i = 0; i < systems; ++i)
+        edges[i] = edges[i + 1] - edges[i];
+    edges.pop_back();
+    return {{"skin", download(skins)}, {"builds", download(builds)},
+            {"candidate_edges", std::move(edges)}};
+}
 
 Snapshot Session::snapshot() const {
     if (!evaluated)

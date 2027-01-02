@@ -1172,6 +1172,7 @@ class PipelineSession(_SessionLifecycle):
         self._prepared_alchemical: artifacts.AlchemicalGraph | None = alchemical
         self._graph_backend = self._prepared_backend
         self._graph_edges = int(graph.candidate_edges)
+        self._skin_policy = None
         self._set_device_topology(graph)
         self._device_generation = (
             int(graph.generation)
@@ -1553,6 +1554,8 @@ class PipelineSession(_SessionLifecycle):
             self._capture_observer()
             self._publish_final()
             result = dict(self._final_result or {})
+            if self._skin_policy is not None:
+                self._skin_policy.age += 1
             result["volume"] = float(self._graph.volume)
             return result
 
@@ -1637,7 +1640,8 @@ class PipelineSession(_SessionLifecycle):
             and np.array_equal(pbc, self._prepared_pbc)
         ):
             return self._host_graph
-        reference = self._host_topology
+        # A previous builder may have used a different adaptive width.
+        reference = self._host_topology if self._prepared_backend == "host" else None
         if reference is not None and skin > 0.0:
             reuse = neighbor_topology_reuse(
                 reference=reference,
@@ -1651,7 +1655,11 @@ class PipelineSession(_SessionLifecycle):
             )
             if reuse.reusable:
                 return self._host_graph
+        if self._skin_policy is not None:
+            skin = self._skin_policy.next_width()
         graph = neighbor_graph.build_host_neighbor_graph(atoms, cutoff + skin)
+        if self._skin_policy is not None:
+            self._skin_policy.built(skin)
         self._host_graph = graph
         self._host_topology = _topology_reference(atoms, positions, cell, pbc)
         return graph
@@ -1687,7 +1695,9 @@ class PipelineSession(_SessionLifecycle):
     ) -> artifacts.CursorGraph:
         """Build the native periodic graph, or refresh positions in place."""
 
-        reference = self._device_topology
+        reference = (
+            self._device_topology if self._prepared_backend == "device" else None
+        )
         reuse_generation = None
         evaluator = self._handle.evaluator
         if (
@@ -1724,16 +1734,21 @@ class PipelineSession(_SessionLifecycle):
             )
             if reuse.reusable and not reuse.cell_changed:
                 reuse_generation = self._device_generation
+        skin = self._graph.neighbor_skin
+        if self._skin_policy is not None and reuse_generation is None:
+            skin = self._skin_policy.next_width()
         graph = artifacts.prepare_graph(
             self._handle,
             self._pipeline._model_data,
             self._route,
             atoms,
-            neighbor_skin=self._graph.neighbor_skin,
+            neighbor_skin=skin,
             neighbor_backend="kokkos",
             reuse_generation=reuse_generation,
         )
         if graph.generation != reuse_generation:
+            if self._skin_policy is not None:
+                self._skin_policy.built(skin)
             self._device_generation = (
                 int(graph.generation) if graph.generation is not None else 0
             )
@@ -1822,7 +1837,11 @@ class PipelineSession(_SessionLifecycle):
                     self._pipeline._model_data,
                     self._route,
                     atoms,
-                    neighbor_skin=self._graph.neighbor_skin,
+                    neighbor_skin=(
+                        self._skin_policy.width
+                        if self._skin_policy is not None
+                        else self._graph.neighbor_skin
+                    ),
                     host_neighbor_graph=host_graph,
                 )
                 self._graph_edges = graph.candidate_edges
