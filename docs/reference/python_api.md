@@ -352,12 +352,12 @@ options are rejected for other families.
 
 The default `neighbor_skin="auto"` adjusts single-structure, untiled staged
 MH-0 MACE and MACELES calculations without alchemical weights. Other routes
-use a fixed 0.5 Å. The first list uses 0.5 Å. At replacement, a list that
-served 2–16 evaluations increases the next width by 0.5 Å up to 1.5 Å.
-For one evaluation or at least 64, the next width decreases by 0.5 Å
-down to 0.5 Å. Other lifetimes
-keep the same width. The old width governs the full displacement and cell
-deformation check. A wider list increases storage and candidate screening
+use a fixed 0.5 Å. Tuning starts at 0.5 Å. When a list needs replacing,
+the calculator increases the width by 0.5 Å if the list served 2–16
+evaluations. It decreases the width by 0.5 Å if the list served only one
+evaluation or at least 64. Otherwise it keeps the width unchanged. Widths
+stay between 0.5 and 1.5 Å. The old width governs the full displacement
+and cell deformation check. A wider list increases storage and candidate screening
 work even when the model compacts active edges. The physical cutoff stays
 fixed. Set a number to pin the width, including zero to disable reuse.
 
@@ -703,7 +703,9 @@ synchronous tensor interface for custom fixed-cell drivers:
 Use a model or batch instance exclusively within one driver at a time, on
 the thread that created it. For a preconfigured calculator, the adapter
 preserves its neighbor skins by default. An explicit `skin` argument must
-match the configured joined skin. A model path defaults to a 0.5 Å skin.
+match the configured joined skin. With a model path, the native bridge
+tunes each system from 0.5 Å by default. The host bridge keeps 0.5 Å.
+Pass a numeric `skin` to pin the width on either bridge.
 
 ### Radial table caching
 

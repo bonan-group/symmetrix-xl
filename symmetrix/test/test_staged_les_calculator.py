@@ -211,6 +211,105 @@ def test_staged_les_repeat_evaluation_reuses_the_bundle(
     )
 
 
+@pytest.mark.parametrize("backend", ["host", "kokkos"])
+def test_les_skin_tunes_only_on_rebuild(scaled_les_path, monkeypatch, backend):
+    calc = Symmetrix(str(scaled_les_path), dtype="float32", execution_pipeline="staged")
+    fresh = _calculator(scaled_les_path, execution_pipeline="staged")
+    fixed = Symmetrix(
+        str(scaled_les_path),
+        dtype="float32",
+        execution_pipeline="staged",
+        neighbor_skin=0.5,
+    )
+    properties = [
+        "energy",
+        "forces",
+        "stress",
+        "energies",
+        "les_energy",
+        "latent_charges",
+    ]
+    for shift, builds, width in [
+        (0, 1, 0.5),
+        (0.1, 1, 0.5),
+        (0.3, 2, 1.0),
+        (0.6, 2, 1.0),
+        (0.9, 3, 1.5),
+    ]:
+        atoms = _atoms(shift)
+        monkeypatch.setenv("SYMMETRIX_NEIGHBOR_BACKEND", "host")
+        fresh.calculate(atoms, properties)
+        monkeypatch.setenv("SYMMETRIX_NEIGHBOR_BACKEND", backend)
+        for c in (calc, fixed):
+            c.calculate(atoms, properties)
+            assert c.neighbor_graph_backend == backend
+            for key in properties:
+                np.testing.assert_allclose(
+                    c.results[key], fresh.results[key], rtol=2e-5, atol=2e-5
+                )
+        assert calc.neighbor_diagnostics == {
+            "adaptive": True,
+            "skin": width,
+            "builds": builds,
+            "candidate_edges": calc._neighbor_cache.num_edges,
+            "backend": backend,
+        }
+        assert calc._neighbor_cache.list_cutoff == calc.cutoff + width
+        assert fixed.neighbor_diagnostics["skin"] == 0.5
+        assert not fixed.neighbor_diagnostics["adaptive"]
+    assert fixed.neighbor_cache_build_count == 4
+    for c in (calc, fixed, fresh):
+        c.close()
+
+
+def test_residual_staged_les_device_graph_matches_host(tmp_path, monkeypatch):
+    from test_foundation_pipeline_wide_residual import _residual_model
+    from test_staged_les_d3 import _mace_les_model
+
+    model = _mace_les_model()
+    residual = _residual_model(model["num_channels"], 2)
+    for key in (
+        "first_interaction_residual",
+        "H1_product_weights",
+        "H1_linear_up_weights",
+        "H1_weights",
+        "H1_first_residual_weights",
+        "symmetrix_format_version",
+        "h1_affine_version",
+        "h1_affine_mode",
+        "readout_1_weights_for_H1_pre_linear_up",
+        "H2_weights_for_H1_pre_linear_up",
+    ):
+        model[key] = residual[key]
+    del model["readout_1_weights"], model["H2_weights_for_H1"]
+    path = _write_model(tmp_path, model)
+    calc = Symmetrix(str(path), dtype="float32", execution_pipeline="staged")
+    assert calc.evaluator.factorized_execution_profile == "factorized_state"
+    reference = _calculator(path, execution_pipeline="staged")
+    properties = [
+        "energy",
+        "forces",
+        "stress",
+        "energies",
+        "les_energy",
+        "latent_charges",
+    ]
+    for shift in (0, 0.1, 0.3):
+        atoms = _atoms(shift)
+        monkeypatch.setenv("SYMMETRIX_NEIGHBOR_BACKEND", "host")
+        reference.calculate(atoms, properties)
+        monkeypatch.setenv("SYMMETRIX_NEIGHBOR_BACKEND", "kokkos")
+        calc.calculate(atoms, properties)
+        assert calc.neighbor_graph_backend == "kokkos"
+        for key in properties:
+            np.testing.assert_allclose(
+                calc.results[key], reference.results[key], rtol=2e-5, atol=2e-5
+            )
+    assert calc.neighbor_diagnostics["builds"] == 2
+    calc.close()
+    reference.close()
+
+
 def test_staged_les_defaults_to_full_retention(les_path):
     """The staged MACELES route refuses the reuse default.
 
@@ -391,102 +490,3 @@ def test_staged_les_refuses_pinned_reuse(scaled_les_path):
         )
     finally:
         calculator.evaluator = None
-
-
-@pytest.mark.parametrize("backend", ["host", "kokkos"])
-def test_les_skin_tunes_only_on_rebuild(scaled_les_path, monkeypatch, backend):
-    calc = Symmetrix(str(scaled_les_path), dtype="float32", execution_pipeline="staged")
-    fresh = _calculator(scaled_les_path, execution_pipeline="staged")
-    fixed = Symmetrix(
-        str(scaled_les_path),
-        dtype="float32",
-        execution_pipeline="staged",
-        neighbor_skin=0.5,
-    )
-    properties = [
-        "energy",
-        "forces",
-        "stress",
-        "energies",
-        "les_energy",
-        "latent_charges",
-    ]
-    for shift, builds, width in [
-        (0, 1, 0.5),
-        (0.1, 1, 0.5),
-        (0.3, 2, 1.0),
-        (0.6, 2, 1.0),
-        (0.9, 3, 1.5),
-    ]:
-        atoms = _atoms(shift)
-        monkeypatch.setenv("SYMMETRIX_NEIGHBOR_BACKEND", "host")
-        fresh.calculate(atoms, properties)
-        monkeypatch.setenv("SYMMETRIX_NEIGHBOR_BACKEND", backend)
-        for c in (calc, fixed):
-            c.calculate(atoms, properties)
-            assert c.neighbor_graph_backend == backend
-            for key in properties:
-                np.testing.assert_allclose(
-                    c.results[key], fresh.results[key], rtol=2e-5, atol=2e-5
-                )
-        assert calc.neighbor_diagnostics == {
-            "adaptive": True,
-            "skin": width,
-            "builds": builds,
-            "candidate_edges": calc._neighbor_cache.num_edges,
-            "backend": backend,
-        }
-        assert calc._neighbor_cache.list_cutoff == calc.cutoff + width
-        assert fixed.neighbor_diagnostics["skin"] == 0.5
-        assert not fixed.neighbor_diagnostics["adaptive"]
-    assert fixed.neighbor_cache_build_count == 4
-    for c in (calc, fixed, fresh):
-        c.close()
-
-
-def test_residual_staged_les_device_graph_matches_host(tmp_path, monkeypatch):
-    from test_foundation_pipeline_wide_residual import _residual_model
-    from test_staged_les_d3 import _mace_les_model
-
-    model = _mace_les_model()
-    residual = _residual_model(model["num_channels"], 2)
-    for key in (
-        "first_interaction_residual",
-        "H1_product_weights",
-        "H1_linear_up_weights",
-        "H1_weights",
-        "H1_first_residual_weights",
-        "symmetrix_format_version",
-        "h1_affine_version",
-        "h1_affine_mode",
-        "readout_1_weights_for_H1_pre_linear_up",
-        "H2_weights_for_H1_pre_linear_up",
-    ):
-        model[key] = residual[key]
-    del model["readout_1_weights"], model["H2_weights_for_H1"]
-    path = _write_model(tmp_path, model)
-    calc = Symmetrix(str(path), dtype="float32", execution_pipeline="staged")
-    assert calc.evaluator.factorized_execution_profile == "factorized_state"
-    reference = _calculator(path, execution_pipeline="staged")
-    properties = [
-        "energy",
-        "forces",
-        "stress",
-        "energies",
-        "les_energy",
-        "latent_charges",
-    ]
-    for shift in (0, 0.1, 0.3):
-        atoms = _atoms(shift)
-        monkeypatch.setenv("SYMMETRIX_NEIGHBOR_BACKEND", "host")
-        reference.calculate(atoms, properties)
-        monkeypatch.setenv("SYMMETRIX_NEIGHBOR_BACKEND", "kokkos")
-        calc.calculate(atoms, properties)
-        assert calc.neighbor_graph_backend == "kokkos"
-        for key in properties:
-            np.testing.assert_allclose(
-                calc.results[key], reference.results[key], rtol=2e-5, atol=2e-5
-            )
-    assert calc.neighbor_diagnostics["builds"] == 2
-    calc.close()
-    reference.close()
